@@ -234,7 +234,7 @@ mod tests {
         // ㄔ and ㄋㄣ are here so that the legal ㄗ and ㄇㄣ below do have adjacent readings (ㄔ typed with its neighbour ㄗ; ㄋ with ㄇ).
         let l = lex(&["ㄅㄝ", "ㄗ", "ㄓ", "ㄉㄠˋ", "ㄇㄣ", "ㄇㄥ", "ㄔ", "ㄋㄣ"]);
         let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
-        let name = |r: &[u32]| r.iter().map(|&i| l.syl_names[i as usize].as_str()).collect::<Vec<_>>().join("-");
+        let name = |r: &[u32]| r.iter().map(|&i| l.syl_names()[i as usize].as_str()).collect::<Vec<_>>().join("-");
         let readings = |v: &[&str], flags: u32| {
             let syls = s(v);
             l.tolerant_readings(&l.ids(&syls), &syls, flags, &[], false).iter().map(|r| name(r)).collect::<Vec<_>>()
@@ -273,7 +273,7 @@ mod tests {
         // ㄅㄩ: adjacent ㄅㄧㄝ (ㄝ typed as its neighbour ㄩ), one-symbol ㄅㄧ and ㄅㄨ.
         let l = lex(&["ㄅㄧㄝ", "ㄅㄧ", "ㄅㄨ", "ㄅㄚ"]);
         let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
-        let name = |r: &[u32]| r.iter().map(|&i| l.syl_names[i as usize].as_str()).collect::<Vec<_>>().join("-");
+        let name = |r: &[u32]| r.iter().map(|&i| l.syl_names()[i as usize].as_str()).collect::<Vec<_>>().join("-");
         let syls = s(&["ㄅㄩ"]);
         let read = |flags: u32, extra: bool| l.tolerant_readings(&l.ids(&syls), &syls, flags, &[], extra).iter().map(|r| name(r)).collect::<Vec<_>>();
         for flags in [0, FUZZY_ADJACENT, FUZZY_SOUND] {
@@ -292,7 +292,7 @@ mod tests {
     fn a_syllable_both_tables_hold_is_read_through_the_adjacent_one_only() {
         let l = lex(&["ㄇㄚ", "ㄅㄚ"]);
         let syls = vec!["ㄋㄚ".to_string()];
-        let name = |r: Vec<Vec<u32>>| r.iter().map(|r| l.syl_names[r[0] as usize].clone()).collect::<Vec<_>>();
+        let name = |r: Vec<Vec<u32>>| r.iter().map(|r| l.syl_names()[r[0] as usize].clone()).collect::<Vec<_>>();
         let both = FUZZY_ONE_SYM | FUZZY_ADJACENT;
         assert_eq!(name(l.tolerant_readings(&l.ids(&syls), &syls, both, &[], false)), ["ㄇㄚ"]);
         assert_eq!(name(l.tolerant_readings(&l.ids(&syls), &syls, both, &[], true)), ["ㄅㄚ"]);
@@ -306,7 +306,7 @@ mod tests {
     fn one_symbol_table_of_the_shipped_lexicon_has_the_pinned_digest() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         let lex = crate::engine::load_lexicon(&root.join("data/lexicon")).unwrap();
-        let (n, sha) = lex.tol().one_sym_digest(&lex.syl_names);
+        let (n, sha) = lex.tol().one_sym_digest(lex.syl_names());
         assert_eq!((n, sha.as_str()), ONE_SYM_DIGEST);
     }
 

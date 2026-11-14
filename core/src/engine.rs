@@ -897,11 +897,15 @@ type Shadow = (char, u8);
 /// nothing from the engine, so it outlives it, and it never changes after it is made.
 pub struct Shared {
     data_dir: PathBuf,
+    /// The always-on lexicon (no pack layer, no rerank-protect rows) and its capped entries (with the core's part of the prediction index and
+    /// of the legal tails once built): the new engine puts its packs over them as a layer and reads none of the lexicon files again.
+    lex_core: Arc<Lexicon>,
+    capped_core: Arc<crate::lm::CappedCore>,
     lm: Arc<Lm>,
     tinylm: Option<Arc<TinyLm>>,
     colloquial: Option<Arc<ColloquialTable>>,
     reading: Option<Arc<crate::reading::ReadingDecode>>,
-    /// The source engine's `pack_single`: its reading table counts the pack rows of its own mask.
+    /// Whether the source engine's packs hold a one-syllable row (`Lexicon::layer_has_single`): its reading table then counts those rows.
     src_pack_single: bool,
     digit_table: Option<Arc<DigitTable>>,
     en_table: Option<Arc<EnglishTable>>,
@@ -926,19 +930,10 @@ pub struct PartPtrs {
     pub en_table: usize,
 }
 
-/// Whether any row of the packs' text reads one syllable (so a one-character word, or a one-syllable entry, that the reading table would see).
-/// Rows are `reading TAB word TAB score TAB tag`; a row that does not parse is the lexicon's error, not decided here.
-fn pack_has_single(pack_text: &str) -> bool {
-    pack_text.lines().any(|l| l.split('\t').next().is_some_and(|r| !r.is_empty() && !r.contains('-')))
-}
-
 pub struct Engine {
     lex: Arc<Lexicon>,
     /// Where `new` read the data from; `None` for `with_lexicon` engines (they cannot `load_lm`).
     data_dir: Option<PathBuf>,
-    /// Whether the enabled packs hold a row with a one-syllable reading (`pack_has_single`): what decides if a reading table can be reused
-    /// (`Engine::new_shared`).
-    pack_single: bool,
     lm: Option<LmState>,
     profile: Profile,
     /// Whether the table applies (default on; `set_demote`).
@@ -1280,6 +1275,25 @@ fn read_packs_split(dir: &Path, mask: u32) -> Result<(String, usize), LoadError>
     Ok((text, oov_len))
 }
 
+/// The pack file and the row in it that row `row` (from 1) of the text `read_packs_split` returns is: the files are read in that function's order,
+/// so a row's number over the whole text counts the lines of the files before it.
+fn pack_row_site(dir: &Path, mask: u32, row: usize) -> Option<(PathBuf, usize)> {
+    let mut seen = 0;
+    for oov in [true, false] {
+        for (bit, name) in PACK_FILES {
+            if mask & bit == 0 || (bit & PACK_OOV != 0) != oov {
+                continue;
+            }
+            let n = read_file(dir.join(name)).map_or(0, |t| t.lines().count());
+            if row <= seen + n {
+                return Some((dir.join(name), row - seen));
+            }
+            seen += n;
+        }
+    }
+    None
+}
+
 /// The always-on names layer (docs/spec/lexicon-and-packs.md §3, §1.1): read after `sandhi-add.tsv` into the lexicon
 /// and, like `overlay-add.tsv`, into the capping text. Missing is a load failure, as for `overlay-add.tsv`.
 pub const NAMES_FILE: &str = "names-add.tsv";
@@ -1307,11 +1321,17 @@ pub fn load_lexicon_extra_detailed(data_dir: &Path, packs: Option<(&Path, u32)>,
 /// The variant-order table in the data directory (docs/spec/decoder.md §2.3): `reading<TAB>less-typed<TAB>more-typed<TAB>source` rows.
 pub const VARIANT_ORDER_FILE: &str = "variant-order.tsv";
 
-/// `load_lexicon_extra_detailed` is this; the `PACK_OOV` prefix of the pack text (`read_packs_split`) is fed as `OverlayLayer::PackOov`, the rest as `PackOther`.
+/// `load_lexicon_extra_detailed` is this: the always-on lexicon (`load_lexicon_core`) with the packs' rows and the extra rows over it as a layer.
 fn load_lexicon_split(data_dir: &Path, packs: Option<(&Path, u32)>, extra_file: Option<&Path>, names: bool) -> Result<(Arc<Lexicon>, String), LoadError> {
+    load_lexicon_over(None, data_dir, packs, extra_file, names)
+}
+
+/// The always-on lexicon of `data_dir`: the base, then `overlay-add.tsv`, `sandhi-add.tsv` and (`names`) `names-add.tsv`, with the
+/// variant-order table applied. No pack row and no rerank-protect row: `load_lexicon_over` puts those over it.
+fn load_lexicon_core(data_dir: &Path, names: bool) -> Result<Lexicon, LoadError> {
     // Layer by layer, one pass: each file is streamed through a 64 KiB buffer line by line into the builder, so no file's whole text (the 21 MB
-    // overlay) is ever held. The files are read in the order of the layers (base, overlay, sandhi, names, then the packs and the extra file),
-    // so a read error names the first unreadable one; a bad base score or overlay row stops the feeding (the builder's own flags) while the reading goes on.
+    // overlay) is ever held. The files are read in the order of the layers (base, overlay, sandhi, names), so a read error names the first
+    // unreadable one; a bad base score or overlay row stops the feeding (the builder's own flags) while the reading goes on.
     let mut b = Builder::default();
     stream_lines(data_dir.join("mcbpmf-data.txt"), |line| b.feed_base_line(line))?;
     b.finish_base();
@@ -1319,6 +1339,24 @@ fn load_lexicon_split(data_dir: &Path, packs: Option<(&Path, u32)>, extra_file: 
     for (file, layer) in layers.into_iter().filter(|&(_, l)| names || l != OverlayLayer::Names) {
         stream_lines(data_dir.join(file), |line| b.feed_overlay_line(line, layer))?;
     }
+    // Required like the other data files (docs/spec/decoder.md §2.3): missing, malformed, or naming a spelling the lexicon lacks is a load failure.
+    let variants = VariantOrder::parse(&read_file(data_dir.join(VARIANT_ORDER_FILE))?).map_err(|e| LoadError::Parse { path: data_dir.join(VARIANT_ORDER_FILE), detail: e.to_string() })?;
+    b.finish(Some(&variants), crate::apply_variant_order).map_err(|e| LoadError::Parse { path: data_dir.to_path_buf(), detail: e.to_string() })
+}
+
+/// `load_lexicon_split` over an always-on lexicon that is already loaded (`core`: a lexicon without a layer; `None` reads it): the packs' rows and the
+/// evaluation-only extra rows become a layer over it (`Lexicon::with_layer_parts`: the `PACK_OOV` prefix of the pack text as `PackOov` rows, the
+/// rest as `PackOther`, the extra file as `Extra`), then the rerank-protect rows are checked against the whole. A colloquial row among the packs'
+/// rows fails the load, naming the pack file and the row in it (`pack_row_site`).
+fn load_lexicon_over(core: Option<&Lexicon>, data_dir: &Path, packs: Option<(&Path, u32)>, extra_file: Option<&Path>, names: bool) -> Result<(Arc<Lexicon>, String), LoadError> {
+    let loaded;
+    let core = match core {
+        Some(c) => c,
+        None => {
+            loaded = load_lexicon_core(data_dir, names)?;
+            &loaded
+        }
+    };
     let (mut extra, oov_len) = match packs {
         Some((dir, mask)) => read_packs_split(dir, mask)?,
         None => (String::new(), 0),
@@ -1326,16 +1364,21 @@ fn load_lexicon_split(data_dir: &Path, packs: Option<(&Path, u32)>, extra_file: 
     let (oov, rest) = extra.split_at(oov_len);
     // `read_packs_split` puts a line break between two files when the first lacks one: if it is the first byte of `rest`, it ends the last `PackOov` line.
     let rest = rest.strip_prefix('\n').filter(|_| !oov.is_empty() && !oov.ends_with('\n')).unwrap_or(rest);
-    b.feed_overlay(oov, OverlayLayer::PackOov);
-    b.feed_overlay(rest, OverlayLayer::PackOther);
-    if let Some(f) = extra_file {
-        let text = read_file(f.to_path_buf())?;
-        b.feed_overlay(&text, OverlayLayer::Extra);
-        extra = join_overlays(extra, &text);
+    let extra_rows = match extra_file {
+        Some(f) => read_file(f.to_path_buf())?,
+        None => String::new(),
+    };
+    let lex = core.with_layer_parts(&[(oov, OverlayLayer::PackOov), (rest, OverlayLayer::PackOther), (&extra_rows, OverlayLayer::Extra)]).map_err(|e| {
+        if let (crate::Error::LayerColloqRow { row }, Some((dir, mask))) = (&e, packs) {
+            if let Some((path, k)) = pack_row_site(dir, mask, *row) {
+                return LoadError::Parse { path, detail: format!("{e} (row {k} of this pack file)") };
+            }
+        }
+        LoadError::Parse { path: data_dir.to_path_buf(), detail: e.to_string() }
+    })?;
+    if !extra_rows.is_empty() {
+        extra = join_overlays(extra, &extra_rows);
     }
-    // Required like the other data files (docs/spec/decoder.md §2.3): missing, malformed, or naming a spelling the lexicon lacks is a load failure.
-    let variants = VariantOrder::parse(&read_file(data_dir.join(VARIANT_ORDER_FILE))?).map_err(|e| LoadError::Parse { path: data_dir.join(VARIANT_ORDER_FILE), detail: e.to_string() })?;
-    let lex = b.finish(Some(&variants), crate::apply_variant_order).map_err(|e| LoadError::Parse { path: data_dir.to_path_buf(), detail: e.to_string() })?;
     // Required too (docs/spec/lexicon-and-packs.md §2.12): the rerank-protect words join the manual mask; missing or malformed is a load failure.
     let protect = read_file(data_dir.join(RERANK_PROTECT_FILE))?;
     let lex = lex.with_protected(&protect).map_err(|detail| LoadError::Parse { path: data_dir.join(RERANK_PROTECT_FILE), detail })?;
@@ -1348,15 +1391,15 @@ pub const RERANK_PROTECT_FILE: &str = "rerank-protect.tsv";
 
 /// The text `CappedLexicon::with_packs` takes as its overlay: `overlay-add.tsv` and `names-add.tsv` (read here, as `load_lm` always
 /// did for the first), then the packs' rows `load_lexicon_packs` returned (no sandhi rows). Its words are capped at their corpus
-/// frequency, except the rows of the `PACK_OOV` packs that `with_packs` takes again as its `pack_text` and treats by their tag.
-pub fn capping_overlay(data_dir: &Path, pack_text: &str) -> Result<String, EngineError> {
-    capping_overlay_detailed(data_dir, pack_text).map_err(|_| EngineError::LoadFailed)
+/// frequency, except the rows of the `PACK_OOV` packs that `with_packs` takes again as its second text and treats by their tag.
+pub fn capping_overlay(data_dir: &Path, layer_rows: &str) -> Result<String, EngineError> {
+    capping_overlay_detailed(data_dir, layer_rows).map_err(|_| EngineError::LoadFailed)
 }
 
-pub fn capping_overlay_detailed(data_dir: &Path, pack_text: &str) -> Result<String, LoadError> {
+pub fn capping_overlay_detailed(data_dir: &Path, layer_rows: &str) -> Result<String, LoadError> {
     let overlay = read_file(data_dir.join("overlay-add.tsv"))?;
     let overlay = join_overlays(overlay, &read_file(data_dir.join(NAMES_FILE))?);
-    Ok(if pack_text.is_empty() { overlay } else { join_overlays(overlay, pack_text) })
+    Ok(if layer_rows.is_empty() { overlay } else { join_overlays(overlay, layer_rows) })
 }
 
 /// The words `capping_overlay` would hold (`overlay-add.tsv` then `names-add.tsv`), as a `CapMask` over `lex`'s word index, the files read line by line
@@ -1369,6 +1412,15 @@ pub(crate) fn stream_capping_word_bits(lex: &Lexicon, data_dir: &Path) -> Result
         stream_lines(data_dir.join(file), |line| cap.feed_line(lex, &colloq, line)).map_err(|_| EngineError::LoadFailed)?;
     }
     Ok(cap)
+}
+
+/// The capped core of `core` (a lexicon without a layer) as `Engine::install_lm` builds it: the overlay words read from `overlay-add.tsv` and
+/// `names-add.tsv` line by line (`stream_capping_word_bits`), the demote table `demote` resolved against it. Public for the pack-layer tests, which
+/// build the engine's capped core without an engine.
+#[doc(hidden)]
+pub fn capped_core_streamed(core: &Lexicon, data_dir: &Path, lm: &Lm, demote: Option<&Demote>) -> Result<crate::lm::CappedCore, EngineError> {
+    let cap = stream_capping_word_bits(core, data_dir)?;
+    Ok(crate::lm::CappedCore::with_word_masks(core, &cap, lm, demote))
 }
 
 /// The reading-decode exemption list in the data directory (docs/spec/decoder.md §5): `syllable<TAB>character` rows whose term is 0.
@@ -1408,7 +1460,7 @@ impl Engine {
     }
 
     /// `new` with word packs: `packs` is the packs directory and the `PACK_*` bits to enable (acg-pack
-    /// docs/spec/lexicon-and-packs.md §4.1). The pack rows are parsed into the lexicon, so a pack is fixed for the engine's life;
+    /// docs/spec/lexicon-and-packs.md §4.1). The pack rows are a layer over the always-on lexicon (`Lexicon::with_layer_exempt`), made here, so a pack is fixed for the engine's life;
     /// the shell switches by building a new engine, like a layout change. Mask 0 / `None`: same as `new`.
     /// An unknown bit is `LoadFailed`.
     pub fn new_with_packs(data_dir: &Path, layout: Layout, packs: Option<(&Path, u32)>) -> Result<Engine, EngineError> {
@@ -1421,10 +1473,9 @@ impl Engine {
             return Err(EngineError::LoadFailed);
         }
         let packs = packs.filter(|&(_, m)| m != 0);
-        // The pack rows are in the lexicon (and its word bits, `Lexicon::pack_all_bits`) after this; the text is not kept.
-        let (lex, pack_text) = load_lexicon_split(data_dir, packs, None, true).map_err(|_| EngineError::LoadFailed)?;
+        // The packs' text is not kept: the layer of `lex` knows what the cap and the colloquial word set need of its rows.
+        let (lex, _) = load_lexicon_over(shared.map(|s| &*s.lex_core), data_dir, packs, None, true).map_err(|_| EngineError::LoadFailed)?;
         let mut e = Engine::with_lexicon(lex, layout);
-        e.pack_single = pack_has_single(&pack_text);
         // Required like the other data files, and every row must name an entry of the lexicon (docs/spec/decoder.md §2.4); `load_lm` reads it again to resolve it against the capped lexicon.
         let demote = std::fs::read_to_string(data_dir.join("demote.tsv")).map_err(|_| EngineError::LoadFailed)?;
         if !Demote::parse(&demote).is_some_and(|d| d.check(&e.lex)) {
@@ -1465,11 +1516,13 @@ impl Engine {
         let (dir, st) = (self.data_dir.clone()?, self.lm.as_ref()?);
         Some(Shared {
             data_dir: dir,
+            lex_core: Arc::new(self.lex.core_view()),
+            capped_core: st.capped.core().clone(),
             lm: st.lm.clone(),
             tinylm: self.tinylm.clone(),
             colloquial: self.colloquial.as_ref().map(|c| c.table().clone()),
             reading: st.capped.reading_table().cloned(),
-            src_pack_single: self.pack_single,
+            src_pack_single: self.lex.layer_has_single(),
             digit_table: self.digit_table.clone(),
             en_table: self.en_table.clone(),
             auto_table: self.auto_table.clone(),
@@ -1510,7 +1563,6 @@ impl Engine {
         Engine {
             lex,
             data_dir: None,
-            pack_single: false,
             lm: None,
             profile: Profile::Chat,
             demote: true,
@@ -2280,20 +2332,21 @@ impl Engine {
     fn install_lm(&mut self, lm: Arc<Lm>, shared: Option<&Shared>) -> Result<(), EngineError> {
         self.invalidate();
         let dir = self.data_dir.as_ref().ok_or(EngineError::LoadFailed)?;
-        // The overlay words as bits of the lexicon's word index, built from the files line by line, and the demote table live only inside this block:
-        // neither is there when the reading table and the prediction index are built below.
-        let capped = {
-            let mut cap = stream_capping_word_bits(&self.lex, dir)?;
-            cap.or_packs(&self.lex);
-            let demote = std::fs::read_to_string(dir.join("demote.tsv")).map_err(|_| EngineError::LoadFailed)?;
-            let demote = Demote::parse(&demote).ok_or(EngineError::LoadFailed)?;
-            // The table is already in `self.lex` (`new`); read again here so a file that went missing or bad since then fails the load too.
-            VariantOrder::parse(&std::fs::read_to_string(dir.join(VARIANT_ORDER_FILE)).map_err(|_| EngineError::LoadFailed)?).map_err(|_| EngineError::LoadFailed)?;
-            CappedLexicon::with_word_masks(self.lex.clone(), &cap, &lm, Some(&demote)).ok_or(EngineError::LoadFailed)?
+        let demote = std::fs::read_to_string(dir.join("demote.tsv")).map_err(|_| EngineError::LoadFailed)?;
+        let demote = Demote::parse(&demote).ok_or(EngineError::LoadFailed)?;
+        // The table is already in `self.lex` (`new`); read again here so a file that went missing or bad since then fails the load too.
+        VariantOrder::parse(&std::fs::read_to_string(dir.join(VARIANT_ORDER_FILE)).map_err(|_| EngineError::LoadFailed)?).map_err(|_| EngineError::LoadFailed)?;
+        // The always-on part is capped once per model and shared (`Shared`); the packs' layer is capped here. Without a shared one the overlay words
+        // are read from overlay-add.tsv and names-add.tsv line by line, as bits of the core's word index (`stream_capping_word_bits`): the text
+        // is never held, and neither it nor the demote table is there when the reading table and the prediction index are built below.
+        let core = match shared.filter(|s| s.lex_core.same_core(&self.lex)) {
+            Some(s) => s.capped_core.clone(),
+            None => Arc::new(capped_core_streamed(&self.lex.core_view(), dir, &lm, Some(&demote))?),
         };
+        let capped = CappedLexicon::layered(self.lex.clone(), core, &lm, Some(&demote)).ok_or(EngineError::LoadFailed)?;
         // The decoder's reading term (docs/spec/decoder.md §5): built from the merged lexicon and the data directory, always, so a missing
         // std-exempt.tsv fails here; `set_reading_decode(false)` only switches it off.
-        let reuse = shared.and_then(|s| s.reading.as_ref().filter(|_| !s.src_pack_single && !self.pack_single));
+        let reuse = shared.and_then(|s| s.reading.as_ref().filter(|_| !s.src_pack_single && !self.lex.layer_has_single()));
         let capped = match reuse {
             // Reusable (docs/spec/decoder.md §5): the table reads only one-syllable readings, which no enabled pack adds to. The exemption list is
             // still read and parsed, so a list gone bad fails the load as it does in `load_reading_decode`.
@@ -3822,7 +3875,7 @@ impl Engine {
         if let Some(c) = self.en_words.clone().filter(|c| c.key == key) {
             return Some(c);
         }
-        let c = Arc::new(EnWords { key, words: st.capped.predict_index(&st.lm).digit_words(&table.all_words()) });
+        let c = Arc::new(EnWords { key, words: st.capped.predict_index(&st.lm).digit_words_shared(&table.all_words()) });
         self.en_words = Some(c.clone());
         Some(c)
     }
@@ -6377,8 +6430,10 @@ mod shared_fields {
     #[test]
     fn shared_holds_only_models_tables_and_the_data_folder() {
         fn fields(s: Shared) {
-            let Shared { data_dir, lm, tinylm, colloquial, reading, src_pack_single, digit_table, en_table, auto_table } = s;
+            let Shared { data_dir, lex_core, capped_core, lm, tinylm, colloquial, reading, src_pack_single, digit_table, en_table, auto_table } = s;
             let _: Option<Arc<AutoTable>> = auto_table;
+            // The always-on lexicon and its capped entries: built from the data folder's files, no user input.
+            let _: (Arc<Lexicon>, Arc<crate::lm::CappedCore>) = (lex_core, capped_core);
             let _: (PathBuf, Arc<Lm>, Option<Arc<TinyLm>>, Option<Arc<ColloquialTable>>) = (data_dir, lm, tinylm, colloquial);
             let _: (Option<Arc<crate::reading::ReadingDecode>>, bool, Option<Arc<DigitTable>>, Option<Arc<EnglishTable>>) = (reading, src_pack_single, digit_table, en_table);
         }

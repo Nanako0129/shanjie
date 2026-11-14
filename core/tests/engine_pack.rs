@@ -85,6 +85,30 @@ fn run(packs: Option<(&Path, u32)>) -> Vec<Output> {
     outs
 }
 
+/// The engine keeps no pack text (docs/spec/lexicon-and-packs.md §1): `load_lm` caps the packs' layer from what the layer knows of its rows, so a
+/// second `load_lm` on the same engine gives the same outputs as the first, with the shipping packs on (the anime pack's forced and unseen words included).
+#[test]
+fn a_second_load_lm_on_an_engine_with_packs_gives_the_same_outputs() {
+    let pdir = root().join("data/packs");
+    let mut e = Engine::new_with_packs(&root().join("data/lexicon"), L, Some((&pdir, PACK_ACG | PACK_IT | PACK_MEME | PACK_BEAUTY))).unwrap();
+    let mut outs: Vec<Vec<Output>> = Vec::new();
+    for _ in 0..2 {
+        e.load_lm(&lm_path()).unwrap();
+        let mut o = Vec::new();
+        // 榊遊矢 (a pack word), 伏黑惠 and 五條悟 (names of the pack), a plain sentence.
+        for syls in [vec!["ㄕㄣˊ", "ㄧㄡˊ", "ㄕˇ"], vec!["ㄈㄨˊ", "ㄏㄟ", "ㄏㄨㄟˋ"], vec!["ㄨˇ", "ㄊㄧㄠˊ", "ㄨˋ"], vec!["ㄋㄧˇ", "ㄏㄠˇ", "ㄕˋ", "ㄐㄧㄝˋ"]] {
+            e.reset(ResetMode::Discard);
+            for k in syls.iter().flat_map(|s| syl_keys(s)) {
+                o.push(e.key(k).unwrap());
+            }
+            o.push(e.key(Key::new(KeyKind::Down)).unwrap());
+        }
+        outs.push(o);
+    }
+    assert!(outs[0].iter().any(|o| o.preedit == "榊遊矢"), "premise: the pack is on");
+    assert!(outs[0] == outs[1], "the second load_lm changed an output");
+}
+
 #[test]
 fn the_pack_switch_changes_the_result_and_off_is_identical_to_no_pack_file() {
     let (none, with) = (tempdir("none", None), tempdir("with", Some(PACK)));

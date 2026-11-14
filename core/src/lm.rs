@@ -970,71 +970,97 @@ impl Demote {
         Some(Demote { rows })
     }
 
-    /// The table's rows as positions of `ents` (which must be laid out like `base`): `(position, delta)`
-    /// sorted by position, a specific reading overriding `*`. `None` when a row names no entry: a
-    /// reading the lexicon lacks, or a word absent under it (for `*`: absent under every reading).
-    fn resolve(&self, base: &Lexicon, ents: &[crate::Ent]) -> Option<Vec<(usize, f64)>> {
-        let word_of = |e: &crate::Ent| &base.words[e.off as usize..(e.off + e.len) as usize];
+    /// The table's rows as entry positions: `(position, delta)` sorted by position, a specific reading overriding `*`, and per row whether it
+    /// named an entry. Only one part of the lexicon is looked at: the positions `scan` (for `*` rows) and the readings whose entries are the
+    /// layer's (`layer` true) or the core's (false). `word_at` gives the word at a position of that part.
+    fn resolve<'w>(&self, base: &Lexicon, word_at: impl Fn(usize) -> &'w str, scan: std::ops::Range<usize>, layer: bool) -> (Vec<(usize, f64)>, Vec<bool>) {
         let mut at: std::collections::BTreeMap<usize, f64> = std::collections::BTreeMap::new();
-        let stars: HashMap<&str, f64> =
-            self.rows.iter().filter(|(r, _, _)| r == "*").map(|(_, w, d)| (w.as_str(), *d)).collect();
+        let mut found = vec![false; self.rows.len()];
+        let stars: HashMap<&str, (usize, f64)> = self.rows.iter().enumerate().filter(|(_, (r, _, _))| r == "*").map(|(i, (_, w, d))| (w.as_str(), (i, *d))).collect();
         if !stars.is_empty() {
-            let mut seen: HashSet<&str> = HashSet::new();
-            for (p, e) in ents.iter().enumerate() {
-                if let Some((&w, &d)) = stars.get_key_value(word_of(e)) {
+            for p in scan {
+                if let Some(&(i, d)) = stars.get(word_at(p)) {
                     at.insert(p, d);
-                    seen.insert(w);
+                    found[i] = true;
                 }
             }
-            if seen.len() != stars.len() {
-                return None;
-            }
         }
-        for (reading, word, d) in self.rows.iter().filter(|(r, _, _)| r != "*") {
+        for (i, (reading, word, d)) in self.rows.iter().enumerate().filter(|(_, (r, _, _))| r != "*") {
             let syls: Vec<String> = reading.split('-').map(str::to_string).collect();
-            let r = base.find(&base.ids(&syls))?;
-            let mut found = false;
+            let Some(r) = base.find(&base.ids(&syls)) else { continue };
+            if base.in_layer(r) != layer {
+                continue;
+            }
             for p in base.range(r) {
-                if word_of(&ents[p]) == word {
+                if word_at(p) == word {
                     at.insert(p, *d);
-                    found = true;
+                    found[i] = true;
                 }
             }
-            if !found {
-                return None;
-            }
         }
-        Some(at.into_iter().collect())
+        (at.into_iter().collect(), found)
     }
 
     /// Whether every row names an entry of `lex` (what `Engine::new` requires of demote.tsv).
     pub fn check(&self, lex: &Lexicon) -> bool {
-        self.resolve(lex, &lex.ents).is_some()
+        self.rows.iter().all(|(reading, word, _)| {
+            if reading == "*" { lex.has_word(word) } else { lex.has(&reading.split('-').map(str::to_string).collect::<Vec<_>>(), word) }
+        })
     }
+}
+
+/// The capped entries of a lexicon's core (cap_overlay in lm.py): the part of `CappedLexicon` that does not depend on the enabled packs when the
+/// lexicon keeps them in a layer, so engines that differ only in their packs share one (`Arc`). It also holds the core's part of the prediction
+/// index, built on first use.
+pub struct CappedCore {
+    /// The core's part of the V3 prediction index, with the identity of the model that built it.
+    index: OnceLock<Arc<crate::predict::IndexCore>>,
+    /// The core's part of the digits layer's legal tails (`CappedLexicon::legal`), built on first use.
+    legal: OnceLock<Arc<crate::digits::Legal>>,
+    ents: Vec<crate::Ent>,
+    /// Demotion resolved once per entry: `(position in ents, delta)` sorted by position; empty without a table.
+    deltas: Vec<(usize, f64)>,
+    /// Per row of the demotion table: it names a core entry.
+    found: Vec<bool>,
+    /// One bit per core entry position whose word is in the capping overlay.
+    overlay_bits: Vec<u64>,
+    /// Only for a core that was parsed with pack rows in it (no layer): one bit per entry position whose score is not main's capped score (a
+    /// forced pack word, or a pack word the model never saw), so `readings` can redo main's capping; empty otherwise.
+    pack_bits: Vec<u64>,
+    /// Only for such a core: its forced pack words, as `CappedLexicon::packs`.
+    packs: Vec<(u32, u32)>,
+    /// The unseen ceiling (`with_packs_ceil`; the layer's part uses this one): the count, and one bit per core entry position whose word is in a generated
+    /// overlay row (kept beside `overlay_bits` so `main_list` redoes the same capping). `None` and empty without it: today's scores.
+    unseen_ceil: Option<f64>,
+    ceil_bits: Vec<u64>,
+    built_for: (u64, usize, usize),
+}
+
+/// The capped entries of the lexicon's layer, laid out like `Lexicon::layer_ents` (each reading re-sorted by the capped score).
+#[derive(Default)]
+struct CappedLayer {
+    ents: Vec<crate::Ent>,
+    /// `(entry position in the lexicon's numbering, delta)`, sorted.
+    deltas: Vec<(usize, f64)>,
+    /// One bit per layer entry (the index into `Lexicon::layer_ents`): its word is in the capping overlay / its score is not main's capped score.
+    overlay_bits: Vec<u64>,
+    pack_bits: Vec<u64>,
+    /// One bit per layer entry: its word is in a generated overlay row (the unseen ceiling; empty without one).
+    ceil_bits: Vec<u64>,
 }
 
 /// The lexicon as decoding sees it: same readings and string pool as the original (shared), with the
 /// overlay cap applied to scores and every reading re-sorted (cap_overlay in lm.py). Decoding only;
 /// syllable generation and candidate lists keep using the original lexicon.
 pub struct CappedLexicon {
-    /// V3 prediction index, built on first use, with the identity of the model that built it. It holds its own `Arc` of `base`.
+    /// V3 prediction index, built on first use, with the identity of the model that built it. It shares the capped core's part (`IndexCore`).
     index: OnceLock<(crate::predict::Index, (u64, usize, usize))>,
     base: Arc<Lexicon>,
-    ents: Vec<crate::Ent>,
-    /// Demotion resolved once per entry: `(position in ents, delta)` sorted by position; empty without a table.
-    deltas: Vec<(usize, f64)>,
+    core: Arc<CappedCore>,
+    layer: CappedLayer,
     /// The forced pack words (docs/spec/decoder.md §2.5: pack rows tagged `PACK_OOV_TAG`): `(off, len)` into
-    /// `base.words`, one per distinct string, sorted by the string's bytes. Empty without a pack (the lexicon then behaves exactly as before).
+    /// the lexicon's string pool, one per distinct string, sorted by the string's bytes. Empty without a pack (the lexicon then behaves exactly as before).
     packs: Vec<(u32, u32)>,
-    /// One bit per entry position whose word is in the overlay (`overlay_bits`), or whose score is not main's capped score
-    /// (`pack_bits`: a forced pack word, or a pack word the model never saw), so `readings` can redo main's capping; both empty
-    /// without a pack.
-    overlay_bits: Vec<u64>,
-    pack_bits: Vec<u64>,
-    /// The unseen ceiling (`with_packs_ceil`): the count, and one bit per entry position whose word is in a generated overlay row
-    /// (kept beside `overlay_bits` so `readings` redoes the same capping). `None` and empty without it: today's scores.
-    unseen_ceil: Option<f64>,
-    ceil_bits: Vec<u64>,
     /// `Lm::identity` of the model the lexicon was capped with: `readings` must get the same one.
     built_for: (u64, usize, usize),
     /// The reading term (docs/spec/decoder.md §5, `with_reading`): while `reading_active` the decoder adds it to the path score of every
@@ -1045,7 +1071,7 @@ pub struct CappedLexicon {
     reading_active: std::sync::atomic::AtomicBool,
 }
 
-/// What `CappedLexicon::capped` asks of a word (see there).
+/// What `CappedCore::capped` asks of a word (see there).
 struct WordFlags {
     overlay: bool,
     pack: bool,
@@ -1053,8 +1079,8 @@ struct WordFlags {
     generated: bool,
 }
 
-/// The overlay words of the capping as bits of the lexicon's word index (`Lexicon::find_wix`; `Engine::install_lm` builds it from
-/// overlay-add.tsv and names-add.tsv by `feed_line` and adds the pack words by `or_packs`): `bits` for the words of the main entries, `extra` for a
+/// The overlay words of the capping as bits of the core's word index (`Lexicon::find_wix` of the lexicon's core view; `Engine::install_lm` builds it from
+/// overlay-add.tsv and names-add.tsv by `feed_line`; the packs' words are the layer's, not in it): `bits` for the words of the main entries, `extra` for a
 /// word that only a colloquial row has (no index; the shipped data has none), which is all `with_packs` could see of it.
 pub(crate) struct CapMask {
     pub(crate) bits: Vec<u64>,
@@ -1063,7 +1089,7 @@ pub(crate) struct CapMask {
 
 impl CapMask {
     pub(crate) fn new(lex: &Lexicon) -> CapMask {
-        CapMask { bits: vec![0; lex.word_count().div_ceil(64)], extra: HashSet::new() }
+        CapMask { bits: vec![0; lex.core_word_count().div_ceil(64)], extra: HashSet::new() }
     }
 
     /// One row of an overlay file (line end removed): the word of its second column is an overlay word. `colloq` holds the words of the colloquial rows,
@@ -1077,14 +1103,6 @@ impl CapMask {
             }
             None => {}
         }
-    }
-
-    /// Adds the words of the enabled packs (`Lexicon::pack_all_bits`), which `with_packs` also finds in its overlay text.
-    pub(crate) fn or_packs(&mut self, lex: &Lexicon) {
-        for (b, p) in self.bits.iter_mut().zip(lex.pack_all_bits()) {
-            *b |= p;
-        }
-        self.extra.extend(lex.pack_extra().iter().filter(|(_, f)| f & crate::PW_ALL != 0).map(|(w, _)| w.to_string()));
     }
 }
 
@@ -1123,6 +1141,152 @@ fn bit(bits: &[u64], p: usize) -> bool {
     bits[p / 64] >> (p % 64) & 1 == 1
 }
 
+fn col(text: &str, k: usize) -> impl Iterator<Item = &str> {
+    text.lines().filter_map(move |l| l.split('\t').nth(k))
+}
+
+/// The words of the rows tagged `PACK_OOV_TAG`.
+fn forced_words(pack_text: &str) -> HashSet<&str> {
+    pack_text.lines().filter(|l| l.split('\t').nth(3) == Some(PACK_OOV_TAG)).filter_map(|l| l.split('\t').nth(1)).collect()
+}
+
+/// The words of the rows whose column 4 is one of `GENERATED_OVERLAY_TAGS` (the unseen ceiling's words).
+fn generated_words(overlay: &str) -> HashSet<&str> {
+    overlay.lines().filter(|l| l.split('\t').nth(3).is_some_and(|t| GENERATED_OVERLAY_TAGS.contains(&t))).filter_map(|l| l.split('\t').nth(1)).collect()
+}
+
+/// What `cap_part` writes beside the capped entries of one part (the core's or the layer's): one bit per entry of the part. `overlay`: its word is an
+/// overlay word. `pack` (empty unless a pack word can be exempt or forced): its score is not main's capped score (a forced pack word, or an exempt pack
+/// word the model never saw), so `main_list` can redo main's capping. `ceil` (empty without the unseen ceiling): its word is in a generated overlay row.
+#[derive(Default)]
+struct PartBits {
+    overlay: Vec<u64>,
+    pack: Vec<u64>,
+    ceil: Vec<u64>,
+}
+
+impl PartBits {
+    fn new(entries: usize, pack: bool, ceil: bool) -> PartBits {
+        let bits = entries.div_ceil(64);
+        PartBits { overlay: vec![0; bits], pack: vec![0; if pack { bits } else { 0 }], ceil: vec![0; if ceil { bits } else { 0 }] }
+    }
+}
+
+/// The cap, the re-sort and the variant-order step of the entries in `ranges` (entry position ranges of `base`, one per reading) on `ents` (their
+/// file-score entries, laid out so that position `p` of the lexicon is `ents[p - shift]`). `class(i, word)` says of the entry at `ents[i]` which
+/// `WordFlags` its word has: an overlay word, a word of the exempt packs (kept at the pack's score when the model never saw it), a forced word, a
+/// generated one (the unseen ceiling). `owns(r)` says whether the variant-order rows of reading `r` are this part's. Sets `bits` and returns the
+/// forced words found.
+#[allow(clippy::too_many_arguments)]
+fn cap_part(
+    base: &Lexicon,
+    ranges: impl Iterator<Item = std::ops::Range<usize>>,
+    owns: impl Fn(usize) -> bool,
+    ents: &mut [crate::Ent],
+    shift: usize,
+    class: impl Fn(usize, &str) -> WordFlags,
+    unseen_ceil: Option<f64>,
+    bits: &mut PartBits,
+    lm: &Lm,
+) -> Vec<(u32, u32)> {
+    let mut packs = Vec::new();
+    for range in ranges {
+        let range = range.start - shift..range.end - shift;
+        for i in range.clone() {
+            let e = &mut ents[i];
+            let w = base.str_at(e.off, e.len);
+            let WordFlags { overlay: over, pack: in_pack, forced: in_forced, generated } = class(i, w);
+            let unseen_pack = !in_forced && over && in_pack && lm.count(w) == 0;
+            bits.overlay[i / 64] |= (over as u64) << (i % 64);
+            if !bits.pack.is_empty() {
+                bits.pack[i / 64] |= ((in_forced || unseen_pack) as u64) << (i % 64);
+            }
+            let ceil = unseen_ceil.filter(|_| generated);
+            if ceil.is_some() && !bits.ceil.is_empty() {
+                bits.ceil[i / 64] |= 1 << (i % 64);
+            }
+            if in_forced {
+                packs.push((e.off, e.len));
+            } else if over && !unseen_pack {
+                e.score = capped_score(lm, e.score, w, ceil);
+            }
+        }
+        ents[range].sort_by(|a, b| desc(a.score, b.score));
+    }
+    // Variant order again, on the capped scores (docs/spec/decoder.md §2.3): the cap may have put a common spelling that is an
+    // overlay word under the one people type less.
+    for (r, v) in base.variants().iter().filter(|(r, _)| owns(*r)) {
+        let range = base.range(*r);
+        let range = range.start - shift..range.end - shift;
+        let word_of = |e: &crate::Ent| base.str_at(e.off, e.len);
+        let limit = variant_limit(ents[range.clone()].iter().map(|e| (word_of(e), e.score)), &v.more);
+        for e in &mut ents[range.clone()] {
+            if word_of(e) == v.less {
+                e.score = e.score.min(limit);
+            }
+        }
+        ents[range].sort_by(|a, b| desc(a.score, b.score));
+    }
+    packs
+}
+
+fn sort_packs(base: &Lexicon, packs: &mut Vec<(u32, u32)>) {
+    packs.sort_by(|a, b| base.str_at(a.0, a.1).cmp(base.str_at(b.0, b.1)));
+    packs.dedup_by(|a, b| base.str_at(a.0, a.1) == base.str_at(b.0, b.1));
+}
+
+impl CappedCore {
+    /// The core of `base` (which has no layer) capped: every word of `overlay`'s second column at its corpus frequency, the rows of `pack_text`
+    /// (only when the core itself was parsed with pack rows) by their tag, as `CappedLexicon::with_packs_ceil` says. A row of the demotion table that
+    /// names no entry is `found[i] == false`.
+    pub fn build(base: &Lexicon, overlay: &str, pack_text: &str, lm: &Lm, demote: Option<&Demote>, unseen_ceil: Option<f64>) -> CappedCore {
+        let generated: HashSet<&str> = if unseen_ceil.is_some() { generated_words(overlay) } else { HashSet::new() };
+        let words: HashSet<&str> = col(overlay, 1).collect();
+        let pack: HashSet<&str> = col(pack_text, 1).collect();
+        let forced = forced_words(pack_text);
+        let flags = |w: &str| WordFlags { overlay: words.contains(w), pack: pack.contains(w), forced: forced.contains(w), generated: generated.contains(w) };
+        Self::capped(base, lm, demote, unseen_ceil, !pack.is_empty(), flags)
+    }
+
+    /// `build` for the engine (`Engine::install_lm`), with the overlay words as bits of the core's own word index instead of text, so neither the 21 MB
+    /// overlay text nor the sets built from it exist: `cap` holds the words of overlay-add.tsv and names-add.tsv (`CapMask`). The core has no pack
+    /// word: the packs' rows are the layer's (`CappedLexicon::layered`). The result equals `build` on the text of those files and no pack rows,
+    /// field by field (the unseen ceiling is the evaluation CLI's alone, so it is off here).
+    pub(crate) fn with_word_masks(base: &Lexicon, cap: &CapMask, lm: &Lm, demote: Option<&Demote>) -> CappedCore {
+        let flags = |w: &str| {
+            let overlay = match base.find_wix(w) {
+                Some(i) => cap.bits[i as usize >> 6] >> (i & 63) & 1 == 1,
+                // A word with no index is a colloquial-row word that only the files name.
+                None => cap.extra.contains(w),
+            };
+            WordFlags { overlay, pack: false, forced: false, generated: false }
+        };
+        Self::capped(base, lm, demote, None, false, flags)
+    }
+
+    /// The one capping both constructors share: `flags` says, per word, whether it is an overlay word, a pack word of an enabled `PACK_OOV` pack,
+    /// forced, or a generated one (the unseen ceiling); `has_pack` is whether there is any pack word (`pack` bits are kept only then).
+    fn capped(base: &Lexicon, lm: &Lm, demote: Option<&Demote>, unseen_ceil: Option<f64>, has_pack: bool, flags: impl Fn(&str) -> WordFlags) -> CappedCore {
+        assert!(!base.has_layer(), "the capped core is built on the lexicon's core view");
+        let mut ents = base.core_ent_list().to_vec();
+        let mut bits = PartBits::new(ents.len(), has_pack, unseen_ceil.is_some());
+        // The colloquial rows' words are capped like any other (their ranges follow the readings').
+        let ranges = (0..base.n_readings()).map(|r| base.range(r)).chain(base.colloq_ranges());
+        let mut packs = cap_part(base, ranges, |_| true, &mut ents, 0, |_, w| flags(w), unseen_ceil, &mut bits, lm);
+        sort_packs(base, &mut packs);
+        let (deltas, found) = match demote {
+            Some(d) => d.resolve(base, |p| base.str_at(ents[p].off, ents[p].len), 0..ents.len(), false),
+            None => (Vec::new(), Vec::new()),
+        };
+        CappedCore { index: OnceLock::new(), legal: OnceLock::new(), ents, deltas, found, overlay_bits: bits.overlay, pack_bits: bits.pack, packs, unseen_ceil, ceil_bits: bits.ceil, built_for: lm.identity() }
+    }
+
+    /// Whether every row of the demotion table named an entry of the core.
+    fn all_found(&self) -> bool {
+        self.found.iter().all(|&f| f)
+    }
+}
+
 impl CappedLexicon {
     /// Gives the decoder the reading term (docs/spec/decoder.md §5): `rd` is built by `engine::load_reading_decode` from this lexicon's
     /// merged `Lexicon` and the data directory, the one function the engine, the evaluation CLI and the replay all call. It is active from here
@@ -1150,8 +1314,7 @@ impl CappedLexicon {
 
     /// Whether `word` is a forced pack word (a pack row tagged `PACK_OOV_TAG`, docs/spec/decoder.md §2.5).
     pub fn is_pack(&self, word: &str) -> bool {
-        let at = |&(off, len): &(u32, u32)| &self.base.words[off as usize..(off + len) as usize];
-        self.packs.binary_search_by(|e| at(e).cmp(word)).is_ok()
+        self.packs.binary_search_by(|&(off, len)| self.base.str_at(off, len).cmp(word)).is_ok()
     }
 
     /// The model id the decoder scores `word` with: `None` (unknown) for a forced pack word, whose score then comes from the
@@ -1161,12 +1324,21 @@ impl CappedLexicon {
         if self.is_pack(word) { None } else { lm.word_id(word) }
     }
 
-    /// The prediction index (V3), built from this lexicon and `lm` the first time (hundreds of ms, tens of MB). Later
-    /// calls must pass the same model (checked in debug builds by `Lm::identity`); the index holds its word ids.
+    /// The prediction index (V3), built from this lexicon and `lm` the first time (hundreds of ms, tens of MB, for the core's part, which
+    /// every capped lexicon on the same `CappedCore` shares; the layer's part is small). Later calls must pass the same model (checked in debug
+    /// builds by `Lm::identity`); the index holds its word ids.
     pub fn predict_index(&self, lm: &Lm) -> &crate::predict::Index {
-        let (idx, built_for) = self.index.get_or_init(|| (crate::predict::Index::new(self, lm), lm.identity()));
-        debug_assert!(*built_for == lm.identity(), "the prediction index was built for another model");
+        let (idx, built_for) = self.index.get_or_init(|| {
+            let core = self.core.index.get_or_init(|| Arc::new(self.index_core(lm))).clone();
+            (crate::predict::Index::over(core, self, lm), lm.identity())
+        });
+        debug_assert!(*built_for == lm.identity() && self.core.built_for == lm.identity(), "the prediction index was built for another model");
         idx
+    }
+
+    /// The core's part of the prediction index, built from the capped core.
+    pub(crate) fn index_core(&self, lm: &Lm) -> crate::predict::IndexCore {
+        crate::predict::IndexCore::new(Arc::new(self.base.core_view()), |lex, r| main_list(lex, &self.core, None, r, lm), lm)
     }
 
     /// The constructor without packs (`with_packs` is the one with them). `overlay` is the text of overlay-add.tsv; every word in its second
@@ -1179,6 +1351,7 @@ impl CappedLexicon {
     /// not among them; docs/spec/decoder.md §2.5): the words of rows tagged `PACK_OOV_TAG` keep the pack's score (no cap,
     /// no unseen penalty) and score as unknown to the model (`model_id`); the other pack words are capped as in main, except that a word
     /// the model never saw keeps the pack's score instead of losing `UNSEEN_OVERLAY_PENALTY`. An empty `pack_text` is `new`.
+    /// A lexicon with a layer gets its core capped here and the layer by `layered` (an engine that has a capped core already calls that).
     pub fn with_packs(base: Arc<Lexicon>, overlay: &str, pack_text: &str, lm: &Lm, demote: Option<&Demote>) -> Option<CappedLexicon> {
         Self::with_packs_ceil(base, overlay, pack_text, lm, demote, None)
     }
@@ -1186,97 +1359,113 @@ impl CappedLexicon {
     /// `with_packs` with the unseen ceiling (evaluation only, `shanjie-eval --unseen-ceiling K`; the engine passes `None`): a word of a
     /// generated overlay row (`GENERATED_OVERLAY_TAGS`) that the model never saw is scored `min(score − UNSEEN_OVERLAY_PENALTY, log10(K / N))`,
     /// so with K < 1 it sits below every word the corpus saw once. The flat score of those rows minus the penalty is otherwise the score of
-    /// a word seen about 4 (2 characters) to 15 (4 characters) times. `None` is `with_packs`, bit for bit.
+    /// a word seen about 4 (2 characters) to 15 (4 characters) times. `None` is `with_packs`, bit for bit. On a lexicon with a layer the ceiling
+    /// is applied to the core's part and to the layer's part alike.
     pub fn with_packs_ceil(base: Arc<Lexicon>, overlay: &str, pack_text: &str, lm: &Lm, demote: Option<&Demote>, unseen_ceil: Option<f64>) -> Option<CappedLexicon> {
-        let generated: HashSet<&str> = match unseen_ceil {
-            Some(_) => overlay.lines().filter(|l| l.split('\t').nth(3).is_some_and(|t| GENERATED_OVERLAY_TAGS.contains(&t))).filter_map(|l| l.split('\t').nth(1)).collect(),
-            None => HashSet::new(),
-        };
-        let words: HashSet<&str> = overlay.lines().filter_map(|l| l.split('\t').nth(1)).collect();
-        let pack: HashSet<&str> = pack_text.lines().filter_map(|l| l.split('\t').nth(1)).collect();
-        let forced: HashSet<&str> = pack_text.lines().filter(|l| l.split('\t').nth(3) == Some(PACK_OOV_TAG)).filter_map(|l| l.split('\t').nth(1)).collect();
-        let flags = |w: &str| WordFlags { overlay: words.contains(w), pack: pack.contains(w), forced: forced.contains(w), generated: generated.contains(w) };
-        Self::capped(base, lm, demote, unseen_ceil, !pack.is_empty(), flags)
+        if base.has_layer() {
+            let core = Arc::new(CappedCore::build(&base.core_view(), overlay, "", lm, demote, unseen_ceil));
+            return Self::layered_from_text(base, core, overlay, pack_text, lm, demote);
+        }
+        let core = CappedCore::build(&base, overlay, pack_text, lm, demote, unseen_ceil);
+        if !core.all_found() {
+            return None;
+        }
+        Some(CappedLexicon { index: OnceLock::new(), packs: core.packs.clone(), built_for: core.built_for, base, core: Arc::new(core), layer: CappedLayer::default(), reading: None, reading_active: std::sync::atomic::AtomicBool::new(true) })
     }
 
-    /// `with_packs` for the engine (`Engine::install_lm`), with the words as bits of the lexicon's own word index instead of text, so neither the 21 MB
-    /// overlay text nor the sets built from it exist: `cap` holds the words of overlay-add.tsv and names-add.tsv and the pack words (`CapMask`), the
-    /// lexicon the pack words of the enabled `PACK_OOV` packs and their forced words (`Lexicon::pack_oov_bits`, `pack_forced_bits`). The result equals
-    /// `with_packs` on the text of those files and packs, field by field (the unseen ceiling is the evaluation CLI's alone, so it is off here).
-    pub(crate) fn with_word_masks(base: Arc<Lexicon>, cap: &CapMask, lm: &Lm, demote: Option<&Demote>) -> Option<CappedLexicon> {
-        let has_pack = !base.pack_oov_bits().is_empty() || base.pack_extra().iter().any(|(_, f)| f & crate::PW_OOV != 0);
-        let flags = |w: &str| {
-            let wix = base.find_wix(w).map(|i| i as usize);
-            let get = |bits: &[u64]| wix.is_some_and(|i| bits.get(i >> 6).is_some_and(|b| b >> (i & 63) & 1 == 1));
-            // A word with no index is a colloquial-row word that only the files, or a colloquial-tagged pack row, name.
-            let extra = if wix.is_none() { base.pack_extra_flags(w) } else { 0 };
+    /// The capped lexicon of `base` over a capped core that is already built (`core`: of the same lexicon core and the same model, capped with
+    /// the always-on overlay): only the layer's readings are capped here, from what the layer itself knows of its rows (`Lexicon::with_layer_exempt`:
+    /// every row's word is an overlay word; which words are the exempt packs' and which are forced). What the engine calls: it keeps no pack text.
+    /// `None` when a row of the demotion table names no entry.
+    pub fn layered(base: Arc<Lexicon>, core: Arc<CappedCore>, lm: &Lm, demote: Option<&Demote>) -> Option<CappedLexicon> {
+        let src = base.layer_ents().1;
+        let class = |i: usize, w: &str| {
+            let (row_word, f) = base.layer_cap_class(i, w);
+            WordFlags { overlay: row_word || (src[i] != u32::MAX && bit(&core.overlay_bits, src[i] as usize)), pack: f & crate::ROW_EXEMPT != 0, forced: f & crate::ROW_FORCED != 0, generated: false }
+        };
+        let (layer, packs) = Self::cap_layer(&base, &core, class, base.has_layer(), lm, demote)?;
+        Some(Self::over(base, core, layer, packs, lm))
+    }
+
+    /// `layered` from texts, for `with_packs_ceil` (the evaluation CLI and the tests, which hand the texts over): `layer_text` holds the layer's rows
+    /// (more rows do no harm: their second column is the set of overlay words the core's bits do not cover), `pack_text` the rows of the packs
+    /// treated by their tag.
+    fn layered_from_text(base: Arc<Lexicon>, core: Arc<CappedCore>, layer_text: &str, pack_text: &str, lm: &Lm, demote: Option<&Demote>) -> Option<CappedLexicon> {
+        let src = base.layer_ents().1;
+        let words: HashSet<&str> = col(layer_text, 1).collect();
+        let pack: HashSet<&str> = col(pack_text, 1).collect();
+        let forced = forced_words(pack_text);
+        let generated: HashSet<&str> = if core.unseen_ceil.is_some() { generated_words(layer_text) } else { HashSet::new() };
+        let class = |i: usize, w: &str| {
+            let copy = src[i] != u32::MAX;
             WordFlags {
-                overlay: if wix.is_some() { get(&cap.bits) } else { cap.extra.contains(w) },
-                pack: get(base.pack_oov_bits()) || extra & crate::PW_OOV != 0,
-                forced: get(base.pack_forced_bits()) || extra & crate::PW_FORCED != 0,
-                generated: false,
+                overlay: (copy && bit(&core.overlay_bits, src[i] as usize)) || words.contains(w),
+                pack: pack.contains(w),
+                forced: forced.contains(w),
+                generated: (copy && !core.ceil_bits.is_empty() && bit(&core.ceil_bits, src[i] as usize)) || generated.contains(w),
             }
         };
-        Self::capped(base.clone(), lm, demote, None, has_pack, flags)
+        let (layer, packs) = Self::cap_layer(&base, &core, class, !pack.is_empty(), lm, demote)?;
+        Some(Self::over(base, core, layer, packs, lm))
     }
 
-    /// The one capping both constructors share: `flags` says, per word, whether it is an overlay word, a pack word of an enabled `PACK_OOV` pack,
-    /// forced, or a generated one (the unseen ceiling); `has_pack` is whether there is any pack word (the position bits are kept only then).
-    fn capped(base: Arc<Lexicon>, lm: &Lm, demote: Option<&Demote>, unseen_ceil: Option<f64>, has_pack: bool, flags: impl Fn(&str) -> WordFlags) -> Option<CappedLexicon> {
-        let mut packs: Vec<(u32, u32)> = Vec::new();
-        let mut ents = base.ents.clone();
-        let bits = if has_pack { ents.len().div_ceil(64) } else { 0 };
-        let (mut overlay_bits, mut pack_bits) = (vec![0u64; bits], vec![0u64; bits]);
-        let mut ceil_bits = vec![0u64; if unseen_ceil.is_some() { bits } else { 0 }];
-        // The colloquial rows' words are capped like any other (their ranges follow the readings').
-        for range in (0..base.readings.len()).map(|i| base.range(i)).chain(base.colloq_ranges()) {
-            for (p, e) in range.clone().zip(&mut ents[range.clone()]) {
-                let w = &base.words[e.off as usize..(e.off + e.len) as usize];
-                let WordFlags { overlay: in_overlay, pack, forced: in_forced, generated } = flags(w);
-                let unseen_pack = !in_forced && in_overlay && pack && lm.count(w) == 0;
-                if bits != 0 {
-                    overlay_bits[p / 64] |= (in_overlay as u64) << (p % 64);
-                    pack_bits[p / 64] |= ((in_forced || unseen_pack) as u64) << (p % 64);
-                }
-                let ceil = unseen_ceil.filter(|_| generated);
-                if ceil.is_some() && !ceil_bits.is_empty() {
-                    ceil_bits[p / 64] |= 1 << (p % 64);
-                }
-                if in_forced {
-                    packs.push((e.off, e.len));
-                } else if in_overlay && !unseen_pack {
-                    e.score = capped_score(lm, e.score, w, ceil);
-                }
-            }
-            ents[range].sort_by(|a, b| desc(a.score, b.score));
-        }
-        // Variant order again, on the capped scores (docs/spec/decoder.md §2.3): the cap may have put a common spelling that is an
-        // overlay word under the one people type less.
-        for (r, v) in &base.variants {
-            let range = base.range(*r);
-            let word_of = |e: &crate::Ent| &base.words[e.off as usize..(e.off + e.len) as usize];
-            let limit = variant_limit(ents[range.clone()].iter().map(|e| (word_of(e), e.score)), &v.more);
-            for e in &mut ents[range.clone()] {
-                if word_of(e) == v.less {
-                    e.score = e.score.min(limit);
-                }
-            }
-            ents[range].sort_by(|a, b| desc(a.score, b.score));
-        }
+    fn over(base: Arc<Lexicon>, core: Arc<CappedCore>, layer: CappedLayer, packs: Vec<(u32, u32)>, lm: &Lm) -> CappedLexicon {
+        CappedLexicon { index: OnceLock::new(), built_for: lm.identity(), base, core, layer, packs, reading: None, reading_active: std::sync::atomic::AtomicBool::new(true) }
+    }
+
+    /// The layer's readings capped (`class` as `cap_part` takes it; `has_pack`: whether any word can be exempt or forced), its demotions
+    /// resolved, and the forced words. `None` when a row of the demotion table names no entry of the core or the layer.
+    fn cap_layer(base: &Lexicon, core: &CappedCore, class: impl Fn(usize, &str) -> WordFlags, has_pack: bool, lm: &Lm, demote: Option<&Demote>) -> Option<(CappedLayer, Vec<(u32, u32)>)> {
+        assert!(core.built_for == lm.identity() && core.pack_bits.is_empty(), "the capped core belongs to this model and holds no pack row");
+        let n = base.core_ents();
+        let mut ents = base.layer_ents().0.to_vec();
+        let mut bits = PartBits::new(ents.len(), has_pack, core.unseen_ceil.is_some());
+        let readings: Vec<usize> = base.layer_readings().collect();
+        let mut packs = cap_part(base, readings.iter().map(|&r| base.range(r)), |r| base.in_layer(r), &mut ents, n, class, core.unseen_ceil, &mut bits, lm);
+        sort_packs(base, &mut packs);
         let deltas = match demote {
-            Some(d) => d.resolve(&base, &ents)?,
+            Some(d) => {
+                let (deltas, found) = d.resolve(base, |p| base.str_at(ents[p - n].off, ents[p - n].len), n..n + ents.len(), true);
+                if core.found.len() != found.len() || !core.found.iter().zip(&found).all(|(a, b)| *a || *b) {
+                    return None;
+                }
+                deltas
+            }
             None => Vec::new(),
         };
-        packs.sort_by(|a, b| base.words[a.0 as usize..(a.0 + a.1) as usize].cmp(&base.words[b.0 as usize..(b.0 + b.1) as usize]));
-        packs.dedup_by(|a, b| base.words[a.0 as usize..(a.0 + a.1) as usize] == base.words[b.0 as usize..(b.0 + b.1) as usize]);
-        Some(CappedLexicon { index: OnceLock::new(), base, ents, deltas, packs, overlay_bits, pack_bits, unseen_ceil, ceil_bits, built_for: lm.identity(), reading: None, reading_active: std::sync::atomic::AtomicBool::new(true) })
+        Some((CappedLayer { ents, deltas, overlay_bits: bits.overlay, pack_bits: bits.pack, ceil_bits: bits.ceil }, packs))
+    }
+
+    /// The legal tails of the digits layer (docs/spec/english-mixed.md §7.1) over this lexicon's readings: the core's part is built once per capped
+    /// core and shared, the layer's readings are added over it.
+    pub fn legal(&self, lm: &Lm) -> crate::digits::Legal {
+        let core = self.core.legal.get_or_init(|| {
+            let cv = self.base.core_view();
+            let strs = |r: usize| -> (Vec<&str>, Vec<(&str, f64)>) {
+                (cv.key_of(r).iter().map(|&i| cv.syl_names()[i as usize].as_str()).collect(), main_list(&cv, &self.core, None, r, lm).into_iter().map(|e| (cv.str_at(e.off, e.len), e.score)).collect())
+            };
+            Arc::new(crate::digits::Legal::new((0..cv.n_readings()).map(strs)))
+        });
+        crate::digits::Legal::over(core.clone(), self.layer_readings(lm))
+    }
+
+    /// The capped core, for an engine that shares it (`layered`).
+    pub fn core(&self) -> &Arc<CappedCore> {
+        &self.core
+    }
+
+    /// The capped entry at a position of the lexicon's numbering.
+    fn cent(&self, p: usize) -> &crate::Ent {
+        let n = self.core.ents.len();
+        if p < n { &self.core.ents[p] } else { &self.layer.ents[p - n] }
     }
 
     /// Demotion deltas of the entries at positions `range` (usually none): `(position, delta)`.
     fn deltas_in(&self, range: &std::ops::Range<usize>) -> &[(usize, f64)] {
-        let lo = self.deltas.partition_point(|&(p, _)| p < range.start);
-        let hi = self.deltas.partition_point(|&(p, _)| p < range.end);
-        &self.deltas[lo..hi]
+        let deltas = if range.start < self.core.ents.len() { &self.core.deltas } else { &self.layer.deltas };
+        let lo = deltas.partition_point(|&(p, _)| p < range.start);
+        let hi = deltas.partition_point(|&(p, _)| p < range.end);
+        &deltas[lo..hi]
     }
 
     /// Highest capped score of `word` under the reading `key` together with that entry's demotion delta
@@ -1292,7 +1481,7 @@ impl CappedLexicon {
         for range in main.into_iter().chain(self.base.colloq_range(key).filter(|_| colloq)) {
             let dl = self.deltas_in(&range);
             for p in range {
-                let e = &self.ents[p];
+                let e = self.cent(p);
                 if self.word_of(e) == word && best.is_none_or(|(b, _)| e.score > b) {
                     best = Some((e.score, dl.iter().find(|&&(q, _)| q == p).map_or(0.0, |x| x.1)));
                 }
@@ -1306,52 +1495,40 @@ impl CappedLexicon {
     }
 
     fn word_of(&self, e: &crate::Ent) -> &str {
-        &self.base.words[e.off as usize..(e.off + e.len) as usize]
+        self.base.str_at(e.off, e.len)
     }
 
     /// Capped (word, score) list of one reading, best first; empty when the reading is unknown.
     pub fn entries(&self, key: &[String]) -> Vec<(&str, f64)> {
         match self.base.find(&self.base.ids(key)) {
-            Some(r) => self.base.range(r).map(|p| (self.word_of(&self.ents[p]), self.ents[p].score)).collect(),
+            Some(r) => self.base.range(r).map(|p| (self.word_of(self.cent(p)), self.cent(p).score)).collect(),
             None => Vec::new(),
         }
     }
 
     /// Every reading with its capped (word, score) list, best first (build-time use, allocates). Pack words are capped here like any
-    /// overlay word: the digits layer reads this, and the prediction index reads the same lists through `readings_by_index`; both are unchanged by the pack. A reading that holds a
+    /// overlay word: the digits layer reads this, and the prediction index reads the same lists through `main_list`; both are unchanged by the pack. A reading that holds a
     /// pack word is rebuilt here the way `new` without the exemption orders it (base order, pack words capped with `lm`, the model the
-    /// lexicon was built with, then a stable sort), so the engine keeps no second copy of those lists.
+    /// lexicon was built with, then a stable sort), so the engine keeps no second copy of those lists. The core's readings come first (in
+    /// their order), then the readings only the layer has.
     pub fn readings<'s, 'm>(&'s self, lm: &'m Lm) -> impl Iterator<Item = (Vec<&'s str>, Vec<(&'s str, f64)>)> + use<'s, 'm> {
-        self.readings_by_index(lm).map(move |(r, list)| (self.base.reading_syllables(r), list))
+        debug_assert!(self.built_for == lm.identity(), "readings() needs the model the lexicon was capped with");
+        (0..self.base.n_readings()).map(move |r| self.reading_strs(r, lm))
     }
 
-    /// `readings` without the key: the reading's index in the lexicon and its capped (word, score) list, best first. The prediction index reads
-    /// the key from the lexicon itself.
-    pub(crate) fn readings_by_index<'s, 'm>(&'s self, lm: &'m Lm) -> impl Iterator<Item = (usize, Vec<(&'s str, f64)>)> + use<'s, 'm> {
-        debug_assert!(self.built_for == lm.identity(), "readings() needs the model the lexicon was capped with");
-        (0..self.base.readings.len()).map(move |r| {
-            let range = self.base.range(r);
-            // `pack_bits` is set per position; `ents` permutes positions only within a reading, so `range` covers the same bits.
-            let list = if !self.pack_bits.is_empty() && range.clone().any(|p| bit(&self.pack_bits, p)) {
-                let mut l: Vec<(&str, f64)> = range
-                    .map(|p| {
-                        let (b, w) = (&self.base.ents[p], self.word_of(&self.base.ents[p]));
-                        (w, if bit(&self.overlay_bits, p) { capped_score(lm, b.score, w, self.unseen_ceil.filter(|_| bit(&self.ceil_bits, p))) } else { b.score })
-                    })
-                    .collect();
-                l.sort_by(|a, b| desc(a.1, b.1));
-                l
-            } else {
-                range.map(|p| (self.word_of(&self.ents[p]), self.ents[p].score)).collect()
-            };
-            let mut list = list;
-            for (_, v) in self.base.variants.iter().filter(|(vr, _)| *vr == r) {
-                let limit = variant_limit(list.iter().copied(), &v.more);
-                list.iter_mut().filter(|(w, _)| *w == v.less).for_each(|(_, s)| *s = s.min(limit));
-                list.sort_by(|a, b| desc(a.1, b.1));
-            }
-            (r, list)
-        })
+    /// The readings whose entries are the layer's, as `readings` gives them.
+    pub fn layer_readings<'s, 'm>(&'s self, lm: &'m Lm) -> impl Iterator<Item = (Vec<&'s str>, Vec<(&'s str, f64)>)> + use<'s, 'm> {
+        self.base.layer_readings().map(move |r| self.reading_strs(r, lm))
+    }
+
+    fn reading_strs(&self, r: usize, lm: &Lm) -> (Vec<&str>, Vec<(&str, f64)>) {
+        let key = self.base.key_of(r).iter().map(|&i| self.base.syl_names()[i as usize].as_str()).collect();
+        (key, self.main_list(r, lm).into_iter().map(|e| (self.base.str_at(e.off, e.len), e.score)).collect())
+    }
+
+    /// Reading `r`'s entries as main caps them (`readings`).
+    pub(crate) fn main_list(&self, r: usize, lm: &Lm) -> Vec<crate::Ent> {
+        main_list(&self.base, &self.core, Some(&self.layer), r, lm)
     }
 
     /// Highest capped score of `word` under the reading `key` (duplicate entries: the maximum).
@@ -1363,6 +1540,38 @@ impl CappedLexicon {
     pub fn best_lp_with(&self, key: &[String], word: &str, colloq: bool) -> Option<f64> {
         self.best_lp_delta_with(key, word, colloq).map(|x| x.0)
     }
+}
+
+/// Reading `r` of `base` with main's cap (every overlay word capped, a pack word like any other), best first, the variant-order rows applied.
+/// `layer` is the capped layer of `base` (`None`: `base` has none).
+fn main_list(base: &Lexicon, core: &CappedCore, layer: Option<&CappedLayer>, r: usize, lm: &Lm) -> Vec<crate::Ent> {
+    let (range, n) = (base.range(r), core.ents.len());
+    // The part the reading's entries are in: its capped entries, its file-score entries, its bit vectors, and where its positions start.
+    let (capped, file, overlay_bits, pack_bits, ceil_bits, shift) = match layer {
+        Some(l) if range.start >= n => (&l.ents[..], base.layer_ents().0, &l.overlay_bits, &l.pack_bits, &l.ceil_bits, n),
+        _ => (&core.ents[..], base.core_ent_list(), &core.overlay_bits, &core.pack_bits, &core.ceil_bits, 0),
+    };
+    let range = range.start - shift..range.end - shift;
+    // The bits are set per position; the capped entries permute positions only within a reading, so `range` covers the same bits.
+    let mut list: Vec<crate::Ent> = if !pack_bits.is_empty() && range.clone().any(|p| bit(pack_bits, p)) {
+        let mut l: Vec<crate::Ent> = range
+            .map(|p| {
+                let b = file[p];
+                crate::Ent { score: if bit(overlay_bits, p) { capped_score(lm, b.score, base.str_at(b.off, b.len), core.unseen_ceil.filter(|_| bit(ceil_bits, p))) } else { b.score }, ..b }
+            })
+            .collect();
+        l.sort_by(|a, b| desc(a.score, b.score));
+        l
+    } else {
+        capped[range].to_vec()
+    };
+    let word_of = |e: &crate::Ent| base.str_at(e.off, e.len);
+    for (_, v) in base.variants().iter().filter(|(vr, _)| *vr == r) {
+        let limit = variant_limit(list.iter().map(|e| (word_of(e), e.score)), &v.more);
+        list.iter_mut().filter(|e| word_of(e) == v.less).for_each(|e| e.score = e.score.min(limit));
+        list.sort_by(|a, b| desc(a.score, b.score));
+    }
+    list
 }
 
 /// How a decoded segment ends: the sentence end, or the transition into a fixed word on its right.
@@ -1660,12 +1869,12 @@ impl CappedLexicon {
         let base = &*self.base;
         let exact = base.find(ids);
         let mut out = vec![Source { range: exact.map(|r| base.range(r)), colloq: false, pen: 0.0, names: None, sound: false, picked: Vec::new() }];
-        let entry = |p: usize| (self.word_of(&self.ents[p]), self.ents[p].score);
+        let entry = |p: usize| (self.word_of(self.cent(p)), self.cent(p).score);
         let mut put = |readings: Vec<(usize, Vec<u32>)>, words: Vec<(&str, f64, usize, usize)>, pen: f64, sound: bool| {
             for (a, (r, k)) in readings.iter().enumerate() {
                 let picked: Vec<usize> = words.iter().filter(|w| w.3 == a).map(|w| w.2).collect();
                 if !picked.is_empty() {
-                    let names = k.iter().map(|&i| base.syl_names[i as usize].clone()).collect();
+                    let names = k.iter().map(|&i| base.syl_names()[i as usize].clone()).collect();
                     out.push(Source { range: Some(base.range(*r)), colloq: false, pen, names: Some(names), sound, picked });
                 }
             }
@@ -1796,7 +2005,7 @@ pub fn decode_segment_fuzzy<'a>(
                 }
                 let learned = learn.filter(|ln| found.is_some() && ln.learner.has_reading(span));
                 let range = found.clone().unwrap_or(0..0);
-                let best = lex.ents.get(range.start).map_or(0.0, |e| e.score);
+                let best = if range.is_empty() { 0.0 } else { lex.cent(range.start).score };
                 let dl = if demote { lex.deltas_in(&range) } else { &[] };
                 // Entries to try: the top PER_KEY, plus learned words ranked below it (`extra`: only
                 // usable on a path whose context has a learned record for them). A tolerant source has its chosen words and no
@@ -1807,9 +2016,9 @@ pub fn decode_segment_fuzzy<'a>(
                 };
                 if let (Some(ln), None) = (learned, &src.names) {
                     let words = ln.learner.words_of(span);
-                    let mut seen: HashSet<&str> = entries.iter().map(|&(p, _)| lex.word_of(&lex.ents[p])).collect();
+                    let mut seen: HashSet<&str> = entries.iter().map(|&(p, _)| lex.word_of(lex.cent(p))).collect();
                     for p in range.clone().skip(PER_KEY) {
-                        let w = lex.word_of(&lex.ents[p]);
+                        let w = lex.word_of(lex.cent(p));
                         if words.binary_search(&w).is_ok() && seen.insert(w) {
                             entries.push((p, true));
                         }
@@ -1854,7 +2063,7 @@ pub fn decode_segment_fuzzy<'a>(
                     hits_of = Vec::new();
                 }
                 // Lexicon entries (`Some(position)`), then the new words (`None`: no learned boost, no demotion).
-                let items = entries.into_iter().map(|(p, extra)| (Some(p), extra, lex.word_of(&lex.ents[p]), lex.ents[p].score));
+                let items = entries.into_iter().map(|(p, extra)| (Some(p), extra, lex.word_of(lex.cent(p)), lex.cent(p).score));
                 for (p, extra, word, lp0) in items.chain(fresh.iter().map(|&(w, lp)| (None, false, w, lp))) {
                     let (wid, pb0) = (lex.model_id(lm, word), pow10(lp0));
                     // Context recurrence (docs/spec/decoder.md §4.6): the pairs inside the word, once per word.
@@ -2852,7 +3061,7 @@ mod tests {
         let picked: Vec<&str> = capped
             .sources(&lex.ids(&syls), &syls, 0b0010, crate::fuzzy::DELTA_SOUND, None)
             .iter()
-            .flat_map(|src| src.picked.iter().map(|&p| capped.word_of(&capped.ents[p])))
+            .flat_map(|src| src.picked.iter().map(|&p| capped.word_of(capped.cent(p))))
             .collect();
         assert_eq!(picked, window[..PER_KEY], "the decoder takes the window's best PER_KEY, in the same order");
     }
@@ -3083,110 +3292,98 @@ mod tests {
         assert_eq!(s.binary_search(&20), Err(4));
         assert_eq!(s.iter().collect::<Vec<_>>(), vec![2, 5, 9, 14]);
     }
-    // ---- ITEM-F4: `with_word_masks` (the engine's constructor, words as bits of the lexicon's word index) against `with_packs` (the text) ----
-
-    /// Every field the two constructors fill, the scores bit for bit, and the lists `readings` rebuilds (the part that reads `overlay_bits` and `pack_bits`).
-    fn assert_same_capped(a: &CappedLexicon, b: &CappedLexicon, lm: &Lm, what: &str) {
-        let ents = |c: &CappedLexicon| c.ents.iter().map(|e| (e.off, e.len, e.score.to_bits())).collect::<Vec<_>>();
-        assert_eq!(ents(a), ents(b), "{what}: ents");
-        assert_eq!(a.packs, b.packs, "{what}: packs");
-        assert_eq!(a.overlay_bits, b.overlay_bits, "{what}: overlay_bits");
-        assert_eq!(a.pack_bits, b.pack_bits, "{what}: pack_bits");
-        assert_eq!(a.deltas.iter().map(|&(p, d)| (p, d.to_bits())).collect::<Vec<_>>(), b.deltas.iter().map(|&(p, d)| (p, d.to_bits())).collect::<Vec<_>>(), "{what}: deltas");
-        assert_eq!((a.unseen_ceil, &a.ceil_bits, a.built_for), (b.unseen_ceil, &b.ceil_bits, b.built_for), "{what}: ceiling and identity");
-        let (mut ra, mut rb) = (a.readings(lm), b.readings(lm));
-        let mut n = 0;
-        loop {
-            match (ra.next(), rb.next()) {
-                (None, None) => break,
-                (Some((ka, la)), Some((kb, lb))) => {
-                    assert_eq!(ka, kb, "{what}: reading {n}");
-                    assert_eq!(la.iter().map(|&(w, s)| (w, s.to_bits())).collect::<Vec<_>>(), lb.iter().map(|&(w, s)| (w, s.to_bits())).collect::<Vec<_>>(), "{what}: reading {n} list");
-                    n += 1;
-                }
-                _ => panic!("{what}: the readings differ in count"),
-            }
-        }
-    }
+    // ---- ITEM-F4 / ITEM-G1: the engine's capped lexicon (a capped core from the files' words as bits, the pack layer capped over it) against `with_packs` (the text) ----
 
     fn ones(bits: &[u64]) -> u32 {
         bits.iter().map(|b| b.count_ones()).sum()
     }
 
-    /// The shipped data with no pack and with all five (the forced `PACK_OOV` words of the anime pack, the other packs' words the model never saw, the words that
-    /// are in the overlay or names files too): `with_word_masks` builds the capped lexicon `with_packs` builds from the same files, field by field.
-    #[test]
-    fn word_masks_equal_the_text_on_the_shipped_data() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf();
-        let (dir, packs) = (root.join("data/lexicon"), root.join("data/packs"));
-        let lm = Lm::load(&root.join("data/lm/bigram.sjlm")).unwrap();
-        let demote = Demote::parse(&std::fs::read_to_string(dir.join("demote.tsv")).unwrap()).unwrap();
-        for mask in [0, crate::engine::PACK_ALL] {
-            let (lex, pack_text) = crate::engine::load_lexicon_packs(&dir, Some((&packs, mask))).unwrap();
-            let overlay = crate::engine::capping_overlay(&dir, &pack_text).unwrap();
-            let oov = crate::engine::read_packs_detailed(&packs, mask & crate::engine::PACK_OOV).unwrap();
-            let old = CappedLexicon::with_packs(lex.clone(), &overlay, &oov, &lm, Some(&demote)).unwrap();
-            let mut cap = crate::engine::stream_capping_word_bits(&lex, &dir).unwrap();
-            cap.or_packs(&lex);
-            let new = CappedLexicon::with_word_masks(lex.clone(), &cap, &lm, Some(&demote)).unwrap();
-            assert_same_capped(&old, &new, &lm, &format!("mask {mask}"));
-            let (o, p) = (ones(&old.overlay_bits), ones(&old.pack_bits));
-            println!("mask {mask}: forced pack words {}, overlay positions {o}, pack positions {p}", old.packs.len());
-            if mask == 0 {
-                assert!(old.packs.is_empty() && old.overlay_bits.is_empty() && old.pack_bits.is_empty(), "no pack: nothing kept");
-                assert!(lex.pack_all_bits().is_empty() && lex.pack_oov_bits().is_empty() && lex.pack_forced_bits().is_empty(), "no pack: no bits");
-            } else {
-                assert!(!old.packs.is_empty() && o > 0 && p > 0, "the packs are in play");
-                assert!(ones(lex.pack_forced_bits()) > 0 && ones(lex.pack_oov_bits()) >= ones(lex.pack_forced_bits()) && ones(lex.pack_all_bits()) > ones(lex.pack_oov_bits()), "forced within oov within all");
+    /// What the two capped lexicons answer, the scores bit for bit: every reading's capped entries and each word's demotion and forced mark, the colloquial
+    /// readings' words with the switch on, the lists `readings` gives, the forced words and `is_overlay_only` of every word. The two are laid out differently
+    /// (the layered one keeps its pack entries apart from the core's), so entry positions are not compared, only what is asked of them.
+    fn assert_same_capped(a: &CappedLexicon, b: &CappedLexicon, lm: &Lm, what: &str) {
+        let keys: Vec<Vec<String>> = (0..a.base().reading_count()).map(|r| a.base().reading_syllables(r).into_iter().map(String::from).collect()).collect();
+        let mut words: HashSet<String> = HashSet::new();
+        for k in &keys {
+            let bits = |c: &CappedLexicon| c.entries(k).into_iter().map(|(w, s)| (w.to_string(), s.to_bits())).collect::<Vec<_>>();
+            assert_eq!(bits(a), bits(b), "{what}: capped entries of {k:?}");
+            for (w, _) in a.entries(k) {
+                let d = |c: &CappedLexicon| c.best_lp_delta(k, w).map(|(s, d)| (s.to_bits(), d.to_bits()));
+                assert_eq!((d(a), a.is_pack(w)), (d(b), b.is_pack(w)), "{what}: demotion or forced mark of {w} under {k:?}");
+                words.insert(w.to_string());
             }
         }
+        // The colloquial rows are capped like any other word: asked for with the switch on, under every reading that has one.
+        for k in &keys {
+            for (w, _) in a.base().entries_with(k, true) {
+                let d = |c: &CappedLexicon| c.best_lp_delta_with(k, w, true).map(|(s, d)| (s.to_bits(), d.to_bits()));
+                assert_eq!(d(a), d(b), "{what}: colloquial-switch score of {w} under {k:?}");
+                words.insert(w.to_string());
+            }
+        }
+        assert_eq!(a.packs.iter().map(|&(o, l)| a.base().str_at(o, l)).collect::<Vec<_>>(), b.packs.iter().map(|&(o, l)| b.base().str_at(o, l)).collect::<Vec<_>>(), "{what}: forced words");
+        for w in &words {
+            assert_eq!(a.base().is_overlay_only(w), b.base().is_overlay_only(w), "{what}: is_overlay_only of {w}");
+        }
+        let list = |c: &CappedLexicon| c.readings(lm).map(|(k, v)| (k.join("-"), v.into_iter().map(|(w, s)| (w.to_string(), s.to_bits())).collect::<Vec<_>>())).collect::<HashMap<_, _>>();
+        assert_eq!(list(a), list(b), "{what}: readings()");
     }
 
-    /// A small lexicon with the cases the shipped data has none of: a word only a colloquial row has (no index), colloquial-tagged pack rows (one with a word
-    /// no entry holds), a pack word the model never saw, and overlay files with `\r\n` line ends and a two-field row whose word is its last field (so a `\r` left
-    /// on it would hide the word). Both constructors see the same words.
+    /// A small lexicon with the cases the shipped data has none of: a word only a colloquial row has (no index), a pack word the model never saw, a word of the
+    /// core that a pack row has too, and overlay files with `\r\n` line ends and a two-field row whose word is its last field (so a `\r` left on it would hide
+    /// the word). The one-text lexicon with the packs' rows in it (`with_packs`) and the core's lexicon with the packs' rows as a layer, capped from the files'
+    /// words as bits (`capped_core_streamed`) and by `layered`, answer alike. (The packs may not hold a colloquial row: `pack_layer.rs`.)
     #[test]
     fn word_masks_equal_the_text_on_colloquial_words_and_crlf_files() {
         let c = crate::tone3::COLLOQ_TAG;
         let base = "x a -0.1\ny b -0.1\nx-y ab -0.2\nz c -0.1\n";
         let overlay = vec![format!("y-x\tab\t-0.1\t0"), format!("x\t只\t-0.1\t{c}"), format!("y\ta\t-0.3\t{c}")];
         let names = vec!["x\t名\t-0.5\t0".to_string(), "z\tc".to_string()];
-        let oov = vec!["x\t占\t-0.5\tacg-oov".to_string(), "y\t站\t-0.5\tacg".to_string(), format!("x\t独\t-0.5\t{c}"), format!("x-y\t孤\t-0.5\t{c}")];
+        let oov = vec!["x\t占\t-0.5\tacg-oov".to_string(), "y\t站\t-0.5\tacg".to_string()];
         let other = vec!["y\t甲\t-0.5\t0".to_string(), "x\tb\t-0.05\t0".to_string()];
         let text = |ls: &[String]| ls.iter().map(|l| format!("{l}\n")).collect::<String>();
         // The lexicon takes the rows (a two-field line is no overlay row); the capping reads the files.
         let rows = |ls: &[String]| text(&ls.iter().filter(|l| l.split('\t').count() == 4).cloned().collect::<Vec<_>>());
-        let mut b = crate::Builder::default();
-        b.feed_base(base);
-        b.feed_overlay(&rows(&overlay), crate::OverlayLayer::Overlay);
-        b.feed_overlay(&rows(&names), crate::OverlayLayer::Names);
-        b.feed_overlay(&text(&oov), crate::OverlayLayer::PackOov);
-        b.feed_overlay(&text(&other), crate::OverlayLayer::PackOther);
-        let lex = Arc::new(b.finish(None, crate::apply_variant_order).unwrap());
-        assert!(lex.find_wix("只").is_none() && lex.find_wix("独").is_none() && lex.find_wix("孤").is_none(), "premise: words with no index");
-        assert_eq!(lex.pack_extra().iter().map(|(w, f)| (&**w, *f)).collect::<Vec<_>>(), [("孤", 3), ("独", 3)], "the colloquial pack rows with no index, oov and all");
+        let core_builder = || {
+            let mut b = crate::Builder::default();
+            b.feed_base(base);
+            b.feed_overlay(&rows(&overlay), crate::OverlayLayer::Overlay);
+            b.feed_overlay(&rows(&names), crate::OverlayLayer::Names);
+            b
+        };
+        let mut one = core_builder();
+        one.feed_overlay(&text(&oov), crate::OverlayLayer::PackOov);
+        one.feed_overlay(&text(&other), crate::OverlayLayer::PackOther);
+        let one = Arc::new(one.finish(None, crate::apply_variant_order).unwrap());
+        let core = core_builder().finish(None, crate::apply_variant_order).unwrap();
+        let (pack_rows, oov_rows) = (text(&oov) + &text(&other), text(&oov));
+        let layered = Arc::new(core.with_layer_exempt(&pack_rows, oov_rows.len()).unwrap());
+        assert!(layered.find_wix("只").is_none() && layered.find_wix("占").is_some(), "premise: a colloquial-only word has no index, a pack word has one");
 
         let lm = Lm::parse(&tiny()).unwrap();
-        let (overlay_text, pack_text) = (text(&overlay) + &text(&names) + &text(&oov) + &text(&other), text(&oov));
-        let old = CappedLexicon::with_packs(lex.clone(), &overlay_text, &pack_text, &lm, None).unwrap();
+        let overlay_text = text(&overlay) + &text(&names) + &pack_rows;
+        let old = CappedLexicon::with_packs(one.clone(), &overlay_text, &oov_rows, &lm, None).unwrap();
         let dir = std::env::temp_dir().join(format!("shanjie-wordmasks-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let crlf = |ls: &[String]| ls.iter().map(|l| format!("{l}\r\n")).collect::<String>();
         std::fs::write(dir.join("overlay-add.tsv"), crlf(&overlay)).unwrap();
         std::fs::write(dir.join("names-add.tsv"), crlf(&names)).unwrap();
-        let cap = crate::engine::stream_capping_word_bits(&lex, &dir);
+        let capped_core = crate::engine::capped_core_streamed(&core, &dir, &lm, None);
         let _ = std::fs::remove_dir_all(&dir);
-        let mut cap = cap.unwrap();
-        cap.or_packs(&lex);
-        let new = CappedLexicon::with_word_masks(lex.clone(), &cap, &lm, None).unwrap();
+        let new = CappedLexicon::layered(layered.clone(), Arc::new(capped_core.unwrap()), &lm, None).unwrap();
         assert_same_capped(&old, &new, &lm, "colloquial words, crlf");
-        // the cases are in play: the capping changed scores, the position bits are kept, the forced word and the unseen pack words are not capped
-        assert_ne!(old.ents.iter().map(|e| e.score.to_bits()).collect::<Vec<_>>(), lex.ents.iter().map(|e| e.score.to_bits()).collect::<Vec<_>>(), "capped");
-        assert!(ones(&old.overlay_bits) >= 8 && ones(&old.pack_bits) == 3, "overlay {} pack {}", ones(&old.overlay_bits), ones(&old.pack_bits));
-        assert!(old.is_pack("占") && !old.is_pack("站") && !old.is_pack("独"));
+        // the cases are in play: the capping changed scores; the forced word is kept apart and the unseen pack word is not capped
+        assert_ne!(old.core.ents.iter().map(|e| e.score.to_bits()).collect::<Vec<_>>(), one.core.ents.iter().map(|e| e.score.to_bits()).collect::<Vec<_>>(), "capped");
+        // measured: the overlay words at entry positions (the words of the overlay, names and pack files, over every entry that holds one; the colloquial rows included)
+        assert!(ones(&old.core.overlay_bits) == 12 && ones(&old.core.pack_bits) == 2, "overlay {} pack {}", ones(&old.core.overlay_bits), ones(&old.core.pack_bits));
+        assert!(old.is_pack("占") && !old.is_pack("站") && new.is_pack("占") && !new.is_pack("站"));
         let rows_c = old.base.colloq_ranges().flatten().count();
-        assert_eq!(rows_c, 3, "the colloquial entries: 只, a, 独 (孤 is dropped)");
+        assert_eq!(rows_c, 2, "the colloquial entries: 只, a");
+        // what the layer remembers of its rows: two words of the exempt packs (占, 站), four pack words in all (and 甲, b of the other pack), one forced
+        let l = layered.layer.as_ref().unwrap();
+        let flagged = |bit: u8| l.ents.iter().zip(&l.src).zip(&l.flags).filter(|((_, s), f)| **s == u32::MAX && **f & bit != 0).map(|((e, _), _)| layered.str_at(e.off, e.len)).collect::<HashSet<_>>().len();
+        assert_eq!((flagged(crate::ROW_EXEMPT), flagged(crate::ROW_PACK), flagged(crate::ROW_FORCED)), (2, 4, 1));
         // a missing file is a failed load, not an empty set
-        assert!(crate::engine::stream_capping_word_bits(&lex, &dir).is_err());
+        assert!(crate::engine::stream_capping_word_bits(&core, &dir).is_err());
     }
 }

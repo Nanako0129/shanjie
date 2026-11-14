@@ -139,16 +139,16 @@ impl Colloquial {
             base.insert(f[1]);
         }
         let mut overlay_only = HashSet::new();
-        let mut take = |l: &str| {
+        let take = |set: &mut HashSet<String>, l: &str| {
             let f: Vec<&str> = l.split('\t').collect();
             if f.len() == 4 && !base.contains(f[1]) {
-                overlay_only.insert(f[1].to_string());
+                set.insert(f[1].to_string());
             }
         };
         for l in overlay.lines() {
-            take(&l.map_err(|_| ColloquialError::Read)?);
+            take(&mut overlay_only, &l.map_err(|_| ColloquialError::Read)?);
         }
-        pack_text.unwrap_or("").lines().for_each(&mut take);
+        pack_text.unwrap_or("").lines().for_each(|l| take(&mut overlay_only, l));
         Ok(Colloquial { table, overlay_only: OverlayMask::Set(overlay_only), first_unigram: false, unseen_start_unigram: false })
     }
 
