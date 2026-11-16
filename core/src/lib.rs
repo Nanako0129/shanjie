@@ -14,6 +14,8 @@ pub mod learn_store;
 pub mod lm;
 pub mod mixed;
 mod mmap;
+#[cfg(feature = "phase-timing")]
+pub mod phase;
 pub mod predict;
 pub mod reading;
 pub mod tinylm;
@@ -72,6 +74,23 @@ impl fmt::Display for Error {
     }
 }
 impl std::error::Error for Error {}
+
+/// `ph!(ID)`: time the rest of the enclosing block as phase `ID` (core/src/phase.rs); nothing without the `phase-timing` feature.
+macro_rules! ph {
+    ($id:ident) => {
+        #[cfg(feature = "phase-timing")]
+        let _ph = crate::phase::span(crate::phase::$id);
+    };
+}
+/// `lap!("name")`: a startup lap (core/src/phase.rs).
+macro_rules! lap {
+    ($n:expr) => {
+        #[cfg(feature = "phase-timing")]
+        crate::phase::lap($n);
+    };
+}
+pub(crate) use lap;
+pub(crate) use ph;
 
 pub type Syls = Vec<String>;
 

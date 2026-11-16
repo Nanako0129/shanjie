@@ -1985,7 +1985,11 @@ pub fn decode_segment_fuzzy<'a>(
                 continue;
             }
             let t3 = tone3.and_then(|(t, d)| Some((t.get(i - l..i)?, d)));
-            for src in lex.sources(&ids[i - l..i], &syls[i - l..i], fuzzy, delta_sound, t3) {
+            let sources = {
+                crate::ph!(SOURCES);
+                lex.sources(&ids[i - l..i], &syls[i - l..i], fuzzy, delta_sound, t3)
+            };
+            for src in sources {
                 let found = src.range.clone();
                 // A tolerant source is learned under its lexicon reading (docs/spec/decoder.md §6.2): a pick of its word was recorded there.
                 let span = src.names.as_deref().unwrap_or(&syls[i - l..i]);

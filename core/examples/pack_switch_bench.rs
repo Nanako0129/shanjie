@@ -297,9 +297,13 @@ fn phases(d: &Dirs, mask: u32, rounds: usize) {
         let i = Instant::now();
         let mut e = Engine::new_with_packs(&d.lex, L, d.packs_arg(mask)).expect("new_with_packs");
         t[0].push(ms(i));
+        #[cfg(feature = "phase-timing")]
+        eprintln!("laps new_with_packs {}", core::phase::laps());
         let i = Instant::now();
         e.load_lm(&d.lm.join("bigram.sjlm")).expect("load_lm");
         t[1].push(ms(i));
+        #[cfg(feature = "phase-timing")]
+        eprintln!("laps load_lm {}", core::phase::laps());
         let i = Instant::now();
         e.load_tinylm(&d.lm.join("tinylm.sjtl")).expect("load_tinylm");
         t[2].push(ms(i));

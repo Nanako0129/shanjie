@@ -1357,10 +1357,12 @@ fn load_lexicon_over(core: Option<&Lexicon>, data_dir: &Path, packs: Option<(&Pa
             &loaded
         }
     };
+    crate::lap!("lex_core");
     let (mut extra, oov_len) = match packs {
         Some((dir, mask)) => read_packs_split(dir, mask)?,
         None => (String::new(), 0),
     };
+    crate::lap!("lex_read_packs");
     let (oov, rest) = extra.split_at(oov_len);
     // `read_packs_split` puts a line break between two files when the first lacks one: if it is the first byte of `rest`, it ends the last `PackOov` line.
     let rest = rest.strip_prefix('\n').filter(|_| !oov.is_empty() && !oov.ends_with('\n')).unwrap_or(rest);
@@ -1376,12 +1378,14 @@ fn load_lexicon_over(core: Option<&Lexicon>, data_dir: &Path, packs: Option<(&Pa
         }
         LoadError::Parse { path: data_dir.to_path_buf(), detail: e.to_string() }
     })?;
+    crate::lap!("lex_layer");
     if !extra_rows.is_empty() {
         extra = join_overlays(extra, &extra_rows);
     }
     // Required too (docs/spec/lexicon-and-packs.md §2.12): the rerank-protect words join the manual mask; missing or malformed is a load failure.
     let protect = read_file(data_dir.join(RERANK_PROTECT_FILE))?;
     let lex = lex.with_protected(&protect).map_err(|detail| LoadError::Parse { path: data_dir.join(RERANK_PROTECT_FILE), detail })?;
+    crate::lap!("lex_protect");
     Ok((Arc::new(lex), extra))
 }
 
@@ -1469,6 +1473,8 @@ impl Engine {
 
     /// `new_with_packs`; with `shared`, the digit table and the English follower table are the loaded ones, not read again.
     fn build(data_dir: &Path, layout: Layout, packs: Option<(&Path, u32)>, shared: Option<&Shared>) -> Result<Engine, EngineError> {
+        #[cfg(feature = "phase-timing")]
+        crate::phase::lap_reset();
         if packs.is_some_and(|(_, m)| m & !PACK_ALL != 0) {
             return Err(EngineError::LoadFailed);
         }
@@ -1476,11 +1482,13 @@ impl Engine {
         // The packs' text is not kept: the layer of `lex` knows what the cap and the colloquial word set need of its rows.
         let (lex, _) = load_lexicon_over(shared.map(|s| &*s.lex_core), data_dir, packs, None, true).map_err(|_| EngineError::LoadFailed)?;
         let mut e = Engine::with_lexicon(lex, layout);
+        crate::lap!("with_lexicon");
         // Required like the other data files, and every row must name an entry of the lexicon (docs/spec/decoder.md §2.4); `load_lm` reads it again to resolve it against the capped lexicon.
         let demote = std::fs::read_to_string(data_dir.join("demote.tsv")).map_err(|_| EngineError::LoadFailed)?;
         if !Demote::parse(&demote).is_some_and(|d| d.check(&e.lex)) {
             return Err(EngineError::LoadFailed);
         }
+        crate::lap!("demote_check");
         e.data_dir = Some(data_dir.to_path_buf());
         // Optional (docs/spec/english-mixed.md §7.2, §7.8): a missing or malformed table leaves the digit feature off and says nothing.
         e.digit_table = match shared {
@@ -2323,8 +2331,13 @@ impl Engine {
             return Err(EngineError::LoadFailed);
         }
         // The model is read first, then `install_lm` reads the small files; every failure is the same `LoadFailed` and the state is set at the end only.
+        #[cfg(feature = "phase-timing")]
+        crate::phase::lap_reset();
         let lm = Lm::load(path).map_err(|_| EngineError::LoadFailed)?;
-        self.install_lm(Arc::new(lm), None)
+        crate::lap!("lm_load");
+        let r = self.install_lm(Arc::new(lm), None);
+        crate::lap!("install_rest");
+        r
     }
 
     /// The part of `load_lm` after the model file: the capped lexicon, the reading term (`shared`: its table when it can be reused, else built),
@@ -2336,6 +2349,7 @@ impl Engine {
         let demote = Demote::parse(&demote).ok_or(EngineError::LoadFailed)?;
         // The table is already in `self.lex` (`new`); read again here so a file that went missing or bad since then fails the load too.
         VariantOrder::parse(&std::fs::read_to_string(dir.join(VARIANT_ORDER_FILE)).map_err(|_| EngineError::LoadFailed)?).map_err(|_| EngineError::LoadFailed)?;
+        crate::lap!("install_files");
         // The always-on part is capped once per model and shared (`Shared`); the packs' layer is capped here. Without a shared one the overlay words
         // are read from overlay-add.tsv and names-add.tsv line by line, as bits of the core's word index (`stream_capping_word_bits`): the text
         // is never held, and neither it nor the demote table is there when the reading table and the prediction index are built below.
@@ -2343,7 +2357,9 @@ impl Engine {
             Some(s) => s.capped_core.clone(),
             None => Arc::new(capped_core_streamed(&self.lex.core_view(), dir, &lm, Some(&demote))?),
         };
+        crate::lap!("capped_core");
         let capped = CappedLexicon::layered(self.lex.clone(), core, &lm, Some(&demote)).ok_or(EngineError::LoadFailed)?;
+        crate::lap!("capped_layer");
         // The decoder's reading term (docs/spec/decoder.md §5): built from the merged lexicon and the data directory, always, so a missing
         // std-exempt.tsv fails here; `set_reading_decode(false)` only switches it off.
         let reuse = shared.and_then(|s| s.reading.as_ref().filter(|_| !s.src_pack_single && !self.lex.layer_has_single()));
@@ -2357,14 +2373,17 @@ impl Engine {
             }
             None => capped.with_reading(load_reading_decode(&self.lex, dir).map_err(|_| EngineError::LoadFailed)?),
         };
+        crate::lap!("reading");
         capped.set_reading_active(self.reading_decode);
         // Built now, not at the first key: the index takes hundreds of ms (docs/spec/prediction.md §3.1).
         capped.predict_index(&lm);
+        crate::lap!("predict_index");
         self.lm = Some(LmState { lm, capped: Arc::new(capped) });
         self.set_tinylm(None); // Tuned for the previous model
         self.digit_cache = None;
         self.en_words = None;
         self.en_cache();
+        crate::lap!("en_cache");
         self.digit_env(); // built now, not at the first digit key (a table loaded and a model: the legal tails and the word readings)
         Ok(())
     }
@@ -3648,6 +3667,16 @@ impl Engine {
     }
 
     pub fn key(&mut self, k: Key) -> Result<Output, EngineError> {
+        let r = {
+            crate::ph!(KEY);
+            self.key_timed(k)
+        };
+        #[cfg(feature = "phase-timing")]
+        crate::phase::key_end();
+        r
+    }
+
+    fn key_timed(&mut self, k: Key) -> Result<Output, EngineError> {
         // The shell reads the left text only before a key that may start a composition (a character key without modifiers or with Shift alone);
         // other keys start one too (Ctrl+\ on an empty composition), and Backspace to empty or Esc on unfinished symbols alone leaves the text of an
         // earlier composition, perhaps another app's. A key on an empty composition without a `set_left_context` since the last key forgets it.
@@ -3677,8 +3706,18 @@ impl Engine {
         if !self.learning {
             self.paused = true;
         }
-        self.cap_snapshot();
-        let mut r = self.dispatch(k).and_then(|mut o| self.cap_after(&mut o).map(|()| o));
+        {
+            crate::ph!(CAP);
+            self.cap_snapshot();
+        }
+        let mut r = {
+            crate::ph!(DISPATCH);
+            self.dispatch(k)
+        }
+        .and_then(|mut o| {
+            crate::ph!(CAP);
+            self.cap_after(&mut o).map(|()| o)
+        });
         // docs/spec/english-mixed.md §7.4: a key the engine passes on untouched (key-and-composition rule 1, rule 5q: not handled, nothing committed) leaves the late
         // tokens as they were, and so does a key rule 1o ate. Rule 9 put them back itself (`late_keep`); every other key lets them go.
         if matches!(&r, Ok(o) if o.commit.is_empty() && (self.eaten || !o.handled)) {
@@ -3698,6 +3737,7 @@ impl Engine {
         match &mut r {
             Err(_) => self.clear_all(),
             Ok(o) if std::mem::take(&mut self.pred_dirty) => {
+                crate::ph!(PRED);
                 #[cfg(feature = "pred-probe")]
                 let pp = self.pred_probe_begin("key");
                 self.recompute_pred();
@@ -4282,6 +4322,9 @@ impl Engine {
     /// its left (`<s>` if none); it closes with the transition into the fixed word on its right, or with
     /// the sentence end when there is none. Fixed words score with `lp_F`, the capped score under their reading.
     fn refresh_lm(&mut self, st: &LmState) -> Result<(), EngineError> {
+        crate::ph!(REFRESH);
+        #[cfg(feature = "phase-timing")]
+        crate::phase::decoded();
         let cfg = st.lm.scoring(self.profile);
         let fuzzy = self.effective_fuzzy();
         // The clock (a libc time conversion) is read only when a record could use it.
@@ -4372,11 +4415,14 @@ impl Engine {
                 // docs/spec/decoder.md §4.7: the mixed words that may start this stretch (none behind an open run: it is no token yet).
                 let edges = table.as_deref().filter(|_| !after_run && start == from).map_or_else(Vec::new, |t| self.mixed_edges(t, &st.capped, start, stop));
                 let mixed = (!edges.is_empty()).then_some((edges.as_slice(), self.mixed_bonus));
-                let mut best = decode_segment_fuzzy(
-                    &st.capped, &self.syls[start..stop], &st.lm, cfg, prev, end, BEAM_S1, learn.as_ref(), self.demote, fuzzy,
-                    crate::fuzzy::DELTA_SOUND, self.recur_on.then_some(&self.recur), tone3, mixed,
-                )
-                .map_err(|_| EngineError::Internal)?;
+                let mut best = {
+                    crate::ph!(DECODE);
+                    decode_segment_fuzzy(
+                        &st.capped, &self.syls[start..stop], &st.lm, cfg, prev, end, BEAM_S1, learn.as_ref(), self.demote, fuzzy,
+                        crate::fuzzy::DELTA_SOUND, self.recur_on.then_some(&self.recur), tone3, mixed,
+                    )
+                    .map_err(|_| EngineError::Internal)?
+                };
                 let eligible = jobs && best.len() >= 2;
                 // docs/spec/decoder.md §6.5: the pool is the first TOPK paths with no fuzzy word; none when the n-gram first has one.
                 let pool = if eligible { rerank_pool(&best, TOPK) } else { None };
@@ -4417,6 +4463,7 @@ impl Engine {
                     }
                 }
                 if let Some(pool) = pool {
+                    crate::ph!(POOL);
                     let top: Vec<&Scored> = pool.iter().map(|&i| &best[i]).collect();
                     let mut gap_text = out[job_end..].to_string();
                     if let Some(o) = cut_out.filter(|&o| o >= job_end) {
@@ -4464,6 +4511,7 @@ impl Engine {
         self.path = path;
         self.mixed_sync();
         if let (false, Some(model)) = (stretches.is_empty(), &self.tinylm) {
+            crate::ph!(JOB);
             // `left_full` holds at most this model's L characters: it is cleared whenever the model changes (`set_tinylm`).
             let left = if model.left_len().is_some() { self.left_full.clone() } else { self.left.clone() };
             let params = model.params(self.profile, self.rerank_level);

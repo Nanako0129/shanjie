@@ -300,6 +300,8 @@ fn run() -> Result<(), String> {
     // Marks typed in a row are not counted, so picks per 100 characters stays comparable with the same text split at the marks.
     let gold_chars = rows.iter().map(|r| r.sent.chars().filter(|&c| !cli::replay::is_mark(c)).count()).sum();
     println!("{}", summary_line(&name, &tag, &outs, gold_chars));
+    #[cfg(feature = "phase-timing")]
+    eprint!("{}", core::phase::report());
     if learn {
         eprintln!("{}", sinit_line(&outs));
     }
