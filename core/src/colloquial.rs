@@ -118,17 +118,17 @@ impl Colloquial {
     /// k, with the filters of reference/proto/colloquial_ref.py `word_sets`: base rows (`base_text`,
     /// mcbpmf-data.txt) have three whitespace fields, no `#` / `_` first character, one syllable per character, and a numeric score (a row
     /// whose score is not a number is an error, as in the engine); overlay rows (`overlay`, overlay-add.tsv, read line by line, then
-    /// `pack_text`, the pack rows the engine was built with) are tab lines with exactly four fields.
+    /// `pack_rows`, the pack rows the engine was built with) are tab lines with exactly four fields.
     ///
     /// Memory: only the words that are in the overlay and not in the base are kept. The base words are a short-lived set that borrows
     /// from `base_text`, and the 17 MB overlay file is never held as text (peak RSS with the table: +27 to +30 MiB on a Mac before this,
     /// +16 to +21 MiB after; 3 runs each, `/usr/bin/time -l`).
-    pub fn load(table: &Path, base_text: &str, overlay: impl BufRead, pack_text: Option<&str>) -> Result<Colloquial, ColloquialError> {
-        Colloquial::with_table(Arc::new(ColloquialTable::load(table)?), base_text, overlay, pack_text)
+    pub fn load(table: &Path, base_text: &str, overlay: impl BufRead, pack_rows: Option<&str>) -> Result<Colloquial, ColloquialError> {
+        Colloquial::with_table(Arc::new(ColloquialTable::load(table)?), base_text, overlay, pack_rows)
     }
 
-    /// `load` on a table already loaded: only the word sets of k are built (from `base_text`, `overlay` and `pack_text`, as `load` reads them).
-    pub fn with_table(table: Arc<ColloquialTable>, base_text: &str, overlay: impl BufRead, pack_text: Option<&str>) -> Result<Colloquial, ColloquialError> {
+    /// `load` on a table already loaded: only the word sets of k are built (from `base_text`, `overlay` and `pack_rows`, as `load` reads them).
+    pub fn with_table(table: Arc<ColloquialTable>, base_text: &str, overlay: impl BufRead, pack_rows: Option<&str>) -> Result<Colloquial, ColloquialError> {
         let mut base: HashSet<&str> = HashSet::new();
         for l in base_text.lines() {
             let f: Vec<&str> = l.split_whitespace().collect();
@@ -148,7 +148,7 @@ impl Colloquial {
         for l in overlay.lines() {
             take(&mut overlay_only, &l.map_err(|_| ColloquialError::Read)?);
         }
-        pack_text.unwrap_or("").lines().for_each(|l| take(&mut overlay_only, l));
+        pack_rows.unwrap_or("").lines().for_each(|l| take(&mut overlay_only, l));
         Ok(Colloquial { table, overlay_only: OverlayMask::Set(overlay_only), first_unigram: false, unseen_start_unigram: false })
     }
 
@@ -165,11 +165,11 @@ impl Colloquial {
 
     /// `load` with the base lexicon and the overlay read from `lexicon_dir` (`mcbpmf-data.txt`, `overlay-add.tsv`): the one place the engine
     /// (`Engine::load_colloquial`) and the evaluation CLI (`--colloquial-core`) build the word sets of k, so they cannot differ.
-    /// `pack_text` is the pack rows the caller's lexicon was built with.
-    pub fn load_from_dir(table: &Path, lexicon_dir: &Path, pack_text: Option<&str>) -> Result<Colloquial, ColloquialError> {
+    /// `pack_rows` is the pack rows the caller's lexicon was built with.
+    pub fn load_from_dir(table: &Path, lexicon_dir: &Path, pack_rows: Option<&str>) -> Result<Colloquial, ColloquialError> {
         let base = std::fs::read_to_string(lexicon_dir.join("mcbpmf-data.txt")).map_err(|_| ColloquialError::Read)?;
         let overlay = std::fs::File::open(lexicon_dir.join("overlay-add.tsv")).map_err(|_| ColloquialError::Read)?;
-        Colloquial::load(table, &base, std::io::BufReader::new(overlay), pack_text)
+        Colloquial::load(table, &base, std::io::BufReader::new(overlay), pack_rows)
     }
 
     /// The loaded table file, to share with another engine's `Colloquial` (`with_table`).

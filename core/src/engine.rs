@@ -2322,8 +2322,9 @@ impl Engine {
         out
     }
 
-    /// S2c: read the model at `path` and `data_dir/overlay-add.tsv` and `names-add.tsv` (plus the pack words the lexicon recorded), build the capped lexicon with the
-    /// shared constructor. Failure leaves the previous state. The composition display is not recomputed;
+    /// S2c: read the model at `path` and `data_dir/overlay-add.tsv` and `names-add.tsv` (line by line, as bits of the always-on lexicon's word index), cap the
+    /// always-on lexicon (`CappedCore`), then the pack layer over it (`CappedLexicon::layered`; the layer knows its own rows, nothing is read for the packs).
+    /// Failure leaves the previous state. The composition display is not recomputed;
     /// the next change to it decodes with the new model.
     pub fn load_lm(&mut self, path: &Path) -> Result<(), EngineError> {
         self.invalidate();

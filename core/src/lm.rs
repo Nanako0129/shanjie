@@ -1146,8 +1146,8 @@ fn col(text: &str, k: usize) -> impl Iterator<Item = &str> {
 }
 
 /// The words of the rows tagged `PACK_OOV_TAG`.
-fn forced_words(pack_text: &str) -> HashSet<&str> {
-    pack_text.lines().filter(|l| l.split('\t').nth(3) == Some(PACK_OOV_TAG)).filter_map(|l| l.split('\t').nth(1)).collect()
+fn forced_words(rows: &str) -> HashSet<&str> {
+    rows.lines().filter(|l| l.split('\t').nth(3) == Some(PACK_OOV_TAG)).filter_map(|l| l.split('\t').nth(1)).collect()
 }
 
 /// The words of the rows whose column 4 is one of `GENERATED_OVERLAY_TAGS` (the unseen ceiling's words).
@@ -1388,13 +1388,13 @@ impl CappedLexicon {
     }
 
     /// `layered` from texts, for `with_packs_ceil` (the evaluation CLI and the tests, which hand the texts over): `layer_text` holds the layer's rows
-    /// (more rows do no harm: their second column is the set of overlay words the core's bits do not cover), `pack_text` the rows of the packs
+    /// (more rows do no harm: their second column is the set of overlay words the core's bits do not cover), `pack_rows` the rows of the packs
     /// treated by their tag.
-    fn layered_from_text(base: Arc<Lexicon>, core: Arc<CappedCore>, layer_text: &str, pack_text: &str, lm: &Lm, demote: Option<&Demote>) -> Option<CappedLexicon> {
+    fn layered_from_text(base: Arc<Lexicon>, core: Arc<CappedCore>, layer_text: &str, pack_rows: &str, lm: &Lm, demote: Option<&Demote>) -> Option<CappedLexicon> {
         let src = base.layer_ents().1;
         let words: HashSet<&str> = col(layer_text, 1).collect();
-        let pack: HashSet<&str> = col(pack_text, 1).collect();
-        let forced = forced_words(pack_text);
+        let pack: HashSet<&str> = col(pack_rows, 1).collect();
+        let forced = forced_words(pack_rows);
         let generated: HashSet<&str> = if core.unseen_ceil.is_some() { generated_words(layer_text) } else { HashSet::new() };
         let class = |i: usize, w: &str| {
             let copy = src[i] != u32::MAX;
