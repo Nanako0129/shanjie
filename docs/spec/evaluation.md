@@ -248,7 +248,7 @@ shanjie-replay (--rows FILE | --dev N) [--profile chat|formal] [--no-tinylm] [--
                [--rerank each|final] [--correct] [--strict] [--learn-file FILE] [--learn-guard on|off]
                [--colloquial FILE | --no-colloquial] [--no-reading-decode] [--packs LIST]
                [--rerank-level conservative|standard|aggressive]
-               [--no-recur] [--no-pool-recur] [--rowstats FILE] [--keys FILE] [--key-times FILE] [--firsts FILE] [--sinit-stretches FILE]
+               [--no-recur] [--no-pool-recur] [--pred] [--rowstats FILE] [--keys FILE] [--key-times FILE] [--firsts FILE] [--sinit-stretches FILE]
 ```
 
 - 讀列和 `shanjie-eval --lm` 用同一個函式（1.2），列號對得上；`--rows` 與 `--dev` 擇一。
@@ -307,11 +307,12 @@ shanjie-replay (--rows FILE | --dev N) [--profile chat|formal] [--no-tinylm] [--
 - `--rowstats FILE`：第一次顯示的逐列統計，格式同 2.1，可直接給 `tools/evalstats.py compare`。
 - `--keys FILE`：每列一行 `列號\tideal\tactual\tpicks\tfinal_ok\trewrites`。
 - `--key-times FILE`（量延遲用，只有數字）：每列先一行 `c\t<微秒>`（那一列 `set_left_context` 的時間），接著每個 `Engine::key()` 呼叫一行 `k\t<微秒>`（逐鍵打字、`--correct` 的改選與 Enter 的呼叫；語意校正工作的執行不算在內）；列照檔案順序、沒有列號，檔案只有 `c`、`k`、數字、tab 與換行。可以和其他旗標併用（`--rerank each|final`、`--correct`、`--learn`、`--no-recur`、`--no-tinylm` 等），不改摘要行與其他輸出；和 `--rows`、`--learn-file` 是同一個檔時照其他輸出檔的規則拒絕。比較開、關前文重現項的每鍵延遲就是同一個 commit 加與不加 `--no-recur` 各跑幾輪。
+- `--pred`（量預測列的延遲用）：開預測列，每一鍵之後同步重算，和 App 現在的行為一樣（`Engine::set_prediction(true)`）；設定標記的 `+nopred` 換成 `+pred`。預測列是被動的，不改第一次顯示，所以摘要行除了標記，其他欄位和不帶旗標時相同。不帶旗標時預測列關著，輸出（含設定標記）逐位元組不變。延遲關卡（`scripts/ci/latency_gate.py`）目前不帶這個旗標，也不對它設門檻；它的用途是讓預測列的改動有一個帶 `--pred` 的基準 commit 可以比。預測列各呼叫點的時間另由探針量（`pred-probe` feature，見 `CONTRIBUTING.md`）。
 - `--firsts FILE`（只給一致性比對用）：每列一行第一次顯示的文字。檔案可能含文字，只用在公開集合（dev302、打字測驗、錯字回報），檔案不進 repo；與 `--learn-file` 併用一律拒絕（第一次顯示可能含學習檔裡的詞）。
 - 摘要行（stdout 一行）：`## <名稱>  <設定標記>  {'n', 'top1', 'final_ok', 'unfixable', 'autocommits', 'kyss', 'picks_per100', 'rewrites', 'guard_skips', 'guard_rows', 'top1_sha256'}`。
   - `top1`：第一次顯示的第一名正確列數；`autocommits`：中途有送出（例如組字達到 128 音節的上限）的列數；`kyss` 四位小數；`picks_per100` ＝ 改選次數 × 100 ÷ 正解字數（不計標點）；`top1_sha256`＝第一次顯示以 `\n` 串接的 SHA-256，算法同 `shanjie-eval`。
   - `guard_skips`：每列打完最後一鍵時（第一次顯示之前、`final` 套用之前），最近一次解碼裡「本來會送語意校正（語意校正開、模型已載入、那段的候選至少 2）而被學習守門擋下」的段數，全部列加總；`guard_rows` 是其中段數至少 1 的列數。沒有學習資料或 `--no-tinylm` 時恆為 0。最後一鍵觸發自動送出時，工作隨送出作廢，那一列計 0。
-  - 設定標記：`replay-<profile>+ctx<詞包>+nopred+noen+lm:<8 碼>`，接 `+tl:<8 碼>`（沒有小模型時 `-notinylm`）、`+learn`、`+rerank:final`、`+correct`、`+learnfile`、`+noguard`、`+colloq:<8 碼>`、`+level:…`、`+recur`（候選池加重生效時 `+recur+pr`）、`+rd+rx:<8 碼>+rm+rn`、`+t3c`（三聲變調與口語變調，`--no-tone3` 時沒有），最後（有 `--strict` 時）`+strict`。
+  - 設定標記：`replay-<profile>+ctx<詞包>+nopred+noen+lm:<8 碼>`（帶 `--pred` 時 `+nopred` 換成 `+pred`），接 `+tl:<8 碼>`（沒有小模型時 `-notinylm`）、`+learn`、`+rerank:final`、`+correct`、`+learnfile`、`+noguard`、`+colloq:<8 碼>`、`+level:…`、`+recur`（候選池加重生效時 `+recur+pr`）、`+rd+rx:<8 碼>+rm+rn`、`+t3c`（三聲變調與口語變調，`--no-tone3` 時沒有），最後（有 `--strict` 時）`+strict`。
 - 「學了之後本來對的變錯」：同一份列檔跑 `--learn off` 與 `--learn on` 各一次（都 `--correct`），兩個 `--rowstats` 用 `evalstats compare`，改壞數就是這個數字；工具本身不另算。
 
 ### 4.7 `--learn-file`（唯讀載入學習檔）
@@ -333,6 +334,7 @@ shanjie-replay (--rows FILE | --dev N) [--profile chat|formal] [--no-tinylm] [--
 - `ideal_and_actual_are_the_hand_count`：`ideal` 與不改選時的 `actual` 等於手算的鍵數（我再重打 14、跟我說我再換 21）。
 - `cursor_move_cost_takes_the_shortest_route`：Left／Right／Home／End 的最短走法。
 - `a_repick_costs_the_moves_the_window_and_the_digit`：改選的鍵數是移游標、開窗、翻頁與數字鍵（含要翻兩頁才找得到的字），送出的是正解。
+- `pred_option_changes_only_the_tag`：帶 `--pred` 的摘要行等於不帶時的摘要行把 `+nopred` 換成 `+pred`（預測列不改第一次顯示）；不帶旗標時標記仍是 `+nopred+noen`。
 - `strict_compares_the_texts_exactly_and_is_off_by_default`：`--strict` 下「他」「她」不被視為相同；不給旗標時，同樣的列輸出逐位元組不變（除了 `+strict` 標記）。
 - `a_punctuation_mark_stays_in_the_composition_and_is_sent_exactly`：標點留在組字區、算一鍵；`；` 報錯。
 - `a_gold_text_no_window_offers_is_unfixable`：正解不在任何候選窗時不改選、不無限迴圈，記成改不了。
@@ -606,7 +608,7 @@ shanjie-replay (--rows FILE | --dev N) [--profile chat|formal] [--no-tinylm] [--
 
 ## 9. 已知限制
 
-- 評測 CLI 每列只排一次語意校正、不學習、前文來自列檔，和 App 的逐鍵非同步行為不同；`shanjie-replay` 量逐鍵行為，但仍不模擬真實執行緒與打字速度，預測列與英文混打也關著。
+- 評測 CLI 每列只排一次語意校正、不學習、前文來自列檔，和 App 的逐鍵非同步行為不同；`shanjie-replay` 量逐鍵行為，但仍不模擬真實執行緒與打字速度，預測列（除非帶 `--pred`）與英文混打也關著。
 - McNemar 與 bootstrap 假設列獨立，同一則訊息的子句彼此相關時區間偏窄；`--cluster` 只改 bootstrap，不改 McNemar。
 - 保留集的 150 列在聊天與書面各一份，淨值要到約 6 比 0 或 9 比 1 才達顯著，只抓得到明顯的退步；份與份之間的雜訊可到約 4%。
 - 保留集與私人新聞檔的「不洩漏」靠流程（指示、旗標禁令、`rows_sha256`），`--rows` 路徑沒有技術防護。
