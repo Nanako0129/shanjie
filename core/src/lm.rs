@@ -1045,6 +1045,49 @@ pub struct CappedLexicon {
     reading_active: std::sync::atomic::AtomicBool,
 }
 
+/// What `CappedLexicon::capped` asks of a word (see there).
+struct WordFlags {
+    overlay: bool,
+    pack: bool,
+    forced: bool,
+    generated: bool,
+}
+
+/// The overlay words of the capping as bits of the lexicon's word index (`Lexicon::find_wix`; `Engine::install_lm` builds it from
+/// overlay-add.tsv and names-add.tsv by `feed_line` and adds the pack words by `or_packs`): `bits` for the words of the main entries, `extra` for a
+/// word that only a colloquial row has (no index; the shipped data has none), which is all `with_packs` could see of it.
+pub(crate) struct CapMask {
+    pub(crate) bits: Vec<u64>,
+    pub(crate) extra: HashSet<String>,
+}
+
+impl CapMask {
+    pub(crate) fn new(lex: &Lexicon) -> CapMask {
+        CapMask { bits: vec![0; lex.word_count().div_ceil(64)], extra: HashSet::new() }
+    }
+
+    /// One row of an overlay file (line end removed): the word of its second column is an overlay word. `colloq` holds the words of the colloquial rows,
+    /// the only entries a word with no index can name; any other word with no index names no entry and is not kept.
+    pub(crate) fn feed_line(&mut self, lex: &Lexicon, colloq: &HashSet<&str>, line: &str) {
+        let Some(w) = line.split('\t').nth(1) else { return };
+        match lex.find_wix(w) {
+            Some(i) => self.bits[i as usize >> 6] |= 1 << (i & 63),
+            None if colloq.contains(w) => {
+                self.extra.insert(w.to_string());
+            }
+            None => {}
+        }
+    }
+
+    /// Adds the words of the enabled packs (`Lexicon::pack_all_bits`), which `with_packs` also finds in its overlay text.
+    pub(crate) fn or_packs(&mut self, lex: &Lexicon) {
+        for (b, p) in self.bits.iter_mut().zip(lex.pack_all_bits()) {
+            *b |= p;
+        }
+        self.extra.extend(lex.pack_extra().iter().filter(|(_, f)| f & crate::PW_ALL != 0).map(|(w, _)| w.to_string()));
+    }
+}
+
 /// Column 4 of a pack row that the pack builder marks as forced (docs/spec/decoder.md §2.5): the word is unknown to the
 /// model when decoding and keeps the pack's score. Other pack rows are capped as in main.
 pub const PACK_OOV_TAG: &str = "acg-oov";
@@ -1054,10 +1097,10 @@ pub const PACK_OOV_TAG: &str = "acg-oov";
 fn capped_score(lm: &Lm, score: f64, w: &str, ceil: Option<f64>) -> f64 {
     let c = lm.count(w);
     if c != 0 {
-        score.min((c as f64 / lm.n as f64).log10())
+        score.min((c as f64 / lm.total() as f64).log10())
     } else {
         let s = score - UNSEEN_OVERLAY_PENALTY;
-        ceil.map_or(s, |k| s.min((k / lm.n as f64).log10()))
+        ceil.map_or(s, |k| s.min((k / lm.total() as f64).log10()))
     }
 }
 
@@ -1152,22 +1195,50 @@ impl CappedLexicon {
         let words: HashSet<&str> = overlay.lines().filter_map(|l| l.split('\t').nth(1)).collect();
         let pack: HashSet<&str> = pack_text.lines().filter_map(|l| l.split('\t').nth(1)).collect();
         let forced: HashSet<&str> = pack_text.lines().filter(|l| l.split('\t').nth(3) == Some(PACK_OOV_TAG)).filter_map(|l| l.split('\t').nth(1)).collect();
+        let flags = |w: &str| WordFlags { overlay: words.contains(w), pack: pack.contains(w), forced: forced.contains(w), generated: generated.contains(w) };
+        Self::capped(base, lm, demote, unseen_ceil, !pack.is_empty(), flags)
+    }
+
+    /// `with_packs` for the engine (`Engine::install_lm`), with the words as bits of the lexicon's own word index instead of text, so neither the 21 MB
+    /// overlay text nor the sets built from it exist: `cap` holds the words of overlay-add.tsv and names-add.tsv and the pack words (`CapMask`), the
+    /// lexicon the pack words of the enabled `PACK_OOV` packs and their forced words (`Lexicon::pack_oov_bits`, `pack_forced_bits`). The result equals
+    /// `with_packs` on the text of those files and packs, field by field (the unseen ceiling is the evaluation CLI's alone, so it is off here).
+    pub(crate) fn with_word_masks(base: Arc<Lexicon>, cap: &CapMask, lm: &Lm, demote: Option<&Demote>) -> Option<CappedLexicon> {
+        let has_pack = !base.pack_oov_bits().is_empty() || base.pack_extra().iter().any(|(_, f)| f & crate::PW_OOV != 0);
+        let flags = |w: &str| {
+            let wix = base.find_wix(w).map(|i| i as usize);
+            let get = |bits: &[u64]| wix.is_some_and(|i| bits.get(i >> 6).is_some_and(|b| b >> (i & 63) & 1 == 1));
+            // A word with no index is a colloquial-row word that only the files, or a colloquial-tagged pack row, name.
+            let extra = if wix.is_none() { base.pack_extra_flags(w) } else { 0 };
+            WordFlags {
+                overlay: if wix.is_some() { get(&cap.bits) } else { cap.extra.contains(w) },
+                pack: get(base.pack_oov_bits()) || extra & crate::PW_OOV != 0,
+                forced: get(base.pack_forced_bits()) || extra & crate::PW_FORCED != 0,
+                generated: false,
+            }
+        };
+        Self::capped(base.clone(), lm, demote, None, has_pack, flags)
+    }
+
+    /// The one capping both constructors share: `flags` says, per word, whether it is an overlay word, a pack word of an enabled `PACK_OOV` pack,
+    /// forced, or a generated one (the unseen ceiling); `has_pack` is whether there is any pack word (the position bits are kept only then).
+    fn capped(base: Arc<Lexicon>, lm: &Lm, demote: Option<&Demote>, unseen_ceil: Option<f64>, has_pack: bool, flags: impl Fn(&str) -> WordFlags) -> Option<CappedLexicon> {
         let mut packs: Vec<(u32, u32)> = Vec::new();
         let mut ents = base.ents.clone();
-        let bits = if pack.is_empty() { 0 } else { ents.len().div_ceil(64) };
+        let bits = if has_pack { ents.len().div_ceil(64) } else { 0 };
         let (mut overlay_bits, mut pack_bits) = (vec![0u64; bits], vec![0u64; bits]);
         let mut ceil_bits = vec![0u64; if unseen_ceil.is_some() { bits } else { 0 }];
         // The colloquial rows' words are capped like any other (their ranges follow the readings').
         for range in (0..base.readings.len()).map(|i| base.range(i)).chain(base.colloq_ranges()) {
             for (p, e) in range.clone().zip(&mut ents[range.clone()]) {
                 let w = &base.words[e.off as usize..(e.off + e.len) as usize];
-                let (in_overlay, in_forced) = (words.contains(w), forced.contains(w));
-                let unseen_pack = !in_forced && in_overlay && pack.contains(w) && lm.count(w) == 0;
+                let WordFlags { overlay: in_overlay, pack, forced: in_forced, generated } = flags(w);
+                let unseen_pack = !in_forced && in_overlay && pack && lm.count(w) == 0;
                 if bits != 0 {
                     overlay_bits[p / 64] |= (in_overlay as u64) << (p % 64);
                     pack_bits[p / 64] |= ((in_forced || unseen_pack) as u64) << (p % 64);
                 }
-                let ceil = unseen_ceil.filter(|_| generated.contains(w));
+                let ceil = unseen_ceil.filter(|_| generated);
                 if ceil.is_some() && !ceil_bits.is_empty() {
                     ceil_bits[p / 64] |= 1 << (p % 64);
                 }
@@ -3011,5 +3082,111 @@ mod tests {
         assert_eq!(s.binary_search(&14), Ok(3));
         assert_eq!(s.binary_search(&20), Err(4));
         assert_eq!(s.iter().collect::<Vec<_>>(), vec![2, 5, 9, 14]);
+    }
+    // ---- ITEM-F4: `with_word_masks` (the engine's constructor, words as bits of the lexicon's word index) against `with_packs` (the text) ----
+
+    /// Every field the two constructors fill, the scores bit for bit, and the lists `readings` rebuilds (the part that reads `overlay_bits` and `pack_bits`).
+    fn assert_same_capped(a: &CappedLexicon, b: &CappedLexicon, lm: &Lm, what: &str) {
+        let ents = |c: &CappedLexicon| c.ents.iter().map(|e| (e.off, e.len, e.score.to_bits())).collect::<Vec<_>>();
+        assert_eq!(ents(a), ents(b), "{what}: ents");
+        assert_eq!(a.packs, b.packs, "{what}: packs");
+        assert_eq!(a.overlay_bits, b.overlay_bits, "{what}: overlay_bits");
+        assert_eq!(a.pack_bits, b.pack_bits, "{what}: pack_bits");
+        assert_eq!(a.deltas.iter().map(|&(p, d)| (p, d.to_bits())).collect::<Vec<_>>(), b.deltas.iter().map(|&(p, d)| (p, d.to_bits())).collect::<Vec<_>>(), "{what}: deltas");
+        assert_eq!((a.unseen_ceil, &a.ceil_bits, a.built_for), (b.unseen_ceil, &b.ceil_bits, b.built_for), "{what}: ceiling and identity");
+        let (mut ra, mut rb) = (a.readings(lm), b.readings(lm));
+        let mut n = 0;
+        loop {
+            match (ra.next(), rb.next()) {
+                (None, None) => break,
+                (Some((ka, la)), Some((kb, lb))) => {
+                    assert_eq!(ka, kb, "{what}: reading {n}");
+                    assert_eq!(la.iter().map(|&(w, s)| (w, s.to_bits())).collect::<Vec<_>>(), lb.iter().map(|&(w, s)| (w, s.to_bits())).collect::<Vec<_>>(), "{what}: reading {n} list");
+                    n += 1;
+                }
+                _ => panic!("{what}: the readings differ in count"),
+            }
+        }
+    }
+
+    fn ones(bits: &[u64]) -> u32 {
+        bits.iter().map(|b| b.count_ones()).sum()
+    }
+
+    /// The shipped data with no pack and with all five (the forced `PACK_OOV` words of the anime pack, the other packs' words the model never saw, the words that
+    /// are in the overlay or names files too): `with_word_masks` builds the capped lexicon `with_packs` builds from the same files, field by field.
+    #[test]
+    fn word_masks_equal_the_text_on_the_shipped_data() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf();
+        let (dir, packs) = (root.join("data/lexicon"), root.join("data/packs"));
+        let lm = Lm::load(&root.join("data/lm/bigram.sjlm")).unwrap();
+        let demote = Demote::parse(&std::fs::read_to_string(dir.join("demote.tsv")).unwrap()).unwrap();
+        for mask in [0, crate::engine::PACK_ALL] {
+            let (lex, pack_text) = crate::engine::load_lexicon_packs(&dir, Some((&packs, mask))).unwrap();
+            let overlay = crate::engine::capping_overlay(&dir, &pack_text).unwrap();
+            let oov = crate::engine::read_packs_detailed(&packs, mask & crate::engine::PACK_OOV).unwrap();
+            let old = CappedLexicon::with_packs(lex.clone(), &overlay, &oov, &lm, Some(&demote)).unwrap();
+            let mut cap = crate::engine::stream_capping_word_bits(&lex, &dir).unwrap();
+            cap.or_packs(&lex);
+            let new = CappedLexicon::with_word_masks(lex.clone(), &cap, &lm, Some(&demote)).unwrap();
+            assert_same_capped(&old, &new, &lm, &format!("mask {mask}"));
+            let (o, p) = (ones(&old.overlay_bits), ones(&old.pack_bits));
+            println!("mask {mask}: forced pack words {}, overlay positions {o}, pack positions {p}", old.packs.len());
+            if mask == 0 {
+                assert!(old.packs.is_empty() && old.overlay_bits.is_empty() && old.pack_bits.is_empty(), "no pack: nothing kept");
+                assert!(lex.pack_all_bits().is_empty() && lex.pack_oov_bits().is_empty() && lex.pack_forced_bits().is_empty(), "no pack: no bits");
+            } else {
+                assert!(!old.packs.is_empty() && o > 0 && p > 0, "the packs are in play");
+                assert!(ones(lex.pack_forced_bits()) > 0 && ones(lex.pack_oov_bits()) >= ones(lex.pack_forced_bits()) && ones(lex.pack_all_bits()) > ones(lex.pack_oov_bits()), "forced within oov within all");
+            }
+        }
+    }
+
+    /// A small lexicon with the cases the shipped data has none of: a word only a colloquial row has (no index), colloquial-tagged pack rows (one with a word
+    /// no entry holds), a pack word the model never saw, and overlay files with `\r\n` line ends and a two-field row whose word is its last field (so a `\r` left
+    /// on it would hide the word). Both constructors see the same words.
+    #[test]
+    fn word_masks_equal_the_text_on_colloquial_words_and_crlf_files() {
+        let c = crate::tone3::COLLOQ_TAG;
+        let base = "x a -0.1\ny b -0.1\nx-y ab -0.2\nz c -0.1\n";
+        let overlay = vec![format!("y-x\tab\t-0.1\t0"), format!("x\t只\t-0.1\t{c}"), format!("y\ta\t-0.3\t{c}")];
+        let names = vec!["x\t名\t-0.5\t0".to_string(), "z\tc".to_string()];
+        let oov = vec!["x\t占\t-0.5\tacg-oov".to_string(), "y\t站\t-0.5\tacg".to_string(), format!("x\t独\t-0.5\t{c}"), format!("x-y\t孤\t-0.5\t{c}")];
+        let other = vec!["y\t甲\t-0.5\t0".to_string(), "x\tb\t-0.05\t0".to_string()];
+        let text = |ls: &[String]| ls.iter().map(|l| format!("{l}\n")).collect::<String>();
+        // The lexicon takes the rows (a two-field line is no overlay row); the capping reads the files.
+        let rows = |ls: &[String]| text(&ls.iter().filter(|l| l.split('\t').count() == 4).cloned().collect::<Vec<_>>());
+        let mut b = crate::Builder::default();
+        b.feed_base(base);
+        b.feed_overlay(&rows(&overlay), crate::OverlayLayer::Overlay);
+        b.feed_overlay(&rows(&names), crate::OverlayLayer::Names);
+        b.feed_overlay(&text(&oov), crate::OverlayLayer::PackOov);
+        b.feed_overlay(&text(&other), crate::OverlayLayer::PackOther);
+        let lex = Arc::new(b.finish(None, crate::apply_variant_order).unwrap());
+        assert!(lex.find_wix("只").is_none() && lex.find_wix("独").is_none() && lex.find_wix("孤").is_none(), "premise: words with no index");
+        assert_eq!(lex.pack_extra().iter().map(|(w, f)| (&**w, *f)).collect::<Vec<_>>(), [("孤", 3), ("独", 3)], "the colloquial pack rows with no index, oov and all");
+
+        let lm = Lm::parse(&tiny()).unwrap();
+        let (overlay_text, pack_text) = (text(&overlay) + &text(&names) + &text(&oov) + &text(&other), text(&oov));
+        let old = CappedLexicon::with_packs(lex.clone(), &overlay_text, &pack_text, &lm, None).unwrap();
+        let dir = std::env::temp_dir().join(format!("shanjie-wordmasks-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let crlf = |ls: &[String]| ls.iter().map(|l| format!("{l}\r\n")).collect::<String>();
+        std::fs::write(dir.join("overlay-add.tsv"), crlf(&overlay)).unwrap();
+        std::fs::write(dir.join("names-add.tsv"), crlf(&names)).unwrap();
+        let cap = crate::engine::stream_capping_word_bits(&lex, &dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cap = cap.unwrap();
+        cap.or_packs(&lex);
+        let new = CappedLexicon::with_word_masks(lex.clone(), &cap, &lm, None).unwrap();
+        assert_same_capped(&old, &new, &lm, "colloquial words, crlf");
+        // the cases are in play: the capping changed scores, the position bits are kept, the forced word and the unseen pack words are not capped
+        assert_ne!(old.ents.iter().map(|e| e.score.to_bits()).collect::<Vec<_>>(), lex.ents.iter().map(|e| e.score.to_bits()).collect::<Vec<_>>(), "capped");
+        assert!(ones(&old.overlay_bits) >= 8 && ones(&old.pack_bits) == 3, "overlay {} pack {}", ones(&old.overlay_bits), ones(&old.pack_bits));
+        assert!(old.is_pack("占") && !old.is_pack("站") && !old.is_pack("独"));
+        let rows_c = old.base.colloq_ranges().flatten().count();
+        assert_eq!(rows_c, 3, "the colloquial entries: 只, a, 独 (孤 is dropped)");
+        // a missing file is a failed load, not an empty set
+        assert!(crate::engine::stream_capping_word_bits(&lex, &dir).is_err());
     }
 }

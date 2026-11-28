@@ -616,8 +616,11 @@ typedef struct ShanjieShared ShanjieShared;
 int32_t shanjie_engine_share(ShanjieEngine *engine, ShanjieShared **out);
 // new_shared: callable on any thread. Equal to shanjie_engine_new_packs (the data folder is the source engine's) followed by
 //   shanjie_engine_load_lm, shanjie_engine_load_tinylm and shanjie_engine_load_colloquial, with the parts of shared used instead of
-//   reading them; the lexicon (with the pack rows), the capped lexicon, the prediction index, the digit and word tables and the files
-//   demote.tsv, variant-order.tsv, rerank-protect.tsv, std-exempt.tsv and mixed-words.tsv are read or built again. Every step must
+//   reading them; the lexicon (mcbpmf-data.txt, overlay-add.tsv, sandhi-add.tsv, names-add.tsv and the enabled packs' files, each read line
+//   by line; the pack words stay in it as bits of its word index, the pack text is not kept), the capped lexicon (overlay-add.tsv and
+//   names-add.tsv read again line by line, none of their text kept), the reading table when it cannot be reused (mcbpmf-data.txt read
+//   again line by line), the prediction index, the digit and word tables and the files demote.tsv, variant-order.tsv,
+//   rerank-protect.tsv, std-exempt.tsv and mixed-words.tsv are read or built again. Every step must
 //   succeed: any failure returns non-zero with *out NULL and no engine (never one without a model). Codes as shanjie_engine_new_packs:
 //   1 shared or out NULL (or packs_dir NULL with a non-zero mask); 2 layout or packs out of range, or packs_dir not UTF-8; 3 a
 //   file cannot be read or parsed; 4 internal. The new engine is in the state new_packs plus the three load calls leave: default

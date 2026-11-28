@@ -340,7 +340,7 @@ fn the_names_layer_is_capped_on_the_engine_path() {
 
 /// docs/spec/decoder.md §2.5: on the shipping path (`Engine::new_with_packs`, then `load_lm`) an anime-pack word keeps its pack
 /// score: no unseen penalty, unlike the names row above. A word the corpus never saw, at -0.5 in a fixture pack: `total_score`
-/// uses -0.5, not -1.5, which also checks the engine hands the pack rows to the lexicon as exempt (`pack_oov_len`).
+/// uses -0.5, not -1.5, which also checks the engine's capping takes the pack words from the lexicon's `PackOov` bits (`Lexicon::pack_oov_bits`) as exempt.
 #[test]
 fn an_anime_pack_word_keeps_its_score_on_the_engine_path() {
     let d = tempdir("oov", Some("ㄒㄧㄣ-ㄅㄣ\t鑫犇\t-0.5\tacg\n"));
