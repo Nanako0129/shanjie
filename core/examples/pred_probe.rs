@@ -367,6 +367,12 @@ fn run_script(p: &mut Probe, file: &Path, pick_only: bool) -> R<()> {
                 // `last`: the last item on the page the window shows (the short word's English item, the digits item: only these recompute the row).
                 let at = if v == "last" { p.cur().candidates.len().saturating_sub(1) } else { v.parse().map_err(|_| "bad @pick")? };
                 if !p.pick(at)? {
+                    // With the row off the window has no row items in front (docs/spec/prediction.md §5), so a `@pick` meant for them can find
+                    // nothing: the off run is only the timing baseline, so it goes on and says so; with the row on it is an error.
+                    if !p.pred_on {
+                        eprintln!("line {}: @pick found nothing to pick (row off): skipped", p.row);
+                        continue;
+                    }
                     return Err(format!("line {}: @pick found nothing to pick", p.row));
                 }
             } else if let Some(v) = tok.strip_prefix("@cap:") {
@@ -607,8 +613,14 @@ fn report(dir: &Path) -> R<()> {
     for on in names.iter().filter(|n| n.ends_with("-on.rows.tsv")) {
         let base = on.trim_end_matches("-on.rows.tsv");
         let off = format!("{base}-off.rows.tsv");
-        let a = parse_rows(&std::fs::read_to_string(dir.join(on)).map_err(|_| "read")?);
-        let b = std::fs::read_to_string(dir.join(&off)).ok().map(|t| parse_rows(&t));
+        // Only the last pass counts (docs/contracts PRED-LAT-0 §3.2: arm 2 learns in pass 1 and is recorded in pass 2; arms 1 and 3 have one pass).
+        let last_pass = |mut p: Parsed| {
+            let last = p.evs.iter().map(|v| v.pass).max().unwrap_or(1);
+            p.evs.retain(|v| v.pass == last);
+            p
+        };
+        let a = last_pass(parse_rows(&std::fs::read_to_string(dir.join(on)).map_err(|_| "read")?));
+        let b = std::fs::read_to_string(dir.join(&off)).ok().map(|t| last_pass(parse_rows(&t)));
         println!("== {base}");
         // Per class of key events: p50 and p95 of Engine::key, row on, row off, and the difference.
         for class in [Class::Mid, Class::Done, Class::Other] {

@@ -3982,6 +3982,8 @@ impl Engine {
                     let key = context_key(&format!("{}{before}", self.left));
                     let v = history(if key == crate::learn::SENTINEL { "" } else { &key }, &st.lm);
                     let mut best: HashMap<String, (Pred, f64, bool)> = HashMap::new();
+                    #[cfg(feature = "pred-probe")]
+                    self.pred_probe_query(); // the cursor start, queried once per cut below
                     for cut in &cuts {
                         let units: Vec<Unit> = cut.iter().map(|c| Unit { chars: c.chars().collect(), done: false, tone: None }).collect();
                         let mode_c = if units.len() > 1 { Mode::PA } else { Mode::P };

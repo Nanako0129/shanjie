@@ -307,7 +307,7 @@ shanjie-replay (--rows FILE | --dev N) [--profile chat|formal] [--no-tinylm] [--
 - `--rowstats FILE`：第一次顯示的逐列統計，格式同 2.1，可直接給 `tools/evalstats.py compare`。
 - `--keys FILE`：每列一行 `列號\tideal\tactual\tpicks\tfinal_ok\trewrites`。
 - `--key-times FILE`（量延遲用，只有數字）：每列先一行 `c\t<微秒>`（那一列 `set_left_context` 的時間），接著每個 `Engine::key()` 呼叫一行 `k\t<微秒>`（逐鍵打字、`--correct` 的改選與 Enter 的呼叫；語意校正工作的執行不算在內）；列照檔案順序、沒有列號，檔案只有 `c`、`k`、數字、tab 與換行。可以和其他旗標併用（`--rerank each|final`、`--correct`、`--learn`、`--no-recur`、`--no-tinylm` 等），不改摘要行與其他輸出；和 `--rows`、`--learn-file` 是同一個檔時照其他輸出檔的規則拒絕。比較開、關前文重現項的每鍵延遲就是同一個 commit 加與不加 `--no-recur` 各跑幾輪。
-- `--pred`（量預測列的延遲用）：開預測列，每一鍵之後同步重算，和 App 現在的行為一樣（`Engine::set_prediction(true)`）；設定標記的 `+nopred` 換成 `+pred`。預測列是被動的，不改第一次顯示，所以摘要行除了標記，其他欄位和不帶旗標時相同。不帶旗標時預測列關著，輸出（含設定標記）逐位元組不變。延遲關卡（`scripts/ci/latency_gate.py`）目前不帶這個旗標，也不對它設門檻；它的用途是讓預測列的改動有一個帶 `--pred` 的基準 commit 可以比。預測列各呼叫點的時間另由探針量（`pred-probe` feature，見 `CONTRIBUTING.md`）。
+- `--pred`（量預測列的延遲用）：開預測列，每一鍵之後同步重算，和 App 現在的行為一樣（`Engine::set_prediction(true)`）；設定標記的 `+nopred` 換成 `+pred`。預測列是被動的，不改第一次顯示，所以不帶 `--correct`、`--learn` 時，摘要行除了標記，其他欄位和不帶旗標時相同（`pred_option_changes_only_the_tag` 驗這一點）。帶 `--correct` 時不一定相同：開預測列時候選窗把預測列的項目排在最前面（`docs/spec/prediction.md` §5），改選要找的位置、翻頁次數與之後的學習都可能不同。不帶旗標時預測列關著，輸出（含設定標記）逐位元組不變。延遲關卡（`scripts/ci/latency_gate.py`）目前不帶這個旗標，也不對它設門檻；它的用途是讓預測列的改動有一個帶 `--pred` 的基準 commit 可以比。預測列各呼叫點的時間另由探針量（`pred-probe` feature，見 `CONTRIBUTING.md`）。
 - `--firsts FILE`（只給一致性比對用）：每列一行第一次顯示的文字。檔案可能含文字，只用在公開集合（dev302、打字測驗、錯字回報），檔案不進 repo；與 `--learn-file` 併用一律拒絕（第一次顯示可能含學習檔裡的詞）。
 - 摘要行（stdout 一行）：`## <名稱>  <設定標記>  {'n', 'top1', 'final_ok', 'unfixable', 'autocommits', 'kyss', 'picks_per100', 'rewrites', 'guard_skips', 'guard_rows', 'top1_sha256'}`。
   - `top1`：第一次顯示的第一名正確列數；`autocommits`：中途有送出（例如組字達到 128 音節的上限）的列數；`kyss` 四位小數；`picks_per100` ＝ 改選次數 × 100 ÷ 正解字數（不計標點）；`top1_sha256`＝第一次顯示以 `\n` 串接的 SHA-256，算法同 `shanjie-eval`。
@@ -334,7 +334,7 @@ shanjie-replay (--rows FILE | --dev N) [--profile chat|formal] [--no-tinylm] [--
 - `ideal_and_actual_are_the_hand_count`：`ideal` 與不改選時的 `actual` 等於手算的鍵數（我再重打 14、跟我說我再換 21）。
 - `cursor_move_cost_takes_the_shortest_route`：Left／Right／Home／End 的最短走法。
 - `a_repick_costs_the_moves_the_window_and_the_digit`：改選的鍵數是移游標、開窗、翻頁與數字鍵（含要翻兩頁才找得到的字），送出的是正解。
-- `pred_option_changes_only_the_tag`：帶 `--pred` 的摘要行等於不帶時的摘要行把 `+nopred` 換成 `+pred`（預測列不改第一次顯示）；不帶旗標時標記仍是 `+nopred+noen`。
+- `pred_option_changes_only_the_tag`：不帶 `--correct` 時，帶 `--pred` 的摘要行等於不帶時的摘要行把 `+nopred` 換成 `+pred`（預測列不改第一次顯示）；不帶旗標時標記仍是 `+nopred+noen`。
 - `strict_compares_the_texts_exactly_and_is_off_by_default`：`--strict` 下「他」「她」不被視為相同；不給旗標時，同樣的列輸出逐位元組不變（除了 `+strict` 標記）。
 - `a_punctuation_mark_stays_in_the_composition_and_is_sent_exactly`：標點留在組字區、算一鍵；`；` 報錯。
 - `a_gold_text_no_window_offers_is_unfixable`：正解不在任何候選窗時不改選、不無限迴圈，記成改不了。
