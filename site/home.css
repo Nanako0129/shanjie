@@ -306,6 +306,21 @@ kbd {
   color: var(--ink);
 }
 
+.site-nav a.nav-sponsor {
+  color: var(--seal);
+  font-weight: 600;
+}
+
+.site-nav a.nav-sponsor:hover {
+  color: var(--seal-hover);
+}
+
+@media (max-width: 360px) {
+  .site-nav {
+    gap: 12px;
+  }
+}
+
 .topbar-actions {
   display: flex;
   align-items: center;
@@ -394,6 +409,18 @@ kbd {
 
 .btn-secondary:hover {
   background: var(--seal-soft);
+}
+
+.btn-sponsor {
+  background: var(--seal-soft);
+  color: var(--ink);
+  border-color: var(--seal);
+}
+
+.btn-sponsor:hover {
+  background: var(--seal);
+  color: var(--seal-ink);
+  border-color: var(--seal);
 }
 
 .btn-lg {
@@ -593,6 +620,17 @@ h2 {
   margin: 0;
   font-size: 13.5px;
   color: var(--ink-2);
+}
+
+.hero-sponsor-link {
+  color: var(--seal);
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.hero-sponsor-link:hover {
+  color: var(--seal-hover);
 }
 
 .hero-metrics {
@@ -3222,7 +3260,41 @@ h2 {
   display: flex;
   flex-wrap: wrap;
   gap: 10px;
-  flex-shrink: 0;
+  flex: 0 1 auto;
+  max-width: 100%;
+}
+
+.sponsor-card {
+  margin: 0 0 32px;
+  padding: 20px 24px;
+  border-radius: 14px;
+  border: 1px solid var(--line-strong);
+  border-left: 3px solid var(--seal);
+  background: var(--surface-elevated);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px 24px;
+}
+
+.sponsor-copy {
+  flex: 1 1 260px;
+  min-width: 0;
+}
+
+.sponsor-copy h3 {
+  margin: 0 0 6px;
+  font-family: var(--serif);
+  font-size: 19px;
+  color: var(--ink);
+}
+
+.sponsor-copy p {
+  margin: 0;
+  font-size: 14.5px;
+  color: var(--ink-2);
+  line-height: 1.7;
 }
 
 /* Footer */

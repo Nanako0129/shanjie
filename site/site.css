@@ -3,7 +3,7 @@
 :root {
   --paper: #F6F1E7; --surface: #EFE8DA; --surface-elevated: #FBF8F2; --paper-2: var(--surface);
   --ink: #1F1D1A; --ink-2: #575148; --line: #D9CFBD;
-  --seal: #B83A2E; --seal-ink: #F6F1E7; --ok: #3F6B4F; --wip: #8A5C14;
+  --seal: #B83A2E; --seal-ink: #F6F1E7; --seal-soft: rgba(184, 58, 46, 0.11); --ok: #3F6B4F; --wip: #8A5C14;
   --ocean: #2C5E72; --ocean-hover: #214B5C; --ocean-soft: rgba(44, 94, 114, 0.10); --ocean-line: rgba(44, 94, 114, 0.28);
   --backdrop-bar: rgba(246, 241, 231, 0.92);
   /* 只用 macOS 內建字型（不載入網路字型）：讀者是 Mac 使用者，其他系統落到預設的襯線／無襯線字型 */
@@ -26,7 +26,7 @@
   :root:not([data-theme="light"]) {
     --paper: #161413; --surface: #211E1B; --surface-elevated: #282420; --paper-2: var(--surface);
     --ink: #EDE6D8; --ink-2: #B1A899; --line: #3A352F;
-    --seal: #D86652; --seal-ink: #161413; --ok: #8DBA98; --wip: #E0B060;
+    --seal: #D86652; --seal-ink: #161413; --seal-soft: rgba(216, 102, 82, 0.16); --ok: #8DBA98; --wip: #E0B060;
     --ocean: #7AAEC4; --ocean-hover: #93C1D4; --ocean-soft: rgba(122, 174, 196, 0.14); --ocean-line: rgba(122, 174, 196, 0.30);
     --backdrop-bar: rgba(22, 20, 19, 0.92);
   }
@@ -35,7 +35,7 @@
 :root[data-theme="dark"] {
   --paper: #161413; --surface: #211E1B; --surface-elevated: #282420; --paper-2: var(--surface);
   --ink: #EDE6D8; --ink-2: #B1A899; --line: #3A352F;
-  --seal: #D86652; --seal-ink: #161413; --ok: #8DBA98; --wip: #E0B060;
+  --seal: #D86652; --seal-ink: #161413; --seal-soft: rgba(216, 102, 82, 0.16); --ok: #8DBA98; --wip: #E0B060;
   --ocean: #7AAEC4; --ocean-hover: #93C1D4; --ocean-soft: rgba(122, 174, 196, 0.14); --ocean-line: rgba(122, 174, 196, 0.30);
   --backdrop-bar: rgba(22, 20, 19, 0.92);
 }
@@ -85,6 +85,8 @@ kbd { font: 14px var(--mono); padding: 0 6px; border: 1px solid var(--line); bor
 .site-nav .in::-webkit-scrollbar { display: none; }
 .site-nav a { color: var(--ink-2); text-decoration: none; font-size: 15px; transition: color .15s ease; }
 .site-nav a:hover { color: var(--ink); }
+.site-nav a.nav-sponsor { color: var(--seal); font-weight: 600; }
+.site-nav a.nav-sponsor:hover { color: var(--seal); text-decoration: underline; text-underline-offset: 3px; }
 .site-nav a[aria-current="page"] { color: var(--ink); font-weight: 600; }
 .site-nav .home { display: inline-flex; align-items: center; gap: 7px; flex-shrink: 0;
                   font: 900 18px/1 var(--serif); color: var(--ink); letter-spacing: .04em; }
@@ -288,3 +290,11 @@ pre.cite { white-space: pre-wrap; overflow-wrap: anywhere; }
 .paper-read figcaption { color: var(--ink-2); font-size: 15px; margin-top: 8px; max-width: var(--prose-max); }
 .paper-read .csl-entry { font-size: 15px; margin: 8px 0 0; padding-left: 2em; text-indent: -2em; max-width: var(--prose-max); overflow-wrap: anywhere; }
 .paper-read .footnotes { font-size: 15px; color: var(--ink-2); }
+
+/* 贊助區塊（安裝頁） */
+.sponsor-box { margin: 32px 0 0; max-width: var(--prose-max); padding: 18px 20px; border: 1px solid var(--line); border-left: 3px solid var(--seal); border-radius: 0 12px 12px 0; background: var(--surface-elevated); display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px 20px; }
+.sponsor-box-copy { flex: 1 1 260px; min-width: 0; }
+.sponsor-box-copy p { margin: 0; font-size: 15px; color: var(--ink-2); }
+.sponsor-box-copy .sponsor-box-title { margin: 0 0 4px; font-family: var(--serif); font-weight: 900; font-size: 18px; color: var(--ink); }
+.btn.sponsor { background: var(--seal-soft); border-color: var(--seal); color: var(--ink); font-weight: 600; flex-shrink: 0; }
+.btn.sponsor:hover { background: var(--seal); color: var(--seal-ink); border-color: var(--seal); }
