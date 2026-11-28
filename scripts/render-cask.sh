@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Print the Homebrew cask for one release (docs/spec/release-and-ci.md): the template
-# packaging/Casks/shanjie.rb with its version and sha256 lines replaced. Used by CI (brew style on
+# packaging/Casks/bopomola.rb with its version and sha256 lines replaced. Used by CI (brew style on
 # placeholder values) and by release.yml (the cask pushed to Nanako0129/homebrew-tap).
 #
 #   scripts/render-cask.sh <MAJOR.MINOR.PATCH> <sha256, 64 lowercase hex>
@@ -15,7 +15,7 @@ version="$1"
 sha="$2"
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "version is not MAJOR.MINOR.PATCH"
 [[ "$sha" =~ ^[0-9a-f]{64}$ ]] || fail "sha256 is not 64 lowercase hex characters"
-template="${SHANJIE_CASK_TEMPLATE:-$(dirname "$0")/../packaging/Casks/shanjie.rb}"
+template="${SHANJIE_CASK_TEMPLATE:-$(dirname "$0")/../packaging/Casks/bopomola.rb}"
 [ -f "$template" ] || fail "template not found: $template"
 [ "$(grep -c '^  version "[^"]*"$' "$template")" -eq 1 ] || fail "template needs exactly one version line"
 [ "$(grep -c '^  sha256 "[^"]*"$' "$template")" -eq 1 ] || fail "template needs exactly one sha256 line"

@@ -171,7 +171,7 @@ TSV，每列 `讀音<TAB>值<TAB>前文<TAB>機率[<TAB>來源]`，第一列若�
 第一版由 main 的 `1a9899ac` 的資料與下面的旗標產生，輸出 SHA-256 為 `7f5d0a9228835464eb30743e2e16c90013383674e529ae71931a32909a10d130`，620,219 條、478,784 個讀音鍵。工具與資料是兩個獨立的 commit，重現不受之後 `data/` 的變動影響：
 
 1. 取含這支工具的 commit（合併後的 main 或之後任一版）的 `tools/vanguard_textmap.py`。
-2. 另開一個資料 commit 的 worktree：`git worktree add --detach <路徑> 1a9899ac`。把 `data/lm/` 補齊成該 commit 的 `data/*.sha256` 列的檔（在那個 worktree 裡設 `GITHUB_REPOSITORY=Nanako0129/shanjie`、登入 `gh` 後跑 `scripts/fetch-models.sh`，或照 `data/*.sha256` 的檔名與該 commit 的 `scripts/fetch-models.sh` 對應的 Release 代號逐一 `gh release download`），再 `shasum -a 256 -c data/*.sha256` 全部通過。
+2. 另開一個資料 commit 的 worktree：`git worktree add --detach <路徑> 1a9899ac`。把 `data/lm/` 補齊成該 commit 的 `data/*.sha256` 列的檔（在那個 worktree 裡設 `GITHUB_REPOSITORY=Nanako0129/BopoMola`、登入 `gh` 後跑 `scripts/fetch-models.sh`，或照 `data/*.sha256` 的檔名與該 commit 的 `scripts/fetch-models.sh` 對應的 Release 代號逐一 `gh release download`），再 `shasum -a 256 -c data/*.sha256` 全部通過。
 3. 輸出路徑放在任何 repo 工作樹之外：
 
    ```

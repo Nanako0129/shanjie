@@ -497,18 +497,18 @@ OpenCC 的對照表（`STCharacters`、`STPhrases`、`TWVariants`、`TWPhrases`�
 - 英文單字表（中英混打，`docs/spec/english-mixed.md`）不是 Release 附件，也不進 git，每次建置時由 `scripts/build-app.sh` 產生。
 
 ```sh
-t=$(mktemp -d) && gh release download sj-lm-7-9.7m -R Nanako0129/shanjie -p bigram.sjlm -D "$t" && mv "$t/bigram.sjlm" data/lm/ && rmdir "$t"
-t=$(mktemp -d) && gh release download sj-wc-6-512c -R Nanako0129/shanjie -p classes.sjc -D "$t" && mv "$t/classes.sjc" data/lm/ && rmdir "$t"
-t=$(mktemp -d) && gh release download sj-kn-2-397k -R Nanako0129/shanjie -p kn.sjkn -D "$t" && mv "$t/kn.sjkn" data/lm/ && rmdir "$t"
-gh release download sj-sr-10-31m -R Nanako0129/shanjie -p tinylm.sjtl -D data/lm
-t=$(mktemp -d) && gh release download sj-cl-2-69k -R Nanako0129/shanjie -p colloquial.sjlm -p colloquial-attribution.tsv -D "$t" && mv "$t/colloquial.sjlm" "$t/colloquial-attribution.tsv" data/lm/ && rmdir "$t"
-t=$(mktemp -d) && gh release download sj-cx-2-7.7m -R Nanako0129/shanjie -p trigram.sjt3 -D "$t" && mv "$t/trigram.sjt3" data/lm/ && rmdir "$t"
-t=$(mktemp -d) && gh release download sj-cx-2-950k -R Nanako0129/shanjie -p trigram-chat.sjt3 -D "$t" && mv "$t/trigram-chat.sjt3" data/lm/ && rmdir "$t"
+t=$(mktemp -d) && gh release download sj-lm-7-9.7m -R Nanako0129/BopoMola -p bigram.sjlm -D "$t" && mv "$t/bigram.sjlm" data/lm/ && rmdir "$t"
+t=$(mktemp -d) && gh release download sj-wc-6-512c -R Nanako0129/BopoMola -p classes.sjc -D "$t" && mv "$t/classes.sjc" data/lm/ && rmdir "$t"
+t=$(mktemp -d) && gh release download sj-kn-2-397k -R Nanako0129/BopoMola -p kn.sjkn -D "$t" && mv "$t/kn.sjkn" data/lm/ && rmdir "$t"
+gh release download sj-sr-10-31m -R Nanako0129/BopoMola -p tinylm.sjtl -D data/lm
+t=$(mktemp -d) && gh release download sj-cl-2-69k -R Nanako0129/BopoMola -p colloquial.sjlm -p colloquial-attribution.tsv -D "$t" && mv "$t/colloquial.sjlm" "$t/colloquial-attribution.tsv" data/lm/ && rmdir "$t"
+t=$(mktemp -d) && gh release download sj-cx-2-7.7m -R Nanako0129/BopoMola -p trigram.sjt3 -D "$t" && mv "$t/trigram.sjt3" data/lm/ && rmdir "$t"
+t=$(mktemp -d) && gh release download sj-cx-2-950k -R Nanako0129/BopoMola -p trigram-chat.sjt3 -D "$t" && mv "$t/trigram-chat.sjt3" data/lm/ && rmdir "$t"
 shasum -a 256 -c data/bigram.sjlm.sha256 data/classes.sjc.sha256 data/kn.sjkn.sha256 data/tinylm.sjtl.sha256 data/trigram.sjt3.sha256 data/trigram-chat.sjt3.sha256 data/colloquial.sjlm.sha256 data/colloquial-attribution.tsv.sha256
 ```
 
 - 所有以唯讀記憶體映射載入的 n-gram 模型與伴生檔（`bigram.sjlm`、`classes.sjc`、`kn.sjkn`、`trigram.sjt3`、`trigram-chat.sjt3`、`colloquial.sjlm`）更新時皆須先下載到暫存目錄再 `mv` 進 `data/lm`，不要用 `--clobber` 原地覆蓋：核心以記憶體映射讀這些檔，正在執行的程序（測試、CLI）映射著它時原地改寫會讓它們收到 SIGBUS 或讀到壞資料，rename 則不會。
-- 沒有登入 `gh` 時，改用 `https://github.com/Nanako0129/shanjie/releases/download/<Release>/<檔名>` 下載。
+- 沒有登入 `gh` 時，改用 `https://github.com/Nanako0129/BopoMola/releases/download/<Release>/<檔名>` 下載。
 - CI 的下載是 `scripts/fetch-models.sh`（`docs/spec/release-and-ci.md` §2.2）。
 
 ## 12. 版本怎麼往前走

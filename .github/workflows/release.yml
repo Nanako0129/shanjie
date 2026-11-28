@@ -173,7 +173,7 @@ jobs:
       # The Sparkle values the shipped Info.plist must carry, verbatim (docs/spec/install-and-update.md
       # §2.2); scripts/build-app.sh writes them and scripts/check-app.sh has its own copy.
       SPARKLE_PUBLIC_KEY: cM3S7qQf78Hi2yH5gwD+nZm5T/6Vw05tD9ZWET3Rcew=
-      SPARKLE_FEED_URL: https://raw.githubusercontent.com/Nanako0129/shanjie/main/appcast.xml
+      SPARKLE_FEED_URL: https://raw.githubusercontent.com/Nanako0129/BopoMola/main/appcast.xml
     steps:
       # Backstop for the Environment's deployment policy.
       - name: Require a release ref
@@ -528,7 +528,7 @@ jobs:
           fail() { echo "error: $*" >&2; exit 1; }
           T="$RUNNER_TEMP"
           ZIP="shanjie-$VERSION.zip"
-          URL_PREFIX="https://github.com/Nanako0129/shanjie/releases/download/v$VERSION/"
+          URL_PREFIX="https://github.com/Nanako0129/BopoMola/releases/download/v$VERSION/"
           mkdir -p "$T/sparkle-dl" "$T/sparkle" "$T/feed"
           curl -fsSL --retry 3 -o "$T/sparkle-dl/Sparkle-2.10.0.tar.xz" \
             https://github.com/sparkle-project/Sparkle/releases/download/2.10.0/Sparkle-2.10.0.tar.xz
@@ -722,7 +722,7 @@ jobs:
         run: |
           set -euo pipefail
           sha=$(cut -d ' ' -f 1 "$RUNNER_TEMP/signed/shanjie-$VERSION.zip.sha256")
-          scripts/render-cask.sh "$VERSION" "$sha" > "$RUNNER_TEMP/shanjie.rb"
+          scripts/render-cask.sh "$VERSION" "$sha" > "$RUNNER_TEMP/bopomola.rb"
 
       # Only git and ssh run with the key. Never --force: the tap's ruleset also refuses it. A
       # concurrent push from another project's release fails as non-fast-forward; rerun this job.
@@ -740,12 +740,13 @@ jobs:
           git clone -q git@github.com:Nanako0129/homebrew-tap.git "$RUNNER_TEMP/tap"
           cd "$RUNNER_TEMP/tap"
           mkdir -p Casks
-          cp "$RUNNER_TEMP/shanjie.rb" Casks/shanjie.rb
-          git add Casks/shanjie.rb
+          cp "$RUNNER_TEMP/bopomola.rb" Casks/bopomola.rb
+          git add Casks/bopomola.rb
+          [ ! -e Casks/shanjie.rb ] || { echo "error: Casks/shanjie.rb must not coexist with cask_renames.json" >&2; exit 1; }
           if git diff --cached --quiet; then
             echo "the tap already has this cask"
             exit 0
           fi
           git -c user.name="github-actions[bot]" -c user.email="github-actions[bot]@users.noreply.github.com" \
-            commit -q -m "shanjie $VERSION"
+            commit -q -m "bopomola $VERSION"
           git push -q origin HEAD

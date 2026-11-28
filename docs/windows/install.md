@@ -83,4 +83,4 @@ msiexec /x shanjie-<版本>-x64.msi /qn KEEPSETTINGS=0
 
 ## 回報問題
 
-到 [GitHub 的 issue](https://github.com/Nanako0129/shanjie/issues) 回報，附上：Windows 版本、哪個 App、打了什麼鍵、出現什麼。不要貼私人的內容。
+到 [GitHub 的 issue](https://github.com/Nanako0129/BopoMola/issues) 回報，附上：Windows 版本、哪個 App、打了什麼鍵、出現什麼。不要貼私人的內容。

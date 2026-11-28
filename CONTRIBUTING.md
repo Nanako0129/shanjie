@@ -6,7 +6,7 @@
 - 修正詞庫；
 - 改 Swift 殼或 Rust 核心。
 
-先看網站的「更新紀錄」與「路線圖」（https://shanjie.nyanako.com/updates 、https://shanjie.nyanako.com/roadmap ），知道現在做到哪裡；現在的行為與規格在 `docs/spec/`，評測方法在 `docs/spec/evaluation.md`，建置、CI 與本機關卡在 `docs/spec/release-and-ci.md`。
+先看網站的「更新紀錄」與「路線圖」（https://bopomola.nyanako.com/updates 、https://bopomola.nyanako.com/roadmap ），知道現在做到哪裡；現在的行為與規格在 `docs/spec/`，評測方法在 `docs/spec/evaluation.md`，建置、CI 與本機關卡在 `docs/spec/release-and-ci.md`。
 
 ## 回報選錯的字
 
@@ -34,22 +34,22 @@
 
 ```sh
 # 語言模型、詞類表、Kneser–Ney 側檔、語意校正模型、trigram 表與口語表（常談）不在 repo 裡，從 Release 下載（CC BY-SA 4.0；都要，說明見 docs/spec/models.md）
-gh release download sj-lm-7-9.7m -R Nanako0129/shanjie -p bigram.sjlm -D data/lm
-gh release download sj-wc-6-512c -R Nanako0129/shanjie -p classes.sjc -D data/lm
-gh release download sj-kn-2-397k -R Nanako0129/shanjie -p kn.sjkn -D data/lm
-gh release download sj-sr-10-31m -R Nanako0129/shanjie -p tinylm.sjtl -D data/lm
-gh release download sj-cx-2-7.7m -R Nanako0129/shanjie -p trigram.sjt3 -D data/lm
-gh release download sj-cx-2-950k -R Nanako0129/shanjie -p trigram-chat.sjt3 -D data/lm
-gh release download sj-cl-2-69k -R Nanako0129/shanjie -p colloquial.sjlm -p colloquial-attribution.tsv -D data/lm
+gh release download sj-lm-7-9.7m -R Nanako0129/BopoMola -p bigram.sjlm -D data/lm
+gh release download sj-wc-6-512c -R Nanako0129/BopoMola -p classes.sjc -D data/lm
+gh release download sj-kn-2-397k -R Nanako0129/BopoMola -p kn.sjkn -D data/lm
+gh release download sj-sr-10-31m -R Nanako0129/BopoMola -p tinylm.sjtl -D data/lm
+gh release download sj-cx-2-7.7m -R Nanako0129/BopoMola -p trigram.sjt3 -D data/lm
+gh release download sj-cx-2-950k -R Nanako0129/BopoMola -p trigram-chat.sjt3 -D data/lm
+gh release download sj-cl-2-69k -R Nanako0129/BopoMola -p colloquial.sjlm -p colloquial-attribution.tsv -D data/lm
 # 沒有登入 gh 的話改用：
-# curl -L --create-dirs -o data/lm/bigram.sjlm https://github.com/Nanako0129/shanjie/releases/download/sj-lm-7-9.7m/bigram.sjlm
-# curl -L --create-dirs -o data/lm/classes.sjc https://github.com/Nanako0129/shanjie/releases/download/sj-wc-6-512c/classes.sjc
-# curl -L --create-dirs -o data/lm/kn.sjkn https://github.com/Nanako0129/shanjie/releases/download/sj-kn-2-397k/kn.sjkn
-# curl -L --create-dirs -o data/lm/tinylm.sjtl https://github.com/Nanako0129/shanjie/releases/download/sj-sr-10-31m/tinylm.sjtl
-# curl -L --create-dirs -o data/lm/trigram.sjt3 https://github.com/Nanako0129/shanjie/releases/download/sj-cx-2-7.7m/trigram.sjt3
-# curl -L --create-dirs -o data/lm/trigram-chat.sjt3 https://github.com/Nanako0129/shanjie/releases/download/sj-cx-2-950k/trigram-chat.sjt3
-# curl -L --create-dirs -o data/lm/colloquial.sjlm https://github.com/Nanako0129/shanjie/releases/download/sj-cl-2-69k/colloquial.sjlm
-# curl -L --create-dirs -o data/lm/colloquial-attribution.tsv https://github.com/Nanako0129/shanjie/releases/download/sj-cl-2-69k/colloquial-attribution.tsv
+# curl -L --create-dirs -o data/lm/bigram.sjlm https://github.com/Nanako0129/BopoMola/releases/download/sj-lm-7-9.7m/bigram.sjlm
+# curl -L --create-dirs -o data/lm/classes.sjc https://github.com/Nanako0129/BopoMola/releases/download/sj-wc-6-512c/classes.sjc
+# curl -L --create-dirs -o data/lm/kn.sjkn https://github.com/Nanako0129/BopoMola/releases/download/sj-kn-2-397k/kn.sjkn
+# curl -L --create-dirs -o data/lm/tinylm.sjtl https://github.com/Nanako0129/BopoMola/releases/download/sj-sr-10-31m/tinylm.sjtl
+# curl -L --create-dirs -o data/lm/trigram.sjt3 https://github.com/Nanako0129/BopoMola/releases/download/sj-cx-2-7.7m/trigram.sjt3
+# curl -L --create-dirs -o data/lm/trigram-chat.sjt3 https://github.com/Nanako0129/BopoMola/releases/download/sj-cx-2-950k/trigram-chat.sjt3
+# curl -L --create-dirs -o data/lm/colloquial.sjlm https://github.com/Nanako0129/BopoMola/releases/download/sj-cl-2-69k/colloquial.sjlm
+# curl -L --create-dirs -o data/lm/colloquial-attribution.tsv https://github.com/Nanako0129/BopoMola/releases/download/sj-cl-2-69k/colloquial-attribution.tsv
 shasum -a 256 -c data/bigram.sjlm.sha256 data/classes.sjc.sha256 data/kn.sjkn.sha256 data/tinylm.sjtl.sha256 data/trigram.sjt3.sha256 data/trigram-chat.sjt3.sha256 data/colloquial.sjlm.sha256 data/colloquial-attribution.tsv.sha256
 
 make test      # Rust 核心測試，再跑 Swift 殼的測試，以及詞包建置工具的 python3 單元測試（需要 python3、真的模型與 cargo 建出來的 CLI）

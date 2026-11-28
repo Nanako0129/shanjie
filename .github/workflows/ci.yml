@@ -1084,6 +1084,6 @@ jobs:
           set -euo pipefail
           scripts/test-render-cask.sh
           mkdir -p "$RUNNER_TEMP/cask/Casks"
-          scripts/render-cask.sh 0.0.0 "$(printf '0%.0s' $(seq 64))" > "$RUNNER_TEMP/cask/Casks/shanjie.rb"
+          scripts/render-cask.sh 0.0.0 "$(printf '0%.0s' $(seq 64))" > "$RUNNER_TEMP/cask/Casks/bopomola.rb"
           cd "$RUNNER_TEMP/cask"
-          brew style Casks/shanjie.rb
+          brew style Casks/bopomola.rb

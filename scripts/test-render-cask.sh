@@ -17,9 +17,9 @@ SHA=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
 # added or removed.
 "$R" 1.2.3 "$SHA" > "$T/out.rb"
 sed -e 's/^  version "[^"]*"$/  version "1.2.3"/' -e "s/^  sha256 \"[^\"]*\"\$/  sha256 \"$SHA\"/" \
-  "$ROOT/packaging/Casks/shanjie.rb" > "$T/expected.rb"
+  "$ROOT/packaging/Casks/bopomola.rb" > "$T/expected.rb"
 cmp -s "$T/expected.rb" "$T/out.rb" || fail "output is not the template with two lines replaced: $(diff "$T/expected.rb" "$T/out.rb")"
-[ "$(diff "$ROOT/packaging/Casks/shanjie.rb" "$T/out.rb" | grep -c '^[<>]')" -eq 4 ] \
+[ "$(diff "$ROOT/packaging/Casks/bopomola.rb" "$T/out.rb" | grep -c '^[<>]')" -eq 4 ] \
   || fail "expected exactly two lines to change"
 grep -qx '  version "1.2.3"' "$T/out.rb" || fail "version line not replaced"
 grep -qx "  sha256 \"$SHA\"" "$T/out.rb" || fail "sha256 line not replaced"
@@ -40,9 +40,9 @@ refuses "two-part version" "$R" 1.2 "$SHA"
 refuses "uppercase sha" "$R" 1.2.3 "$(tr a-f A-F <<<"$SHA")"
 refuses "short sha" "$R" 1.2.3 "${SHA:1}"
 refuses "sha with quote" "$R" 1.2.3 "${SHA:1}\""
-grep -v '^  version ' "$ROOT/packaging/Casks/shanjie.rb" > "$T/no-version.rb"
+grep -v '^  version ' "$ROOT/packaging/Casks/bopomola.rb" > "$T/no-version.rb"
 refuses "template without version" env SHANJIE_CASK_TEMPLATE="$T/no-version.rb" "$R" 1.2.3 "$SHA"
-{ cat "$ROOT/packaging/Casks/shanjie.rb"; echo '  sha256 "x"'; } > "$T/two-sha.rb"
+{ cat "$ROOT/packaging/Casks/bopomola.rb"; echo '  sha256 "x"'; } > "$T/two-sha.rb"
 refuses "template with two sha256 lines" env SHANJIE_CASK_TEMPLATE="$T/two-sha.rb" "$R" 1.2.3 "$SHA"
 refuses "missing template" env SHANJIE_CASK_TEMPLATE="$T/none.rb" "$R" 1.2.3 "$SHA"
 
