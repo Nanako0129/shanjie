@@ -123,9 +123,9 @@ installer:
 	@[ "$$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' 'build/$(APP_NAME)/Contents/Info.plist' 2>/dev/null)" = '$(SHIPPING_ID)' ] || { echo "error: build/$(APP_NAME) does not have the bundle ID $(SHIPPING_ID); run make bundle BUNDLE_ID=$(SHIPPING_ID)" >&2; exit 1; }
 	scripts/check-entitlements.sh 'build/$(APP_NAME)'
 	@V=$$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' 'build/$(APP_NAME)/Contents/Info.plist'); \
-	rm -f build/shanjie-$$V.zip; \
-	ditto -c -k --keepParent 'build/$(APP_NAME)' build/shanjie-$$V.zip; \
-	SHANJIE_VERSION=$$V scripts/build-installer.sh build build/shanjie-$$V.zip
+	rm -f build/bopomola-$$V.zip; \
+	ditto -c -k --keepParent 'build/$(APP_NAME)' build/bopomola-$$V.zip; \
+	SHANJIE_VERSION=$$V scripts/build-installer.sh build build/bopomola-$$V.zip
 
 # The selftest from the configuration that ships: release, sandboxed, inside a .app, run from the bundle's own Resources. The
 # bundle ID is the one knob and is always a throwaway ID with no migration list (CI passes one per run); the shipping ID's
@@ -152,7 +152,7 @@ clean-bundle:
 	@for a in $(CLEAN_APPS); do \
 		echo "$(LSREGISTER) -u $$a"; $(LSREGISTER) -u "$$a" 2>/dev/null || true; \
 	done
-	rm -rf $(CLEAN_APPS) build/shanjie-*.zip
+	rm -rf $(CLEAN_APPS) build/bopomola-*.zip build/shanjie-*.zip
 	rm -f $(foreach d,$(CLEAN_DIRS),$(d)/.entitlements-*.plist)
 
 # SwiftPM may not treat the Rust staticlib as an input. Measured 2026-10-03 with Swift 6.4: it

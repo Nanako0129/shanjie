@@ -24,6 +24,11 @@ final class InstallerPlanTests: XCTestCase {
         XCTAssertEqual(plan, .enableNewer)
     }
 
+    func testBundledZipBaseNameUsesBopomolaPrefix() {
+        XCTAssertEqual(InstallerPlan.bundledZipBaseName(version: "0.10.0"), "bopomola-0.10.0")
+        XCTAssertEqual(InstallerPlan.bundledZipBaseName(version: "0.0.0"), "bopomola-0.0.0")
+    }
+
     // docs/spec/install-and-update.md §5.3, §5.8, one test per row of the table (bundled 0.5.0).
     private func decide(_ choice: InstallChoice, system: String?, account: Bool, accountVersion: String? = nil,
                         listed: Bool = false) -> InstallDecision {

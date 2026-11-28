@@ -7,7 +7,7 @@ Windows 版現在是測試版，安裝檔沒有數位簽章，所以 Windows 會
 和安裝檔分開的另一個地方會公布這個檔的 SHA-256。在 PowerShell 算出你手上這個檔的：
 
 ```powershell
-Get-FileHash .\shanjie-<版本>-x64.msi -Algorithm SHA256
+Get-FileHash .\bopomola-<版本>-x64.msi -Algorithm SHA256
 ```
 
 輸出的 `Hash` 要和公布的那一串完全相同（大小寫不計）。對不上就不要裝。
@@ -16,7 +16,7 @@ Get-FileHash .\shanjie-<版本>-x64.msi -Algorithm SHA256
 
 需要系統管理員的密碼：善解裝在 `C:\Program Files\Shanjie\`，這台電腦的所有使用者都能用。UAC（使用者帳戶控制）不能關掉。
 
-1. 在檔案總管按兩下 `shanjie-<版本>-x64.msi`。從瀏覽器下載的檔，會看到 SmartScreen 的攔阻：按「其他資訊」，再按「仍要執行」。
+1. 在檔案總管按兩下 `bopomola-<版本>-x64.msi`。從瀏覽器下載的檔，會看到 SmartScreen 的攔阻：按「其他資訊」，再按「仍要執行」。
 2. 歡迎頁按「下一步」，確認頁按「安裝」。
 3. 跳出 UAC，上面寫「發行者: 未知」（因為沒有簽章）。確認這是你剛才開的安裝檔，按「是」。
 4. 等進度跑完。完成頁寫著「善解已經裝好。已經開著的 App 切一次輸入法就能用。」按「完成」。
@@ -65,9 +65,9 @@ Windows 版不學習、不連網、不記錄打的字。
 在以系統管理員身分開啟的命令列：
 
 ```text
-msiexec /i shanjie-<版本>-x64.msi /qn
-msiexec /x shanjie-<版本>-x64.msi /qn
-msiexec /x shanjie-<版本>-x64.msi /qn KEEPSETTINGS=0
+msiexec /i bopomola-<版本>-x64.msi /qn
+msiexec /x bopomola-<版本>-x64.msi /qn
+msiexec /x bopomola-<版本>-x64.msi /qn KEEPSETTINGS=0
 ```
 
 - `/qn` 不顯示任何畫面。解除安裝時不問問題：沒給 `KEEPSETTINGS` 就保留設定；`KEEPSETTINGS=0` 刪掉設定，`KEEPSETTINGS=1` 保留，其他值當作保留。

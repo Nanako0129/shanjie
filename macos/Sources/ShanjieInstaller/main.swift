@@ -5,7 +5,7 @@ import ShanjieInstall
 
 // docs/spec/install-and-update.md §5: 安裝善解輸入法.app. One window that walks
 // through four steps (welcome, install, activate, try). The input method ships inside as
-// Resources/shanjie-<version>.zip (the release asset itself), is extracted without quarantine,
+// Resources/bopomola-<version>.zip (the release asset itself), is extracted without quarantine,
 // copied into place by the bundled install-ime.sh (files and processes only), then registered and
 // enabled in this process against the installed copy. Writes nothing of its own and no network;
 // the one exception is `--render-steps <dir>` (docs/spec/install-and-update.md §5.12), run only by the
@@ -32,7 +32,7 @@ enum Paths {
     /// docs/spec/install-and-update.md: the copy for every account on this Mac.
     static let system = URL(fileURLWithPath: RootStage.systemFolder + "/" + RootStage.appName)
     static let bundledVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""
-    static let zip = Bundle.main.url(forResource: "shanjie-\(bundledVersion)", withExtension: "zip")
+    static let zip = Bundle.main.url(forResource: InstallerPlan.bundledZipBaseName(version: bundledVersion), withExtension: "zip")
     static let script = Bundle.main.url(forResource: "install-ime", withExtension: "sh")
     static let licenses = Bundle.main.resourceURL?.appendingPathComponent("LICENSES")
 

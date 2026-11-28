@@ -526,10 +526,10 @@ jobs:
           $n = "0.0.$env:RUN"
           $c = "0.0.$([int]$env:RUN + 1)"
           $env:SHANJIE_VERSION = $n
-          ./scripts/windows/build-msi.ps1 msi -Bin build/msi/a/bin -Variant A -Out "build/msi/out/shanjie-$n-x64.msi"
-          ./scripts/windows/build-msi.ps1 msi -Bin build/msi/a/bin -Variant T -Out "build/msi/out/shanjie-$n-x64-test-fail.msi"
+          ./scripts/windows/build-msi.ps1 msi -Bin build/msi/a/bin -Variant A -Out "build/msi/out/bopomola-$n-x64.msi"
+          ./scripts/windows/build-msi.ps1 msi -Bin build/msi/a/bin -Variant T -Out "build/msi/out/bopomola-$n-x64-test-fail.msi"
           $env:SHANJIE_VERSION = $c
-          ./scripts/windows/build-msi.ps1 msi -Bin build/msi/c/bin -Variant A -Out "build/msi/out/shanjie-$c-x64-test-upgrade.msi"
+          ./scripts/windows/build-msi.ps1 msi -Bin build/msi/c/bin -Variant A -Out "build/msi/out/bopomola-$c-x64-test-upgrade.msi"
           # U7 tells A's files from C's by these hashes.
           foreach ($f in 'shanjie_tip.dll', 'shanjie-host.exe') {
             $ha = (Get-FileHash -Algorithm SHA256 "build/msi/a/bin/$f").Hash.ToLowerInvariant()
@@ -543,7 +543,7 @@ jobs:
         run: Write-Host 'not signed in CI'
 
       - name: Check A
-        run: ./scripts/windows/check-msi.ps1 -Msi "build/msi/out/shanjie-0.0.$env:RUN-x64.msi"
+        run: ./scripts/windows/check-msi.ps1 -Msi "build/msi/out/bopomola-0.0.$env:RUN-x64.msi"
 
       # Each broken copy changes one place of A's source (the text to change must occur exactly once) and is built without ICE validation
       # (light -sval; never for a package). check-msi.ps1 must fail on it, name the place (the marker), and every failure it adds beyond
@@ -555,7 +555,7 @@ jobs:
             $out = pwsh -NoProfile -File scripts/windows/check-msi.ps1 -Msi $Msi -Work "$Msi.check" 2>&1 | Out-String
             [pscustomobject]@{ Rc = $LASTEXITCODE; Lines = @($out -split "`r?`n" | Where-Object { $_.StartsWith('FAIL [') }) }
           }
-          $a = Fails "build/msi/out/shanjie-0.0.$env:RUN-x64.msi"
+          $a = Fails "build/msi/out/bopomola-0.0.$env:RUN-x64.msi"
           $wxs = [IO.File]::ReadAllText('windows/installer/shanjie.wxs')
           $broken = @(
             @{ Name = 'hkcu-registry'; Area = 'FAIL [Registry]'; Marker = 'Root=HKCU'
@@ -587,7 +587,7 @@ jobs:
             elseif (-not ($new | Where-Object { $_.StartsWith($b.Area) -and $_.Contains($b.Marker) })) { $bad += "$($b.Name): no '$($b.Area) ... $($b.Marker)'" }
             elseif ($new | Where-Object { -not $_.StartsWith($b.Area) }) { $bad += "$($b.Name): failures outside $($b.Area)" }
           }
-          $t = Fails "build/msi/out/shanjie-0.0.$env:RUN-x64-test-fail.msi"
+          $t = Fails "build/msi/out/bopomola-0.0.$env:RUN-x64-test-fail.msi"
           Write-Host "---- T: exit $($t.Rc)"; $t.Lines | ForEach-Object { Write-Host "  $_" }
           if ($t.Rc -eq 0 -or -not ($t.Lines | Where-Object { $_.StartsWith('FAIL [CustomAction TestFail]') })) { $bad += 'T: no failure for its extra action TestFail' }
           if ($bad.Count -gt 0) { $bad | ForEach-Object { Write-Host "error: $_" }; exit 1 }
@@ -609,7 +609,7 @@ jobs:
 
       - name: SHA-256 of A
         run: |
-          $name = "shanjie-0.0.$env:RUN-x64.msi"
+          $name = "bopomola-0.0.$env:RUN-x64.msi"
           $line = '{0}  {1}' -f (Get-FileHash -Algorithm SHA256 "build/msi/out/$name").Hash.ToLowerInvariant(), $name
           Write-Host $line
           [IO.File]::WriteAllText("build/msi/out/$name.sha256", "$line`n", [Text.UTF8Encoding]::new($false))

@@ -4,7 +4,7 @@
 #
 #   scripts/check-installer.sh [installer app] [input method zip]
 #
-# Defaults: build/安裝善解輸入法.app and build/shanjie-<its version>.zip.
+# Defaults: build/安裝善解輸入法.app and build/bopomola-<its version>.zip.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -31,12 +31,13 @@ for lp in "zh-Hant|安裝善解輸入法" "en|BopoMola Installer"; do
 done
 
 VERSION="$($PB -c 'Print :CFBundleShortVersionString' "$PLIST")"
-ZIP="${2:-$ROOT/build/shanjie-$VERSION.zip}"
+ZIP="${2:-$ROOT/build/bopomola-$VERSION.zip}"
 # docs/spec/install-and-update.md §5.6 step 6: the version the root stage accepts, compiled into the executable.
 [ "$("$ROOT/scripts/installer-version.sh" "$APP/Contents/MacOS/shanjie-installer")" = "$VERSION" ] \
   || fail "the installer executable does not carry version $VERSION (__TEXT,__shanjie_ver)"
-[ -f "$RES/shanjie-$VERSION.zip" ] || fail "Resources/shanjie-$VERSION.zip missing (the name must carry the installer's own version)"
-cmp -s "$RES/shanjie-$VERSION.zip" "$ZIP" || fail "the bundled zip differs from $ZIP"
+[ -f "$RES/bopomola-$VERSION.zip" ] || fail "Resources/bopomola-$VERSION.zip missing (the name must carry the installer's own version)"
+[ "$(find "$RES" -name '*.zip' | wc -l | tr -d ' ')" = 1 ] || fail "Resources must contain exactly one zip (bopomola-$VERSION.zip)"
+cmp -s "$RES/bopomola-$VERSION.zip" "$ZIP" || fail "the bundled zip differs from $ZIP"
 [ "$(find "$RES" -name '*.app' | wc -l | tr -d ' ')" = 0 ] || fail "Resources must not contain an expanded .app"
 cmp -s "$RES/install-ime.sh" "$ROOT/scripts/install-ime.sh" || fail "the bundled install-ime.sh differs from scripts/install-ime.sh"
 for f in LICENSE McBopomofo-MIT.txt data.md; do [ -f "$RES/LICENSES/$f" ] || fail "LICENSES/$f missing"; done
