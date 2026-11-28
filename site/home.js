@@ -1700,6 +1700,7 @@
   }
 
   function playScenario(idx, forceAnimate) {
+    if (!duelKeysEl) return;
     clearDuelTimers();
     currentScenarioIdx = idx;
     var scenario = SCENARIOS[idx];
@@ -1958,17 +1959,6 @@
     trapPanel.addEventListener("mouseleave", startTrapCycle);
   }
   startTrapCycle();
-
-  document.querySelectorAll(".trap-load-btn").forEach(function (btn) {
-    btn.addEventListener("click", function () {
-      loadIntoWorkbench(
-        btn.getAttribute("data-load-keys") || "",
-        btn.getAttribute("data-load-ctx") || "",
-        null,
-        true
-      );
-    });
-  });
 
   /* =========================================================
    * 9. Section 3: All 9 Interactive Feature Labs
@@ -2289,18 +2279,38 @@
   /* =========================================================
    * 11. Initial Boot
    * ========================================================= */
-  window.__shanjieWorkbench = Object.freeze({
-    getMode: function () { return engineMode; },
-    getStage: function () { return wasmStage; },
-    getWasmSession: function () { return wasmSession; }
-  });
-  syncWasmUI();
-  syncSettingsUI();
-  renderFreeSampleStrip("mixed");
-  renderCorpusTabs();
-  renderCorpusList("colloquial");
-  evaluateFreeInput();
-  if (isCompactMobile()) {
-    switchMode("duel", { deferAnimateMs: 1200 });
+  function applyInitialQueryParams() {
+    if (!freeMainInput || typeof URLSearchParams !== "function") return;
+    try {
+      var params = new URLSearchParams(window.location.search);
+      var qKeys = (params.get("keys") || "").trim().slice(0, 200);
+      var qCtx = (params.get("ctx") || "").trim().slice(0, 80);
+      if (qKeys) {
+        freeMainInput.value = qKeys;
+        if (freeCtxInput) freeCtxInput.value = qCtx;
+        activeSampleId = null;
+        highlightSamplePills();
+      }
+    } catch (e) {}
+  }
+
+  if (workbenchEl) {
+    window.__shanjieWorkbench = Object.freeze({
+      getMode: function () { return engineMode; },
+      getStage: function () { return wasmStage; },
+      getWasmSession: function () { return wasmSession; }
+    });
+    syncWasmUI();
+    syncSettingsUI();
+    renderFreeSampleStrip("mixed");
+    renderCorpusTabs();
+    renderCorpusList("colloquial");
+    applyInitialQueryParams();
+    evaluateFreeInput();
+    if (isCompactMobile()) {
+      switchMode("duel", { deferAnimateMs: 1200 });
+    }
+  } else {
+    syncSettingsUI();
   }
 })();
