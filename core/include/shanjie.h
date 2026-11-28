@@ -616,8 +616,9 @@ typedef struct ShanjieShared ShanjieShared;
 int32_t shanjie_engine_share(ShanjieEngine *engine, ShanjieShared **out);
 // new_shared: callable on any thread. Equal to shanjie_engine_new_packs (the data folder is the source engine's) followed by
 //   shanjie_engine_load_lm, shanjie_engine_load_tinylm and shanjie_engine_load_colloquial, with the parts of shared used instead of
-//   reading them; the lexicon (mcbpmf-data.txt, overlay-add.tsv, sandhi-add.tsv, names-add.tsv and the enabled packs' files, each read line
-//   by line; the pack words stay in it as bits of its word index, the pack text is not kept), the capped lexicon (overlay-add.tsv and
+//   reading them; the lexicon (mcbpmf-data.txt, overlay-add.tsv, sandhi-add.tsv and names-add.tsv read line by line; the enabled packs'
+//   files read whole into one temporary text that is freed before the engine is returned; the pack words stay in the lexicon as bits
+//   of its word index, the pack text is not kept), the capped lexicon (overlay-add.tsv and
 //   names-add.tsv read again line by line, none of their text kept), the reading table when it cannot be reused (mcbpmf-data.txt read
 //   again line by line), the prediction index, the digit and word tables and the files demote.tsv, variant-order.tsv,
 //   rerank-protect.tsv, std-exempt.tsv and mixed-words.tsv are read or built again. Every step must
