@@ -78,7 +78,7 @@
 - Sparkle 以 `exact: "2.10.0"` 釘在 `macos/Package.swift`（2.9.0 起才有簽章的 feed；2.9.2、2.9.5、2.9.6 修過安全問題），用官方預編的 framework（二進位由 Sparkle 自己的 `Package.swift` 內的 checksum 釘住）；`macos/Package.resolved` 進版控，`build-app.sh`、`build-installer.sh` 與 CI 都用 `--force-resolved-versions`。這是 `Package.swift` 唯一的外部相依，只有 `Shanjie` 與 `ShanjieUpdater` 兩個 target 連結它，`ShanjieKit` 與測試不連結。
 - `ShanjieUpdateBuild` 為 `release` 或 `test` 才啟動更新服務（§3.1）；本機用 `build-app.sh`、`install-ime.sh` 裝的 `local` 版永遠不讀正式 feed。
 - 信任根常數（`SUFeedURL`、`SUPublicEDKey`、團隊 ID）只在上面三處與 `RootStage.requirement`、`Helper.requirementText` 以字面值出現；改一處要同步改其餘。
-- **永久營運不變條件（F-04）**：永久不得在 `Nanako0129` 帳號下重新建立名為 `shanjie` 的倉庫，並避免更名 `Nanako0129` 帳號，否則已出貨 v0.4.7–v0.9.1 內建的舊 `SUFeedURL`（`raw.githubusercontent.com/Nanako0129/shanjie/main/appcast.xml`）轉址會失效。
+- **永久營運不變條件**：永久不得在 `Nanako0129` 帳號下重新建立名為 `shanjie` 的儲存庫，並避免更名 `Nanako0129` 帳號，否則已出貨 v0.4.7–v0.9.1 內建的舊 `SUFeedURL`（`raw.githubusercontent.com/Nanako0129/shanjie/main/appcast.xml`）轉址會失效。
 
 ### 2.3 entitlements
 
