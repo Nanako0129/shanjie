@@ -18,6 +18,8 @@ mod auto_english;
 pub use auto_english::AutoEvent;
 use crate::english_auto::{AutoTable, Params as AutoParams};
 mod digit_layer;
+#[cfg(feature = "pred-probe")]
+pub mod pred_probe;
 use digit_layer::{DRun, DigitAlt, DigitCache, DigitEvent, Late, LateEvent};
 use crate::tinylm::{manual_mask, Learning, RerankLevel, TinyLm, TOPK};
 use crate::{decode_beam, Builder, Lexicon, ManualSet, NoLearning, OverlayLayer, VariantOrder, BEAM_S1};
@@ -987,6 +989,8 @@ pub struct Engine {
     scan_gate: bool,
     /// Set by the key rules that recompute the row; `key` recomputes after the rule ran.
     pred_dirty: bool,
+    #[cfg(feature = "pred-probe")]
+    pred_probe: pred_probe::ProbeCell,
     /// S4: the Han tail (≤ 2 chars) of the text before the insertion point, from `set_left_context`.
     left: String,
     /// docs/spec/semantic-rerank.md §5.2: only what the small model or the English table can use, from the same text: its last L characters
@@ -1538,6 +1542,8 @@ impl Engine {
             cand_len_cap: false,
             scan_gate: true,
             pred_dirty: false,
+            #[cfg(feature = "pred-probe")]
+            pred_probe: Default::default(),
             left: String::new(),
             left_full: String::new(),
             left_cut: false,
@@ -1836,7 +1842,11 @@ impl Engine {
         self.display = self.path.iter().map(|p| p.word.as_str()).collect();
         self.mixed_sync(); // docs/spec/english-mixed.md §4.4: the token's writing follows the path the rerank chose
         if !self.pred.is_empty() {
+            #[cfg(feature = "pred-probe")]
+            let pp = self.pred_probe_begin("rerank_apply");
             self.recompute_pred();
+            #[cfg(feature = "pred-probe")]
+            self.pred_probe_end(pp);
         }
         self.handled().map(Some)
     }
@@ -2396,7 +2406,11 @@ impl Engine {
             self.drop_units(); // the units' only way out is the row (docs/spec/prediction.md §6)
             self.close_row_window();
         }
+        #[cfg(feature = "pred-probe")]
+        let pp = self.pred_probe_begin("set_prediction");
         self.recompute_pred(); // clears first; returns empty while off
+        #[cfg(feature = "pred-probe")]
+        self.pred_probe_end(pp);
         self.handled()
     }
 
@@ -2467,7 +2481,11 @@ impl Engine {
         self.setting_changed();
         self.cand_len_cap = on;
         if !self.composition_empty() && self.predict_on {
+            #[cfg(feature = "pred-probe")]
+            let pp = self.pred_probe_begin("set_candidate_length_cap");
             self.recompute_pred();
+            #[cfg(feature = "pred-probe")]
+            self.pred_probe_end(pp);
         }
         self.handled()
     }
@@ -3397,7 +3415,11 @@ impl Engine {
         }
         // The row is recomputed now, before the key: `pred_dirty` would overwrite the candidates this key may open (Down).
         self.pred_dirty = false;
+        #[cfg(feature = "pred-probe")]
+        let pp = self.pred_probe_begin("end_run_then");
         self.recompute_pred();
+        #[cfg(feature = "pred-probe")]
+        self.pred_probe_end(pp);
         let mut o = self.dispatch(k)?;
         o.commit.insert_str(0, &commit);
         Ok(o)
@@ -3625,7 +3647,11 @@ impl Engine {
         match &mut r {
             Err(_) => self.clear_all(),
             Ok(o) if std::mem::take(&mut self.pred_dirty) => {
+                #[cfg(feature = "pred-probe")]
+                let pp = self.pred_probe_begin("key");
                 self.recompute_pred();
+                #[cfg(feature = "pred-probe")]
+                self.pred_probe_end(pp);
                 (o.candidates, o.selected, o.total) = self.pred_view();
                 o.vertical = self.pred_vertical();
             }
@@ -3810,7 +3836,11 @@ impl Engine {
     fn recompute_pred(&mut self) {
         self.clear_pred();
         if !self.run.is_empty() {
+            #[cfg(feature = "pred-probe")]
+            let pt = std::time::Instant::now();
             self.pred = self.run_row(); // docs/spec/prediction.md §3.5
+            #[cfg(feature = "pred-probe")]
+            self.pred_probe_rec(pred_probe::PredKind::RunRow, pt, false, false);
             return;
         }
         let n = self.syls.len();
@@ -3831,6 +3861,8 @@ impl Engine {
         let pending: Vec<Vec<char>> =
             self.pend_prev.iter().chain([&self.pend]).map(|u| u.iter().flatten().copied().collect::<Vec<_>>()).filter(|u| !u.is_empty()).collect();
         let multi = pending.len() > 1;
+        #[cfg(feature = "pred-probe")]
+        self.pred_probe_symbols(pending.iter().map(Vec::len).sum());
         // One unit reads the same in both modes; only two or more can be an abbreviation.
         let mode = if multi { Mode::PA } else { Mode::P };
         // docs/spec/prediction.md §3.1: the last two path tokens' starts, and the start of every earlier one within `PREDICT_BACK`, far to
@@ -3849,6 +3881,8 @@ impl Engine {
         let off = |i: usize| (0..i).map(|j| self.token_width(j)).sum::<usize>().min(disp.len());
         let (learned, today) = (!self.learner.is_empty(), self.today());
         let query = |s: usize| -> Vec<Pred> {
+            #[cfg(feature = "pred-probe")]
+            self.pred_probe_query();
             if (s..n).any(|i| self.is_punct(i)) {
                 return Vec::new();
             }
@@ -3879,6 +3913,15 @@ impl Engine {
                     || self.learner.records().iter().any(|r| r.context != NEWWORD && !r.context.starts_with(EN_PREFIX) && reading_matches_in(&units, &r.reading, mode)));
             let limit = if gate { PREDICT_SCAN } else { PREDICT_MAX };
             let max_chars = self.cand_len_cap.then_some(units.len());
+            #[cfg(feature = "pred-probe")]
+            let (pk, pt) = (
+                match (&dv, &dcache, &dtable, english) {
+                    (Some(_), Some(_), Some(_), _) if digits_here => pred_probe::PredKind::Digits,
+                    (_, _, _, Some(_)) => pred_probe::PredKind::English,
+                    _ => pred_probe::PredKind::General,
+                },
+                std::time::Instant::now(),
+            );
             let hits: Vec<(String, Vec<String>)> = match (&dv, &dcache, &dtable, english) {
                 (Some(dv), Some(c), Some(t), _) if digits_here => {
                     predict_digits_capped(idx, &st.lm, t, &c.words, cfg, dv, &units, limit, max_chars)
@@ -3894,6 +3937,8 @@ impl Engine {
                 }
                 _ => predict_capped(idx, &st.lm, cfg, v, &units, mode, limit, max_chars).into_iter().map(|(w, _, _, r)| (w, r)).collect(),
             };
+            #[cfg(feature = "pred-probe")]
+            self.pred_probe_rec(pk, pt, gate, mode == Mode::PA);
             hits.into_iter()
                 .enumerate()
                 .filter_map(|(i, (word, reading))| {
@@ -3937,6 +3982,8 @@ impl Engine {
                     let key = context_key(&format!("{}{before}", self.left));
                     let v = history(if key == crate::learn::SENTINEL { "" } else { &key }, &st.lm);
                     let mut best: HashMap<String, (Pred, f64, bool)> = HashMap::new();
+                    #[cfg(feature = "pred-probe")]
+                    self.pred_probe_query(); // the cursor start, queried once per cut below
                     for cut in &cuts {
                         let units: Vec<Unit> = cut.iter().map(|c| Unit { chars: c.chars().collect(), done: false, tone: None }).collect();
                         let mode_c = if units.len() > 1 { Mode::PA } else { Mode::P };
@@ -3947,9 +3994,15 @@ impl Engine {
                                     r.context != NEWWORD && !r.context.starts_with(EN_PREFIX) && reading_matches_in(&units, &r.reading, mode_c)
                                 }));
                         let limit = if gate { PREDICT_SCAN } else { PREDICT_MAX };
+                        #[cfg(feature = "pred-probe")]
+                        let (pt, mut pseen) = (std::time::Instant::now(), false);
                         for (i, (word, score, is_succ, reading)) in
                             predict_capped(idx, &st.lm, cfg, v, &units, mode_c, limit, max_chars).into_iter().enumerate()
                         {
+                            #[cfg(feature = "pred-probe")]
+                            if !std::mem::replace(&mut pseen, true) {
+                                self.pred_probe_rec(pred_probe::PredKind::General, pt, gate, true);
+                            }
                             let weight = if gate { self.learned_weight(&key, None, &reading, &word, today) } else { 0.0 };
                             if (i < PREDICT_MAX || weight > 0.0) && !word.is_empty() {
                                 let better = |o: &(Pred, f64, bool)| (is_succ && !o.2) || (is_succ == o.2 && score > o.1);
@@ -3957,6 +4010,10 @@ impl Engine {
                                     best.insert(word.clone(), (Pred { word, reading, start: n, key: key.clone(), weight }, score, is_succ));
                                 }
                             }
+                        }
+                        #[cfg(feature = "pred-probe")]
+                        if !pseen {
+                            self.pred_probe_rec(pred_probe::PredKind::General, pt, gate, true);
                         }
                     }
                     let mut mixed: Vec<(Pred, f64, bool)> = best.into_values().collect();
@@ -4507,7 +4564,11 @@ impl Engine {
             // is freed (docs/spec/keys-and-composition.md §6.6).
             self.refresh()?;
             self.cap_freeze()?; // before the row is built from the decode
+            #[cfg(feature = "pred-probe")]
+            let pp = self.pred_probe_begin("forget_pred");
             self.recompute_pred();
+            #[cfg(feature = "pred-probe")]
+            self.pred_probe_end(pp);
             if !self.pred.is_empty() {
                 self.pred_sel = Some(self.pred.iter().position(|p| p.word == word).unwrap_or(0));
             }
@@ -5102,7 +5163,11 @@ impl Engine {
         if r.is_err() {
             self.clear_all();
         } else if std::mem::take(&mut self.pred_dirty) {
+            #[cfg(feature = "pred-probe")]
+            let pp = self.pred_probe_begin("pick");
             self.recompute_pred(); // an item that changed the composition without a key: a short word's English token, a row item, a digit alternative
+            #[cfg(feature = "pred-probe")]
+            self.pred_probe_end(pp);
             if let Ok(o) = &mut r {
                 (o.candidates, o.selected, o.total) = self.pred_view();
                 o.vertical = self.pred_vertical();
@@ -5744,7 +5809,11 @@ impl Engine {
                 Some(_) => c.list[c.list.len() - 1..].to_vec(),
                 None => Vec::new(),
             };
+            #[cfg(feature = "pred-probe")]
+            let pp = self.pred_probe_begin("forget_window");
             self.recompute_pred();
+            #[cfg(feature = "pred-probe")]
+            self.pred_probe_end(pp);
             c.rows = std::mem::take(&mut self.pred);
             c.rows.retain(|p| p.word != word);
             (c.list, c.alt, c.rows, c.mixed) = self.window_list(std::mem::take(&mut c.rows));

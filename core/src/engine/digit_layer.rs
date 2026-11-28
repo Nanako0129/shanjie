@@ -305,7 +305,11 @@ impl Engine {
     /// `set_english(false)` and `set_abbreviation(true)`: the flushed digits first in the commit, the row recomputed for what stands now.
     pub(super) fn settle_with(&mut self, (commit, had_run): (String, bool)) -> Result<Output, EngineError> {
         if had_run {
+            #[cfg(feature = "pred-probe")]
+            let pp = self.pred_probe_begin("settle_with");
             self.recompute_pred();
+            #[cfg(feature = "pred-probe")]
+            self.pred_probe_end(pp);
         }
         let mut o = self.settle_run()?;
         o.commit.insert_str(0, &commit);
@@ -565,7 +569,11 @@ impl Engine {
             return Ok(self.view(true, commit)); // Enter that sent everything stops there (a unit that reaches `MAX_SYLLABLES` can leave tokens in a new composition)
         }
         self.pred_dirty = false;
+        #[cfg(feature = "pred-probe")]
+        let pp = self.pred_probe_begin("drun_boundary");
         self.recompute_pred();
+        #[cfg(feature = "pred-probe")]
+        self.pred_probe_end(pp);
         let mut o = self.dispatch(k)?;
         o.commit.insert_str(0, &commit);
         Ok(o)

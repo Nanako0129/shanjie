@@ -8,3 +8,11 @@ crate-type = ["rlib", "staticlib"]
 
 [target."cfg(windows)".dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Memory", "Win32_System_SystemInformation", "Win32_System_IO", "Win32_Security"] }
+
+[features]
+# Measurement probe for the prediction row (docs/contracts/pred-latency.md): records every `recompute_pred` call on the engine. Off in every shipping build.
+pred-probe = []
+
+[[example]]
+name = "pred_probe"
+required-features = ["pred-probe"]

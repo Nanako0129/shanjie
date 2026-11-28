@@ -70,6 +70,19 @@ scripts/install-ime.sh "build/善解（開發版）.app"
 
 各項檢查的細節在 `docs/spec/release-and-ci.md` §7。
 
+**量預測列的延遲（只給效能研究）**：core 有預設關的 cargo feature `pred-probe`。開著時，引擎在 `recompute_pred` 的 10 個呼叫點各記一筆（呼叫點、時間、查了幾個起點、每個起點的 `predict_*_capped` 時間與種類、有沒有走 `PREDICT_SCAN`、未完成單位的符號數）；不開時沒有任何行為或欄位改變。探針 `core/examples/pred_probe.rs`（`required-features`）照 App 的設定載入引擎，逐鍵打公開列（`eval/dev/user-typing.txt`、dev302）、開學習改選一輪、以及 `core/tests/data/pred_probe_keys.txt` 的合成按鍵序列，把每一鍵的紀錄與預測列全文寫進資料夾：
+
+```sh
+cargo build --release -p core --example pred_probe --features pred-probe
+OUT=$(mktemp -d)
+B=target/release/examples/pred_probe
+# 第 1、2、3 臂，聊天與書面各一次，預測開與關交錯跑（一個程序一臂一種設定，單執行緒）
+for a in 1 2 3; do for p in chat formal; do for s in on off; do $B run --arm $a --profile $p --pred $s --out $OUT; done; done; done
+$B report $OUT      # 各類鍵的 p50／p95（開、關、差）、停下的數、各種起點的佔比、各呼叫點的時間、最慢 20 鍵
+```
+
+`shanjie-replay --pred` 開預測列（設定標記 `+pred`），給延遲關卡一個帶預測列的基準；見 `docs/spec/evaluation.md` §4。量延遲時照量測規則：Mac 閒置、單執行緒、不同時跑別的評測。
+
 ## 程式結構
 
 | 目錄 | 內容 |

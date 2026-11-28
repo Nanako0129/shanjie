@@ -1,0 +1,50 @@
+# Synthetic key sequences of arm 3 of core/examples/pred_probe.rs (docs/contracts/pred-latency.md §3.2). Sentences made up for the probe.
+# One line is one composition: the probe sends its tokens in order (the rerank job after each key) and then resets the composition and the settings
+# (English mixing on, abbreviation composer off, candidate length cap off). Tokens, whitespace separated:
+#   ㄋㄧˇ       a syllable, typed as shanjie-replay types it (symbols, then the tone key or Space)
+#   z:ㄋㄏ      the symbols alone, no closing key (an unfinished unit each)
+#   S-A         Shift+letter (opens an English run); a plain letter, digit or punctuation key is itself
+#   _ Enter Esc BS Left Right Down Up Tab Home End Cmd-BS    the keys of that name; Right*40 sends a key 40 times
+#   @left:text  set_left_context(text)        @pick:N  Engine::pick(N), @pick:last the last item of the page the window shows
+#   @english:on|off  @abbr:on|off  @cap:on|off  set_english, set_abbreviation, set_candidate_length_cap
+# A line that starts with % is a row of the synthetic English table (english-next format, tab separated; the App ships none, so this arm loads
+# it to reach predict_english_capped).
+%E	ok	60
+%W	ok	水	30
+%W	ok	啦	20
+%E	hello	40
+%W	hello	大家	25
+
+# run_row: an English run opened with Shift, upper-case letters (mixed words) and then letters (completions)
+S-A S-P S-P
+S-H e l l
+S-O S-K
+# end_run_then: the run ends with Down
+S-H e l l o Down
+S-A S-P S-P Down
+# english word before Chinese (predict_english_capped): the run ends with Space, then an unfinished syllable
+S-O k _ z:ㄋ
+S-H e l l o _ ㄉㄚˋ z:ㄐ
+# digits: the digit context (predict_digits_capped), the run ended by Down and by other keys (drun_boundary)
+2 0 2 6 s u 0 6
+2 0 2 6 Down
+1 2 3 Left
+1 2 3 z:ㄋ
+# settle_with: the switch that flushes an open digit run
+1 2 3 @english:off
+1 2 3 @abbr:on
+# the abbreviation composer: two or more unfinished units (mode PA)
+@abbr:on z:ㄋㄏ
+@abbr:on z:ㄋ z:ㄏ z:ㄇ
+# a window pick (Engine::pick): an ordinary item, and an item of the prediction row inside the window, the short word's English item and the digits item (only the last two recompute the row)
+ㄋㄧˇ ㄏㄠˇ Left Down @pick:0
+ㄨㄛˇ ㄇㄣ˙ ㄑㄩˋ Left Left Down @pick:1
+@left:我想 ㄋㄧˇ z:ㄏ Down @pick:0
+ㄋㄧˇ ㄏㄠˇ z:ㄇ Down @pick:1
+a i _ Down Right*40 @pick:last
+8 4 Down Right*40 @pick:last
+# command-backspace on the entered prediction row, and on a row item inside the window
+@left:我想 ㄋㄧˇ z:ㄏ Tab Cmd-BS
+@left:我想 ㄋㄧˇ z:ㄏ Down Cmd-BS
+# the candidate length cap switched on and off with a composition open
+ㄋㄧˇ z:ㄏ @cap:on @cap:off

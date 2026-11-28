@@ -4,7 +4,7 @@
 //! shanjie-replay (--rows FILE | --dev N) [--profile chat|formal] [--no-tinylm] [--learn off|on] [--rerank each|final]
 //!                [--learn-file FILE] [--learn-guard on|off] [--correct] [--colloquial FILE | --no-colloquial] [--no-reading-decode] [--rowstats FILE] [--keys FILE]
 //!                [--firsts FILE] [--packs LIST] [--rerank-level conservative|standard|aggressive] [--sinit-stretches FILE]
-//!                [--no-recur] [--no-pool-recur] [--no-tone3] [--key-times FILE]
+//!                [--no-recur] [--no-pool-recur] [--no-tone3] [--key-times FILE] [--pred]
 //!
 //! A row's reading may hold the marks `，。？！：、` as tokens of their own (sent as the App sends them, so the mark stays in the composition).
 //! `--rerank-level` (default standard, the App's) is evaluation only (`EPS_SINIT_FINE` 4, `EPS_SINIT_MID` 4 and `EPS_SINIT_COARSE` 2 are constants: docs/spec/learning.md §7.4);
@@ -12,6 +12,9 @@
 //! `--packs LIST` (research only; a comma list of acg, it, quotes, meme, beauty) replaces the App's default `acg,it,meme,beauty`; omitted, output is unchanged.
 //! `--strict` (evaluation only) compares the first display, the sent text and the `--correct` target character for character, not through
 //! `core::eval::char_map` and eval/variants.tsv; the tag ends `+strict` only then, and without it the output is unchanged.
+//!
+//! `--pred` (latency measurement) turns the prediction row on, recomputed after every key as the App does (`Engine::set_prediction(true)`); the tag then reads `+pred` where it
+//! reads `+nopred`. Without it the replay runs with the row off and the output is what it was.
 //!
 //! The engine is the App's: with the small model on, `data/lm/colloquial.sjlm` is loaded when the file exists (`Shell.build()` always loads it
 //! after the small model), `--colloquial FILE` loads that table instead and `--no-colloquial` leaves it out. Loaded, the models line and the
@@ -77,6 +80,7 @@ fn run() -> Result<(), String> {
     let (mut sinit_stretches, mut key_times, mut recur) = (None::<String>, None::<String>, true);
     let mut pool_recur = true;
     let mut tone3 = true;
+    let mut pred = false;
     let (mut learn_file, mut guard) = (None::<String>, true);
     let (mut colloquial, mut no_colloquial, mut reading_decode) = (None::<String>, false, true);
     let (mut packs_mask, mut packs_given) = (cli::replay::PACKS, false);
@@ -119,6 +123,7 @@ fn run() -> Result<(), String> {
             "--no-recur" => recur = false,
             "--no-pool-recur" => pool_recur = false,
             "--no-tone3" => tone3 = false,
+            "--pred" => pred = true,
             "--key-times" => key_times = Some(val()?),
             "--rerank-level" => {
                 level = Some(match val()?.as_str() {
@@ -223,8 +228,12 @@ fn run() -> Result<(), String> {
     e.set_recur(recur);
     e.set_pool_recur(pool_recur);
     e.set_tone3(tone3).map_err(|_| "set_tone3 failed")?;
+    if pred {
+        e.set_prediction(true).map_err(|_| "set_prediction failed")?;
+    }
     let tag = format!(
-        "replay-{profile_name}+ctx{packs}+nopred+noen+lm:{lm8}{}{}{}{}{}{}{}{}{}{}{}",
+        "replay-{profile_name}+ctx{packs}{}+noen+lm:{lm8}{}{}{}{}{}{}{}{}{}{}{}",
+        if pred { "+pred" } else { "+nopred" },
         tl8.as_ref().map_or("-notinylm".to_string(), |h| format!("+tl:{h}")),
         if learn { "+learn" } else { "" },
         if cfg.rerank == Rerank::Final { "+rerank:final" } else { "" },

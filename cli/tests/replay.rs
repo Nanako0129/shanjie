@@ -725,6 +725,24 @@ fn an_output_that_is_the_learn_file_is_refused() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// Rule (docs/spec/evaluation.md §4): `--pred` turns the prediction row on and changes only the setting tag (`+pred` for `+nopred`): the row is passive, so the
+/// first displays, hence the summary numbers and the top-1 hash, are those of the run without it; the tag without the flag is unchanged.
+#[test]
+fn pred_option_changes_only_the_tag() {
+    let dir = std::env::temp_dir().join(format!("shanjie-replay-pred-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let rows = dir.join("rows.txt");
+    std::fs::write(&rows, "|你好|ㄋㄧˇ ㄏㄠˇ\n|明天早上我要先去銀行辦事|ㄇㄧㄥˊ ㄊㄧㄢ ㄗㄠˇ ㄕㄤˋ ㄨㄛˇ ㄧㄠˋ ㄒㄧㄢ ㄑㄩˋ ㄧㄣˊ ㄏㄤˊ ㄅㄢˋ ㄕˋ\n").unwrap();
+    let rows = rows.to_str().unwrap();
+    let _g = slot();
+    let replay = env!("CARGO_BIN_EXE_shanjie-replay");
+    let (off, on) = (run(replay, &["--rows", rows]), run(replay, &["--rows", rows, "--pred"]));
+    assert!(off.contains("+ctx+acg+it+meme+beauty+nopred+noen+lm:") && !off.contains("+pred"), "{off}");
+    assert!(on.contains("+ctx+acg+it+meme+beauty+pred+noen+lm:") && !on.contains("+nopred"), "{on}");
+    assert_eq!(off.replace("+nopred", "+pred"), on, "only the tag differs");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// Rule (docs/spec/evaluation.md §4): `--packs` is research only. Omitted, the summary tag is the App's `+acg+it+meme+beauty` (since the beauty pack, docs/spec/lexicon-and-packs.md §8; before it `+acg+it`; the dev302 rows' rowstats and summary
 /// are byte for byte those of before the option, checked by hand when it was added); `acg,quotes,it` adds `+quotes`; a name that is not
 /// a pack is an error.
