@@ -112,10 +112,15 @@ kbd { font: 14px var(--mono); padding: 0 6px; border: 1px solid var(--line); bor
   .site-nav .in > a:not(.home):not(.dl) { order: 2; font-size: 14px; }
 }
 @media (max-width: 480px) {
+  .site-nav .in { gap: 6px 12px; }
   .site-nav .brand-en { display: none; }
   .site-nav .end { gap: 6px; }
   .theme-opt { padding: 3px 6px; font-size: 11px; }
   .site-nav .btn { padding: 2px 10px; font-size: 13px; }
+}
+@media (max-width: 360px) {
+  .site-nav .in { gap: 6px 8px; }
+  .site-nav .in > a:not(.home):not(.dl) { font-size: 12.5px; }
 }
 
 /* 按鈕：主＝朱紅底，次＝框線 */

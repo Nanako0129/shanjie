@@ -95,6 +95,7 @@
     </a>
 
     <nav class="site-nav" aria-label="主要導覽">
+      <a href="/try">試打</a>
       <a href="/how">怎麼選字</a>
       <a href="/install">安裝</a>
       <a href="/guide">使用說明</a>
@@ -114,29 +115,16 @@
 </header>
 
 <main id="main-content">
-  <!-- Section 1: Asymmetric 2-Column Hero (Demo A Layout + Interactive ShanjieEngine Workbench) -->
-  <section class="hero" aria-labelledby="hero-heading">
-    <div class="container hero-grid">
-      <div class="hero-copy">
-        <div class="hero-eyebrow">
-          <span class="mola-pill">
-            <svg class="mola-mark" viewBox="0 0 64 64" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M51 30 C49 21.5 40 17.5 31 17.5 C29.5 11.5 26.5 6 22 6 C19.5 6 18.5 12 18.5 18.5 C14 20.5 13.5 24 16.5 26 C12.5 28 12.5 32 16.5 34 C13.5 36 14 39.5 18.5 41.5 C18.5 48 19.5 53.5 22 53.5 C26.5 53.5 29.5 48 31 42.5 C40 42.5 49 38.5 51 30 Z" />
-              <path d="M34 28.5 C38 28 38.5 33.5 33.5 34" />
-              <circle cx="43.5" cy="27" r="1.5" fill="currentColor" stroke="none" />
-              <path d="M12 57.5 Q19 55.2 26 57.5 T40 57.5 T52 57.5" />
-              <path d="M18 61.5 Q24.5 59.5 31 61.5 T44 61.5" />
-            </svg>
-            <span>BopoMola・台灣東岸曼波魚 <em>Mola mola</em></span>
-          </span>
-        </div>
-
+  <!-- Section 1: Clean Single-Column Editorial Hero -->
+  <section class="hero hero-single" aria-labelledby="hero-heading">
+    <div class="container">
+      <div class="hero-single-inner">
         <div class="hero-mark">
           <img class="app-icon" src="/assets/shanjie-icon-256.png" alt="善解輸入法 Liquid Glass 圖示" width="64" height="64" decoding="async">
           <h1 id="hero-heading"><span class="h1-brand">善解輸入法（BopoMola）</span><span class="h1-tagline">打完一整句，不用回頭改同音字</span></h1>
         </div>
 
-        <p class="hero-lead lede">善解輸入法（BopoMola）看游標前文整句解碼，停頓時本機小模型重排。自由試打、切換設定、實測與蘋果注音的差別。</p>
+        <p class="hero-lead lede">看游標前文整句解碼，停頓時本機小模型重排前 8 名；除了檢查更新，善解不連網。</p>
 
         <div class="hero-actions">
           <a class="btn btn-primary btn-lg" href="/install#download">
@@ -146,6 +134,11 @@
               <path d="M4 19h16"></path>
             </svg>
             <span>下載 v0.9.1</span>
+          </a>
+
+          <a class="btn btn-secondary btn-lg" href="/try">
+            <span>線上試打</span>
+            <span aria-hidden="true">→</span>
           </a>
 
           <button type="button" class="brew-pill" data-copy="brew install --cask nanako0129/tap/bopomola" aria-label="複製 Homebrew 安裝指令">
@@ -176,303 +169,6 @@
             <dd>1.9 ms</dd>
           </div>
         </dl>
-      </div>
-
-      <!-- Right Column: 3-Mode Interactive Workbench + Shared Settings Drawer -->
-      <div class="hero-stage">
-        <div class="workbench" role="region" aria-label="善解實境試打與對決台" data-wasm-base="/wasm-assets/v1-p35-2ff55dcc" data-wasm-worker="/wasm/shanjie-worker.js" data-engine-mode="table" data-wasm-stage="idle">
-          <div class="workbench-bar">
-            <div class="window-dots" aria-hidden="true">
-              <span class="dot dot-close"></span>
-              <span class="dot dot-min"></span>
-              <span class="dot dot-zoom"></span>
-            </div>
-            <div class="mode-tabs" role="tablist" aria-label="工作台模式">
-              <button type="button" class="mode-tab is-active" role="tab" id="tab-free" aria-selected="true" aria-controls="panel-free" data-mode="free">自由試打</button>
-              <button type="button" class="mode-tab" role="tab" id="tab-corpus" aria-selected="false" aria-controls="panel-corpus" data-mode="corpus">分類例句實測庫</button>
-              <button type="button" class="mode-tab" role="tab" id="tab-duel" aria-selected="false" aria-controls="panel-duel" data-mode="duel">情境對決（自動播）</button>
-            </div>
-            <button type="button" class="settings-toggle" id="wb-settings-toggle" aria-expanded="false" aria-controls="wb-settings-drawer">
-              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <circle cx="12" cy="12" r="3"></circle>
-                <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
-              </svg>
-              <span>設定</span>
-              <span class="settings-summary-badge" id="wb-settings-badge">標準</span>
-            </button>
-          </div>
-
-          <!-- Shared Settings Drawer (Synced with Section 3 Feature Lab) -->
-          <div class="wb-settings-drawer" id="wb-settings-drawer" hidden>
-            <div class="drawer-head">
-              <span class="drawer-title">即時設定調整（同步套用到試打與例句庫）</span>
-              <button type="button" class="ctrl-btn" id="wb-settings-reset">恢復預設</button>
-            </div>
-            <div class="drawer-grid">
-              <div class="setting-row">
-                <span class="setting-label">語意校正強度</span>
-                <div class="seg-group" role="group" aria-label="語意校正強度">
-                  <button type="button" class="seg-btn" data-setting-rerank="off">關閉</button>
-                  <button type="button" class="seg-btn" data-setting-rerank="conservative">保守</button>
-                  <button type="button" class="seg-btn is-active" data-setting-rerank="standard">標準</button>
-                  <button type="button" class="seg-btn" data-setting-rerank="aggressive">積極</button>
-                </div>
-              </div>
-
-              <div class="setting-row">
-                <span class="setting-label">聊天／書面設定</span>
-                <div class="seg-group" role="group" aria-label="聊天或書面設定">
-                  <button type="button" class="seg-btn is-active" data-setting-profile="auto">依 App 自動</button>
-                  <button type="button" class="seg-btn" data-setting-profile="chat">一律聊天</button>
-                  <button type="button" class="seg-btn" data-setting-profile="formal">一律書面</button>
-                </div>
-              </div>
-
-              <div class="setting-row setting-toggles">
-                <label class="toggle-chip">
-                  <input type="checkbox" data-setting-bool="cjkSpacing">
-                  <span>盤古之白（中英文自動加空格，預設關）</span>
-                </label>
-                <label class="toggle-chip">
-                  <input type="checkbox" data-setting-bool="toneSandhi" checked>
-                  <span>變調與口語讀音（預設開）</span>
-                </label>
-                <label class="toggle-chip">
-                  <input type="checkbox" data-setting-bool="fuzzy">
-                  <span>四組模糊輸入 ㄣ/ㄥ・ㄓ/ㄗ・ㄔ/ㄘ・ㄕ/ㄙ（預設關）</span>
-                </label>
-                <label class="toggle-chip">
-                  <input type="checkbox" data-setting-bool="adjacentKey">
-                  <span>鄰鍵打錯容錯（標準排列，預設關）</span>
-                </label>
-              </div>
-
-              <div class="setting-row">
-                <span class="setting-label">五類詞包開關</span>
-                <div class="pack-toggles">
-                  <label class="toggle-chip"><input type="checkbox" data-setting-pack="acg" checked><span>動漫與遊戲（44,552）</span></label>
-                  <label class="toggle-chip"><input type="checkbox" data-setting-pack="it" checked><span>資訊與 AI（1,016）</span></label>
-                  <label class="toggle-chip"><input type="checkbox" data-setting-pack="beauty" checked><span>美妝與保養（539）</span></label>
-                  <label class="toggle-chip"><input type="checkbox" data-setting-pack="meme" checked><span>迷因與實況用語（139）</span></label>
-                  <label class="toggle-chip"><input type="checkbox" data-setting-pack="quote"><span>經典台詞（208 列・預設關）</span></label>
-                </div>
-                <p class="packs-wasm-note" id="wb-packs-wasm-note" hidden>WASM 模式固定使用出貨預設 4 詞包（動漫與遊戲、資訊與 AI、美妝與保養、迷因與實況用語）；切換詞包請切回範例對照模式或安裝 App</p>
-              </div>
-            </div>
-          </div>
-
-          <!-- Mode 1: Free Typing Fake-Engine Workbench (Default Active) -->
-          <div class="workbench-panel" id="panel-free" role="tabpanel" aria-labelledby="tab-free">
-            <div class="free-top-bar">
-              <div class="genre-pills" id="free-genre-pills" role="tablist" aria-label="快速選取分類例句">
-                <button type="button" class="chip" data-free-cat="colloquial">口語</button>
-                <button type="button" class="chip" data-free-cat="long">長句</button>
-                <button type="button" class="chip" data-free-cat="news">新聞</button>
-                <button type="button" class="chip" data-free-cat="fiction">小說</button>
-                <button type="button" class="chip is-active" data-free-cat="mixed">中英數混打</button>
-              </div>
-              <button type="button" class="ctrl-btn" id="jump-duel-btn">自動對決示範 →</button>
-            </div>
-
-            <div class="free-sample-strip" id="free-sample-strip" aria-label="載入例句到試打區"></div>
-
-            <div class="free-inputs">
-              <div class="input-field-row">
-                <label class="field-tag" for="free-context">前文</label>
-                <input type="text" id="free-context" class="wb-input wb-context-input" placeholder="游標前最多 64 字（選填，例如：這家店我以前）" autocomplete="off" spellcheck="false">
-              </div>
-              <div class="input-field-row">
-                <label class="field-tag" for="free-input">輸入</label>
-                <input type="text" id="free-input" class="wb-input wb-main-input" value="5k4 ek7 bug au/6 wu0 y94 vu." placeholder="請先切英文輸入法，直接敲大千鍵（如 ji3push2l4githubxk7 或 su3cl3）" autocomplete="off" spellcheck="false" aria-describedby="free-hint">
-                <button type="button" class="ctrl-btn" id="free-clear-btn" title="清空輸入與記憶">清空</button>
-              </div>
-              <div class="ime-switch-warn" id="free-ime-warn" role="alert" hidden>
-                <span class="ime-switch-warn-text">偵測到系統中文輸入法。網頁試打需直接接收實體鍵位，請先按 <kbd>Caps Lock</kbd> 或切換為<strong>英文輸入法（ABC）</strong>再直接敲大千注音鍵（例：<code>su3cl3</code> → 你好）。</span>
-                <button type="button" class="ctrl-btn" id="free-ime-clear-btn">清空重打</button>
-              </div>
-            </div>
-
-            <div class="wasm-bar" id="wasm-bar">
-              <div class="wasm-bar-top">
-                <button type="button" class="wasm-enable-btn" id="wasm-enable-btn" aria-pressed="false">啟用瀏覽器真引擎（WASM）</button>
-                <span class="wasm-status-badge" id="wasm-status-badge" aria-live="polite">目前：54 句實測對照</span>
-              </div>
-              <p class="wasm-memory-note" id="wasm-memory-note">約 19 MiB 先開打、背景 +13 MiB 語意校正，佔用約 300 MiB 記憶體（建議桌機；按鍵不出本機）</p>
-            </div>
-
-            <!-- Live Simulated Composition Stage -->
-            <div class="sim-stage" aria-live="polite">
-              <div class="sim-header">
-                <span class="sim-mode-tag">善解 v0.9.1 組字區</span>
-                <span class="sim-bopomofo" id="free-bopomofo">ㄓㄜˋ ㄍㄜ˙ bug ㄇㄧㄥˊ ㄊㄧㄢ ㄗㄞˋ ㄒㄧㄡ</span>
-              </div>
-              <div class="sim-composition-line">
-                <span class="editor-context" id="free-stage-context"></span><span class="editor-output is-right" id="free-stage-output">這個 bug 明天再修</span><span class="caret" aria-hidden="true"></span>
-              </div>
-
-              <!-- Authentic macOS 26 Single-Row Liquid Glass Prediction / Candidate Bar -->
-              <div class="pill-stage-row">
-                <div class="liquid-pill" id="free-pill" data-bar-mode="prediction">
-                  <div class="pill-candidates" id="free-candidates" aria-label="即時預測或游標候選列">
-                    <button type="button" class="cand" data-cand-idx="0"><b>⇥</b> 修正</button>
-                    <button type="button" class="cand" data-cand-idx="1">休</button>
-                    <button type="button" class="cand" data-cand-idx="2">修改</button>
-                    <button type="button" class="cand" data-cand-idx="3">休息</button>
-                    <button type="button" class="cand" data-cand-idx="4">修法</button>
-                    <button type="button" class="cand" data-cand-idx="5">修煉</button>
-                  </div>
-                  <span class="pill-chevron" id="free-pill-chevron" aria-hidden="true">
-                    <svg viewBox="0 0 12 12" width="10" height="10" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 4.25L6 7.75l3.5-3.5"/></svg>
-                  </span>
-                </div>
-                <div class="pill-right-actions">
-                  <button type="button" class="ctrl-btn" id="free-down-btn" aria-pressed="false" title="模擬按 ↓ 開啟游標處單排候選窗">↓ 游標候選</button>
-                  <button type="button" class="pred-pill" id="free-prediction-btn" hidden>
-                    <kbd>Tab</kbd> <span id="free-prediction-text"></span>
-                  </button>
-                  <button type="button" class="ctrl-btn" id="free-forget-btn" hidden title="忘記這條選字記憶">⌘⌫ 忘記</button>
-                </div>
-              </div>
-
-              <div class="sim-compare-row" id="free-apple-row">
-                <span class="cmp-badge cmp-badge-err">macOS 內建對照</span>
-                <span class="sim-apple-text" id="free-apple-output">這個咪贏天在修</span>
-                <span class="sim-source-note" id="free-source-note"></span>
-              </div>
-            </div>
-
-            <!-- Compact Virtual Daqian Key Strip -->
-            <div class="keypad-wrap">
-              <div class="keypad-head">
-                <span class="keypad-label" id="free-hint">點虛擬大千鍵或直接打標準鍵盤英文鍵／注音；按 ↓ 或點「游標候選」看真實單排候選窗</span>
-                <button type="button" class="ctrl-btn" id="toggle-keypad-btn" aria-expanded="false" aria-controls="virtual-keypad">展開大千鍵盤</button>
-              </div>
-              <div class="virtual-keypad" id="virtual-keypad" hidden></div>
-            </div>
-
-            <!-- Engine Trace & Honest Notice -->
-            <div class="trace-footer">
-              <div class="trace-pills" id="free-trace-pills">
-                <span class="trace-chip">通語 SJ-LM-7-9.7M</span>
-                <span class="trace-chip">會意重排：標準</span>
-              </div>
-              <p class="honest-notice" id="free-honest-notice">網頁預設對照表介面（54 句已全數經實機 VM 或真實核心 2ff55dcc 實測驗證；完整自由打字請啟用 WASM 或安裝善解輸入法 v0.9.1）。</p>
-            </div>
-          </div>
-
-          <!-- Mode 2: Categorized Sentence Corpus Browser -->
-          <div class="workbench-panel" id="panel-corpus" role="tabpanel" aria-labelledby="tab-corpus" hidden>
-            <div class="corpus-toolbar">
-              <div class="genre-pills" id="corpus-cat-tabs" role="tablist" aria-label="例句分類">
-                <button type="button" class="chip is-active" data-corpus-cat="colloquial">口語</button>
-                <button type="button" class="chip" data-corpus-cat="long">長句</button>
-                <button type="button" class="chip" data-corpus-cat="news">新聞</button>
-                <button type="button" class="chip" data-corpus-cat="fiction">小說</button>
-                <button type="button" class="chip" data-corpus-cat="mixed">中英數混打</button>
-              </div>
-              <span class="corpus-count" id="corpus-count"></span>
-            </div>
-            <div class="corpus-list" id="corpus-list">
-              <!-- Populated from ShanjieEngine.getByCategory; fallback below for no-JS -->
-            </div>
-            <noscript>
-              <ul class="noscript-duels">
-                <li><strong>口語</strong>：這家店真的超划算（出處：eval/dev/user-typing.txt:32）</li>
-                <li><strong>長句</strong>：我在網路上買了一個無線充電座和一包抗菌濕紙巾（出處：eval/dev/user-typing.txt:9）</li>
-                <li><strong>新聞</strong>：氣象署預估本週末東北季風增強北部與東半部將轉為濕涼天氣（原創新聞語氣，CLI 實測）</li>
-                <li><strong>小說</strong>：我買幾個橘子去你就在此地不要走動（公有領域：朱自清《背影》，1925，卒於 1948 年，CLI 實測）</li>
-                <li><strong>中英數混打</strong>：我 push 到 GitHub 了（實機 VM 驗證 seg4_C2）／我用Claude寫下午3點要交的PDF檔（真實核心實測）</li>
-              </ul>
-            </noscript>
-          </div>
-
-          <!-- Mode 3: Auto-Playing Dual-Track Scenario Duel (from Demo A) -->
-          <div class="workbench-panel" id="panel-duel" role="tabpanel" aria-labelledby="tab-duel" hidden>
-            <div class="duel-controls">
-              <div class="scenario-chips" role="tablist" aria-label="對決情境">
-                <button type="button" class="chip is-active" role="tab" aria-selected="true" data-scenario="github">中英混打・GitHub</button>
-                <button type="button" class="chip" role="tab" aria-selected="false" data-scenario="bug">同音字・明天再修</button>
-                <button type="button" class="chip" role="tab" aria-selected="false" data-scenario="chang">看前文・常常／嚐嚐</button>
-                <button type="button" class="chip" role="tab" aria-selected="false" data-scenario="rerank">停頓重排・一夜</button>
-                <button type="button" class="chip" role="tab" aria-selected="false" data-scenario="anime">動漫詞包・三角初華</button>
-              </div>
-              <div class="playback-controls">
-                <button type="button" class="ctrl-btn" id="duel-pause" aria-pressed="false" title="暫停或繼續自動輪播">
-                  <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <rect x="6" y="4" width="4" height="16"></rect>
-                    <rect x="14" y="4" width="4" height="16"></rect>
-                  </svg>
-                  <span id="duel-pause-label">暫停</span>
-                </button>
-                <button type="button" class="ctrl-btn" id="duel-replay" title="重播目前情境">
-                  <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <path d="M3 12a9 9 0 1 0 3-6.7L3 8"></path>
-                    <path d="M3 3v5h5"></path>
-                  </svg>
-                  <span>重播</span>
-                </button>
-              </div>
-            </div>
-
-            <div class="keystream-bar" aria-live="off">
-              <span class="keystream-label">同一串按鍵</span>
-              <code class="keystream-seq" id="duel-keys">ㄨㄛˇ push ㄉㄠˋ GitHub ㄌㄜ˙</code>
-            </div>
-
-            <div class="tracks">
-              <div class="track track-apple">
-                <div class="track-head">
-                  <span class="track-name">macOS 內建注音</span>
-                  <span class="track-status track-status-err" id="apple-badge">同音／英文誤判</span>
-                </div>
-                <div class="track-editor" aria-live="polite">
-                  <span class="editor-context" id="apple-context"></span><span class="editor-output is-wrong" id="apple-output">我調Ｇㄌㄧㄜ˙</span>
-                </div>
-              </div>
-
-              <div class="track track-shanjie">
-                <div class="track-head">
-                  <span class="track-name">善解 v0.9.1</span>
-                  <span class="track-status track-status-ok" id="shanjie-badge">通語整句解碼</span>
-                </div>
-                <div class="track-editor" aria-live="polite">
-                  <span class="editor-context" id="shanjie-context"></span><span class="editor-output is-right" id="shanjie-output">我 push 到 GitHub 了</span><span class="caret" aria-hidden="true"></span>
-                </div>
-                <div class="duel-pill-row">
-                  <div class="liquid-pill" id="duel-pill" data-bar-mode="none" hidden>
-                    <div class="pill-candidates" id="duel-pill-items"></div>
-                    <span class="pill-chevron" id="duel-pill-chevron" aria-hidden="true">
-                      <svg viewBox="0 0 12 12" width="10" height="10" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 4.25L6 7.75l3.5-3.5"/></svg>
-                    </span>
-                  </div>
-                  <div class="pill-rerank" id="duel-rerank-tag" hidden>
-                    <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                      <path d="M12 3l1.8 4.2L18 9l-4.2 1.8L12 15l-1.8-4.2L6 9l4.2-1.8z"></path>
-                    </svg>
-                    <span>會意小模型原地重排組字區</span>
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            <div class="engine-readout" id="duel-readout" aria-live="polite">
-              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <circle cx="12" cy="12" r="9"></circle>
-                <path d="M12 8v4l2.5 2.5"></path>
-              </svg>
-              <span id="duel-readout-text">中英混打自動判讀＋英文正式大小寫（GitHub），免切換輸入法。</span>
-            </div>
-          </div>
-
-          <div class="wb-mobile-desktop-note">
-            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <rect x="2" y="4" width="20" height="14" rx="2"></rect>
-              <path d="M8 20h8"></path>
-              <path d="M12 18v2"></path>
-            </svg>
-            <span>自由試打與瀏覽器真引擎（WASM）請以桌機開啟</span>
-          </div>
-        </div>
       </div>
     </div>
   </section>
@@ -599,7 +295,7 @@
           <article class="trap-item is-active" data-trap-panel="0">
             <div class="trap-meta">
               <span class="trap-bopomofo">ㄓㄜˋ ㄍㄜ˙ bug ㄇㄧㄥˊ ㄊㄧㄢ ㄗㄞˋ ㄒㄧㄡ</span>
-              <button type="button" class="ctrl-btn trap-load-btn" data-load-keys="5k4 ek7 bug au/6 wu0␣ y94 vu.␣" data-load-ctx="">載入自由試打</button>
+              <a class="ctrl-btn trap-try-link" href="/try?keys=5k4+ek7+bug+au%2F6+wu0%E2%90%A3+y94+vu.%E2%90%A3">到線上試打實測 →</a>
             </div>
             <div class="trap-compare">
               <div class="cmp-box cmp-wrong">
@@ -617,7 +313,7 @@
           <article class="trap-item" data-trap-panel="1">
             <div class="trap-meta">
               <span class="trap-bopomofo">他一邊聊天一邊吃飯 ＋ … ㄑㄧˋ ㄍㄨㄢˇ …</span>
-              <button type="button" class="ctrl-btn trap-load-btn" data-load-keys="w8␣ t␣ w94 dj94 g6 j4 d83 rup4 fu4 ej03 dk6 xk7 cl3 ru.3" data-load-ctx="他一邊聊天一邊吃飯">載入自由試打</button>
+              <a class="ctrl-btn trap-try-link" href="/try?keys=w8%E2%90%A3+t%E2%90%A3+w94+dj94+g6+j4+d83+rup4+fu4+ej03+dk6+xk7+cl3+ru.3&amp;ctx=%E4%BB%96%E4%B8%80%E9%82%8A%E8%81%8A%E5%A4%A9%E4%B8%80%E9%82%8A%E5%90%83%E9%A3%AF">到線上試打實測 →</a>
             </div>
             <div class="trap-compare">
               <div class="cmp-box cmp-wrong">
@@ -635,7 +331,7 @@
           <article class="trap-item" data-trap-panel="2">
             <div class="trap-meta">
               <span class="trap-bopomofo">我最喜歡這家店 ＋ ㄔㄤˊ ㄔㄤˊ ㄌㄞˊ</span>
-              <button type="button" class="ctrl-btn trap-load-btn" data-load-keys="t;6 t;6 x96" data-load-ctx="我最喜歡這家店">載入自由試打</button>
+              <a class="ctrl-btn trap-try-link" href="/try?keys=t%3B6+t%3B6+x96&amp;ctx=%E6%88%91%E6%9C%80%E5%96%9C%E6%AD%A1%E9%80%99%E5%AE%B6%E5%BA%97">到線上試打實測 →</a>
             </div>
             <div class="trap-compare">
               <div class="cmp-box cmp-wrong">
@@ -653,7 +349,7 @@
           <article class="trap-item" data-trap-panel="3">
             <div class="trap-meta">
               <span class="trap-bopomofo">那位老爺爺白鬍子長長的 ＋ … ㄒㄧㄢ ㄖㄣˊ …</span>
-              <button type="button" class="ctrl-btn trap-load-btn" data-load-keys="w8␣ y94 g0␣ g;4 vu.␣ vu/6 vu;4 ek4 vu0␣ bp6 u␣ u;4" data-load-ctx="那位老爺爺白鬍子長長的">載入自由試打</button>
+              <a class="ctrl-btn trap-try-link" href="/try?keys=w8%E2%90%A3+y94+g0%E2%90%A3+g%3B4+vu.%E2%90%A3+vu%2F6+vu%3B4+ek4+vu0%E2%90%A3+bp6+u%E2%90%A3+u%3B4&amp;ctx=%E9%82%A3%E4%BD%8D%E8%80%81%E7%88%BA%E7%88%BA%E7%99%BD%E9%AC%8D%E5%AD%90%E9%95%B7%E9%95%B7%E7%9A%84">到線上試打實測 →</a>
             </div>
             <div class="trap-compare">
               <div class="cmp-box cmp-wrong">
@@ -666,275 +362,6 @@
               </div>
             </div>
             <p class="trap-note">同一行游標前最多讀 64 個已送出的字，「白鬍子長長的」搭配修行語境導向「仙人」；前文出現過「先人」時，後文同音詞優先沿用「先人」。</p>
-          </article>
-        </div>
-      </div>
-    </div>
-  </section>
-
-  <!-- Section 3: Full Shipped v0.9.1 Feature Interactive Showcase (All 9 Modules) -->
-  <section class="section lab-section" id="features" aria-labelledby="features-heading">
-    <div class="container">
-      <div class="section-head">
-        <h2 id="features-heading">全功能互動示範工坊</h2>
-        <p class="section-sub">v0.9.1 已經出貨的每一項細節都在這裡——點切換即時看預設值、行為差異與設定開關位置。</p>
-      </div>
-
-      <div class="lab-shell">
-        <div class="lab-nav" role="tablist" aria-label="選擇要示範的功能">
-          <button type="button" class="lab-tab is-active" role="tab" aria-selected="true" data-lab-tab="pangu">1. 盤古之白（中英空格）</button>
-          <button type="button" class="lab-tab" role="tab" aria-selected="false" data-lab-tab="context">2. 看前文選字（64 字）</button>
-          <button type="button" class="lab-tab" role="tab" aria-selected="false" data-lab-tab="rerank">3. 語意校正（三段強度）</button>
-          <button type="button" class="lab-tab" role="tab" aria-selected="false" data-lab-tab="prediction">4. 即時預測按 Tab</button>
-          <button type="button" class="lab-tab" role="tab" aria-selected="false" data-lab-tab="english">5. 中英混打與混合詞</button>
-          <button type="button" class="lab-tab" role="tab" aria-selected="false" data-lab-tab="packs">6. 五類內建詞包</button>
-          <button type="button" class="lab-tab" role="tab" aria-selected="false" data-lab-tab="fuzzy">7. 模糊輸入與鄰鍵容錯</button>
-          <button type="button" class="lab-tab" role="tab" aria-selected="false" data-lab-tab="memory">8. 選字記憶與 ⌘⌫ 忘記</button>
-          <button type="button" class="lab-tab" role="tab" aria-selected="false" data-lab-tab="profile">9. 聊天／書面・變調・標點</button>
-        </div>
-
-        <div class="lab-stage">
-          <!-- Lab 1: Pangu Spacing -->
-          <article class="lab-pane is-active" data-lab-pane="pangu">
-            <div class="lab-pane-head">
-              <div>
-                <h3>盤古之白：中英文之間自動加空格</h3>
-                <p class="lab-meta-line">設定預設：<strong>關</strong>・位置：善解設定 → 選字 → 中英文之間自動加空格（送出時自動補空白）</p>
-              </div>
-              <label class="switch-pill">
-                <input type="checkbox" id="lab-pangu-toggle" data-setting-bool="cjkSpacing">
-                <span>開啟盤古之白（示範設定開啟時）</span>
-              </label>
-            </div>
-            <div class="lab-demo-grid">
-              <div class="lab-card">
-                <span class="lab-card-label">輸入原文</span>
-                <p class="lab-example">我用claude寫／2026年1月15日開會</p>
-                <span class="lab-card-label">目前設定輸出（<span id="lab-pangu-state">設定關閉時保持原樣</span>）</span>
-                <p class="lab-result" id="lab-pangu-samples">我用claude寫／2026年1月15日開會</p>
-              </div>
-              <div class="lab-card">
-                <label class="lab-card-label" for="lab-pangu-input">自己輸入中英數字混雜句子測試</label>
-                <input type="text" id="lab-pangu-input" class="wb-input" value="我用claude在macOS上寫PR，下午3點發版" autocomplete="off">
-                <span class="lab-card-label">即時盤古之白結果</span>
-                <p class="lab-result" id="lab-pangu-live">我用claude在macOS上寫PR，下午3點發版</p>
-              </div>
-            </div>
-            <p class="lab-foot-note">開啟「中英文之間自動加空格」時生效；未開啟時照你原本打出的字送出，不擅自加空白。</p>
-          </article>
-
-          <!-- Lab 2: Context (64 chars + Context Recurrence) -->
-          <article class="lab-pane" data-lab-pane="context">
-            <div class="lab-pane-head">
-              <div>
-                <h3>看前文選字：游標前最多 64 字與前文重現</h3>
-                <p class="lab-meta-line">預設：<strong>開</strong>・終端機（含 Orca）僅讀緊接 2 個漢字・密碼欄不讀前文</p>
-              </div>
-              <div class="seg-group" role="group" aria-label="切換前文語境">
-                <button type="button" class="seg-btn is-active" data-lab-ctx="myth">前文：神話傳說裡的</button>
-                <button type="button" class="seg-btn" data-lab-ctx="taste">前文：這間店的蛋糕很好吃</button>
-                <button type="button" class="seg-btn" data-lab-ctx="wiki">前文重現：剛才打開維基百科</button>
-              </div>
-            </div>
-            <div class="lab-demo-box" id="lab-ctx-display">
-              <div class="lab-line"><span>讀取游標前已送出的字：</span><strong id="lab-ctx-prev">神話傳說裡的</strong></div>
-              <div class="lab-line"><span>接著打注音：</span><code id="lab-ctx-zhuyin">ㄒㄧㄢ ㄖㄣˊ</code></div>
-              <div class="lab-line is-ok"><span>善解選出：</span><strong id="lab-ctx-out">仙人</strong></div>
-              <p class="lab-explain" id="lab-ctx-note">分好幾次送出的句子仍接得上；同一行、游標前 64 字出現過的詞（例如「維基」）再打同音詞時優先寫同一個寫法。</p>
-            </div>
-          </article>
-
-          <!-- Lab 3: Semantic Reranker -->
-          <article class="lab-pane" data-lab-pane="rerank">
-            <div class="lab-pane-head">
-              <div>
-                <h3>停頓時語意校正：會意 <code>SJ-SR-10-31M</code></h3>
-                <p class="lab-meta-line">約 3,057 萬參數・讀游標前最多 62 字・重排前 8 名・絕不產生新字</p>
-              </div>
-              <div class="seg-group" role="group" aria-label="示範語意校正強度">
-                <button type="button" class="seg-btn" data-setting-rerank="off">關閉</button>
-                <button type="button" class="seg-btn" data-setting-rerank="conservative">保守</button>
-                <button type="button" class="seg-btn is-active" data-setting-rerank="standard">標準（預設）</button>
-                <button type="button" class="seg-btn" data-setting-rerank="aggressive">積極</button>
-              </div>
-            </div>
-            <div class="lab-demo-box">
-              <div class="lab-line"><span>輸入注音：</span><code>ㄨㄛˇ ㄕ ㄇㄧㄢˊ ㄌㄜ˙ ㄧ ㄧㄝˋ</code>（CLI 與 WASM 實測）</div>
-              <div class="lab-rerank-compare">
-                <div class="rerank-col">
-                  <span class="lab-card-label">通語內部前 8 名排序（背景計算，不彈出整句選單）</span>
-                  <ol class="rerank-list" id="lab-rerank-before">
-                    <li>我失眠了一頁（初解第 1 名）</li>
-                    <li>我失眠了一夜（前 8 名候選）</li>
-                  </ol>
-                </div>
-                <div class="rerank-col">
-                  <span class="lab-card-label">停頓原地重排組字區（<span id="lab-rerank-mode-label">標準</span>）</span>
-                  <p class="lab-result" id="lab-rerank-after">我失眠了一夜</p>
-                  <p class="lab-explain" id="lab-rerank-explain">讀入游標前最後 62 個字元後，會意小模型只在既有的前 8 名整句候選之間挑最通順的一句，直接更新組字區底線文字。</p>
-                </div>
-              </div>
-            </div>
-          </article>
-
-          <!-- Lab 4: Real-Time Prediction -->
-          <article class="lab-pane" data-lab-pane="prediction">
-            <div class="lab-pane-head">
-              <div>
-                <h3>即時預測：打第一個注音列最多 9 項，按 <kbd>Tab</kbd> 採納</h3>
-                <p class="lab-meta-line">預設：<strong>開</strong>（選單可關）・往回找最多 5 個音節・不擅自替換畫面上的字</p>
-              </div>
-              <div class="seg-group" role="group" aria-label="切換即時預測範例">
-                <button type="button" class="seg-btn is-active" data-lab-pred="0">按 Shift 打「K」（實機）</button>
-                <button type="button" class="seg-btn" data-lab-pred="1">打「今天會議 ㄧˇ」接續</button>
-                <button type="button" class="seg-btn" data-lab-pred="2">打「這個 bug 明天再修」接續</button>
-              </div>
-            </div>
-            <div class="lab-demo-box">
-              <div class="lab-line"><span>已打組字：</span><strong id="lab-pred-input">K（粗底線英文段）</strong><button type="button" class="ctrl-btn" id="lab-pred-tab-btn" aria-pressed="false">模擬按 Tab 進入預測列</button></div>
-              <div class="lab-pred-bar" id="lab-pred-list" data-entered="false">
-                <button type="button" class="cand" data-pred-pick="K線"><b>⇥</b> K線</button>
-                <button type="button" class="cand" data-pred-pick="K歌">K歌</button>
-                <button type="button" class="cand" data-pred-pick="K書">K書</button>
-                <button type="button" class="cand" data-pred-pick="Kd">Kd</button>
-                <button type="button" class="cand" data-pred-pick="Kt">Kt</button>
-                <button type="button" class="cand" data-pred-pick="Kerr">Kerr</button>
-                <span class="pill-chevron" aria-hidden="true"><svg viewBox="0 0 12 12" width="10" height="10" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 4.25L6 7.75l3.5-3.5"/></svg></span>
-              </div>
-              <div class="lab-line is-ok"><span>按 <kbd>Tab</kbd> 或點選預測詞：</span><strong id="lab-pred-result">未進入時第一格顯示 ⇥ 且無藍底；按 Tab 進入後才顯示 1–9 與藍底膠囊</strong></div>
-            </div>
-          </article>
-
-          <!-- Lab 5: English Mixed Typing & 82 Hybrid Words -->
-          <article class="lab-pane" data-lab-pane="english">
-            <div class="lab-pane-head">
-              <div>
-                <h3>中英混打免切換・200+ 正式大小寫・82 個中英混合詞・單按 Shift</h3>
-                <p class="lab-meta-line">v0.9.1 預設開：英文留在組字區一起送出；數字列直打；按錯即時 <kbd>Esc</kbd> 退回注音</p>
-              </div>
-            </div>
-            <div class="lab-english-grid">
-              <div class="lab-card">
-                <span class="lab-card-label">200+ 產品與品牌正式大小寫（點試打）</span>
-                <div class="mini-chip-row">
-                  <button type="button" class="chip lab-en-chip" data-en-in="Github" data-en-out="GitHub">Github → GitHub</button>
-                  <button type="button" class="chip lab-en-chip" data-en-in="Chatgpt" data-en-out="ChatGPT">Chatgpt → ChatGPT</button>
-                  <button type="button" class="chip lab-en-chip" data-en-in="Macos" data-en-out="macOS">Macos → macOS</button>
-                  <button type="button" class="chip lab-en-chip" data-en-in="Iphone" data-en-out="iPhone">Iphone → iPhone</button>
-                </div>
-              </div>
-              <div class="lab-card">
-                <span class="lab-card-label">82 個中英混合詞（84 組讀音，v0.9.1 直出）</span>
-                <div class="mini-chip-row">
-                  <button type="button" class="chip lab-en-chip" data-en-in="K + ㄕㄨ" data-en-out="K書">K書</button>
-                  <button type="button" class="chip lab-en-chip" data-en-in="T + ㄒㄩˋ" data-en-out="T恤">T恤</button>
-                  <button type="button" class="chip lab-en-chip" data-en-in="cp + ㄓˊ" data-en-out="CP值">CP值</button>
-                  <button type="button" class="chip lab-en-chip" data-en-in="sim + ㄎㄚˇ" data-en-out="SIM卡">SIM卡</button>
-                  <button type="button" class="chip lab-en-chip" data-en-in="QR + ㄇㄚˇ" data-en-out="QR碼">QR碼</button>
-                  <button type="button" class="chip lab-en-chip" data-en-in="hold + ㄓㄨˋ" data-en-out="hold住">hold住</button>
-                </div>
-              </div>
-            </div>
-            <p class="lab-result" id="lab-en-output">點上方範例看自動轉換結果；單按 Shift 切換中英預設關（可在設定開啟，每個 App 各自記住）。</p>
-          </article>
-
-          <!-- Lab 6: 5 Word Packs -->
-          <article class="lab-pane" data-lab-pane="packs">
-            <div class="lab-pane-head">
-              <div>
-                <h3>五類內建詞包（設定 → 選字 → 詞包）</h3>
-                <p class="lab-meta-line">前四類預設開啟；「經典台詞」預設關閉・開關同步工作台</p>
-              </div>
-            </div>
-            <div class="packs-interactive">
-              <div class="pack-card-row">
-                <label class="toggle-chip"><input type="checkbox" data-setting-pack="acg" checked><span>動漫與遊戲（44,552 詞・預設開）</span></label>
-                <span class="pack-live" data-pack-preview="acg">開啟 → 三角初華／若葉睦／葬送的芙莉蓮</span>
-              </div>
-              <div class="pack-card-row">
-                <label class="toggle-chip"><input type="checkbox" data-setting-pack="it" checked><span>資訊與 AI（1,016 詞・預設開）</span></label>
-                <span class="pack-live" data-pack-preview="it">開啟 → 圖像生成／訓練集／螢幕保護器</span>
-              </div>
-              <div class="pack-card-row">
-                <label class="toggle-chip"><input type="checkbox" data-setting-pack="beauty" checked><span>美妝與保養（539 詞・預設開）</span></label>
-                <span class="pack-live" data-pack-preview="beauty">開啟 → 眉彩膏／細閃／界面活性劑</span>
-              </div>
-              <div class="pack-card-row">
-                <label class="toggle-chip"><input type="checkbox" data-setting-pack="meme" checked><span>迷因與實況用語（139 詞・預設開）</span></label>
-                <span class="pack-live" data-pack-preview="meme">開啟 → 可是瑞凡／計畫通／好耶</span>
-              </div>
-              <div class="pack-card-row">
-                <label class="toggle-chip"><input type="checkbox" data-setting-pack="quote"><span>經典台詞（208 列・預設關）</span></label>
-                <span class="pack-live" data-pack-preview="quote">關閉時不介入；開啟 → 原句與常打說法整句收錄</span>
-              </div>
-            </div>
-          </article>
-
-          <!-- Lab 7: Fuzzy Input & Adjacent Key -->
-          <article class="lab-pane" data-lab-pane="fuzzy">
-            <div class="lab-pane-head">
-              <div>
-                <h3>四組模糊輸入與標準排列鄰鍵打錯容錯</h3>
-                <p class="lab-meta-line">設定預設：<strong>全關</strong>・可於設定 → 選字 → 模糊輸入分別開啟</p>
-              </div>
-            </div>
-            <div class="lab-demo-grid">
-              <div class="lab-card">
-                <label class="toggle-chip"><input type="checkbox" id="lab-fuzzy-toggle" data-setting-bool="fuzzy"><span>開啟四組模糊音（ㄣ/ㄥ・ㄓ/ㄗ・ㄔ/ㄘ・ㄕ/ㄙ）</span></label>
-                <p class="lab-example">打 <code>ㄧㄥ ㄨㄟˋ</code> 或 <code>ㄓ ㄉㄠˋ</code>（打成 <code>ㄗ ㄉㄠˋ</code>）</p>
-                <p class="lab-result" id="lab-fuzzy-result">預設關閉：嚴格區分 ㄣ/ㄥ 與捲舌平舌音。</p>
-              </div>
-              <div class="lab-card">
-                <label class="toggle-chip"><input type="checkbox" id="lab-adj-toggle" data-setting-bool="adjacentKey"><span>開啟鄰鍵打錯容錯（僅標準排列）</span></label>
-                <p class="lab-example">標準排列同一列鄰鍵按偏（例如欲打「奶茶」誤按鄰鍵 <code>ㄋㄞˇ ㄐㄚˊ</code>）</p>
-                <p class="lab-result" id="lab-adj-result">預設關閉：只在開啟時容許標準排列同一列鄰鍵容錯。</p>
-              </div>
-            </div>
-          </article>
-
-          <!-- Lab 8: Selection Memory -->
-          <article class="lab-pane" data-lab-pane="memory">
-            <div class="lab-pane-head">
-              <div>
-                <h3>選字記憶：依前文分開記，絕不污染別句</h3>
-                <p class="lab-meta-line">逐字改選拼出 2–4 字自動成新詞・候選窗按 <kbd>⌘</kbd><kbd>⌫</kbd> 逐詞忘記或一次清除</p>
-              </div>
-              <button type="button" class="ctrl-btn" id="lab-mem-reset">⌘⌫ 清除示範記憶</button>
-            </div>
-            <div class="lab-demo-grid">
-              <div class="lab-card">
-                <span class="lab-card-label">情境 A：前文「來一口」＋ <code>ㄔㄤˊ ㄔㄤˊ</code></span>
-                <p class="lab-result" id="lab-mem-a-out">嚐嚐（或點下方改選）</p>
-                <div class="mini-chip-row">
-                  <button type="button" class="chip" id="lab-mem-pick-taste">在情境 A 改選「嚐嚐」</button>
-                </div>
-              </div>
-              <div class="lab-card">
-                <span class="lab-card-label">情境 B：前文「這家店我以前」＋ <code>ㄔㄤˊ ㄔㄤˊ</code></span>
-                <p class="lab-result" id="lab-mem-b-out">常常（完全不受情境 A 影響）</p>
-                <p class="lab-explain">單字與改選只在緊接相同前文時套用；逐字拼出 2–4 字詞（如人名）會自動記成新詞。</p>
-              </div>
-            </div>
-          </article>
-
-          <!-- Lab 9: Chat/Formal, Tone Sandhi, Punctuation -->
-          <article class="lab-pane" data-lab-pane="profile">
-            <div class="lab-pane-head">
-              <div>
-                <h3>聊天／書面切換、變調與口語讀音、Option 全形標點</h3>
-                <p class="lab-meta-line">聊天參考「常談」・書面看「連文」・變調與口語讀音預設開</p>
-              </div>
-            </div>
-            <div class="lab-demo-grid">
-              <div class="lab-card">
-                <label class="toggle-chip"><input type="checkbox" id="lab-sandhi-toggle" data-setting-bool="toneSandhi" checked><span>變調與口語讀音（預設開）</span></label>
-                <p class="lab-result lab-pairs" id="lab-sandhi-out"><span class="lab-pair"><code>ㄨㄛˊ ㄒㄧㄤˇ</code> <span class="lab-out">→ 我想</span></span> <span class="lab-pair"><code>ㄌㄧˋ ㄏㄞ˙</code> <span class="lab-out">→ 厲害</span></span> <span class="lab-pair"><code>ㄖㄜˋ ㄊㄥ ㄊㄥ</code> <span class="lab-out">→ 熱騰騰</span></span> <span class="lab-pair"><code>ㄋㄟˋ ㄍㄜ˙</code> <span class="lab-out">→ 那個</span></span></p>
-              </div>
-              <div class="lab-card">
-                <span class="lab-card-label">標準／倚天排列 ＋ Option 全形標點（v0.9.0 起）</span>
-                <p class="lab-example lab-pairs"><span class="lab-pair"><span class="lab-keys"><kbd>Option</kbd>＋<kbd>;</kbd></span> <span class="lab-out">出「；」</span></span> <span class="lab-pair"><span class="lab-keys"><kbd>Option</kbd>＋<kbd>Shift</kbd>＋<kbd>;</kbd></span> <span class="lab-out">出「：」</span></span> <span class="lab-pair"><span class="lab-keys"><kbd>Option</kbd>＋<kbd>[</kbd></span> <span class="lab-out">出「「」</span></span> <span class="lab-pair"><span class="lab-keys"><kbd>Option</kbd>＋<kbd>\</kbd></span> <span class="lab-out">出「、」</span></span></p>
-              </div>
-            </div>
           </article>
         </div>
       </div>
@@ -1327,6 +754,7 @@
 <footer class="site-footer">
   <div class="container footer-inner">
     <nav class="footer-links" aria-label="頁尾導覽">
+      <a href="/try">試打</a>
       <a href="/how">怎麼選字</a>
       <a href="/install">安裝</a>
       <a href="/guide">使用說明</a>
@@ -1351,15 +779,11 @@
         <span>善解輸入法（BopoMola）・台灣東岸曼波魚 <em>Mola mola</em></span>
       </span>
       <span aria-hidden="true">・</span>
-      <span>v0.9.1・Apache-2.0・最後更新：<time datetime="2026-11-28">2026-11-28</time></span>
+      <span>v0.9.1・Apache-2.0・最後更新：<time datetime="2026-11-29">2026-11-29</time></span>
     </p>
   </div>
 </footer>
 
-<!-- Swappable decoder hook: window.ShanjieEngine.decode(keys, { context, settings }) & setBackend(fn), ready for future browser WASM cdylib without wasm-bindgen-cli -->
-<script src="/engine-data.js" defer></script>
-<script src="/engine.js" defer></script>
-<script src="/wasm/shanjie-wasm-adapter.js" defer></script>
 <script src="/home.js" defer></script>
 </body>
 </html>
