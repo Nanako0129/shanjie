@@ -2350,6 +2350,20 @@ h2 {
   color: var(--ink);
 }
 
+.lab-pairs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 14px;
+}
+
+.lab-pair {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+
 .lab-result {
   margin: 0;
   padding: 8px 10px;
