@@ -964,6 +964,8 @@ mod purgeable {
         empty_rebuilds: usize,
         fallbacks: usize,
         #[cfg(test)]
+        restore_calls: usize,
+        #[cfg(test)]
         inject: Inject,
     }
 
@@ -1085,6 +1087,10 @@ mod purgeable {
                     dst[..self.elem_len / 2].fill(f32::NAN);
                     panic!("injected restore panic");
                 }
+                #[cfg(test)]
+                {
+                    g.restore_calls += 1;
+                }
                 restore(dst);
                 std::mem::forget(unwind);
                 g.populated = true;
@@ -1120,6 +1126,11 @@ mod purgeable {
         #[cfg(test)]
         pub(super) fn inject(&self, f: impl FnOnce(&mut Inject)) {
             f(&mut self.lock().inject)
+        }
+
+        #[cfg(test)]
+        pub(super) fn restore_calls(&self) -> usize {
+            self.lock().restore_calls
         }
 
         /// Test only: empty the region as the system would under memory pressure (only when unpinned: the system only empties volatile
@@ -1800,8 +1811,265 @@ impl TinyLm {
             return Ok(None);
         }
         let k = if key == SENTINEL && self.left_len.is_none() { "" } else { key };
-        let items: Vec<(&str, &str)> = cands.iter().map(|c| (k, *c)).collect();
-        self.ll_many(&items).map(Some)
+        self.rerank_ll_with(Backend::DEFAULT, cands, k).map(Some)
+    }
+
+    fn rerank_ll_with(&self, be: Backend, cands: &[&str], k: &str) -> Result<Vec<f64>, TinyLmError> {
+        self.rerank_ll_with_hook(be, cands, k, || {})
+    }
+
+    /// ITEM-E §3.1–§3.3: scores `cands` under shared key `k` by grouping non-empty candidates with
+    /// the same truncated prefix `&seq[..st]` (`[BOS] + k_eff`), running one packed prefix forward
+    /// pass with a single-call local KV cache, one packed suffix forward pass reading cached prefix
+    /// K/V then suffix K/V in exact ascending `tj` order, and one combined `mul_logits` pass that
+    /// computes shared first-token logits (`p = st - 1`) once per group. `between_passes` is a
+    /// no-op in production and lets tests force purgeable slabs empty between prefix and suffix.
+    fn rerank_ll_with_hook(
+        &self, be: Backend, cands: &[&str], k: &str, between_passes: impl FnOnce(),
+    ) -> Result<Vec<f64>, TinyLmError> {
+        let seqs = cands.iter().map(|c| self.sequence(k, c)).collect::<Result<Vec<_>, _>>()?;
+        // SEC-11: no scored position (every candidate empty): return all 0 without pinning any slab.
+        if seqs.iter().all(|(q, st)| q.len() <= *st) {
+            return Ok(vec![0.0; seqs.len()]);
+        }
+        let groups = group_by_effective_prefix(&seqs);
+        // §3.2 (rev 6.4): on Apple Accelerate, small models (`d < APPLE_PREFIX_KV_MIN_D`) can cross
+        // Accelerate's small-matrix micro-kernel boundary when prefix/suffix row counts shrink; fall
+        // back to `ll_batch` without running the §3.2/§3.3 split. `Backend::Plain` is unrestricted.
+        #[cfg(target_vendor = "apple")]
+        let apple_small_model = be == Backend::Accelerate && self.d < APPLE_PREFIX_KV_MIN_D;
+        #[cfg(not(target_vendor = "apple"))]
+        let apple_small_model = false;
+        // §3.1 singleton fast path + §3.2 Apple small-model gate: run single-pass `ll_batch`.
+        if apple_small_model || !groups.iter().any(|g| g.members.len() >= 2) {
+            let mut out = Vec::with_capacity(seqs.len());
+            for chunk in seqs.chunks(BATCH) {
+                out.extend(self.ll_batch(be, chunk));
+            }
+            return Ok(out);
+        }
+        #[cfg(test)]
+        prefix_kv_counter::inc();
+
+        let (d, h) = (self.d, self.n_head);
+        let dh = d / h;
+        let scale = (dh as f32).sqrt();
+
+        // Pack every group's prefix contiguously (zero PAD rows).
+        let mut pre_spans: Vec<(usize, usize)> = Vec::with_capacity(groups.len());
+        let mut r_pre = 0usize;
+        for g in &groups {
+            let len = g.prefix.len();
+            pre_spans.push((r_pre, len));
+            r_pre += len;
+        }
+
+        // Pack every non-empty candidate's full suffix (all tokens of `c`, including the final token; zero PAD).
+        struct SuffixItem {
+            cand_idx: usize,
+            group_idx: usize,
+            suf_off: usize,
+            suf_len: usize,
+        }
+        let mut suf_items: Vec<SuffixItem> = Vec::with_capacity(seqs.len());
+        let mut r_suf = 0usize;
+        let mut max_seq_len = 0usize;
+        for (gi, g) in groups.iter().enumerate() {
+            let pre_len = g.prefix.len();
+            for &cand_idx in &g.members {
+                let seq_len = seqs[cand_idx].0.len();
+                let suf_len = seq_len - pre_len;
+                suf_items.push(SuffixItem { cand_idx, group_idx: gi, suf_off: r_suf, suf_len });
+                r_suf += suf_len;
+                max_seq_len = max_seq_len.max(seq_len);
+            }
+        }
+
+        // --- Pass 1 (§3.2): Prefix forward pass + single-call local KV cache ---
+        let mut x_pre = vec![0f32; r_pre * d];
+        let mut emb_tmp = vec![0f32; d];
+        for (g, &(pre_off, pre_len)) in groups.iter().zip(&pre_spans) {
+            for ti in 0..pre_len {
+                self.emb_row(g.prefix[ti] as usize, &mut emb_tmp);
+                let p = &self.pos[ti * d..][..d];
+                let r = pre_off + ti;
+                x_pre[r * d..(r + 1) * d].iter_mut().zip(emb_tmp.iter().zip(p)).for_each(|(o, (a, b))| *o = a + b);
+            }
+        }
+
+        let mut kv_cache: Vec<(Vec<f32>, Vec<f32>)> = Vec::with_capacity(self.layers.len());
+        let mut s = vec![0f32; max_seq_len];
+        for l in &self.layers {
+            let mut qkv_pre = bias_rows(&l.qkv_b, r_pre);
+            self.mul(be, &layer_norm(&x_pre, &l.ln1_w, &l.ln1_b), &l.qkv_w, &mut qkv_pre, (r_pre, d, 3 * d), false);
+
+            let mut k_layer = Vec::with_capacity(r_pre * d);
+            let mut v_layer = Vec::with_capacity(r_pre * d);
+            for row in qkv_pre.chunks_exact(3 * d) {
+                k_layer.extend_from_slice(&row[d..2 * d]);
+                v_layer.extend_from_slice(&row[2 * d..3 * d]);
+            }
+            kv_cache.push((k_layer, v_layer));
+
+            let mut att_pre = vec![0f32; r_pre * d];
+            for &(pre_off, pre_len) in &pre_spans {
+                for hd in 0..h {
+                    for ti in 0..pre_len {
+                        let q = &qkv_pre[(pre_off + ti) * 3 * d + hd * dh..][..dh];
+                        for tj in 0..=ti {
+                            let k = &qkv_pre[(pre_off + tj) * 3 * d + d + hd * dh..][..dh];
+                            s[tj] = q.iter().zip(k).map(|(a, b)| a * b).sum::<f32>() / scale;
+                        }
+                        let m = s[..=ti].iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                        // Scalar exp on both paths: identical to `hidden()`.
+                        s[..=ti].iter_mut().for_each(|e| *e = (*e - m).exp());
+                        let sum: f32 = s[..=ti].iter().sum();
+                        let o = &mut att_pre[(pre_off + ti) * d + hd * dh..][..dh];
+                        for tj in 0..=ti {
+                            let v = &qkv_pre[(pre_off + tj) * 3 * d + 2 * d + hd * dh..][..dh];
+                            o.iter_mut().zip(v).for_each(|(o, v)| *o += s[tj] / sum * v);
+                        }
+                    }
+                }
+            }
+            let mut proj = bias_rows(&l.proj_b, r_pre);
+            self.mul(be, &att_pre, &l.proj_w, &mut proj, (r_pre, d, d), false);
+            x_pre.iter_mut().zip(&proj).for_each(|(a, b)| *a += b);
+            let mut f = bias_rows(&l.fc1_b, r_pre);
+            self.mul(be, &layer_norm(&x_pre, &l.ln2_w, &l.ln2_b), &l.fc1_w, &mut f, (r_pre, d, 4 * d), false);
+            gelu(be, &mut f);
+            let mut o = bias_rows(&l.fc2_b, r_pre);
+            self.mul(be, &f, &l.fc2_w, &mut o, (r_pre, 4 * d, d), false);
+            x_pre.iter_mut().zip(&o).for_each(|(a, b)| *a += b);
+        }
+
+        // Final LayerNorm of each group's last prefix position (`p = st - 1`) for §3.3 shared logits.
+        let mut last_pre_x = Vec::with_capacity(groups.len() * d);
+        for &(pre_off, pre_len) in &pre_spans {
+            let last_r = pre_off + pre_len - 1;
+            last_pre_x.extend_from_slice(&x_pre[last_r * d..(last_r + 1) * d]);
+        }
+        drop(x_pre);
+        let last_pre_lnf = layer_norm(&last_pre_x, &self.lnf_w, &self.lnf_b);
+
+        between_passes();
+
+        // --- Pass 2 (§3.2): Suffix forward pass using cached prefix K, V ---
+        let mut x_suf = vec![0f32; r_suf * d];
+        for item in &suf_items {
+            let pre_len = pre_spans[item.group_idx].1;
+            let seq = &seqs[item.cand_idx].0;
+            for rel in 0..item.suf_len {
+                let abs_pos = pre_len + rel;
+                self.emb_row(seq[abs_pos] as usize, &mut emb_tmp);
+                let p = &self.pos[abs_pos * d..][..d];
+                let r = item.suf_off + rel;
+                x_suf[r * d..(r + 1) * d].iter_mut().zip(emb_tmp.iter().zip(p)).for_each(|(o, (a, b))| *o = a + b);
+            }
+        }
+
+        for (li, l) in self.layers.iter().enumerate() {
+            let mut qkv_suf = bias_rows(&l.qkv_b, r_suf);
+            self.mul(be, &layer_norm(&x_suf, &l.ln1_w, &l.ln1_b), &l.qkv_w, &mut qkv_suf, (r_suf, d, 3 * d), false);
+
+            let (k_pre, v_pre) = &kv_cache[li];
+            let mut att_suf = vec![0f32; r_suf * d];
+            for item in &suf_items {
+                let (pre_off, pre_len) = pre_spans[item.group_idx];
+                let (suf_off, suf_len) = (item.suf_off, item.suf_len);
+                for hd in 0..h {
+                    for rel in 0..suf_len {
+                        let abs_ti = pre_len + rel;
+                        let q = &qkv_suf[(suf_off + rel) * 3 * d + hd * dh..][..dh];
+                        for tj in 0..pre_len {
+                            let k = &k_pre[(pre_off + tj) * d + hd * dh..][..dh];
+                            s[tj] = q.iter().zip(k).map(|(a, b)| a * b).sum::<f32>() / scale;
+                        }
+                        for rj in 0..=rel {
+                            let k = &qkv_suf[(suf_off + rj) * 3 * d + d + hd * dh..][..dh];
+                            s[pre_len + rj] = q.iter().zip(k).map(|(a, b)| a * b).sum::<f32>() / scale;
+                        }
+                        let m = s[..=abs_ti].iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                        // Scalar exp on both paths: identical to `hidden()`.
+                        s[..=abs_ti].iter_mut().for_each(|e| *e = (*e - m).exp());
+                        let sum: f32 = s[..=abs_ti].iter().sum();
+                        let o = &mut att_suf[(suf_off + rel) * d + hd * dh..][..dh];
+                        for tj in 0..pre_len {
+                            let v = &v_pre[(pre_off + tj) * d + hd * dh..][..dh];
+                            o.iter_mut().zip(v).for_each(|(o, v)| *o += s[tj] / sum * v);
+                        }
+                        for rj in 0..=rel {
+                            let v = &qkv_suf[(suf_off + rj) * 3 * d + 2 * d + hd * dh..][..dh];
+                            o.iter_mut().zip(v).for_each(|(o, v)| *o += s[pre_len + rj] / sum * v);
+                        }
+                    }
+                }
+            }
+            let mut proj = bias_rows(&l.proj_b, r_suf);
+            self.mul(be, &att_suf, &l.proj_w, &mut proj, (r_suf, d, d), false);
+            x_suf.iter_mut().zip(&proj).for_each(|(a, b)| *a += b);
+            let mut f = bias_rows(&l.fc1_b, r_suf);
+            self.mul(be, &layer_norm(&x_suf, &l.ln2_w, &l.ln2_b), &l.fc1_w, &mut f, (r_suf, d, 4 * d), false);
+            gelu(be, &mut f);
+            let mut o = bias_rows(&l.fc2_b, r_suf);
+            self.mul(be, &f, &l.fc2_w, &mut o, (r_suf, 4 * d, d), false);
+            x_suf.iter_mut().zip(&o).for_each(|(a, b)| *a += b);
+        }
+        drop(kv_cache);
+        let lnf_suf = layer_norm(&x_suf, &self.lnf_w, &self.lnf_b);
+
+        // --- Pass 3 (§3.3): One combined `mul_logits` for shared first-token rows + remaining suffix rows ---
+        let rem_rows_cap = r_suf - suf_items.len();
+        let mut logits_in = Vec::with_capacity((groups.len() + rem_rows_cap) * d);
+        logits_in.extend_from_slice(&last_pre_lnf);
+        let mut rem_targets: Vec<(usize, usize)> = Vec::with_capacity(rem_rows_cap);
+        for item in &suf_items {
+            let pre_len = pre_spans[item.group_idx].1;
+            let seq = &seqs[item.cand_idx].0;
+            for rel in 0..item.suf_len - 1 {
+                let r = item.suf_off + rel;
+                logits_in.extend_from_slice(&lnf_suf[r * d..(r + 1) * d]);
+                rem_targets.push((item.cand_idx, seq[pre_len + rel + 1] as usize));
+            }
+        }
+
+        let v = self.v;
+        let total_rows = groups.len() + rem_targets.len();
+        let mut logits = vec![0f32; total_rows * v];
+        self.mul_logits(be, &logits_in, &mut logits, (total_rows, d, v));
+
+        let (mut ll, mut e) = (vec![0f64; seqs.len()], vec![0f32; v]);
+        let (shared_logits, rem_logits) = logits.split_at_mut(groups.len() * v);
+        // §3.3: compute max, exp, and f64 log_sum once per group for `p = st - 1` (first candidate char).
+        for (z, g) in shared_logits.chunks_exact_mut(v).zip(&groups) {
+            let m = z.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+            // Capture every member's `z[first_tok] - m` before mutating `z` in place (matches `ll_batch` bit-for-bit).
+            let zts: Vec<(usize, f32)> = g
+                .members
+                .iter()
+                .map(|&cand_idx| {
+                    let (q, st) = &seqs[cand_idx];
+                    (cand_idx, z[q[*st] as usize] - m)
+                })
+                .collect();
+            z.iter_mut().for_each(|x| *x -= m);
+            exp_into(be, z, &mut e);
+            let sum: f64 = e.iter().map(|&x| x as f64).sum();
+            let log_sum = sum.ln();
+            for (cand_idx, zt) in zts {
+                ll[cand_idx] += (zt as f64 - log_sum) / LN10;
+            }
+        }
+        // Remaining suffix positions (`p = st ..= seq.len() - 2`), added in ascending order per candidate.
+        for (z, &(cand_idx, target)) in rem_logits.chunks_exact_mut(v).zip(&rem_targets) {
+            let m = z.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+            let zt = z[target] - m;
+            z.iter_mut().for_each(|x| *x -= m);
+            exp_into(be, z, &mut e);
+            let sum: f64 = e.iter().map(|&x| x as f64).sum();
+            ll[cand_idx] += (zt as f64 - sum.ln()) / LN10;
+        }
+        Ok(ll)
     }
 
     /// `rerank` with the colloquial term (docs/spec/semantic-rerank.md §4, §4.4): the same first `TOPK`
@@ -2002,6 +2270,16 @@ impl TinyLm {
         s
     }
 
+    #[cfg(all(test, target_vendor = "apple"))]
+    fn total_restore_calls(&self) -> usize {
+        self.slabs().map(|s| s.restore_calls()).sum()
+    }
+
+    #[cfg(all(test, target_vendor = "apple"))]
+    fn slab_pin_counts(&self) -> Vec<usize> {
+        self.slabs().map(|s| s.counts().pin_ok).collect()
+    }
+
     /// Row `id` of the embedding (d values) into `out`. An int8 embedding restores just that row from the file (SEC-09: the lookup never pins
     /// the 20 MiB restored embedding); the values are the ones the whole restored matrix holds.
     fn emb_row(&self, id: usize, out: &mut [f32]) {
@@ -2159,6 +2437,74 @@ fn gelu(be: Backend, x: &mut [f32]) {
     let mut t = vec![0f32; u.len()];
     tanh_into(be, &u, &mut t);
     x.iter_mut().zip(&t).for_each(|(v, t)| *v = 0.5 * *v * (1.0 + t));
+}
+
+/// ITEM-E §3.2 (rev 6.4 / 6.4.1): minimum model dimension `d` for which Apple `Backend::Accelerate`
+/// runs the §3.2/§3.3 shared prefix-KV and shared first-token logits split.
+///
+/// Measured on Apple M6 / macOS 27.0 (identical under both MULTI and SINGLE BLAS threading):
+/// - Small-matrix micro-kernel switches (up to 4,235 ULP vs larger `m`): `d = 16` at `m < 16`,
+///   `d = 32` at `m <= 11`, `d = 64` at `m*k*n <= 24,576` (`proj`/`qkv`/`logits`), and `d = 96`
+///   (`proj`) at `m = 2`.
+/// - Single 0-ULP equivalence class ranges measured:
+///   - `d = 128`: `proj`/`qkv`/`fc1`/`fc2` and `logits(V=120, 256)` measured for `m = 2..=128`.
+///   - `d = 256` and `d = 384`: `proj` measured for `m = 2..=600`.
+///   - `d = 512` (shipped `tinylm.sjtl`): `qkv`/`proj`/`fc1`/`fc2` measured for `m = 2..=1024`,
+///     and `logits(V=10378)` measured for `m = 2..=128`.
+///
+/// The threshold is set to `256` rather than `128` because `d = 128` `proj` at `m = 2` is
+/// `m*k*n = 32,768` (only 1.3x above M6's `24,576` switch point, and M1–M3 CI runners are
+/// unmeasured), while `d = 256` at `m = 2` is `131,072` and the shipped model (`d = 512`) is
+/// `524,288`. Consequently, on Apple `Backend::Accelerate`, batch-composition invariance of `(k, c)`
+/// scores holds only for `d >= 256` (small models `d <= 96` can still vary with batch size on
+/// Accelerate, matching pre-ITEM-E behavior). `Backend::Plain` is unrestricted.
+#[cfg(target_vendor = "apple")]
+const APPLE_PREFIX_KV_MIN_D: usize = 256;
+
+/// Test-only (ITEM-E §5 #3 rev 6.4): thread-local counter of invocations that actually enter
+/// the §3.2/§3.3 shared prefix-KV + shared first-token logits path (not `pub`, not in `PurgeableStats`).
+#[cfg(test)]
+mod prefix_kv_counter {
+    use std::cell::Cell;
+
+    std::thread_local! {
+        static SHARED_PATH_CALLS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn inc() {
+        SHARED_PATH_CALLS.with(|c| c.set(c.get() + 1));
+    }
+
+    pub(super) fn count() -> usize {
+        SHARED_PATH_CALLS.with(|c| c.get())
+    }
+}
+
+/// One effective-prefix group for `rerank_ll` (ITEM-E §3.1): all non-empty candidates whose
+/// truncated `[BOS] + k_eff` prefix (`&seq[..st]`) is identical.
+struct PrefixGroup {
+    /// Truncated prefix tokens `[BOS] + k_eff` (length >= 1).
+    prefix: Vec<u32>,
+    /// Indices into `seqs` (and the returned `ll` vector) belonging to this group, in input order.
+    members: Vec<usize>,
+}
+
+/// Groups non-empty sequences (`q.len() > st`) by exact truncated prefix `&q[..st]` in
+/// deterministic first-seen order (ITEM-E §3.1). Empty candidates (`q.len() <= st`) are omitted.
+fn group_by_effective_prefix(seqs: &[(Vec<u32>, usize)]) -> Vec<PrefixGroup> {
+    let mut groups: Vec<PrefixGroup> = Vec::new();
+    for (idx, (q, st)) in seqs.iter().enumerate() {
+        if q.len() <= *st {
+            continue;
+        }
+        let prefix = &q[..*st];
+        if let Some(g) = groups.iter_mut().find(|g| g.prefix.as_slice() == prefix) {
+            g.members.push(idx);
+        } else {
+            groups.push(PrefixGroup { prefix: prefix.to_vec(), members: vec![idx] });
+        }
+    }
+    groups
 }
 
 /// Which of `cands` (the n-gram's first candidates of one stretch; `syl` are the readings its first one used, `Lexicon::path_readings`) the rerank must not choose (docs/spec/decoder.md §3.6
@@ -2328,6 +2674,58 @@ mod tests {
         }
         b.extend_from_slice(&[7u8; 32]);
         (0..v - 3).for_each(|i| b.extend_from_slice(&(0x4e00 + i as u32).to_le_bytes()));
+        put_mat(&mut b, &mut st, store, v, d);
+        put_mat(&mut b, &mut st, store, ctx, d);
+        put_vec(&mut b, &mut st, d, 1.0);
+        put_vec(&mut b, &mut st, d, 0.0);
+        for _ in 0..n_layer {
+            put_vec(&mut b, &mut st, d, 1.0);
+            put_vec(&mut b, &mut st, d, 0.0);
+            put_mat(&mut b, &mut st, store, d, 3 * d);
+            put_vec(&mut b, &mut st, 3 * d, 0.0);
+            put_mat(&mut b, &mut st, store, d, d);
+            put_vec(&mut b, &mut st, d, 0.0);
+            put_vec(&mut b, &mut st, d, 1.0);
+            put_vec(&mut b, &mut st, d, 0.0);
+            put_mat(&mut b, &mut st, store, d, 4 * d);
+            put_vec(&mut b, &mut st, 4 * d, 0.0);
+            put_mat(&mut b, &mut st, store, 4 * d, d);
+            put_vec(&mut b, &mut st, d, 0.0);
+        }
+        b
+    }
+
+    /// A random SJTL0006 boundary-format file (magic `SJTL0006`, version 6, header 256 bytes,
+    /// `flags = 1`, `left_len`, `boundary_k`, `V - 4` vocab chars + `[SEP]` at id `V - 1`,
+    /// 3 profile triples, all-zero KN SHA; ITEM-E §5 #3).
+    #[allow(clippy::too_many_arguments)]
+    fn random_file_v6(
+        store: Store, n_layer: usize, n_head: usize, d: usize, ctx: usize, v: usize, left_len: usize, boundary_k: usize,
+    ) -> Vec<u8> {
+        assert!(v >= 4 && ctx >= 3 && (1..=ctx - 2).contains(&left_len) && (1..=ctx - 2).contains(&boundary_k));
+        let mut st = 0x6c62_272e_07bb_0142u64;
+        let mut b = Vec::new();
+        b.extend_from_slice(MAGIC_V6);
+        for x in [VERSION_V6, (store == Store::Int8) as u32, n_layer as u32, n_head as u32, d as u32, ctx as u32, v as u32] {
+            b.extend_from_slice(&x.to_le_bytes());
+        }
+        for x in [0.7f64, 2.0, 0.7, 2.0] {
+            b.extend_from_slice(&x.to_le_bytes());
+        }
+        b.extend_from_slice(&[7u8; 32]); // ng_sha (end of HEADER = 100)
+        for x in [0.0f64, 0.0] {
+            b.extend_from_slice(&x.to_le_bytes()); // chat_delta, formal_delta (end of HEADER_V2 = 116)
+        }
+        // 4 extra triples: chat conservative/aggressive, formal conservative/aggressive (end of HEADER_V3 = 212)
+        for x in [0.5f64, 2.0, 0.2, 0.9, 1.5, 0.0, 0.5, 2.0, 0.2, 0.9, 1.5, 0.0] {
+            b.extend_from_slice(&x.to_le_bytes());
+        }
+        b.extend_from_slice(&[0u8; 32]); // all-zero kn_sha (end of HEADER_V4 = 244)
+        for x in [left_len as u32, 1u32, boundary_k as u32] {
+            b.extend_from_slice(&x.to_le_bytes()); // left_len, flags=1 (boundary), boundary_k (end of HEADER_V6 = 256)
+        }
+        assert_eq!(b.len(), HEADER_V6);
+        (0..v - 4).for_each(|i| b.extend_from_slice(&(0x4e00 + i as u32).to_le_bytes()));
         put_mat(&mut b, &mut st, store, v, d);
         put_mat(&mut b, &mut st, store, ctx, d);
         put_vec(&mut b, &mut st, d, 1.0);
@@ -4797,5 +5195,482 @@ mod tests {
         println!(
             "§3.8(g) gemm BLAS single-threaded hook test PASSED: orig={orig}, Round1(MULTI->SINGLE->MULTI) & Round2(SINGLE->SINGLE->SINGLE) OK on m=1 & m=2 (NT/TB)"
         );
+    }
+
+    // ---- ITEM-E Commit 2 (§3.1–§3.3, §5 #3): effective-prefix grouping, single-call KV cache & shared logits ----
+
+    /// ITEM-E §3.1 / §5 #3: candidates are grouped by their exact *truncated* prefix `&seq[..st]`
+    /// (`[BOS] + k_eff`), not raw `k`: long `k` splits different-length candidates into distinct
+    /// groups, while short `k` (no truncation) puts different-length candidates into one shared group.
+    #[test]
+    fn item_e_prefix_kv_grouping() {
+        let ch = |i: u32| char::from_u32(0x4e00 + i).unwrap();
+        let word = |ids: &[u32]| -> String { ids.iter().map(|&i| ch(i)).collect() };
+
+        // Small v1 model with ctx = 10 (ctx - 1 = 9)
+        let m = TinyLm::parse(&random_file_dims(Store::F32, 1, 2, 16, 10, 40)).unwrap();
+        let long_k = word(&[0, 1, 2, 3, 4, 5, 6, 7, 8]); // 9 chars
+        let short_k = word(&[0, 1, 2]); // 3 chars
+        let c1a = word(&[10]);
+        let c1b = word(&[11]);
+        let c2a = word(&[12, 13]);
+        let c2b = word(&[14, 15]);
+        let c3 = word(&[16, 17, 18]);
+        let c4 = word(&[19, 20, 21, 22]);
+
+        // 1. Long k + mixed candidate lengths -> grouped by truncated k_eff in first-seen order
+        let seqs_long: Vec<_> = [c1a.as_str(), c2a.as_str(), c3.as_str(), c1b.as_str(), c2b.as_str()]
+            .into_iter()
+            .map(|c| m.sequence(&long_k, c).unwrap())
+            .collect();
+        let g_long = group_by_effective_prefix(&seqs_long);
+        assert_eq!(g_long.len(), 3, "lengths 1, 2, 3 under full-length k must split into 3 groups");
+        assert_eq!(g_long[0].members, vec![0, 3]);
+        assert_eq!(g_long[1].members, vec![1, 4]);
+        assert_eq!(g_long[2].members, vec![2]);
+        assert_eq!(g_long[0].prefix, vec![BOS, 4, 5, 6, 7, 8, 9, 10, 11]); // k[1..9] (ids 1+3..8+3)
+        assert_eq!(g_long[1].prefix, vec![BOS, 5, 6, 7, 8, 9, 10, 11]); // k[2..9]
+        assert_eq!(g_long[2].prefix, vec![BOS, 6, 7, 8, 9, 10, 11]); // k[3..9]
+
+        // 2. Short k (no truncation) + different candidate lengths 1, 2, 3, 4 -> one shared group
+        let seqs_short: Vec<_> = [c1a.as_str(), c2a.as_str(), c3.as_str(), c4.as_str()]
+            .into_iter()
+            .map(|c| m.sequence(&short_k, c).unwrap())
+            .collect();
+        let g_short = group_by_effective_prefix(&seqs_short);
+        assert_eq!(g_short.len(), 1, "untruncated short k must put all lengths into 1 shared group");
+        assert_eq!(g_short[0].members, vec![0, 1, 2, 3]);
+        assert_eq!(g_short[0].prefix, vec![BOS, 3, 4, 5]);
+
+        // 3. Empty candidate omitted from groups; distinct truncated lengths stay singleton groups
+        let seqs_empty: Vec<_> = ["", c1a.as_str(), c2a.as_str(), c3.as_str()]
+            .into_iter()
+            .map(|c| m.sequence(&long_k, c).unwrap())
+            .collect();
+        let g_empty = group_by_effective_prefix(&seqs_empty);
+        assert_eq!(g_empty.len(), 3);
+        assert_eq!(g_empty[0].members, vec![1]);
+        assert_eq!(g_empty[1].members, vec![2]);
+        assert_eq!(g_empty[2].members, vec![3]);
+
+        // 4. v6 boundary model with SEP_CHAR: SEP maps to v - 1 and truncating past SEP splits groups
+        let m6 = TinyLm::parse(&random_file_v6(Store::F32, 1, 2, 16, 10, 40, 8, 2)).unwrap();
+        assert_eq!(m6.left_len(), Some(8));
+        assert_eq!(m6.boundary_k(), Some(2));
+        let k_sep: String = [ch(0), SEP_CHAR, ch(1), ch(2), ch(3), SEP_CHAR, ch(4), ch(5), ch(6)].into_iter().collect();
+        let seqs_v6: Vec<_> = [c1a.as_str(), c3.as_str(), c1b.as_str()]
+            .into_iter()
+            .map(|c| m6.sequence(&k_sep, c).unwrap())
+            .collect();
+        let g_v6 = group_by_effective_prefix(&seqs_v6);
+        assert_eq!(g_v6.len(), 2);
+        assert_eq!(g_v6[0].members, vec![0, 2]);
+        assert_eq!(g_v6[1].members, vec![1]);
+        assert_eq!(g_v6[0].prefix, vec![BOS, 39, 4, 5, 6, 39, 7, 8, 9]); // starts with [SEP] (39)
+        assert_eq!(g_v6[1].prefix, vec![BOS, 5, 6, 39, 7, 8, 9]); // truncated past first [SEP]
+    }
+
+    /// ITEM-E §3.1–§3.3 / §5 #3 (rev 6.4): prefix-KV + shared first-token logits matches
+    /// per-candidate `ll_many_with` bit-for-bit across v1 & v6 models (`F32` & `Int8`), short &
+    /// long keys, mixed/singleton/shared groups, UNK, `[SEP]`, empty candidates, `ctx - 1`
+    /// boundary, and `TooLong`:
+    /// - `Backend::Plain` (all platforms): both `d = 64` and `d = 256` random v1 & v6 models.
+    /// - Apple `RouteA` & `Sme`: `d = 256` random v1 & v6 models (`d >= APPLE_PREFIX_KV_MIN_D`)
+    ///   plus shipped `data/lm/tinylm.sjtl` (`d = 512`).
+    #[test]
+    fn item_e_prefix_kv_matches_per_candidate_bit_for_bit() {
+        let ch = |i: u32| char::from_u32(0x4e00 + i).unwrap();
+        let word = |ids: &[u32]| -> String { ids.iter().map(|&i| ch(i)).collect() };
+
+        let check_model = |label: &str, m: &TinyLm, be: Backend, is_v6: bool| {
+            let ctx = m.ctx();
+            let short_k = word(&[0, 1, 2]);
+            let long_k: String = (0..ctx - 1).map(|i| ch((i % 30) as u32)).collect();
+            let unk_k: String = [ch(1), '\u{9fff}', ch(2), ch(3), '\u{9fff}', ch(4), ch(5), ch(6)].into_iter().collect();
+
+            let c1a = word(&[10]);
+            let c1b = word(&[11]);
+            let c1c = word(&[12]);
+            let c2a = word(&[10, 13]);
+            let c2b = word(&[10, 14]);
+            let c3a = word(&[10, 15, 16]);
+            let c3b = word(&[11, 17, 18]);
+            let c4a = word(&[10, 19, 20, 21]);
+            let c_unk1: String = ['\u{9fff}', ch(10)].into_iter().collect();
+            let c_unk2: String = [ch(10), '\u{9fff}', ch(11)].into_iter().collect();
+            let c_max: String = (0..ctx - 1).map(|i| ch((20 + i % 30) as u32)).collect();
+
+            // (case_name, expect_shared_path_call, k, cands)
+            let mut cases: Vec<(&str, usize, String, Vec<String>)> = vec![
+                // Single shared group: short k, mixed lengths 1..4, shared first token
+                ("short_k_shared", 1, short_k.clone(), vec![c1a.clone(), c1b.clone(), c2a.clone(), c3a.clone(), c4a.clone(), c2b.clone()]),
+                // Mixed multi-candidate groups + singleton group under full-length k
+                ("long_k_mixed", 1, long_k.clone(), vec![c1a.clone(), c2a.clone(), c1b.clone(), c3a.clone(), c2b.clone(), c4a.clone(), c1c.clone()]),
+                // All-singleton groups (exercises singleton fast path -> delta == 0)
+                ("long_k_singletons", 0, long_k.clone(), vec![c1a.clone(), c2a.clone(), c3a.clone(), c4a.clone()]),
+                // UNK in k and c + shared first token across 5 candidates
+                ("unk_and_shared_first", 1, unk_k, vec![c1a.clone(), c2a.clone(), c2b.clone(), c_unk1, c_unk2]),
+                // Empty candidate mixed with shared-prefix non-empty candidates
+                ("empty_mixed", 1, long_k.clone(), vec![String::new(), c1a.clone(), c1b.clone(), c2a.clone(), c2b.clone()]),
+                // SEC-11 all-empty candidates (short-circuits before counter -> delta == 0)
+                ("all_empty", 0, long_k.clone(), vec![String::new(), String::new()]),
+                // Exact ctx - 1 candidate (k truncated to empty => [BOS] only) alongside shorter candidates
+                ("ctx_minus_1_boundary", 1, long_k.clone(), vec![c_max, c2a.clone(), c2b.clone(), c3a.clone(), c3b.clone()]),
+            ];
+
+            if is_v6 {
+                let k_sep_short: String = [ch(0), SEP_CHAR, ch(1), ch(2)].into_iter().collect();
+                let k_sep_long: String = (0..ctx - 1)
+                    .map(|i| if i % 4 == 1 { SEP_CHAR } else { ch((i % 30) as u32) })
+                    .collect();
+                // Candidate containing '\0' (must map to UNK in candidate, NOT [SEP], matching `sequence`)
+                let c_nul: String = [ch(10), SEP_CHAR, ch(11)].into_iter().collect();
+                cases.push(("v6_sep_short", 1, k_sep_short, vec![c1a.clone(), c2a.clone(), c3a.clone(), c_nul.clone()]));
+                cases.push(("v6_sep_long", 1, k_sep_long, vec![c1a.clone(), c1b.clone(), c2a.clone(), c2b.clone(), c3a.clone(), c_nul]));
+            }
+
+            for (case_name, want_shared, k, owned_cands) in &cases {
+                let cands: Vec<&str> = owned_cands.iter().map(String::as_str).collect();
+                let items: Vec<(&str, &str)> = cands.iter().map(|&c| (k.as_str(), c)).collect();
+                let want = m.ll_many_with(be, &items).unwrap();
+                let before = prefix_kv_counter::count();
+                let got = m.rerank_ll_with(be, &cands, k).unwrap();
+                let delta = prefix_kv_counter::count() - before;
+                assert_eq!(
+                    delta, *want_shared,
+                    "{label} [{be:?}] case={case_name}: shared prefix-KV counter delta={delta} != expected {want_shared}"
+                );
+                assert_eq!(bits(&got), bits(&want), "{label} [{be:?}] case={case_name} bit mismatch");
+            }
+
+            // TooLong error matches `ll_many_with`
+            let too_long: String = (0..ctx).map(|i| ch((i % 20) as u32)).collect();
+            assert_eq!(m.rerank_ll_with(be, &[c1a.as_str(), too_long.as_str()], &long_k), Err(TinyLmError::TooLong));
+
+            // End-to-end `rerank` parity (including SENTINEL on v1 vs v6)
+            if be == Backend::DEFAULT {
+                let cands = [c1a.as_str(), c1b.as_str(), c2a.as_str(), c2b.as_str()];
+                let ng = [0.0, -0.2, -0.4, -0.6];
+                for key in [SENTINEL, short_k.as_str(), long_k.as_str()] {
+                    let (_, ll_got) = m.rerank(&ng, &cands, key, (0.7, f64::INFINITY, 0.0), &[], &Default::default()).unwrap();
+                    let k_eff = if key == SENTINEL && m.left_len().is_none() { "" } else { key };
+                    let items: Vec<(&str, &str)> = cands.iter().map(|&c| (k_eff, c)).collect();
+                    let ll_want = m.ll_many_with(be, &items).unwrap();
+                    assert_eq!(bits(&ll_got.unwrap()), bits(&ll_want), "{label} rerank(key={key:?}) mismatch");
+                }
+            }
+        };
+
+        // Backend::Plain (all platforms): d = 64 (random_file scale) AND d = 256 random v1 & v6 models.
+        let models_d64: [(&str, Vec<u8>, bool); 4] = [
+            ("v1_f32_d64", random_file_dims(Store::F32, 2, 4, 64, 12, 120), false),
+            ("v1_q8_d64", random_file_dims(Store::Int8, 2, 4, 64, 12, 120), false),
+            ("v6_f32_d64", random_file_v6(Store::F32, 2, 4, 64, 16, 120, 12, 3), true),
+            ("v6_q8_d64", random_file_v6(Store::Int8, 2, 4, 64, 16, 120, 12, 3), true),
+        ];
+        for (name, bytes, is_v6) in &models_d64 {
+            let m_plain = TinyLm::parse(bytes).unwrap();
+            check_model(&format!("{name}/plain"), &m_plain, Backend::Plain, *is_v6);
+        }
+
+        let models_d256: [(&str, Vec<u8>, bool); 4] = [
+            ("v1_f32_d256", random_file_dims(Store::F32, 2, 4, 256, 12, 120), false),
+            ("v1_q8_d256", random_file_dims(Store::Int8, 2, 4, 256, 12, 120), false),
+            ("v6_f32_d256", random_file_v6(Store::F32, 2, 4, 256, 16, 120, 12, 3), true),
+            ("v6_q8_d256", random_file_v6(Store::Int8, 2, 4, 256, 16, 120, 12, 3), true),
+        ];
+
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        let mut printed_skip = false;
+
+        for (name, bytes, is_v6) in &models_d256 {
+            // Portable Backend::Plain on every platform (Linux, Windows, macOS)
+            let m_plain = TinyLm::parse(bytes).unwrap();
+            check_model(&format!("{name}/plain"), &m_plain, Backend::Plain, *is_v6);
+
+            // Apple Route A (d = 256 >= APPLE_PREFIX_KV_MIN_D)
+            #[cfg(target_vendor = "apple")]
+            {
+                let m_ra = TinyLm::parse_with_route_a(bytes).unwrap();
+                check_model(&format!("{name}/route-a"), &m_ra, Backend::Accelerate, *is_v6);
+            }
+
+            // macOS aarch64 SME (d = 256 >= APPLE_PREFIX_KV_MIN_D)
+            #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+            if tinylm_sme::sme_available() {
+                let m_sme = TinyLm::parse_with_sme(bytes).unwrap();
+                check_model(&format!("{name}/sme"), &m_sme, Backend::Accelerate, *is_v6);
+            } else if !printed_skip {
+                println!("SKIPPED: no SME");
+                printed_skip = true;
+            }
+        }
+
+        // Shipped v6 boundary model (`data/lm/tinylm.sjtl`, d = 512) on Apple Route A & SME
+        #[cfg(target_vendor = "apple")]
+        {
+            let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+            let path = root.join("data/lm/tinylm.sjtl");
+            let cands = ["真", "針", "真的", "針的", "真好看", "針好看", "真的很好", "真棒"];
+            let long_before = "昨天下午我和朋友在台北信義區逛街的時候，突然下了一場超大的午後雷陣雨，我們只好趕快跑進旁邊的咖啡廳避雨，順便點了一杯熱拿鐵，結果聊著聊著發現今天天氣";
+
+            let check_shipped = |label: &str, m: &TinyLm| {
+                let k_long4 = m.key_for_len(long_before, 4);
+                let k_long1 = m.key_for_len(long_before, 1);
+                for (tag, k) in [("short", "今天天氣"), ("long_k4_shared", k_long4.as_str()), ("long_k1_split", k_long1.as_str())] {
+                    let items: Vec<(&str, &str)> = cands.iter().map(|&c| (k, c)).collect();
+                    let want = m.ll_many_with(Backend::Accelerate, &items).unwrap();
+                    let before = prefix_kv_counter::count();
+                    let got = m.rerank_ll_with(Backend::Accelerate, &cands, k).unwrap();
+                    let delta = prefix_kv_counter::count() - before;
+                    assert_eq!(delta, 1, "shipped/{label}/{tag}: expected shared prefix-KV delta=1, got {delta}");
+                    assert_eq!(bits(&got), bits(&want), "shipped/{label}/{tag} bit mismatch");
+                }
+            };
+
+            let m_ra = TinyLm::load_with_route_a(&path).unwrap();
+            check_shipped("route-a", &m_ra);
+
+            #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+            if tinylm_sme::sme_available() {
+                let m_sme = TinyLm::load_with_sme(&path).unwrap();
+                check_shipped("sme", &m_sme);
+            }
+        }
+    }
+
+    /// ITEM-E §3.2 / §5 #3 (rev 6.4): verifies the Apple small-model gate (`APPLE_PREFIX_KV_MIN_D = 256`):
+    /// - `d = 64` on `Backend::Accelerate` (default/SME and Route A) bypasses the shared prefix-KV
+    ///   path (counter delta == 0) and matches `ll_many_with` bit-for-bit;
+    /// - `d = 64` on `Backend::Plain` is unrestricted and enters the shared prefix-KV path (delta == 1);
+    /// - `d = 256` on `Backend::Accelerate` (v1 & v6, Route A and SME) enters the shared prefix-KV
+    ///   path (delta == 1) and matches `ll_many_with` bit-for-bit.
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn item_e_apple_small_model_prefix_kv_gate() {
+        let ch = |i: u32| char::from_u32(0x4e00 + i).unwrap();
+        let word = |ids: &[u32]| -> String { ids.iter().map(|&i| ch(i)).collect() };
+        let k = word(&[0, 1, 2]);
+        let c1a = word(&[10]);
+        let c1b = word(&[11]);
+        let c2a = word(&[10, 12]);
+        let c2b = word(&[10, 13]);
+        let cands = [c1a.as_str(), c1b.as_str(), c2a.as_str(), c2b.as_str()];
+        let items: Vec<(&str, &str)> = cands.iter().map(|&c| (k.as_str(), c)).collect();
+
+        let check_gate = |label: &str, m: &TinyLm, be: Backend, want_delta: usize| {
+            let want = m.ll_many_with(be, &items).unwrap();
+            let before = prefix_kv_counter::count();
+            let got = m.rerank_ll_with(be, &cands, &k).unwrap();
+            let delta = prefix_kv_counter::count() - before;
+            assert_eq!(
+                delta, want_delta,
+                "{label} ({be:?}, d={}): shared prefix-KV counter delta={delta}, expected {want_delta} (APPLE_PREFIX_KV_MIN_D={APPLE_PREFIX_KV_MIN_D})",
+                m.d
+            );
+            assert_eq!(bits(&got), bits(&want), "{label} ({be:?}, d={}): bit mismatch vs ll_many_with", m.d);
+            delta
+        };
+
+        // 1. d = 64 on Backend::Accelerate -> bypassed (delta == 0)
+        let f32_64 = random_file(false);
+        let q8_64 = random_file(true);
+        let d_f32_def = check_gate("d64_f32_default", &TinyLm::parse(&f32_64).unwrap(), Backend::Accelerate, 0);
+        let d_q8_def = check_gate("d64_q8_default", &TinyLm::parse(&q8_64).unwrap(), Backend::Accelerate, 0);
+        let d_q8_ra = check_gate("d64_q8_route_a", &TinyLm::parse_with_route_a(&q8_64).unwrap(), Backend::Accelerate, 0);
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        if tinylm_sme::sme_available() {
+            check_gate("d64_q8_sme", &TinyLm::parse_with_sme(&q8_64).unwrap(), Backend::Accelerate, 0);
+        }
+
+        // 2. d = 64 on Backend::Plain -> unrestricted (delta == 1)
+        let d_plain_64 = check_gate("d64_q8_plain", &TinyLm::parse(&q8_64).unwrap(), Backend::Plain, 1);
+
+        // 3. d = 256 (v1 & v6) on Backend::Accelerate -> enters shared prefix-KV (delta == 1)
+        let v1_256 = random_file_dims(Store::Int8, 2, 4, 256, 16, 120);
+        let v6_256 = random_file_v6(Store::Int8, 2, 4, 256, 16, 120, 12, 3);
+        let d_v1_ra = check_gate("d256_v1_route_a", &TinyLm::parse_with_route_a(&v1_256).unwrap(), Backend::Accelerate, 1);
+        let d_v6_ra = check_gate("d256_v6_route_a", &TinyLm::parse_with_route_a(&v6_256).unwrap(), Backend::Accelerate, 1);
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        if tinylm_sme::sme_available() {
+            check_gate("d256_v1_sme", &TinyLm::parse_with_sme(&v1_256).unwrap(), Backend::Accelerate, 1);
+            check_gate("d256_v6_sme", &TinyLm::parse_with_sme(&v6_256).unwrap(), Backend::Accelerate, 1);
+        } else {
+            println!("SKIPPED: no SME");
+        }
+
+        println!(
+            "§3.2 Apple small-model gate PASSED (APPLE_PREFIX_KV_MIN_D={APPLE_PREFIX_KV_MIN_D}): d64_accel=({d_f32_def},{d_q8_def},{d_q8_ra}), d64_plain={d_plain_64}, d256_accel=({d_v1_ra},{d_v6_ra})"
+        );
+    }
+
+    /// ITEM-E §5 #3 (e): after warmup on a `d = 256` (`>= APPLE_PREFIX_KV_MIN_D`) int8 model, two
+    /// subsequent `rerank_ll` calls exercise the shared prefix-KV path, allocate no new slabs,
+    /// trigger no unprompted restores (`restore_calls` delta <= `empty_rebuilds` delta, immune to
+    /// real OS memory pressure), keep `fallbacks == 0`, and stay within the §3.2/§3.5 pin-count
+    /// bounds (`<= 2` pins per linear matrix per call, `<= 1` pin for `emb` per call).
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn prefix_kv_no_extra_restore() {
+        let ch = |i: u32| char::from_u32(0x4e00 + i).unwrap();
+        let word = |ids: &[u32]| -> String { ids.iter().map(|&i| ch(i)).collect() };
+        let bytes = random_file_dims(Store::Int8, 2, 4, 256, 64, 120);
+        let k: String = (0..62).map(|i| ch((i % 50) as u32)).collect();
+        let c1a = word(&[60]);
+        let c1b = word(&[61]);
+        let c2a = word(&[62, 63]);
+        let c2b = word(&[64, 65]);
+        let c3a = word(&[66, 67, 68]);
+        let cands = [c1a.as_str(), c1b.as_str(), c2a.as_str(), c2b.as_str(), c3a.as_str()];
+
+        let check = |label: &str, m: &TinyLm| {
+            // Warmup call: allocates and populates every slab once via the shared prefix-KV path.
+            let c_warm0 = prefix_kv_counter::count();
+            let _ = m.rerank_ll_with(Backend::Accelerate, &cands, &k).unwrap();
+            let c_warm1 = prefix_kv_counter::count();
+            assert_eq!(
+                c_warm1 - c_warm0,
+                1,
+                "{label}: warmup must enter shared prefix-KV: counter {c_warm0}->{c_warm1} (delta={})",
+                c_warm1 - c_warm0
+            );
+            let s0 = m.purgeable_stats();
+            assert_eq!(s0.check(), Ok(()), "{label}: warmup s0.check() failed: {s0:?}");
+            let r0 = m.total_restore_calls();
+            let pins0 = m.slab_pin_counts();
+            assert_eq!(
+                pins0.len(),
+                s0.slab_count,
+                "{label}: pins0.len()={} != slab_count={}",
+                pins0.len(),
+                s0.slab_count
+            );
+
+            // Two more reranks with no injected purge.
+            let c0 = prefix_kv_counter::count();
+            let _ = m.rerank_ll_with(Backend::Accelerate, &cands, &k).unwrap();
+            let _ = m.rerank_ll_with(Backend::Accelerate, &cands, &k).unwrap();
+            let c1 = prefix_kv_counter::count();
+            let s1 = m.purgeable_stats();
+            let r1 = m.total_restore_calls();
+            let pins1 = m.slab_pin_counts();
+
+            assert_eq!(
+                c1 - c0,
+                2,
+                "{label}: expected 2 shared prefix-KV calls across 2 reranks: counter {c0}->{c1} (delta={})",
+                c1 - c0
+            );
+            assert_eq!(
+                s1.alloc_ok,
+                s0.alloc_ok,
+                "{label}: unexpected slab allocation after warmup: alloc_ok {} -> {} (delta={})",
+                s0.alloc_ok,
+                s1.alloc_ok,
+                s1.alloc_ok.saturating_sub(s0.alloc_ok)
+            );
+            assert_eq!(s1.fallbacks, 0, "{label}: unexpected Mach fallback: fallbacks={} (stats={s1:?})", s1.fallbacks);
+            assert_eq!(s1.check(), Ok(()), "{label}: post-rerank s1.check() failed: {s1:?}");
+            assert!(
+                r1 - r0 <= s1.empty_rebuilds - s0.empty_rebuilds,
+                "{label}: extra restore without kernel purge: restore_delta={} ({r0}->{r1}), empty_rebuilds_delta={} ({}->{})",
+                r1 - r0,
+                s1.empty_rebuilds - s0.empty_rebuilds,
+                s0.empty_rebuilds,
+                s1.empty_rebuilds
+            );
+            // §3.5: emb slab pinned at most 1x per rerank_ll (<= 2 across 2 calls);
+            // §3.2: every linear matrix pinned at most 2x per rerank_ll (<= 4 across 2 calls).
+            assert!(
+                pins1[0] - pins0[0] <= 2,
+                "{label}: emb pin delta={} ({}->{}) > 2",
+                pins1[0] - pins0[0],
+                pins0[0],
+                pins1[0]
+            );
+            for idx in 1..pins1.len() {
+                assert!(
+                    pins1[idx] - pins0[idx] <= 4,
+                    "{label}: linear slab {idx} pin delta={} ({}->{}) > 4",
+                    pins1[idx] - pins0[idx],
+                    pins0[idx],
+                    pins1[idx]
+                );
+            }
+        };
+
+        check("default", &TinyLm::parse(&bytes).unwrap());
+        check("route-a", &TinyLm::parse_with_route_a(&bytes).unwrap());
+
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        if tinylm_sme::sme_available() {
+            check("sme", &TinyLm::parse_with_sme(&bytes).unwrap());
+        }
+    }
+
+    /// ITEM-E §5 #3 (f): forcing slabs empty (both `emb` — SME int8 panel on SME path / f32 on
+    /// Route A — and layer 0 `qkv`) between the prefix pass and the suffix pass on a `d = 256`
+    /// (`>= APPLE_PREFIX_KV_MIN_D`) int8 model recovers cleanly and stays bit-for-bit identical
+    /// to per-candidate `ll_many_with`.
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn prefix_kv_survives_purge_between_passes() {
+        let ch = |i: u32| char::from_u32(0x4e00 + i).unwrap();
+        let word = |ids: &[u32]| -> String { ids.iter().map(|&i| ch(i)).collect() };
+        let bytes = random_file_dims(Store::Int8, 2, 4, 256, 64, 120);
+        let k: String = (0..62).map(|i| ch((i % 50) as u32)).collect();
+        let c1a = word(&[60]);
+        let c1b = word(&[61]);
+        let c2a = word(&[62, 63]);
+        let c2b = word(&[64, 65]);
+        let c3a = word(&[66, 67, 68]);
+        let cands = [c1a.as_str(), c1b.as_str(), c2a.as_str(), c2b.as_str(), c3a.as_str()];
+        let items: Vec<(&str, &str)> = cands.iter().map(|&c| (k.as_str(), c)).collect();
+
+        let check = |label: &str, m: &TinyLm| {
+            // Compute per-candidate reference (also allocates & warms all slabs).
+            let want = bits(&m.ll_many_with(Backend::Accelerate, &items).unwrap());
+            let eb0 = m.purgeable_stats().empty_rebuilds;
+
+            let c0 = prefix_kv_counter::count();
+            let mut hook_ran = false;
+            let got = m
+                .rerank_ll_with_hook(Backend::Accelerate, &cands, &k, || {
+                    hook_ran = true;
+                    let sl = slabs(m);
+                    assert!(sl[0].force_empty(), "{label}: emb slab must be volatile between passes");
+                    assert!(sl[1].force_empty(), "{label}: layer 0 qkv slab must be volatile between passes");
+                })
+                .unwrap();
+            let c1 = prefix_kv_counter::count();
+
+            assert_eq!(
+                c1 - c0,
+                1,
+                "{label}: expected 1 shared prefix-KV call: counter {c0}->{c1} (delta={})",
+                c1 - c0
+            );
+            assert!(hook_ran, "{label}: between_passes hook must execute on shared-prefix path");
+            assert_eq!(bits(&got), want, "{label}: purge between passes altered LL bits");
+            let s = m.purgeable_stats();
+            assert!(
+                s.empty_rebuilds >= eb0 + 2,
+                "{label}: expected >= 2 empty rebuilds (emb + layer0 qkv), got {} -> {} (delta={})",
+                eb0,
+                s.empty_rebuilds,
+                s.empty_rebuilds.saturating_sub(eb0)
+            );
+            assert_eq!(s.fallbacks, 0, "{label}: unexpected Mach fallback: fallbacks={} (stats={s:?})", s.fallbacks);
+            assert_eq!(s.check(), Ok(()), "{label}: post-purge s.check() failed: {s:?}");
+        };
+
+        check("route-a", &TinyLm::parse_with_route_a(&bytes).unwrap());
+
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        if tinylm_sme::sme_available() {
+            check("sme", &TinyLm::parse_with_sme(&bytes).unwrap());
+        } else {
+            println!("SKIPPED: no SME");
+        }
     }
 }
