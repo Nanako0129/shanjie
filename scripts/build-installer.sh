@@ -2,7 +2,7 @@
 # Build 安裝善解輸入法.app (docs/spec/install-and-update.md §5.2, §7.1, §7.2): the installer executable,
 # Info.plist, localized names, the bundled install-ime.sh and the licenses. Never launches it.
 #
-#   scripts/build-installer.sh <out dir> [shanjie-<version>.zip]
+#   scripts/build-installer.sh <out dir> [bopomola-<version>.zip]
 #
 # With the zip: it is copied into Resources/ and the bundle is ad-hoc signed (local and CI checks).
 # Without it: an unsigned skeleton, which release.yml's sign job completes with the notarized zip
@@ -17,7 +17,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 fail() { echo "error: $*" >&2; exit 1; }
 
-[ "$#" -ge 1 ] && [ "$#" -le 2 ] || fail "usage: $0 <out dir> [shanjie-<version>.zip]"
+[ "$#" -ge 1 ] && [ "$#" -le 2 ] || fail "usage: $0 <out dir> [bopomola-<version>.zip]"
 OUT_DIR="$1"
 ZIP="${2:-}"
 # rm -rf below acts on $OUT_DIR/安裝善解輸入法.app: keep it inside the repository.
@@ -29,7 +29,7 @@ VERSION="${SHANJIE_VERSION:-}"
 if [ -n "$ZIP" ]; then
   [ -f "$ZIP" ] || fail "$ZIP not found"
   # The installer finds the zip by its own version, so the name must match.
-  [ "$(basename "$ZIP")" = "shanjie-$VERSION.zip" ] || fail "the zip must be named shanjie-$VERSION.zip"
+  [ "$(basename "$ZIP")" = "bopomola-$VERSION.zip" ] || fail "the zip must be named bopomola-$VERSION.zip"
 fi
 
 # docs/spec/install-and-update.md §5.6 step 6: the root stage accepts only the CFBundleVersion compiled into the
@@ -86,11 +86,11 @@ EOF
 plutil -lint "$APP/Contents/Info.plist" >/dev/null
 
 if [ -n "$ZIP" ]; then
-  cp "$ZIP" "$RES/shanjie-$VERSION.zip"
+  cp "$ZIP" "$RES/bopomola-$VERSION.zip"
   # Ad-hoc, hardened runtime, no entitlements; no --deep: the zip is a resource, not nested code.
   codesign --force --sign - --options runtime "$APP"
   codesign --verify --strict --deep "$APP"
-  echo "built $APP ($VERSION, ad-hoc, with shanjie-$VERSION.zip)"
+  echo "built $APP ($VERSION, ad-hoc, with bopomola-$VERSION.zip)"
 else
   echo "built $APP ($VERSION, unsigned skeleton without the input method zip)"
 fi

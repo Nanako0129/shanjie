@@ -25,6 +25,12 @@ public enum InstallerPlan: Equatable, Sendable {
 
     /// The shipping bundle ID, the only one the installer installs.
     public static let shippingBundleID = "com.nyanako.inputmethod.shanjie"
+
+    /// The bundled input-method archive basename (without `.zip`) inside
+    /// `安裝善解輸入法.app/Contents/Resources/` (docs/spec/install-and-update.md §5.2).
+    public static func bundledZipBaseName(version: String) -> String {
+        "bopomola-\(version)"
+    }
 }
 
 /// docs/spec/install-and-update.md §5.3: the two options on the welcome screen.

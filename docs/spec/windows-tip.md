@@ -857,7 +857,7 @@ Rust、`cdylib`、靜態 CRT，三個匯出函式（`windows/installer-ca`）：
   - `binaries -Out <資料夾> [-Timing]`：一次 cargo 呼叫以 `release-ids` 建 `shanjie-tip`、`shanjie-host`、`shanjie-installer-ca`（`-Timing` 多開 `timing`，只用來看標記符號，不做套件），放在自己的 `--target-dir`，把三個檔複製成 `shanjie_tip.dll`、`shanjie-host.exe`、`installer-ca.dll`。`SHANJIE_BUILD_ID`（呼叫端設）是 `shanjie-win-proto` 的 `BUILD_HASH`（§5.3）的來源，所以另一個值會產出位元組不同的 DLL 與 exe。
   - `msi -Bin <資料夾> -Out <檔> [-Variant A|T]`：印出並斷言 WiX 的版本（runner 內建的 WiX 3，至少 3.14.1），寫出產生的檔（署名檔），跑 `candle` 與 `light`。
 - CI 的 `windows-msi` job（windows-2025，`needs: changes`，略過條件同 `core`，逾時 45 分鐘，用 pwsh；先裝規定版本的 Rust）依序：下載並核對模型；以 `release-ids` 跑 `shanjie-win-proto`、`shanjie-host`、`shanjie-tip`、`shanjie-installer-ca` 的測試；建 A 與 C 的 DLL 與 exe（C 另一個 `--target-dir`、另一個 `SHANJIE_BUILD_ID`）；**簽章步驟（空的、有名字：只印「not signed in CI」，之後在這裡簽 `shanjie_tip.dll`、`shanjie-host.exe`、`installer-ca.dll`）**；建三份 MSI；**簽章步驟（簽 MSI）**；核對 A；核對改壞的複本與 T；帶 `timing` 的建置；A 的 SHA-256；上傳 artifact（保留 7 天）。憑證之後只放發版 workflow 的受保護環境，不進 `pull_request` 的 CI。
-  - **A**：要出貨的那一份，版號 `0.0.<run_number>`，檔名 `shanjie-<版號>-x64.msi`。
+  - **A**：要出貨的那一份，版號 `0.0.<run_number>`，檔名 `bopomola-<版號>-x64.msi`。
   - **T**：只給 VM 驗收用，版號同 A，多一個延後動作 `TestFail`（`WIXFAILWHENDEFERRED=1` 時啟動一個不存在的檔案而失敗，排在 `DeleteSettings` 之前），檔名 `…-x64-test-fail.msi`。
   - **C**：只給 VM 驗收用，版號 `0.0.<run_number+1>`，DLL 與 exe 另建一次，位元組與 A 不同（job 印出兩組 SHA-256 並斷言不同），檔名 `…-x64-test-upgrade.msi`。
   - artifact `windows-msi`：三份 MSI 與 A 的 SHA-256 檔。
