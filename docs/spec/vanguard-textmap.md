@@ -68,7 +68,7 @@ TextMap 2.0 檔：標頭（`VERSION 2.0`、`TYPE TYPING`、`READING_SEPARATOR -`
 唯音 5.1.0 的第三方建置規範（`3rdPartyBuildToolCompliance.md` §4）只要第三方辭典提供 meta（2）、簡體（5）、繁體（6）三個表；其餘各表（4、7、8、9、10、11）一筆 Gram 都不能有，也不寫 `DEFAULT_PROB_*` 標頭：省略的表由唯音內建的 TextMap 逐表回退接手，只要有一筆就算 present，該表缺的鍵不再回退。本工具的輸出本來就只有這三個表；不帶 `--base-txtmap` 的建置在寫完後再自我檢查一次（`check_third_party_tables`），輸出裡有 typeID 不在 {2, 5, 6} 的行或任何 `DEFAULT_PROB_` 標頭就以結束碼 2 結束。`--base-txtmap` 模式照舊原樣保留原廠檔的其他表，不做這個檢查。需要唯音 5.1.0 以上。
 
 - **`_NORM` 不寫**：規範的 `_NORM` 是詞頻基準 N（分數＝log10(長度因子 × 次數 ／ N)）。善解的分數來自語言模型機率，沒有對應的次數，寫一個 N 會讓由分數逆推詞頻的工具得到錯的結果；規範 `CalculationMethod4NormAndWeights.md` 與 `VanguardTextMapSpec.md` §5 寫明省略時查詢仍可運作。
-- **繁體字形不另做正字校對**：規範 `3rdPartyBuildToolCompliance.md` §七 #8 要求繁體欄依 `ChtOrthographySpec.md` 校對。繁體欄直接來自善解詞庫（臺灣用字，讀音照善解使用者的習慣），本工具不再套一層校對。
+- **繁體字形不另依 `ChtOrthographySpec.md` 整理**：規範 `3rdPartyBuildToolCompliance.md` §七 #8 要求繁體欄依 `ChtOrthographySpec.md` 校對；那份規則也是臺灣用字，只是更有系統。繁體欄照善解詞庫本身的用字，本工具沒有依那份規則再整理一層，個別字形可能和唯音原廠辭典不同。
 - **第一版 vchewing-dict-1（已撤下）**：它的簡體欄全空、也沒有 typeID 5 的行，依規範 §4，簡體表沒有任何 Gram 時由內建辭典整表接手，簡體模式不是以這份辭典的內容回答；它已撤下，工具對不加 `--simplified` 的輸出仍逐位元組不變（§10）。
 
 ## 3. unigram 的計分
