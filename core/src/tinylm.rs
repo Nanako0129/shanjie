@@ -3580,7 +3580,8 @@ mod tests {
     }
 
     /// SEC-03: a slab the system emptied (forced here; only an unpinned one, as the system only empties volatile memory) is restored on its next pin;
-    /// the scores stay bit for bit those before, and the B1 judge still passes (one restore per emptied slab counted).
+    /// the scores stay bit for bit those before, and the B1 judge still passes (at least one restore per forcibly emptied slab counted; under parallel
+    /// test load macOS may also purge volatile slabs between batches of `ll_many`, so `empty_rebuilds` is checked as a delta >= `slab_count`).
     #[cfg(target_vendor = "apple")]
     #[test]
     fn b1_purge_empty_recovers_bit_for_bit() {
@@ -3588,15 +3589,25 @@ mod tests {
         let items = test_items();
         let pairs = as_pairs(&items);
         let first = bits(&m.ll_many(&pairs).unwrap());
-        let s = m.purgeable_stats();
-        assert_eq!(s.slab_count, 1 + 4 * 2);
-        s.check().unwrap();
-        assert_eq!(s.empty_rebuilds, 0);
+        let s0 = m.purgeable_stats();
+        assert_eq!(s0.slab_count, 1 + 4 * 2, "unexpected slab_count={} ({s0:?})", s0.slab_count);
+        assert_eq!(s0.check(), Ok(()), "first purgeable_stats check failed: {s0:?}");
+        let e0 = s0.empty_rebuilds;
         assert!(slabs(&m).iter().all(|s| s.force_empty()), "every slab emptied");
-        assert_eq!(bits(&m.ll_many(&pairs).unwrap()), first);
-        let s = m.purgeable_stats();
-        assert_eq!(s.empty_rebuilds, s.slab_count);
-        s.check().unwrap();
+        assert_eq!(bits(&m.ll_many(&pairs).unwrap()), first, "scores changed after forced purge");
+        let s1 = m.purgeable_stats();
+        let rebuilt = s1.empty_rebuilds.checked_sub(e0).unwrap_or_else(|| {
+            panic!("empty_rebuilds went backwards: {} < e0 {} ({s1:?})", s1.empty_rebuilds, e0);
+        });
+        assert!(
+            rebuilt >= s1.slab_count,
+            "empty_rebuilds {} - e0 {} = {} < slab_count {} ({s1:?})",
+            s1.empty_rebuilds,
+            e0,
+            rebuilt,
+            s1.slab_count
+        );
+        assert_eq!(s1.check(), Ok(()), "second purgeable_stats check failed: {s1:?}");
     }
 
     /// SEC-03: 6 threads scoring through one model while another empties every unpinned slab as fast as it can: every result is bit for bit the
@@ -4475,7 +4486,8 @@ mod tests {
         {
             let stop_worker = AtomicBool::new(false);
             let worker_failed = AtomicBool::new(false);
-            let (stop_ref, failed_ref) = (&stop_worker, &worker_failed);
+            let iters_done = AtomicUsize::new(0);
+            let (stop_ref, failed_ref, iters_ref) = (&stop_worker, &worker_failed, &iters_done);
             let (tid_tx, tid_rx) = std::sync::mpsc::channel::<usize>();
 
             let (sent, (iters, first_error)) = std::thread::scope(|sc| {
@@ -4504,6 +4516,7 @@ mod tests {
                             break;
                         }
                         count += 1;
+                        iters_ref.store(count, Ordering::Release);
                     }
                     (count, err_out)
                 });
@@ -4517,7 +4530,7 @@ mod tests {
                     assert_eq!(rc, 0, "pthread_kill(worker_tid, SIGUSR1) failed with {rc}");
                     sent += 1;
                     std::thread::sleep(std::time::Duration::from_micros(150));
-                    if sent >= 300 && SIGUSR1_COUNT.load(Ordering::Acquire) >= 100 {
+                    if sent >= 300 && SIGUSR1_COUNT.load(Ordering::Acquire) >= 100 && iters_done.load(Ordering::Acquire) >= 20 {
                         break;
                     }
                 }
