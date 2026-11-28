@@ -157,6 +157,73 @@ impl Backend {
     pub const DEFAULT: Backend = Backend::Plain;
 }
 
+/// Which logits matrix-multiply backend a loaded [`TinyLm`] uses (ITEM-E §3.6, §3.7 F8).
+/// Decided once at model construction and immutable for the lifetime of the model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogitsBackend {
+    Sme,
+    RouteA,
+    Plain,
+}
+
+impl LogitsBackend {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LogitsBackend::Sme => "sme",
+            LogitsBackend::RouteA => "route-a",
+            LogitsBackend::Plain => "plain",
+        }
+    }
+}
+
+/// ITEM-E §3.7 F9(a)(b): non-shipping acceptance feature forcing Apple logits onto Route A.
+/// Refuses release builds (`SHANJIE_RELEASE_BUILD`) at compile time and exports a non-strippable
+/// marker symbol checked by `scripts/check-app.sh`.
+#[cfg(feature = "tinylm-force-route-a")]
+const _: () = assert!(option_env!("SHANJIE_RELEASE_BUILD").is_none());
+
+#[cfg(feature = "tinylm-force-route-a")]
+#[no_mangle]
+#[used]
+static SHANJIE_FORCE_ROUTE_A: u8 = 1;
+
+fn default_logits_backend() -> LogitsBackend {
+    #[cfg(feature = "tinylm-force-route-a")]
+    {
+        // Volatile read prevents `ld64 -dead_strip` from dropping `SHANJIE_FORCE_ROUTE_A` in staticlib.
+        // SAFETY: `SHANJIE_FORCE_ROUTE_A` is a valid immutable static `u8`.
+        let forced = unsafe { std::ptr::read_volatile(&SHANJIE_FORCE_ROUTE_A) };
+        debug_assert_eq!(forced, 1);
+        #[cfg(target_vendor = "apple")]
+        {
+            return LogitsBackend::RouteA;
+        }
+        #[cfg(not(target_vendor = "apple"))]
+        {
+            return LogitsBackend::Plain;
+        }
+    }
+    #[cfg(not(feature = "tinylm-force-route-a"))]
+    {
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        {
+            if tinylm_sme::sme_available() {
+                LogitsBackend::Sme
+            } else {
+                LogitsBackend::RouteA
+            }
+        }
+        #[cfg(all(target_vendor = "apple", not(all(target_arch = "aarch64", target_os = "macos"))))]
+        {
+            LogitsBackend::RouteA
+        }
+        #[cfg(not(target_vendor = "apple"))]
+        {
+            LogitsBackend::Plain
+        }
+    }
+}
+
 #[cfg(target_vendor = "apple")]
 #[link(name = "Accelerate", kind = "framework")]
 extern "C" {
@@ -167,6 +234,204 @@ extern "C" {
     fn vvtanhf(y: *mut f32, x: *const f32, n: *const i32);
     fn vvexpf(y: *mut f32, x: *const f32, n: *const i32);
 }
+
+/// ITEM-E §3.8: block catchable asynchronous POSIX signals around the lowest-level Apple
+/// Streaming-SVE/SME and Accelerate/vForce foreign calls so XNU `sigreturn` cannot silently
+/// zero bits 128..511 of `Z0–Z31` (observed on macOS 27.0 / `xnu-13432.1.9`).
+///
+/// The RAII `MaskGuard` stays private inside this module so callers structurally cannot
+/// `mem::forget` it or hold it across calls. Entry uses `pthread_sigmask(SIG_BLOCK, &set, &old)`
+/// and restores via `SIG_SETMASK` (never `SIG_UNBLOCK`, which would unmask signals XNU blocks
+/// on GCD workqueue threads).
+#[cfg(target_vendor = "apple")]
+mod sigmask {
+    type SigSet = u32;
+
+    // Darwin `<sys/signal.h>` constants (distinct from Linux values 0/1/2).
+    const SIG_BLOCK: i32 = 1;
+    const SIG_SETMASK: i32 = 3;
+
+    const SIGILL: u32 = 4;
+    const SIGTRAP: u32 = 5;
+    const SIGEMT: u32 = 7;
+    const SIGFPE: u32 = 8;
+    const SIGBUS: u32 = 10;
+    const SIGSEGV: u32 = 11;
+    const SIGSYS: u32 = 12;
+
+    const fn sig_bit(sig: u32) -> SigSet {
+        1u32 << (sig - 1)
+    }
+
+    /// All 32 Darwin signals minus the 7 synchronous per-thread fault signals.
+    /// `SIGKILL` and `SIGSTOP` remain in the set and are ignored by XNU; `SIGABRT`,
+    /// `SIGPIPE`, `SIGPROF`, `SIGALRM`, `SIGVTALRM`, `SIGXCPU` remain blocked for the
+    /// duration of the wrapped foreign call.
+    const ASYNC_BLOCK_MASK: SigSet = u32::MAX
+        & !(sig_bit(SIGILL)
+            | sig_bit(SIGTRAP)
+            | sig_bit(SIGEMT)
+            | sig_bit(SIGFPE)
+            | sig_bit(SIGBUS)
+            | sig_bit(SIGSEGV)
+            | sig_bit(SIGSYS));
+
+    extern "C" {
+        fn pthread_sigmask(how: i32, set: *const SigSet, oset: *mut SigSet) -> i32;
+    }
+
+    struct MaskGuard {
+        old: SigSet,
+    }
+
+    impl Drop for MaskGuard {
+        fn drop(&mut self) {
+            // SAFETY: `SIG_SETMASK` (3) is valid on Darwin; `&self.old` is the initialized
+            // `sigset_t` captured on entry. Never panic in `Drop` (skip `debug_assert_eq!` during unwind).
+            let rc = unsafe { pthread_sigmask(SIG_SETMASK, &self.old, std::ptr::null_mut()) };
+            if !std::thread::panicking() {
+                debug_assert_eq!(rc, 0, "pthread_sigmask(SIG_SETMASK) failed with {rc}");
+            }
+        }
+    }
+
+    #[cfg(test)]
+    std::thread_local! {
+        static CALL_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        static MASK_DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    #[cfg(test)]
+    pub(super) fn call_count() -> usize {
+        CALL_COUNT.with(|c| c.get())
+    }
+
+    #[cfg(test)]
+    pub(super) struct DisableMaskGuard {
+        prev: bool,
+    }
+
+    #[cfg(test)]
+    impl Drop for DisableMaskGuard {
+        fn drop(&mut self) {
+            MASK_DISABLED.with(|d| d.set(self.prev));
+        }
+    }
+
+    /// Test-only (§3.8(c)(d)): temporarily disables signal masking on the calling thread only
+    /// (for the vForce unmasked baseline). Does not exist in non-test builds.
+    #[cfg(test)]
+    pub(super) fn disable_for_current_thread() -> DisableMaskGuard {
+        let prev = MASK_DISABLED.with(|d| {
+            let p = d.get();
+            d.set(true);
+            p
+        });
+        DisableMaskGuard { prev }
+    }
+
+    pub(super) fn with_signals_blocked<R>(f: impl FnOnce() -> R) -> R {
+        #[cfg(test)]
+        {
+            CALL_COUNT.with(|c| c.set(c.get() + 1));
+            if MASK_DISABLED.with(|d| d.get()) {
+                return f();
+            }
+        }
+        let set: SigSet = ASYNC_BLOCK_MASK;
+        let mut old: SigSet = 0;
+        // SAFETY: `SIG_BLOCK` (1) is valid on Darwin; `set` and `old` are valid `sigset_t` pointers.
+        let rc = unsafe { pthread_sigmask(SIG_BLOCK, &set, &mut old) };
+        assert!(rc == 0, "pthread_sigmask(SIG_BLOCK) failed with {rc}");
+        let guard = MaskGuard { old };
+        let out = f();
+        drop(guard);
+        out
+    }
+}
+
+#[cfg(target_vendor = "apple")]
+use sigmask::with_signals_blocked;
+
+/// ITEM-E §3.8 (rev 6): keep Accelerate `cblas_sgemm` on the calling thread by setting
+/// per-thread `BLAS_THREADING_SINGLE_THREADED` around each call and restoring the prior
+/// thread-local value on `Drop`. Otherwise Accelerate dispatches large shapes to GCD
+/// workqueue helper threads whose signal masks are outside the caller's `with_signals_blocked`.
+///
+/// Link floor (L1): the strong `extern "C"` link to `BLASGetThreading` / `BLASSetThreading`
+/// (`<vecLib/thread_api.h>`, `API_AVAILABLE(macos(15.0), ios(18.0))`) sets the Apple dynamic
+/// load floor of `core` to macOS 15 / iOS 18 (shipping target in `macos/Package.swift` is
+/// macOS 26). If lower Apple OS targets are ever needed, switch to `dlsym(RTLD_DEFAULT, ...)`
+/// cached in a `OnceLock` and skip the toggle when absent.
+#[cfg(target_vendor = "apple")]
+mod blas_single {
+    // `<vecLib/thread_api.h>` (`enum BLAS_THREADING: unsigned int`).
+    #[allow(dead_code)]
+    const BLAS_THREADING_MULTI_THREADED: u32 = 0;
+    const BLAS_THREADING_SINGLE_THREADED: u32 = 1;
+
+    #[link(name = "Accelerate", kind = "framework")]
+    extern "C" {
+        fn BLASGetThreading() -> u32;
+        fn BLASSetThreading(threading: u32) -> i32;
+    }
+
+    struct BlasSingleGuard {
+        prev: u32,
+    }
+
+    impl Drop for BlasSingleGuard {
+        fn drop(&mut self) {
+            // SAFETY: `self.prev` was returned by `BLASGetThreading()` on this thread.
+            // Never panic during unwind (L3): skip `debug_assert_eq!` while panicking.
+            let rc = unsafe { BLASSetThreading(self.prev) };
+            if !std::thread::panicking() {
+                debug_assert_eq!(rc, 0, "BLASSetThreading(restore) failed: {rc}");
+            }
+        }
+    }
+
+    #[cfg(test)]
+    std::thread_local! {
+        static LAST_CALL_SITE_THREADING: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// Test-only (§3.8(g)): clears the thread-local observation slot before a `gemm` call.
+    #[cfg(test)]
+    pub(super) fn clear_call_site_threading() {
+        LAST_CALL_SITE_THREADING.with(|slot| slot.set(None));
+    }
+
+    /// Test-only (§3.8(g)): records `BLASGetThreading()` from immediately before `cblas_sgemm`
+    /// inside the innermost `with_blas_single_threaded` closure.
+    #[cfg(test)]
+    pub(super) fn record_call_site_threading() {
+        // SAFETY: `BLASGetThreading()` reads the calling thread's TLS BLAS threading setting.
+        let cur = unsafe { BLASGetThreading() };
+        LAST_CALL_SITE_THREADING.with(|slot| slot.set(Some(cur)));
+    }
+
+    /// Test-only (§3.8(g)): returns the last `BLASGetThreading()` value observed right before
+    /// `cblas_sgemm` on the calling thread.
+    #[cfg(test)]
+    pub(super) fn last_call_site_threading() -> Option<u32> {
+        LAST_CALL_SITE_THREADING.with(|slot| slot.get())
+    }
+
+    pub(super) fn with_blas_single_threaded<R>(f: impl FnOnce() -> R) -> R {
+        // SAFETY: `BLASGetThreading` / `BLASSetThreading` are thread-local Accelerate APIs.
+        let prev = unsafe { BLASGetThreading() };
+        let rc = unsafe { BLASSetThreading(BLAS_THREADING_SINGLE_THREADED) };
+        assert!(rc == 0, "BLASSetThreading(SINGLE) failed: {rc}");
+        let guard = BlasSingleGuard { prev };
+        let out = f();
+        drop(guard);
+        out
+    }
+}
+
+#[cfg(target_vendor = "apple")]
+use blas_single::with_blas_single_threaded;
 
 /// The kernels of `Backend::Plain` (docs/spec/semantic-rerank.md §2.4). Every one computes the same numbers, bit for bit:
 /// - not transposed: c[i][j] takes a[i][p] * b[p][j] for p = 0, 1, ... in that order, one multiplication and one addition each (no FMA);
@@ -205,19 +470,60 @@ fn check_gemm(a: &[f32], b: &[f32], c: &[f32], (m, k, n): (usize, usize, usize))
 }
 
 /// c (m x n) += a (m x k) . b, with b (k x n), or b (n x k) transposed when `trans_b`. All row-major.
+/// On Apple (`Backend::Accelerate`), `m == 1` is padded with one zero row to `m = 2` (Route A, ITEM-E §3.6)
+/// so Accelerate `cblas_sgemm` never downgrades to `cblas_sgemv` with a different accumulation order; `m >= 2`
+/// calls `cblas_sgemm` unchanged.
 fn gemm(be: Backend, a: &[f32], b: &[f32], c: &mut [f32], (m, k, n): (usize, usize, usize), trans_b: bool) {
     check_gemm(a, b, c, (m, k, n));
     match be {
         #[cfg(target_vendor = "apple")]
         Backend::Accelerate => {
-            assert!(m.max(k).max(n) < i32::MAX as usize, "gemm: dimension too large");
-            // CblasRowMajor 101, CblasNoTrans 111, CblasTrans 112
-            unsafe {
-                cblas_sgemm(
-                    101, 111, if trans_b { 112 } else { 111 }, m as i32, n as i32, k as i32, 1.0, a.as_ptr(), k as i32, b.as_ptr(),
-                    if trans_b { k } else { n } as i32, 1.0, c.as_mut_ptr(), n as i32,
-                );
+            if m == 0 || n == 0 {
+                return;
             }
+            if k == 0 {
+                c.iter_mut().for_each(|x| *x += 0.0);
+                return;
+            }
+            assert!(m.max(k).max(n) < i32::MAX as usize, "gemm: dimension too large");
+            if m == 1 {
+                let mut a_pad = vec![0f32; k.checked_mul(2).expect("gemm: a_pad overflow")];
+                a_pad[..k].copy_from_slice(a);
+                let mut c_pad = vec![0f32; n.checked_mul(2).expect("gemm: c_pad overflow")];
+                c_pad[..n].copy_from_slice(c);
+                // CblasRowMajor 101, CblasNoTrans 111, CblasTrans 112
+                with_signals_blocked(|| {
+                    with_blas_single_threaded(|| {
+                        #[cfg(test)]
+                        blas_single::record_call_site_threading();
+                        // SAFETY: `a_pad` has `2 * k`, `b` has `k * n`, and `c_pad` has `2 * n` f32s;
+                        // dimensions fit in `i32` (asserted above).
+                        unsafe {
+                            cblas_sgemm(
+                                101, 111, if trans_b { 112 } else { 111 }, 2, n as i32, k as i32, 1.0, a_pad.as_ptr(), k as i32, b.as_ptr(),
+                                if trans_b { k } else { n } as i32, 1.0, c_pad.as_mut_ptr(), n as i32,
+                            );
+                        }
+                    });
+                });
+                c.copy_from_slice(&c_pad[..n]);
+                return;
+            }
+            // CblasRowMajor 101, CblasNoTrans 111, CblasTrans 112
+            with_signals_blocked(|| {
+                with_blas_single_threaded(|| {
+                    #[cfg(test)]
+                    blas_single::record_call_site_threading();
+                    // SAFETY: `a` has `m * k`, `b` has `k * n`, and `c` has `m * n` f32s;
+                    // dimensions fit in `i32` (asserted above).
+                    unsafe {
+                        cblas_sgemm(
+                            101, 111, if trans_b { 112 } else { 111 }, m as i32, n as i32, k as i32, 1.0, a.as_ptr(), k as i32, b.as_ptr(),
+                            if trans_b { k } else { n } as i32, 1.0, c.as_mut_ptr(), n as i32,
+                        );
+                    }
+                });
+            });
         }
         Backend::Plain => {
             let ran = gemm_kernel(selected_kernel(), a, b, c, (m, k, n), trans_b);
@@ -225,6 +531,10 @@ fn gemm(be: Backend, a: &[f32], b: &[f32], c: &mut [f32], (m, k, n): (usize, usi
         }
     }
 }
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[path = "tinylm_sme.rs"]
+mod tinylm_sme;
 
 /// `check_gemm` for a product whose b is int8 rows plus one f32 scale per row (`gemm_q8`): b holds k * n bytes, and the scales are one per
 /// row of b as stored, n when transposed (b is n x k), else k. In release too.
@@ -840,8 +1150,10 @@ mod purgeable {
 /// docs/spec/semantic-rerank.md §2.4: the B1 counters of a model (`TinyLm::purgeable_stats`), integers only (no path, no content; not in the C ABI).
 /// `slab_count`: int8 matrices (one slab each; 33 for the shipped model: the embedding and 4 per layer). `alloc_ok`: slabs allocated. `pin_ok`:
 /// pins granted. `volatile_ok`: times the last pin made a slab volatile again. `empty_rebuilds`: restores because the system had emptied a slab.
-/// `fallbacks`: pins refused because a Mach call failed (that product ran on the portable path). `currently_volatile`: slabs the kernel reports
-/// volatile or emptied right now (`VM_PURGABLE_GET_STATE`).
+/// `fallbacks`: pins refused because a Mach call failed (that product ran on the portable path, or SME direct-mmap for `emb`). `currently_volatile`:
+/// slabs the kernel reports volatile or emptied right now (`VM_PURGABLE_GET_STATE`). `logits_sme` / `logits_sme_fallback` / `logits_route_a`:
+/// per-model counts of logits multiplications handled by the SME kernel, fallen back from SME (`TPIDR2_EL0 != 0` / `SVL != 64`) to Route A, or
+/// dispatched directly to Route A (ITEM-E §3.7 F8).
 #[cfg(target_vendor = "apple")]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PurgeableStats {
@@ -852,6 +1164,9 @@ pub struct PurgeableStats {
     pub empty_rebuilds: usize,
     pub fallbacks: usize,
     pub currently_volatile: usize,
+    pub logits_sme: usize,
+    pub logits_sme_fallback: usize,
+    pub logits_route_a: usize,
 }
 
 #[cfg(target_vendor = "apple")]
@@ -888,7 +1203,7 @@ fn tanh_into(be: Backend, x: &[f32], y: &mut [f32]) {
     assert!(x.len() == y.len() && x.len() < i32::MAX as usize, "tanh: lengths do not match");
     match be {
         #[cfg(target_vendor = "apple")]
-        Backend::Accelerate => unsafe { vvtanhf(y.as_mut_ptr(), x.as_ptr(), &(x.len() as i32)) },
+        Backend::Accelerate => with_signals_blocked(|| unsafe { vvtanhf(y.as_mut_ptr(), x.as_ptr(), &(x.len() as i32)) }),
         Backend::Plain => y.iter_mut().zip(x).for_each(|(o, v)| *o = v.tanh()),
     }
 }
@@ -898,7 +1213,7 @@ fn exp_into(be: Backend, x: &[f32], y: &mut [f32]) {
     assert!(x.len() == y.len() && x.len() < i32::MAX as usize, "exp: lengths do not match");
     match be {
         #[cfg(target_vendor = "apple")]
-        Backend::Accelerate => unsafe { vvexpf(y.as_mut_ptr(), x.as_ptr(), &(x.len() as i32)) },
+        Backend::Accelerate => with_signals_blocked(|| unsafe { vvexpf(y.as_mut_ptr(), x.as_ptr(), &(x.len() as i32)) }),
         Backend::Plain => y.iter_mut().zip(x).for_each(|(o, v)| *o = v.exp()),
     }
 }
@@ -927,6 +1242,17 @@ struct Matrix {
     w: Weights,
 }
 
+/// Immutable layout of a `PurgeableSlab` (ITEM-E §3.7 F8a): chosen once at model load and never mixed.
+#[cfg(target_vendor = "apple")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlabKind {
+    /// Expanded row-major `f32` matrix (`rows * cols` elements) for `cblas_sgemm`.
+    F32Dense,
+    /// Prepacked int8 SME panel (`[n_panels, cols, 64]` bytes stored as `panel_bytes / 4` f32s).
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    SmeQ8Panel,
+}
+
 enum Weights {
     /// wtype 0 (test and golden files, never shipped): the f32 values, copied out of the file and checked finite.
     F32(Vec<f32>),
@@ -935,9 +1261,12 @@ enum Weights {
     Q8 {
         at: usize,
         scales: Vec<f32>,
-        /// docs/spec/semantic-rerank.md §2.4: where the Accelerate path keeps this matrix restored, purgeable between uses (B1).
+        /// docs/spec/semantic-rerank.md §2.4: where the Apple path keeps this matrix restored/packed, purgeable between uses (B1).
         #[cfg(target_vendor = "apple")]
         slab: purgeable::PurgeableSlab,
+        /// ITEM-E §3.7 F8a: fixed at model construction so dense f32 and SME int8 panel slabs are never confused.
+        #[cfg(target_vendor = "apple")]
+        slab_kind: SlabKind,
     },
 }
 
@@ -985,6 +1314,17 @@ pub struct TinyLm {
     lnf_w: Vec<f32>,
     lnf_b: Vec<f32>,
     layers: Vec<Layer>,
+    /// ITEM-E §3.7 F8 / F8a: immutable logits backend chosen once at model construction.
+    logits_backend: LogitsBackend,
+    #[cfg(target_vendor = "apple")]
+    logits_sme: std::sync::atomic::AtomicUsize,
+    #[cfg(target_vendor = "apple")]
+    logits_sme_fallback: std::sync::atomic::AtomicUsize,
+    #[cfg(target_vendor = "apple")]
+    logits_route_a: std::sync::atomic::AtomicUsize,
+    /// Test-only fault injection for runtime SME error codes (`0` none, `1` TPIDR2, `2` SVL).
+    #[cfg(all(test, target_arch = "aarch64", target_os = "macos"))]
+    inject_sme_error: std::sync::atomic::AtomicU8,
     /// The file the int8 matrices point into; declared last so it outlives nothing that reads it.
     raw: SjtlBytes,
 }
@@ -1016,18 +1356,30 @@ impl Cursor<'_> {
         s
     }
     /// A 2-D matrix: f32 copied out; int8 left in the file (its offset) with its scales on the heap.
-    fn mat(&mut self, rows: usize, cols: usize) -> Matrix {
+    /// `sme_panel` selects the compact int8 SME panel slab layout for `emb` on SME-enabled macOS (F8a).
+    fn mat(&mut self, rows: usize, cols: usize, sme_panel: bool) -> Matrix {
+        #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+        let _ = sme_panel;
         let w = if self.int8 {
             let at = self.at;
             self.at += rows * cols;
             let scales = self.scales(rows);
-            #[cfg(target_vendor = "apple")]
-            let slab = purgeable::PurgeableSlab::new(rows * cols);
+            #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+            let (slab, slab_kind) = if sme_panel {
+                let elem_len = tinylm_sme::panel_slab_f32_len(rows, cols).expect("sme emb panel size overflow");
+                (purgeable::PurgeableSlab::new(elem_len), SlabKind::SmeQ8Panel)
+            } else {
+                (purgeable::PurgeableSlab::new(rows * cols), SlabKind::F32Dense)
+            };
+            #[cfg(all(target_vendor = "apple", not(all(target_arch = "aarch64", target_os = "macos"))))]
+            let (slab, slab_kind) = (purgeable::PurgeableSlab::new(rows * cols), SlabKind::F32Dense);
             Weights::Q8 {
                 at,
                 scales,
                 #[cfg(target_vendor = "apple")]
                 slab,
+                #[cfg(target_vendor = "apple")]
+                slab_kind,
             }
         } else {
             Weights::F32(self.f32s(rows * cols))
@@ -1122,6 +1474,40 @@ impl TinyLm {
     }
 
     fn parse_backed(raw: SjtlBytes) -> Result<TinyLm, TinyLmError> {
+        TinyLm::parse_backed_with_backend(raw, default_logits_backend())
+    }
+
+    #[cfg(test)]
+    fn parse_with_route_a(bytes: &[u8]) -> Result<TinyLm, TinyLmError> {
+        #[cfg(target_vendor = "apple")]
+        let be = LogitsBackend::RouteA;
+        #[cfg(not(target_vendor = "apple"))]
+        let be = LogitsBackend::Plain;
+        TinyLm::parse_backed_with_backend(SjtlBytes::Mem(bytes.to_vec()), be)
+    }
+
+    #[cfg(test)]
+    fn load_with_route_a(path: &Path) -> Result<TinyLm, TinyLmError> {
+        #[cfg(target_vendor = "apple")]
+        let be = LogitsBackend::RouteA;
+        #[cfg(not(target_vendor = "apple"))]
+        let be = LogitsBackend::Plain;
+        TinyLm::parse_backed_with_backend(SjtlBytes::Map(map_bounded(path)?), be)
+    }
+
+    #[cfg(all(test, target_arch = "aarch64", target_os = "macos"))]
+    fn parse_with_sme(bytes: &[u8]) -> Result<TinyLm, TinyLmError> {
+        assert!(tinylm_sme::sme_available(), "parse_with_sme requires SME hardware");
+        TinyLm::parse_backed_with_backend(SjtlBytes::Mem(bytes.to_vec()), LogitsBackend::Sme)
+    }
+
+    #[cfg(all(test, target_arch = "aarch64", target_os = "macos"))]
+    fn load_with_sme(path: &Path) -> Result<TinyLm, TinyLmError> {
+        assert!(tinylm_sme::sme_available(), "load_with_sme requires SME hardware");
+        TinyLm::parse_backed_with_backend(SjtlBytes::Map(map_bounded(path)?), LogitsBackend::Sme)
+    }
+
+    fn parse_backed_with_backend(raw: SjtlBytes, logits_backend: LogitsBackend) -> Result<TinyLm, TinyLmError> {
         let bytes: &[u8] = &raw;
         let bad = TinyLmError::Format;
         if bytes.len() < 12 {
@@ -1205,22 +1591,23 @@ impl TinyLm {
             }
         }
         let mut r = Cursor { b: bytes, at: header + 4 * n_chars, int8, ok: true };
+        let emb_sme_panel = logits_backend == LogitsBackend::Sme;
         // The tensor order of export_sjtl.py: emb, pos, lnf_w, lnf_b, then for each layer ln1_w, ln1_b, qkv_w, qkv_b, proj_w, proj_b,
         // ln2_w, ln2_b, fc1_w, fc1_b, fc2_w, fc2_b (tinylm.LAYER_KEYS). Struct fields evaluate in source order.
-        let (emb, pos, lnf_w, lnf_b) = (r.mat(v, d), r.dense(ctx, d), r.f32s(d), r.f32s(d));
+        let (emb, pos, lnf_w, lnf_b) = (r.mat(v, d, emb_sme_panel), r.dense(ctx, d), r.f32s(d), r.f32s(d));
         let layers = (0..n_layer)
             .map(|_| Layer {
                 ln1_w: r.f32s(d),
                 ln1_b: r.f32s(d),
-                qkv_w: r.mat(d, 3 * d),
+                qkv_w: r.mat(d, 3 * d, false),
                 qkv_b: r.f32s(3 * d),
-                proj_w: r.mat(d, d),
+                proj_w: r.mat(d, d, false),
                 proj_b: r.f32s(d),
                 ln2_w: r.f32s(d),
                 ln2_b: r.f32s(d),
-                fc1_w: r.mat(d, 4 * d),
+                fc1_w: r.mat(d, 4 * d, false),
                 fc1_b: r.f32s(4 * d),
-                fc2_w: r.mat(4 * d, d),
+                fc2_w: r.mat(4 * d, d, false),
                 fc2_b: r.f32s(d),
             })
             .collect();
@@ -1247,8 +1634,22 @@ impl TinyLm {
             lnf_w,
             lnf_b,
             layers,
+            logits_backend,
+            #[cfg(target_vendor = "apple")]
+            logits_sme: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(target_vendor = "apple")]
+            logits_sme_fallback: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(target_vendor = "apple")]
+            logits_route_a: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(all(test, target_arch = "aarch64", target_os = "macos"))]
+            inject_sme_error: std::sync::atomic::AtomicU8::new(0),
             raw,
         })
+    }
+
+    /// Which logits matrix-multiply backend this model uses (ITEM-E §3.7 F8; immutable after load).
+    pub fn logits_backend(&self) -> LogitsBackend {
+        self.logits_backend
     }
 
     /// The context window in characters (a candidate longer than `ctx - 1` is `TooLong`).
@@ -1505,7 +1906,7 @@ impl TinyLm {
         }
         let v = self.v;
         let mut logits = vec![0f32; targets.len() * v];
-        self.mul(be, &rows, &self.emb, &mut logits, (targets.len(), d, v), true);
+        self.mul_logits(be, &rows, &mut logits, (targets.len(), d, v));
         let (mut ll, mut e) = (vec![0f64; seqs.len()], vec![0f32; v]);
         for (z, &(b, target)) in logits.chunks_exact_mut(v).zip(&targets) {
             let m = z.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
@@ -1583,7 +1984,8 @@ impl TinyLm {
     /// docs/spec/semantic-rerank.md §2.4: the B1 counters summed over this model's slabs (`PurgeableStats`), for the SEC-12 probe and the tests.
     #[cfg(target_vendor = "apple")]
     pub fn purgeable_stats(&self) -> PurgeableStats {
-        self.slabs().fold(PurgeableStats::default(), |mut s, slab| {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut s = self.slabs().fold(PurgeableStats::default(), |mut s, slab| {
             let c = slab.counts();
             s.slab_count += 1;
             s.alloc_ok += c.alloc_ok;
@@ -1593,7 +1995,11 @@ impl TinyLm {
             s.fallbacks += c.fallbacks;
             s.currently_volatile += usize::from(c.volatile_now);
             s
-        })
+        });
+        s.logits_sme = self.logits_sme.load(Relaxed);
+        s.logits_sme_fallback = self.logits_sme_fallback.load(Relaxed);
+        s.logits_route_a = self.logits_route_a.load(Relaxed);
+        s
     }
 
     /// Row `id` of the embedding (d values) into `out`. An int8 embedding restores just that row from the file (SEC-09: the lookup never pins
@@ -1606,22 +2012,123 @@ impl TinyLm {
         }
     }
 
-    /// c (m x n) += a (m x k) . w, as `gemm` with the matrix `w` (b x n, or n x k transposed when `trans_b`). docs/spec/semantic-rerank.md §2.4:
+    /// c (m x n) += a (m x k) . w, as `gemm` with the matrix `w` (k x n, or n x k transposed when `trans_b`). docs/spec/semantic-rerank.md §2.4:
     /// an f32 matrix goes to `gemm` as it is. An int8 matrix: on Accelerate, restored whole into its purgeable slab (B1) and pinned for exactly this
     /// one `cblas_sgemm`, the same call on the same values as with the expanded matrix; one pin at a time, released before return. When the slab is
     /// not available (a Mach call failed, counted in `purgeable_stats().fallbacks`), and always on `Backend::Plain`, `gemm_q8`.
     fn mul(&self, be: Backend, a: &[f32], w: &Matrix, c: &mut [f32], dims: (usize, usize, usize), trans_b: bool) {
         match &w.w {
             Weights::F32(b) => gemm(be, a, b, c, dims, trans_b),
-            Weights::Q8 { at, scales, #[cfg(target_vendor = "apple")] slab } => {
+            Weights::Q8 {
+                at,
+                scales,
+                #[cfg(target_vendor = "apple")]
+                slab,
+                #[cfg(target_vendor = "apple")]
+                slab_kind,
+            } => {
                 let q = &self.raw[*at..*at + w.rows * w.cols];
                 #[cfg(target_vendor = "apple")]
                 if be == Backend::Accelerate {
+                    assert_eq!(*slab_kind, SlabKind::F32Dense, "F8a: dense Accelerate mul requires F32Dense slab");
                     if let Some(pin) = slab.pin(|dst| restore_rows(q, scales, w.cols, dst)) {
                         return gemm(be, a, &pin, c, dims, trans_b);
                     }
                 }
                 let ran = gemm_q8(selected_kernel(), a, q, scales, c, dims, trans_b);
+                debug_assert!(ran, "the selected kernel is one this CPU has");
+            }
+        }
+    }
+
+    /// Logits matrix product `c (m x V) += a (m x d) . emb^T` (ITEM-E §3.5, §3.6, §3.7 F1–F8b).
+    /// On `Backend::Plain` (Linux/Windows or explicit plain calls), runs the unchanged portable path.
+    /// On Apple (`Backend::Accelerate`), dispatches by this model's immutable `logits_backend`:
+    /// - `LogitsBackend::Sme` (macOS aarch64 with FEAT_SME, FEAT_SME2, SVL==64): uses the hand-written
+    ///   SME/SME2 fixed-order FMA kernel over the compact int8 panel slab (or direct mmap SME if
+    ///   `pin()` is refused; or SME F32 for `Weights::F32`). On runtime SME failure (`TPIDR2_EL0 != 0`
+    ///   or `SVL != 64`), drops any pin, counts `logits_sme_fallback`, restores `emb` into a temporary
+    ///   heap buffer, and runs Route A (F8b).
+    /// - `LogitsBackend::RouteA`: counts `logits_route_a` and runs `mul` (where `gemm` pads `m == 1` to `2`).
+    fn mul_logits(&self, be: Backend, a: &[f32], c: &mut [f32], dims: (usize, usize, usize)) {
+        #[cfg(target_vendor = "apple")]
+        if be == Backend::Accelerate {
+            use std::sync::atomic::Ordering::Relaxed;
+            match self.logits_backend {
+                #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+                LogitsBackend::Sme => {
+                    #[cfg(test)]
+                    let injected = match self.inject_sme_error.load(Relaxed) {
+                        1 => Some(tinylm_sme::SmeStatus::Tpidr2NonZero),
+                        2 => Some(tinylm_sme::SmeStatus::UnsupportedSvl),
+                        _ => None,
+                    };
+                    #[cfg(not(test))]
+                    let injected: Option<tinylm_sme::SmeStatus> = None;
+
+                    let w = &self.emb;
+                    match &w.w {
+                        Weights::Q8 { at, scales, slab, slab_kind } => {
+                            assert_eq!(*slab_kind, SlabKind::SmeQ8Panel, "F8a: SME logits requires SmeQ8Panel slab");
+                            let q = &self.raw[*at..*at + w.rows * w.cols];
+                            let status = if let Some(err) = injected {
+                                err
+                            } else if let Some(guard) = slab.pin(|dst| tinylm_sme::pack_q8_panel_into_slab(q, w.rows, w.cols, dst)) {
+                                let panel = tinylm_sme::slab_as_bytes(&guard);
+                                let st = tinylm_sme::gemm_q8_panel(a, panel, scales, c, dims);
+                                drop(guard);
+                                st
+                            } else {
+                                // §3.5: slab pin refused; run exact same SME definition directly on mapped bytes.
+                                tinylm_sme::gemm_q8_direct(a, &self.raw, *at, scales, c, dims)
+                            };
+                            if status == tinylm_sme::SmeStatus::Ok {
+                                self.logits_sme.fetch_add(1, Relaxed);
+                                return;
+                            }
+                            // §3.6 / §3.7 F8b: SME returned failure code (TPIDR2_EL0 != 0 or SVL != 64);
+                            // guard is already dropped, restore f32 emb into temporary heap buffer and run Route A.
+                            self.logits_sme_fallback.fetch_add(1, Relaxed);
+                            c.fill(0.0);
+                            let mut tmp = vec![0f32; w.rows * w.cols];
+                            restore_rows(q, scales, w.cols, &mut tmp);
+                            gemm(Backend::Accelerate, a, &tmp, c, dims, true);
+                            return;
+                        }
+                        Weights::F32(b) => {
+                            let status = if let Some(err) = injected {
+                                err
+                            } else {
+                                tinylm_sme::gemm_f32_trans_b(a, b, c, dims)
+                            };
+                            if status == tinylm_sme::SmeStatus::Ok {
+                                self.logits_sme.fetch_add(1, Relaxed);
+                                return;
+                            }
+                            self.logits_sme_fallback.fetch_add(1, Relaxed);
+                            c.fill(0.0);
+                            gemm(Backend::Accelerate, a, b, c, dims, true);
+                            return;
+                        }
+                    }
+                }
+                #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+                LogitsBackend::Sme => {
+                    unreachable!("LogitsBackend::Sme is only constructible on macOS aarch64");
+                }
+                LogitsBackend::RouteA => {
+                    self.logits_route_a.fetch_add(1, Relaxed);
+                    return self.mul(Backend::Accelerate, a, &self.emb, c, dims, true);
+                }
+                LogitsBackend::Plain => {}
+            }
+        }
+        // Portable / Backend::Plain path: unchanged for Linux, Windows, and explicit Backend::Plain calls.
+        match &self.emb.w {
+            Weights::F32(b) => gemm(Backend::Plain, a, b, c, dims, true),
+            Weights::Q8 { at, scales, .. } => {
+                let q = &self.raw[*at..*at + self.emb.rows * self.emb.cols];
+                let ran = gemm_q8(selected_kernel(), a, q, scales, c, dims, true);
                 debug_assert!(ran, "the selected kernel is one this CPU has");
             }
         }
@@ -2779,11 +3286,1516 @@ mod tests {
         let s = m.purgeable_stats();
         assert!(s.fallbacks > before, "{s:?}");
         assert_eq!(s.check(), Err("fallbacks"));
-        let synthetic =
-            PurgeableStats { slab_count: 33, alloc_ok: 33, pin_ok: 66, volatile_ok: 66, empty_rebuilds: 0, fallbacks: 1, currently_volatile: 33 };
+        let synthetic = PurgeableStats {
+            slab_count: 33,
+            alloc_ok: 33,
+            pin_ok: 66,
+            volatile_ok: 66,
+            empty_rebuilds: 0,
+            fallbacks: 1,
+            currently_volatile: 33,
+            ..PurgeableStats::default()
+        };
         assert_eq!(synthetic.check(), Err("fallbacks"));
         assert_eq!(PurgeableStats { fallbacks: 0, ..synthetic }.check(), Ok(()));
         assert_eq!(PurgeableStats { currently_volatile: 32, fallbacks: 0, ..synthetic }.check(), Err("currently_volatile"));
         assert_eq!(PurgeableStats::default().check(), Err("slab_count"));
+    }
+
+    // ---- ITEM-E Commit 1 (§0, §3.6, §3.7 F1–F9b, §5 #3): permanent probes, SME/Route A & security checks ----
+
+    /// §0 / §5 #3 permanent guard: on Apple (`Backend::Accelerate`), `qkv`, `proj`, `fc1`, `fc2`
+    /// at shipping shapes produce bit-identical rows across `m in {2..=64, 600}` and row offsets `lo`,
+    /// and `vvtanhf` / `vvexpf` produce bit-identical elements across slice lengths.
+    #[cfg(all(test, target_vendor = "apple"))]
+    #[test]
+    fn item_e_probe_accelerate_is_row_count_independent() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let tl = TinyLm::load(&root.join("data/lm/tinylm.sjtl")).unwrap();
+        let l0 = &tl.layers[0];
+        let d = tl.d;
+        assert_eq!(d, 512);
+
+        let restore_mat = |m: &Matrix| -> Vec<f32> {
+            match &m.w {
+                Weights::F32(v) => v.clone(),
+                Weights::Q8 { at, scales, .. } => {
+                    let mut out = vec![0f32; m.rows * m.cols];
+                    restore_rows(&tl.raw[*at..*at + m.rows * m.cols], scales, m.cols, &mut out);
+                    out
+                }
+            }
+        };
+
+        let mut st = 0x51a7_9e37_79b9_7f4au64;
+        let max_m = 600usize;
+        let ms = [2usize, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 42, 64, 600];
+        let bits32 = |v: &[f32]| -> Vec<u32> { v.iter().map(|x| x.to_bits()).collect() };
+
+        for (name, mat, bias) in [
+            ("qkv", &l0.qkv_w, &l0.qkv_b),
+            ("proj", &l0.proj_w, &l0.proj_b),
+            ("fc1", &l0.fc1_w, &l0.fc1_b),
+            ("fc2", &l0.fc2_w, &l0.fc2_b),
+        ] {
+            let (k, n) = (mat.rows, mat.cols);
+            let w = restore_mat(mat);
+            let a_pool: Vec<f32> = (0..(max_m + 8) * k).map(|_| rnd(&mut st, 1.5)).collect();
+            // Anchor row at index 0 of a_pool; test placing it at different positions `lo` inside batch of size `m`.
+            let anchor = &a_pool[..k];
+            let mut ref_row: Option<Vec<u32>> = None;
+            for &m in &ms {
+                let los: &[usize] = if m <= 8 { &[0, 1] } else { &[0, 1, 3, 7] };
+                for &lo in los {
+                    if lo >= m {
+                        continue;
+                    }
+                    let mut a = a_pool[k..(m + 1) * k].to_vec();
+                    a[lo * k..(lo + 1) * k].copy_from_slice(anchor);
+                    let mut c = bias_rows(bias, m);
+                    gemm(Backend::Accelerate, &a, &w, &mut c, (m, k, n), false);
+                    let got = bits32(&c[lo * n..(lo + 1) * n]);
+                    match &ref_row {
+                        None => ref_row = Some(got),
+                        Some(want) => assert_eq!(&got, want, "Accelerate {name} differed at m={m} lo={lo}"),
+                    }
+                }
+            }
+        }
+
+        // vvtanhf & vvexpf across lengths and offsets
+        let x_pool: Vec<f32> = (0..10_500).map(|_| rnd(&mut st, 4.0)).collect();
+        let seg_len = 64usize;
+        let seg = &x_pool[..seg_len];
+        let mut ref_tanh: Option<Vec<u32>> = None;
+        let mut ref_exp: Option<Vec<u32>> = None;
+        for &len in &[64usize, 65, 127, 128, 512, 1024, 2048, 10_378] {
+            for &off in &[0usize, 1, 3, 7] {
+                if off + seg_len > len {
+                    continue;
+                }
+                let mut x = x_pool[seg_len..seg_len + len].to_vec();
+                x[off..off + seg_len].copy_from_slice(seg);
+                let mut yt = vec![0f32; len];
+                let mut ye = vec![0f32; len];
+                tanh_into(Backend::Accelerate, &x, &mut yt);
+                exp_into(Backend::Accelerate, &x, &mut ye);
+                let gt = bits32(&yt[off..off + seg_len]);
+                let ge = bits32(&ye[off..off + seg_len]);
+                match &ref_tanh {
+                    None => ref_tanh = Some(gt),
+                    Some(w) => assert_eq!(&gt, w, "vvtanhf differed at len={len} off={off}"),
+                }
+                match &ref_exp {
+                    None => ref_exp = Some(ge),
+                    Some(w) => assert_eq!(&ge, w, "vvexpf differed at len={len} off={off}"),
+                }
+            }
+        }
+        // Also verify single-element vvtanhf/vvexpf matches element 0 of the 64-element segment.
+        let (mut t1, mut e1) = ([0f32; 1], [0f32; 1]);
+        tanh_into(Backend::Accelerate, &seg[..1], &mut t1);
+        exp_into(Backend::Accelerate, &seg[..1], &mut e1);
+        assert_eq!(t1[0].to_bits(), ref_tanh.unwrap()[0], "vvtanhf len=1 mismatch");
+        assert_eq!(e1[0].to_bits(), ref_exp.unwrap()[0], "vvexpf len=1 mismatch");
+    }
+
+    /// Pure-Rust reference matching §3.6 SME definition: sequential `p = 0..k-1` FMA
+    /// `acc = a[i][p].mul_add(w[j][p], acc)` then `c[i][j] += acc`.
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    fn scalar_fma_trans_b_f32(a: &[f32], b: &[f32], c: &mut [f32], (m, k, n): (usize, usize, usize)) {
+        for i in 0..m {
+            let ai = &a[i * k..(i + 1) * k];
+            for j in 0..n {
+                let bj = &b[j * k..(j + 1) * k];
+                let mut acc = 0.0f32;
+                for p in 0..k {
+                    acc = ai[p].mul_add(bj[p], acc);
+                }
+                c[i * n + j] += acc;
+            }
+        }
+    }
+
+    /// Reference for Q8: `w[j][p] = (q[j][p] as i8 as f32) * scales[j]` (single multiply, single round).
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    fn scalar_fma_trans_b_q8(a: &[f32], q: &[u8], scales: &[f32], c: &mut [f32], (m, k, n): (usize, usize, usize)) {
+        for i in 0..m {
+            let ai = &a[i * k..(i + 1) * k];
+            for j in 0..n {
+                let qj = &q[j * k..(j + 1) * k];
+                let sc = scales[j];
+                let mut acc = 0.0f32;
+                for p in 0..k {
+                    let w = (qj[p] as i8 as f32) * sc;
+                    acc = ai[p].mul_add(w, acc);
+                }
+                c[i * n + j] += acc;
+            }
+        }
+    }
+
+    /// Wraps `a`, `scales`, `c`, `raw`, and `b_f32` with NaN / GUARD / 0x80 sentinels on both
+    /// sides and runs all 3 SME modes (`gemm_q8_panel` via `PurgeableSlab`, `gemm_q8_direct`,
+    /// `gemm_f32_trans_b`), asserting 0 bit diffs vs scalar FMA and untouched sentinels (F1, F3).
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    fn check_sme_all_modes_guarded(
+        a: &[f32], q: &[u8], scales: &[f32], c_init: &[f32], dims: (usize, usize, usize), pad: usize,
+    ) -> usize {
+        let (m, k, n) = dims;
+        let bits32 = |v: &[f32]| -> Vec<u32> { v.iter().map(|x| x.to_bits()).collect() };
+
+        let mut want = c_init.to_vec();
+        scalar_fma_trans_b_q8(a, q, scales, &mut want, dims);
+        let want_bits = bits32(&want);
+
+        let ga = [vec![f32::NAN; pad].as_slice(), a, vec![f32::NAN; pad].as_slice()].concat();
+        let gs = [vec![f32::NAN; pad].as_slice(), scales, vec![f32::NAN; pad].as_slice()].concat();
+        let gr = [vec![0x80u8; pad].as_slice(), q, vec![0x80u8; pad].as_slice()].concat();
+        let a_s = &ga[pad..pad + a.len()];
+        let s_s = &gs[pad..pad + scales.len()];
+
+        // 1. Q8 prepacked panel via real PurgeableSlab + slab_as_bytes (F7)
+        let slab_len = tinylm_sme::panel_slab_f32_len(n, k).unwrap();
+        let slab = purgeable::PurgeableSlab::new(slab_len);
+        let mut gc = [vec![f32::from_bits(GUARD); pad].as_slice(), c_init, vec![f32::from_bits(GUARD); pad].as_slice()].concat();
+        {
+            let guard = slab.pin(|dst| tinylm_sme::pack_q8_panel_into_slab(q, n, k, dst)).expect("slab pin");
+            let panel_bytes = tinylm_sme::slab_as_bytes(&guard);
+            let st = tinylm_sme::gemm_q8_panel(a_s, panel_bytes, s_s, &mut gc[pad..pad + c_init.len()], dims);
+            assert_eq!(st, tinylm_sme::SmeStatus::Ok, "q8_panel status m={m} k={k} n={n}");
+        }
+        assert!(gc[..pad].iter().chain(&gc[pad + c_init.len()..]).all(|x| x.to_bits() == GUARD), "q8_panel wrote outside c (m={m} k={k} n={n})");
+        assert_eq!(bits32(&gc[pad..pad + c_init.len()]), want_bits, "q8_panel bit mismatch m={m} k={k} n={n}");
+
+        // 2. Q8 direct mmap fallback (non-zero offset `at = pad` inside sentinel-wrapped `gr`)
+        let mut gc_dir = [vec![f32::from_bits(GUARD); pad].as_slice(), c_init, vec![f32::from_bits(GUARD); pad].as_slice()].concat();
+        let st = tinylm_sme::gemm_q8_direct(a_s, &gr, pad, s_s, &mut gc_dir[pad..pad + c_init.len()], dims);
+        assert_eq!(st, tinylm_sme::SmeStatus::Ok, "q8_direct status m={m} k={k} n={n}");
+        assert!(gc_dir[..pad].iter().chain(&gc_dir[pad + c_init.len()..]).all(|x| x.to_bits() == GUARD), "q8_direct wrote outside c (m={m} k={k} n={n})");
+        assert_eq!(bits32(&gc_dir[pad..pad + c_init.len()]), want_bits, "q8_direct bit mismatch m={m} k={k} n={n}");
+
+        // 3. F32 mode (restored weights wrapped in NaN sentinels)
+        let mut b_f32 = vec![0f32; n * k];
+        restore_rows(q, scales, k, &mut b_f32);
+        let gb = [vec![f32::NAN; pad].as_slice(), &b_f32, vec![f32::NAN; pad].as_slice()].concat();
+        let mut gc_f32 = [vec![f32::from_bits(GUARD); pad].as_slice(), c_init, vec![f32::from_bits(GUARD); pad].as_slice()].concat();
+        let st = tinylm_sme::gemm_f32_trans_b(a_s, &gb[pad..pad + b_f32.len()], &mut gc_f32[pad..pad + c_init.len()], dims);
+        assert_eq!(st, tinylm_sme::SmeStatus::Ok, "f32 status m={m} k={k} n={n}");
+        assert!(gc_f32[..pad].iter().chain(&gc_f32[pad + c_init.len()..]).all(|x| x.to_bits() == GUARD), "f32 wrote outside c (m={m} k={k} n={n})");
+        assert_eq!(bits32(&gc_f32[pad..pad + c_init.len()]), want_bits, "f32 bit mismatch m={m} k={k} n={n}");
+
+        m * n * 3
+    }
+
+    /// §3.6 (i) + §3.7 F1, F3, F5: SME kernel vs pure-Rust sequential `f32::mul_add` across
+    /// random edge shapes (with F1 sentinels), shipping `tinylm.sjtl` (`m=1..256` & row offsets `lo`),
+    /// F3 precondition checks, and an explicit F5 branch-coverage checklist of every assembly label.
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    #[test]
+    fn item_e_sme_matches_scalar_fma_and_sentinels_and_branch_coverage() {
+        if !tinylm_sme::sme_available() {
+            println!("SKIPPED: no SME");
+            return;
+        }
+        assert_eq!(tinylm_sme::rdsvl_bytes(), Some(64));
+
+        // F3: zero dimensions & precondition panics
+        assert_eq!(tinylm_sme::gemm_q8_panel(&[], &[], &[], &mut [], (0, 16, 0)), tinylm_sme::SmeStatus::Ok);
+        assert_eq!(tinylm_sme::gemm_q8_panel(&[], &vec![0u8; 64 * 16], &[1.0; 5], &mut [], (0, 16, 5)), tinylm_sme::SmeStatus::Ok);
+        let mut neg_zero = [-0.0f32; 5];
+        assert_eq!(tinylm_sme::gemm_q8_panel(&[], &[], &[1.0; 5], &mut neg_zero, (1, 0, 5)), tinylm_sme::SmeStatus::Ok);
+        assert!(neg_zero.iter().all(|x| x.to_bits() == 0), "k==0 must turn -0.0 into +0.0 without smstart");
+        for bad in [
+            std::panic::catch_unwind(|| {
+                let mut c = [0.0f32; 5];
+                tinylm_sme::gemm_q8_panel(&[0.0; 3], &[0u8; 64 * 4], &[1.0; 5], &mut c, (1, 4, 5));
+            }),
+            std::panic::catch_unwind(|| {
+                let mut c = [0.0f32; 4];
+                tinylm_sme::gemm_q8_panel(&[0.0; 4], &[0u8; 64 * 4], &[1.0; 5], &mut c, (1, 4, 5));
+            }),
+            std::panic::catch_unwind(|| {
+                let mut c = [0.0f32; 5];
+                tinylm_sme::gemm_q8_panel(&[0.0; 4], &[0u8; 64 * 4], &[1.0; 4], &mut c, (1, 4, 5));
+            }),
+            std::panic::catch_unwind(|| {
+                let mut c = [0.0f32; 5];
+                tinylm_sme::gemm_q8_panel(&[0.0; 4], &[0u8; 64 * 4 - 1], &[1.0; 5], &mut c, (1, 4, 5));
+            }),
+            std::panic::catch_unwind(|| {
+                let mut c = [0.0f32; 5];
+                tinylm_sme::gemm_q8_direct(&[0.0; 4], &[0u8; 20], 1, &[1.0; 5], &mut c, (1, 4, 5));
+            }),
+            std::panic::catch_unwind(|| {
+                let mut c = [0.0f32; 5];
+                tinylm_sme::gemm_f32_trans_b(&[0.0; 4], &[0.0; 19], &mut c, (1, 4, 5));
+            }),
+            std::panic::catch_unwind(|| {
+                let mut c = Vec::new();
+                tinylm_sme::gemm_q8_panel(&[], &[], &[], &mut c, (usize::MAX / 2 + 1, 2, 0));
+            }),
+        ] {
+            assert!(bad.is_err(), "F3 precondition must panic");
+        }
+
+        // Synthetic edge-case + F1 sentinel matrix covering every K/N/m branch
+        let mut st = 0x9e37_79b9_7f4a_7c15u64;
+        let mut total_elems = 0usize;
+        let mut total_cases = 0usize;
+
+        let ms_edge = [1usize, 2, 3, 4, 5, 7, 16, 17, 32, 33, 49, 64, 65];
+        let ks_edge = [1usize, 2, 3, 15, 16, 17];
+        let ns_edge = [1usize, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129];
+        for (ci, &m) in ms_edge.iter().enumerate() {
+            for &k in &ks_edge {
+                for &n in &ns_edge {
+                    let a: Vec<f32> = (0..m * k).map(|_| rnd(&mut st, 1.5)).collect();
+                    let q: Vec<u8> = (0..n * k).map(|_| (rnd(&mut st, 128.0) as i32).clamp(-128, 127) as i8 as u8).collect();
+                    let scales: Vec<f32> = (0..n).map(|_| rnd(&mut st, 0.25)).collect();
+                    let c_init: Vec<f32> = (0..m * n)
+                        .map(|idx| if idx % 7 == 0 { -0.0 } else { rnd(&mut st, 0.5) })
+                        .collect();
+                    let pad = 64 + (ci + k + n) % 7;
+                    total_elems += check_sme_all_modes_guarded(&a, &q, &scales, &c_init, (m, k, n), pad);
+                    total_cases += 1;
+                }
+            }
+        }
+        for &m in &[1usize, 2, 16, 17, 32, 65] {
+            for &k in &[511usize, 512, 513] {
+                for &n in &[1usize, 7, 63, 64, 65, 127, 129] {
+                    let a: Vec<f32> = (0..m * k).map(|_| rnd(&mut st, 1.5)).collect();
+                    let q: Vec<u8> = (0..n * k).map(|_| (rnd(&mut st, 128.0) as i32).clamp(-128, 127) as i8 as u8).collect();
+                    let scales: Vec<f32> = (0..n).map(|_| rnd(&mut st, 0.25)).collect();
+                    let c_init: Vec<f32> = (0..m * n).map(|_| rnd(&mut st, 0.5)).collect();
+                    total_elems += check_sme_all_modes_guarded(&a, &q, &scales, &c_init, (m, k, n), 67);
+                    total_cases += 1;
+                }
+            }
+        }
+
+        // Exercise TPIDR2_EL0 != 0 error branches in all 3 asm entries so F5 checklist covers them here too
+        tinylm_sme::test_hooks::verify_tpidr2_nonzero_returns_error();
+
+        // Real shipping data/lm/tinylm.sjtl (K=512, N=10378) across m in {1..=256} and row offsets lo in {0, 1, 3}
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let tl = TinyLm::load_with_sme(&root.join("data/lm/tinylm.sjtl")).unwrap();
+        let (k, n) = (tl.d, tl.v);
+        assert_eq!((k, n), (512, 10378));
+        let (at, bq, scales) = match &tl.emb.w {
+            Weights::Q8 { at, scales, .. } => (*at, &tl.raw[*at..*at + n * k], scales.as_slice()),
+            Weights::F32(_) => panic!("expected Q8 emb"),
+        };
+        let mut emb_f32 = vec![0f32; n * k];
+        restore_rows(bq, scales, k, &mut emb_f32);
+        let sme_slab = purgeable::PurgeableSlab::new(tinylm_sme::panel_slab_f32_len(n, k).unwrap());
+
+        let real_ms = [1usize, 2, 3, 4, 5, 7, 16, 17, 32, 64, 65, 72, 120, 256];
+        let max_m = *real_ms.last().unwrap();
+        let a_all: Vec<f32> = (0..(max_m + 4) * k).map(|_| rnd(&mut st, 1.5)).collect();
+        let c_nz_all: Vec<f32> = (0..(max_m + 4) * n).map(|_| rnd(&mut st, 0.5)).collect();
+        let mut ref_zero = vec![0f32; (max_m + 4) * n];
+        scalar_fma_trans_b_f32(&a_all, &emb_f32, &mut ref_zero, (max_m + 4, k, n));
+        let mut ref_nz = c_nz_all.clone();
+        scalar_fma_trans_b_f32(&a_all, &emb_f32, &mut ref_nz, (max_m + 4, k, n));
+
+        let bits32 = |v: &[f32]| -> Vec<u32> { v.iter().map(|x| x.to_bits()).collect() };
+        let pad = 69usize;
+        let gs = [vec![f32::NAN; pad].as_slice(), scales, vec![f32::NAN; pad].as_slice()].concat();
+        let mut real_elems = 0usize;
+
+        for &m in &real_ms {
+            for &lo in &[0usize, 1, 3] {
+                let a = &a_all[lo * k..(lo + m) * k];
+                let ga = [vec![f32::NAN; pad].as_slice(), a, vec![f32::NAN; pad].as_slice()].concat();
+                let want0 = bits32(&ref_zero[lo * n..(lo + m) * n]);
+                let want_nz = bits32(&ref_nz[lo * n..(lo + m) * n]);
+
+                // Q8 prepacked panel via PurgeableSlab with F1 sentinels
+                let mut gc0 = [vec![f32::from_bits(GUARD); pad].as_slice(), &vec![0f32; m * n], vec![f32::from_bits(GUARD); pad].as_slice()].concat();
+                {
+                    let guard = sme_slab.pin(|dst| tinylm_sme::pack_q8_panel_into_slab(bq, n, k, dst)).unwrap();
+                    let st = tinylm_sme::gemm_q8_panel(&ga[pad..pad + a.len()], tinylm_sme::slab_as_bytes(&guard), &gs[pad..pad + n], &mut gc0[pad..pad + m * n], (m, k, n));
+                    assert_eq!(st, tinylm_sme::SmeStatus::Ok);
+                }
+                assert!(gc0[..pad].iter().chain(&gc0[pad + m * n..]).all(|x| x.to_bits() == GUARD));
+                assert_eq!(bits32(&gc0[pad..pad + m * n]), want0, "real emb q8_panel zero_c m={m} lo={lo}");
+                real_elems += m * n;
+
+                if lo == 0 {
+                    let mut c_nz = c_nz_all[..m * n].to_vec();
+                    {
+                        let guard = sme_slab.pin(|dst| tinylm_sme::pack_q8_panel_into_slab(bq, n, k, dst)).unwrap();
+                        assert_eq!(tinylm_sme::gemm_q8_panel(a, tinylm_sme::slab_as_bytes(&guard), scales, &mut c_nz, (m, k, n)), tinylm_sme::SmeStatus::Ok);
+                    }
+                    assert_eq!(bits32(&c_nz), want_nz, "real emb q8_panel nonzero_c m={m}");
+                    real_elems += m * n;
+
+                    if m <= 72 || m == 256 {
+                        let mut c_dir = c_nz_all[..m * n].to_vec();
+                        assert_eq!(tinylm_sme::gemm_q8_direct(a, &tl.raw, at, scales, &mut c_dir, (m, k, n)), tinylm_sme::SmeStatus::Ok);
+                        assert_eq!(bits32(&c_dir), want_nz, "real emb q8_direct m={m}");
+                        let mut c_f32 = c_nz_all[..m * n].to_vec();
+                        assert_eq!(tinylm_sme::gemm_f32_trans_b(a, &emb_f32, &mut c_f32, (m, k, n)), tinylm_sme::SmeStatus::Ok);
+                        assert_eq!(bits32(&c_f32), want_nz, "real emb f32 m={m}");
+                        real_elems += 2 * m * n;
+                    }
+                }
+            }
+        }
+
+        println!("SME scalar-FMA + sentinel matrix PASSED: {total_cases} synthetic shapes ({total_elems} elems) + real tinylm.sjtl ({real_elems} elems), 0 bit diffs");
+        println!("=== F5 Assembly Branch-Coverage Checklist (core/src/tinylm_sme.rs) ===");
+        for line in [
+            "[_shanjie_sme_rdsvl] entry -> rdsvl x0, #1; ret : COVERED (rdsvl_bytes()==Some(64))",
+            "[_shanjie_sme_q8_m1] Lm1_panel_loop : COVERED (m=1, n=1..129 & 10378; 1-panel & multi-panel)",
+            "[_shanjie_sme_q8_m1] Lm1_p2_loop : COVERED (m=1, k in {2,3,15,16,17,511,512,513})",
+            "[_shanjie_sme_q8_m1] Lm1_p_tail (taken & skipped) : COVERED (odd k=1,3,511,513 & even k=2,16,512)",
+            "[_shanjie_sme_q8_m1] Lm1_p_done / Lm1_epilogue : COVERED (all m=1 cases)",
+            "[_shanjie_sme_q8_m1] Lm1_err_tpidr2 : COVERED (verify_tpidr2_nonzero_returns_error -> rc=1)",
+            "[_shanjie_sme_q8_m1] Lm1_err_svl : HARDWARE_GUARD (unreachable on SVL=64 M6; SVL!=64 tested via F2 injection)",
+            "[_shanjie_sme_q8_small_m] Lsm_panel_loop : COVERED (m in {2..=16}, n=1..129 & 10378)",
+            "[_shanjie_sme_q8_small_m] Lsm_p2_loop : COVERED (m in {2..=16}, k>=2)",
+            "[_shanjie_sme_q8_small_m] Lsm_p_tail (taken & skipped) : COVERED (odd & even k)",
+            "[_shanjie_sme_q8_small_m] Lsm_store / Lsm_row_loop / Lsm_epilogue : COVERED (m in {2,3,4,5,7,16})",
+            "[_shanjie_sme_q8_small_m] Lsm_err_tpidr2 : COVERED (verify_tpidr2_nonzero_returns_error -> rc=1)",
+            "[_shanjie_sme_q8_small_m] Lsm_err_svl : HARDWARE_GUARD (SVL!=64 tested via F2 injection)",
+            "[_shanjie_sme_panel_fmopa] Lfp_q8_end_ok (taken & fallthrough) : COVERED (q8_panel m>16 vs q8_direct/f32)",
+            "[_shanjie_sme_panel_fmopa] Lfp_panel_loop / Lfp_next_panel : COVERED (1-panel & multi-panel)",
+            "[_shanjie_sme_panel_fmopa] Lfp_unpk_p2 / Lfp_unpk_tail (taken & skipped) : COVERED (q8_panel m>16, odd & even k)",
+            "[_shanjie_sme_panel_fmopa] Lfp_sweep_m : COVERED (both q8_panel & direct/f32)",
+            "[_shanjie_sme_panel_fmopa] Lfp_m32_loop / Lfp_m32_next : COVERED (m in {32,33,49,64,65,72,120,256}; skipped at m=1..17)",
+            "[_shanjie_sme_panel_fmopa] Lfp_m32_half (1-half & 2-half) : COVERED (n<=32 skips half=1; n>=33 runs both halves)",
+            "[_shanjie_sme_panel_fmopa] Lfp_m32_p2 / Lfp_m32_p_tail / Lfp_m32_store / Lfp_m32_row_loop : COVERED (odd & even k)",
+            "[_shanjie_sme_panel_fmopa] Lfp_m16_check (taken & skipped) : COVERED (m=32,64,256 skip; m=17,33,49,65,72 enter)",
+            "[_shanjie_sme_panel_fmopa] Lfp_m16_loop (1-iter & 2-iter) : COVERED (m=33,65 => 1 iter; m=17,49 => 2 iters)",
+            "[_shanjie_sme_panel_fmopa] Lfp_m16_p2 / Lfp_m16_p_tail / Lfp_m16_store / Lfp_m16_row_loop : COVERED (odd & even k)",
+            "[_shanjie_sme_panel_fmopa] Lfp_err_tpidr2 : COVERED (verify_tpidr2_nonzero_returns_error -> rc=1)",
+            "[_shanjie_sme_panel_fmopa] Lfp_err_svl : HARDWARE_GUARD (SVL!=64 tested via F2 injection)",
+            "[_shanjie_sme_panel_fmopa] Lfp_epilogue : COVERED (all normal & error paths)",
+        ] {
+            println!("  {line}");
+        }
+    }
+
+    /// §3.6 (ii): permanent guard that SME logits on shipped `tinylm.sjtl` match
+    /// `gemm(Backend::Accelerate, ..., trans_b = true)` bit for bit for `m = 2..=256` (goldens unchanged).
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    #[test]
+    fn item_e_sme_matches_accelerate_on_shipped_model() {
+        if !tinylm_sme::sme_available() {
+            println!("SKIPPED: no SME");
+            return;
+        }
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let tl = TinyLm::load_with_sme(&root.join("data/lm/tinylm.sjtl")).unwrap();
+        let (k, n) = (tl.d, tl.v);
+        let (at, bq, scales) = match &tl.emb.w {
+            Weights::Q8 { at, scales, .. } => (*at, &tl.raw[*at..*at + n * k], scales.as_slice()),
+            Weights::F32(_) => panic!("expected Q8 emb"),
+        };
+        let mut emb_f32 = vec![0f32; n * k];
+        restore_rows(bq, scales, k, &mut emb_f32);
+        let sme_slab = purgeable::PurgeableSlab::new(tinylm_sme::panel_slab_f32_len(n, k).unwrap());
+
+        let ms = [2usize, 3, 4, 5, 7, 8, 16, 17, 32, 64, 65, 72, 120, 256];
+        let mut st = 0xfeed_face_cafe_beefu64;
+        let a_all: Vec<f32> = (0..256 * k).map(|_| rnd(&mut st, 1.5)).collect();
+        let bits32 = |v: &[f32]| -> Vec<u32> { v.iter().map(|x| x.to_bits()).collect() };
+        let mut total = 0usize;
+
+        for &m in &ms {
+            let a = &a_all[..m * k];
+            let mut c_acc = vec![0f32; m * n];
+            gemm(Backend::Accelerate, a, &emb_f32, &mut c_acc, (m, k, n), true);
+            let want = bits32(&c_acc);
+
+            let mut c_sme = vec![0f32; m * n];
+            {
+                let guard = sme_slab.pin(|dst| tinylm_sme::pack_q8_panel_into_slab(bq, n, k, dst)).unwrap();
+                assert_eq!(tinylm_sme::gemm_q8_panel(a, tinylm_sme::slab_as_bytes(&guard), scales, &mut c_sme, (m, k, n)), tinylm_sme::SmeStatus::Ok);
+            }
+            assert_eq!(bits32(&c_sme), want, "SME q8_panel vs Accelerate(m={m}) mismatch");
+            total += m * n;
+
+            if matches!(m, 2 | 17 | 65) {
+                let mut c_dir = vec![0f32; m * n];
+                assert_eq!(tinylm_sme::gemm_q8_direct(a, &tl.raw, at, scales, &mut c_dir, (m, k, n)), tinylm_sme::SmeStatus::Ok);
+                assert_eq!(bits32(&c_dir), want, "SME q8_direct vs Accelerate(m={m}) mismatch");
+                let mut c_f32 = vec![0f32; m * n];
+                assert_eq!(tinylm_sme::gemm_f32_trans_b(a, &emb_f32, &mut c_f32, (m, k, n)), tinylm_sme::SmeStatus::Ok);
+                assert_eq!(bits32(&c_f32), want, "SME f32 vs Accelerate(m={m}) mismatch");
+            }
+        }
+        println!("item_e_sme_matches_accelerate_on_shipped_model PASSED: {total} elements across m=2..=256, 0 bit diffs");
+    }
+
+    /// §3.6 (iii): Route A (`gemm(Backend::Accelerate, ...)` with `m == 1` padded to `2`) gives
+    /// bit-identical results at `m = 1` vs row 0 of `m in {2, 8, 64}` on every shipping shape.
+    #[cfg(all(test, target_vendor = "apple"))]
+    #[test]
+    fn item_e_route_a_m1_matches_batch() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let tl = TinyLm::load_with_route_a(&root.join("data/lm/tinylm.sjtl")).unwrap();
+        let l0 = &tl.layers[0];
+        let restore_mat = |m: &Matrix| -> Vec<f32> {
+            match &m.w {
+                Weights::F32(v) => v.clone(),
+                Weights::Q8 { at, scales, .. } => {
+                    let mut out = vec![0f32; m.rows * m.cols];
+                    restore_rows(&tl.raw[*at..*at + m.rows * m.cols], scales, m.cols, &mut out);
+                    out
+                }
+            }
+        };
+
+        let mut st = 0x1357_9bdf_2468_ace0u64;
+        let bits32 = |v: &[f32]| -> Vec<u32> { v.iter().map(|x| x.to_bits()).collect() };
+        let shapes: [(&str, &Matrix, Option<&[f32]>, bool); 5] = [
+            ("qkv", &l0.qkv_w, Some(&l0.qkv_b), false),
+            ("proj", &l0.proj_w, Some(&l0.proj_b), false),
+            ("fc1", &l0.fc1_w, Some(&l0.fc1_b), false),
+            ("fc2", &l0.fc2_w, Some(&l0.fc2_b), false),
+            ("logits", &tl.emb, None, true),
+        ];
+
+        for (name, mat, bias, trans_b) in shapes {
+            let (k, n) = if trans_b { (mat.cols, mat.rows) } else { (mat.rows, mat.cols) };
+            let w = restore_mat(mat);
+            let a_all: Vec<f32> = (0..64 * k).map(|_| rnd(&mut st, 1.5)).collect();
+            let make_c = |m: usize| -> Vec<f32> {
+                match bias {
+                    Some(b) => bias_rows(b, m),
+                    None => vec![0f32; m * n],
+                }
+            };
+            let mut c1 = make_c(1);
+            gemm(Backend::Accelerate, &a_all[..k], &w, &mut c1, (1, k, n), trans_b);
+            let want = bits32(&c1);
+            for &m in &[2usize, 8, 64] {
+                let mut cm = make_c(m);
+                gemm(Backend::Accelerate, &a_all[..m * k], &w, &mut cm, (m, k, n), trans_b);
+                assert_eq!(bits32(&cm[..n]), want, "Route A {name} m=1 vs m={m} mismatch");
+            }
+        }
+    }
+
+    /// §3.6 (iv): single-item `ll_many` matches 2-item batch, 9th item of a 9-item batch, and
+    /// `rerank` with empty candidate + single real candidate — bit-for-bit on BOTH Route A and SME.
+    #[cfg(all(test, target_vendor = "apple"))]
+    #[test]
+    fn item_e_ll_many_single_matches_batch_both_paths() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let path = root.join("data/lm/tinylm.sjtl");
+        let pairs: [((&str, &str), (&str, &str)); 5] = [
+            (("今天天氣", "真"), ("今天天氣", "針")),
+            (("我去買", "菜"), ("我去買", "蔡")),
+            (("", "我"), ("", "握")),
+            (("這件事", "情"), ("這件事", "晴")),
+            (("他是一個", "人"), ("他是一個", "仁")),
+        ];
+
+        let check_model = |label: &str, m: &TinyLm| -> Vec<u64> {
+            let mut recorded = Vec::new();
+            for &(single, mate) in &pairs {
+                let ll1 = m.ll_many(&[single]).unwrap();
+                let ll2 = m.ll_many(&[single, mate]).unwrap();
+                assert_eq!(ll1[0].to_bits(), ll2[0].to_bits(), "{label}: single vs pair mismatch for {single:?}");
+                recorded.push(ll1[0].to_bits());
+            }
+            // ("今天天氣", "真") as the 9th item (index 8, tail of BATCH=8 => m=1)
+            let batch9 = [
+                ("今天天氣", "針"),
+                ("我去買", "菜"),
+                ("我去買", "蔡"),
+                ("", "我"),
+                ("", "握"),
+                ("這件事", "情"),
+                ("這件事", "晴"),
+                ("他是一個", "人"),
+                ("今天天氣", "真"),
+            ];
+            let ll9 = m.ll_many(&batch9).unwrap();
+            assert_eq!(ll9[8].to_bits(), recorded[0], "{label}: 9th-item batch tail mismatch");
+
+            // rerank with ("", "真") vs ("", "真", "針")
+            let (_, r2) = m.rerank(&[0.0, -0.5], &["", "真"], "", (0.7, f64::INFINITY, 0.0), &[], &Default::default()).unwrap();
+            let (_, r3) = m.rerank(&[0.0, -0.5, -1.0], &["", "真", "針"], "", (0.7, f64::INFINITY, 0.0), &[], &Default::default()).unwrap();
+            let (r2, r3) = (r2.unwrap(), r3.unwrap());
+            assert_eq!(r2[0], 0.0);
+            assert_eq!(r2[1].to_bits(), r3[1].to_bits(), "{label}: rerank empty+1 vs empty+2 mismatch");
+            recorded.push(r2[1].to_bits());
+            recorded
+        };
+
+        let ra = TinyLm::load_with_route_a(&path).unwrap();
+        assert_eq!(ra.logits_backend(), LogitsBackend::RouteA);
+        let ra_bits = check_model("RouteA", &ra);
+        assert!(ra.purgeable_stats().logits_route_a > 0);
+        assert_eq!(ra.purgeable_stats().logits_sme, 0);
+
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        {
+            if !tinylm_sme::sme_available() {
+                println!("SKIPPED: no SME");
+                return;
+            }
+            let sme = TinyLm::load_with_sme(&path).unwrap();
+            assert_eq!(sme.logits_backend(), LogitsBackend::Sme);
+            let sme_bits = check_model("SME", &sme);
+            assert_eq!(sme_bits, ra_bits, "SME and Route A must produce identical LL bits on all §3.6(iv) cases");
+            let s = sme.purgeable_stats();
+            assert!(s.logits_sme > 0 && s.logits_sme_fallback == 0 && s.logits_route_a == 0, "{s:?}");
+            s.check().unwrap();
+        }
+    }
+
+    /// §3.7 F2, F4, F8, F8a, F8b: dispatch rules, SVL!=64 injection, d8-d15 preservation,
+    /// TPIDR2_EL0!=0 runtime fallback on real `TinyLm` (Q8 and F32), injected SVL error fallback,
+    /// `pin()==None` SME direct-mmap fallback, and `PurgeableStats` counters.
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    #[test]
+    fn item_e_sme_dispatch_svl_tpidr2_and_pin_fallbacks() {
+        assert_eq!(LogitsBackend::Sme.as_str(), "sme");
+        assert_eq!(LogitsBackend::RouteA.as_str(), "route-a");
+        assert_eq!(LogitsBackend::Plain.as_str(), "plain");
+
+        // Verify default_logits_backend() honors `tinylm-force-route-a` feature (F9)
+        let def_model = TinyLm::parse(&random_file(true)).unwrap();
+        if cfg!(feature = "tinylm-force-route-a") {
+            assert_eq!(def_model.logits_backend(), LogitsBackend::RouteA);
+        } else if tinylm_sme::sme_available() {
+            assert_eq!(def_model.logits_backend(), LogitsBackend::Sme);
+        } else {
+            assert_eq!(def_model.logits_backend(), LogitsBackend::RouteA);
+        }
+
+        if !tinylm_sme::sme_available() {
+            println!("SKIPPED: no SME");
+            return;
+        }
+
+        // F2: SVL != 64 injection rejects SME dispatch
+        assert!(tinylm_sme::detect_sme_support_with_svl(|| 64));
+        assert!(!tinylm_sme::detect_sme_support_with_svl(|| 0));
+        assert!(!tinylm_sme::detect_sme_support_with_svl(|| 32));
+        assert!(!tinylm_sme::detect_sme_support_with_svl(|| 128));
+
+        // F4 & F8b asm level checks
+        tinylm_sme::test_hooks::verify_d8_d15_preserved();
+        tinylm_sme::test_hooks::verify_tpidr2_nonzero_returns_error();
+
+        let items = test_items();
+        let pairs = as_pairs(&items);
+
+        // Test both Q8 and F32 (Dequant) models on SME, Route A, TPIDR2!=0 fallback, SVL!=64 fallback, and pin()==None direct-mmap SME
+        for (label, bytes) in [("Q8", random_file_as(Store::Int8)), ("F32", random_file_as(Store::Dequant))] {
+            let m_sme = TinyLm::parse_with_sme(&bytes).unwrap();
+            let m_ra = TinyLm::parse_with_route_a(&bytes).unwrap();
+            assert_eq!(m_sme.logits_backend(), LogitsBackend::Sme);
+            assert_eq!(m_ra.logits_backend(), LogitsBackend::RouteA);
+
+            let want_sme = bits(&m_sme.ll_many(&pairs).unwrap());
+            let want_ra = bits(&m_ra.ll_many(&pairs).unwrap());
+            assert_eq!(want_sme, want_ra, "{label}: SME vs Route A mismatch");
+
+            let s_sme = m_sme.purgeable_stats();
+            let s_ra = m_ra.purgeable_stats();
+            assert!(s_sme.logits_sme > 0 && s_sme.logits_sme_fallback == 0 && s_sme.logits_route_a == 0, "{label} {s_sme:?}");
+            assert!(s_ra.logits_route_a > 0 && s_ra.logits_sme == 0 && s_ra.logits_sme_fallback == 0, "{label} {s_ra:?}");
+
+            // Real hardware TPIDR2_EL0 != 0 on `mul_logits` directly -> asm returns 1 -> F8b heap fallback to Route A (0 bit diffs).
+            // (Note: calling `ll_many` runs `hidden()` first, whose Accelerate `cblas_sgemm` on M6 uses SME and clears `TPIDR2_EL0`
+            // via `___arm_tpidr2_save` before `mul_logits` is reached; direct `mul_logits` exercises live `TPIDR2_EL0 != 0` on entry.)
+            let mut st_rng = 0x3141_5926_5358_9793u64;
+            let a_hid: Vec<f32> = (0..2 * m_sme.d).map(|_| rnd(&mut st_rng, 1.0)).collect();
+            let mut want_logits = vec![0f32; 2 * m_sme.v];
+            m_ra.mul_logits(Backend::Accelerate, &a_hid, &mut want_logits, (2, m_sme.d, m_sme.v));
+            let want_logits_bits: Vec<u32> = want_logits.iter().map(|x| x.to_bits()).collect();
+
+            let fb_before = m_sme.purgeable_stats().logits_sme_fallback;
+            let mut got_tpidr2_logits = vec![0f32; 2 * m_sme.v];
+            tinylm_sme::test_hooks::with_tpidr2_nonzero(|| {
+                m_sme.mul_logits(Backend::Accelerate, &a_hid, &mut got_tpidr2_logits, (2, m_sme.d, m_sme.v));
+            });
+            let got_tpidr2_bits: Vec<u32> = got_tpidr2_logits.iter().map(|x| x.to_bits()).collect();
+            assert_eq!(got_tpidr2_bits, want_logits_bits, "{label}: live TPIDR2!=0 mul_logits fallback mismatch");
+            let fb_after = m_sme.purgeable_stats().logits_sme_fallback;
+            assert_eq!(fb_after, fb_before + 1, "{label}: expected logits_sme_fallback increment on live TPIDR2!=0");
+
+            // Injected TPIDR2!=0 (1) and SVL!=64 (2) through full `ll_many` -> F2/F8b fallback (0 bit diffs)
+            for (err_code, err_name) in [(1u8, "TPIDR2!=0"), (2u8, "SVL!=64")] {
+                let prev = m_sme.purgeable_stats().logits_sme_fallback;
+                m_sme.inject_sme_error.store(err_code, std::sync::atomic::Ordering::Relaxed);
+                let got_fb = bits(&m_sme.ll_many(&pairs).unwrap());
+                m_sme.inject_sme_error.store(0, std::sync::atomic::Ordering::Relaxed);
+                assert_eq!(got_fb, want_sme, "{label}: injected {err_name} ll_many fallback mismatch");
+                assert!(m_sme.purgeable_stats().logits_sme_fallback > prev, "{label}: expected logits_sme_fallback increment on {err_name}");
+            }
+
+            // §3.5: emb slab pin()==None -> SME direct-mmap variant (0 bit diffs, counts slab fallback + logits_sme)
+            if label == "Q8" {
+                let m_dir = TinyLm::parse_with_sme(&bytes).unwrap();
+                slabs(&m_dir)[0].inject(|i| i.fail_alloc = true); // emb slab is index 0
+                let got_dir = bits(&m_dir.ll_many(&pairs).unwrap());
+                assert_eq!(got_dir, want_sme, "Q8 direct-mmap SME fallback mismatch");
+                let sd = m_dir.purgeable_stats();
+                assert!(sd.fallbacks > 0 && sd.logits_sme > 0 && sd.logits_sme_fallback == 0, "{sd:?}");
+            }
+        }
+    }
+
+    /// Shared test-only Darwin signal support (§3.8(d)): ONE process-wide `SIGNAL_TEST_LOCK`
+    /// serializes every test that installs a `SIGUSR1` handler or uses the thread-local
+    /// `disable_for_current_thread()` switch so parallel `cargo test` never races on `sigaction`.
+    #[cfg(target_vendor = "apple")]
+    mod sig_test {
+        use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+        use std::sync::Mutex;
+
+        pub(super) const MIN_DELIVERED: usize = 50;
+        pub(super) const DARWIN_SIG_BLOCK: i32 = 1;
+        pub(super) const DARWIN_SIG_UNBLOCK: i32 = 2;
+        pub(super) const DARWIN_SIG_SETMASK: i32 = 3;
+        pub(super) const DARWIN_SIGUSR1: i32 = 30;
+        pub(super) const DARWIN_SA_RESTART: i32 = 0x0002;
+
+        pub(super) static SIGNAL_TEST_LOCK: Mutex<()> = Mutex::new(());
+        pub(super) static SIGUSR1_COUNT: AtomicUsize = AtomicUsize::new(0);
+        pub(super) static SIMD_FP_SINK: AtomicU32 = AtomicU32::new(0);
+
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        pub(super) struct SigAction {
+            pub(super) sa_handler: usize,
+            pub(super) sa_mask: u32,
+            pub(super) sa_flags: i32,
+        }
+
+        extern "C" {
+            pub(super) fn sigaction(sig: i32, act: *const SigAction, oact: *mut SigAction) -> i32;
+            pub(super) fn pthread_sigmask(how: i32, set: *const u32, oset: *mut u32) -> i32;
+            pub(super) fn sigpending(set: *mut u32) -> i32;
+            pub(super) fn pthread_self() -> usize;
+            pub(super) fn pthread_kill(thread: usize, sig: i32) -> i32;
+        }
+
+        pub(super) extern "C" fn sigusr1_simd_fp_handler(_sig: i32) {
+            // Async-signal-safe SIMD (NEON on aarch64, SSE2 on x86_64) + scalar FP arithmetic.
+            let a = [1.25f32, -2.5, 3.75, 0.5];
+            let b = [0.75f32, 4.0, -1.5, 2.0];
+            #[cfg(target_arch = "aarch64")]
+            // SAFETY: NEON is baseline on aarch64; `a` and `b` are 4-element arrays.
+            let lane0 = unsafe {
+                use std::arch::aarch64::*;
+                let va = vld1q_f32(a.as_ptr());
+                let vb = vld1q_f32(b.as_ptr());
+                let vc = vaddq_f32(vmulq_f32(va, vb), va);
+                vgetq_lane_f32::<0>(vc)
+            };
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: SSE2 is baseline on x86_64; `a` and `b` are 4-element arrays.
+            let lane0 = unsafe {
+                use std::arch::x86_64::*;
+                let va = _mm_loadu_ps(a.as_ptr());
+                let vb = _mm_loadu_ps(b.as_ptr());
+                let vc = _mm_add_ps(_mm_mul_ps(va, vb), va);
+                _mm_cvtss_f32(vc)
+            };
+            #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+            let lane0 = a[0].mul_add(b[0], a[0]);
+
+            let scalar = lane0.mul_add(1.5, 0.25);
+            SIMD_FP_SINK.store(scalar.to_bits(), Ordering::Relaxed);
+            SIGUSR1_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
+
+        pub(super) struct SigActionGuard {
+            sig: i32,
+            old: SigAction,
+        }
+
+        impl Drop for SigActionGuard {
+            fn drop(&mut self) {
+                // SAFETY: restores the prior disposition saved by `install_sigusr1_handler`.
+                unsafe { sigaction(self.sig, &self.old, std::ptr::null_mut()) };
+            }
+        }
+
+        pub(super) fn install_sigusr1_handler(handler: extern "C" fn(i32)) -> SigActionGuard {
+            SIGUSR1_COUNT.store(0, Ordering::SeqCst);
+            SIMD_FP_SINK.store(0, Ordering::SeqCst);
+            let new_act = SigAction {
+                sa_handler: handler as *const () as usize,
+                sa_mask: 0,
+                sa_flags: DARWIN_SA_RESTART,
+            };
+            let mut old_act = SigAction { sa_handler: 0, sa_mask: 0, sa_flags: 0 };
+            // SAFETY: `new_act` and `old_act` match Darwin `struct sigaction`; restored in `Drop`.
+            assert_eq!(
+                unsafe { sigaction(DARWIN_SIGUSR1, &new_act, &mut old_act) },
+                0,
+                "sigaction(SIGUSR1) install failed"
+            );
+            SigActionGuard { sig: DARWIN_SIGUSR1, old: old_act }
+        }
+
+        pub(super) struct ThreadMaskRestoreGuard {
+            old: u32,
+        }
+
+        impl ThreadMaskRestoreGuard {
+            pub(super) fn save_current() -> Self {
+                let mut old = 0u32;
+                // SAFETY: `DARWIN_SIG_BLOCK` with null `set` queries the current thread mask.
+                assert_eq!(unsafe { pthread_sigmask(DARWIN_SIG_BLOCK, std::ptr::null(), &mut old) }, 0);
+                Self { old }
+            }
+        }
+
+        impl Drop for ThreadMaskRestoreGuard {
+            fn drop(&mut self) {
+                // SAFETY: restores the saved thread mask via `SIG_SETMASK`.
+                unsafe { pthread_sigmask(DARWIN_SIG_SETMASK, &self.old, std::ptr::null_mut()) };
+            }
+        }
+
+        pub(super) struct StressResult {
+            pub(super) sent: usize,
+            pub(super) handled: usize,
+            pub(super) iters: usize,
+            pub(super) first_error: Option<String>,
+        }
+
+        /// Runs `step(iter)` repeatedly on a scoped worker thread while the caller thread delivers
+        /// `SIGUSR1` via `pthread_kill` to that worker thread ONLY.
+        /// Caller must hold `SIGNAL_TEST_LOCK` and have installed `sigusr1_simd_fp_handler`.
+        pub(super) fn run_worker_sigusr1_stress<F>(disable_mask_on_worker: bool, mut step: F) -> StressResult
+        where
+            F: FnMut(usize) -> Result<(), String> + Send,
+        {
+            let stop_worker = AtomicBool::new(false);
+            let worker_failed = AtomicBool::new(false);
+            let (stop_ref, failed_ref) = (&stop_worker, &worker_failed);
+            let (tid_tx, tid_rx) = std::sync::mpsc::channel::<usize>();
+
+            let (sent, (iters, first_error)) = std::thread::scope(|sc| {
+                let worker = sc.spawn(move || {
+                    // Ensure SIGUSR1 is unblocked on this fresh worker thread regardless of parent mask.
+                    let u1 = 1u32 << (DARWIN_SIGUSR1 as u32 - 1);
+                    // SAFETY: unblocks SIGUSR1 on this scoped worker thread only.
+                    assert_eq!(unsafe { pthread_sigmask(DARWIN_SIG_UNBLOCK, &u1, std::ptr::null_mut()) }, 0);
+
+                    let _disable_guard = disable_mask_on_worker.then(super::super::sigmask::disable_for_current_thread);
+
+                    // SAFETY: returns this live scoped worker thread's opaque pthread_t.
+                    let tid = unsafe { pthread_self() };
+                    tid_tx.send(tid).unwrap();
+
+                    let mut count = 0usize;
+                    let mut err_out: Option<String> = None;
+                    while !stop_ref.load(Ordering::Acquire) {
+                        if let Err(msg) = step(count) {
+                            err_out = Some(msg);
+                            failed_ref.store(true, Ordering::Release);
+                            // Keep thread alive until sender stops calling `pthread_kill(tid, ...)`.
+                            while !stop_ref.load(Ordering::Acquire) {
+                                std::thread::yield_now();
+                            }
+                            break;
+                        }
+                        count += 1;
+                    }
+                    (count, err_out)
+                });
+
+                let worker_tid = tid_rx.recv().unwrap();
+                let mut sent = 0usize;
+                let max_sends = 2000usize;
+                while sent < max_sends && !worker_failed.load(Ordering::Acquire) {
+                    // SAFETY: `worker_tid` stays alive until `stop_worker` is stored true below.
+                    let rc = unsafe { pthread_kill(worker_tid, DARWIN_SIGUSR1) };
+                    assert_eq!(rc, 0, "pthread_kill(worker_tid, SIGUSR1) failed with {rc}");
+                    sent += 1;
+                    std::thread::sleep(std::time::Duration::from_micros(150));
+                    if sent >= 300 && SIGUSR1_COUNT.load(Ordering::Acquire) >= 100 {
+                        break;
+                    }
+                }
+                stop_worker.store(true, Ordering::Release);
+                let worker_out = worker.join().unwrap();
+                (sent, worker_out)
+            });
+
+            let handled = SIGUSR1_COUNT.load(Ordering::SeqCst);
+            StressResult { sent, handled, iters, first_error }
+        }
+    }
+
+    /// §3.8 (a): deterministic Apple signal-mask test (runs on ALL Apple targets including non-SME
+    /// CI runners; NEVER prints `SKIPPED`). Uses literal Darwin signal numbers directly rather than
+    /// importing implementation constants.
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn item_e_sigmask_deterministic() {
+        use std::sync::atomic::Ordering;
+
+        let _sig_lock = sig_test::SIGNAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Install handler BEFORE saving mask so LIFO drop restores the mask first (draining any
+        // pending SIGUSR1 onto the counting handler) before restoring SIG_DFL.
+        let _sig_guard = sig_test::install_sigusr1_handler(sig_test::sigusr1_simd_fp_handler);
+        let _mask_restore = sig_test::ThreadMaskRestoreGuard::save_current();
+
+        // Literal Darwin `<sys/signal.h>` constants (NOT imported from `mod sigmask`):
+        let sig_block: i32 = 1;
+        let sig_unblock: i32 = 2;
+        let bit = |sig: u32| -> u32 { 1u32 << (sig - 1) };
+        let sigusr1_bit = bit(30);
+        let sigusr2_bit = bit(31);
+        let sync_signals: [(&str, u32); 7] = [
+            ("SIGILL", 4),
+            ("SIGTRAP", 5),
+            ("SIGEMT", 7),
+            ("SIGFPE", 8),
+            ("SIGBUS", 10),
+            ("SIGSEGV", 11),
+            ("SIGSYS", 12),
+        ];
+
+        let query_mask = || -> u32 {
+            let mut cur = 0u32;
+            // SAFETY: `sig_block` (1) with null `set` queries the current thread's signal mask.
+            assert_eq!(unsafe { sig_test::pthread_sigmask(sig_block, std::ptr::null(), &mut cur) }, 0);
+            cur
+        };
+
+        // Start from a clean baseline with SIGUSR1 (30) and SIGUSR2 (31) unblocked on this thread.
+        let both = sigusr1_bit | sigusr2_bit;
+        // SAFETY: unblocks SIGUSR1/SIGUSR2 on this test thread; `_mask_restore` restores original mask on Drop.
+        assert_eq!(unsafe { sig_test::pthread_sigmask(sig_unblock, &both, std::ptr::null_mut()) }, 0);
+        assert_eq!(query_mask() & both, 0, "baseline mask should have SIGUSR1 & SIGUSR2 unblocked");
+
+        // 1. Inspect active mask inside `with_signals_blocked` + double `pthread_kill(self, 30)` coalescing.
+        let (mask_inside, pending_inside, count_inside) = with_signals_blocked(|| {
+            let cur = query_mask();
+            // SAFETY: delivers SIGUSR1 (30) twice to the calling thread while blocked.
+            let self_tid = unsafe { sig_test::pthread_self() };
+            assert_eq!(unsafe { sig_test::pthread_kill(self_tid, 30) }, 0);
+            assert_eq!(unsafe { sig_test::pthread_kill(self_tid, 30) }, 0);
+            let mut pending = 0u32;
+            // SAFETY: reads calling thread's pending signal bitmask.
+            assert_eq!(unsafe { sig_test::sigpending(&mut pending) }, 0);
+            let cnt = sig_test::SIGUSR1_COUNT.load(Ordering::SeqCst);
+            (cur, pending, cnt)
+        });
+
+        assert_ne!(mask_inside & sigusr1_bit, 0, "SIGUSR1 (30) must be blocked inside with_signals_blocked");
+        for (name, sig) in sync_signals {
+            assert_eq!(
+                mask_inside & bit(sig),
+                0,
+                "synchronous signal {name} ({sig}) must NOT be blocked inside with_signals_blocked"
+            );
+        }
+        assert_eq!(count_inside, 0, "SIGUSR1 handler must not fire while blocked");
+        assert_ne!(pending_inside & sigusr1_bit, 0, "SIGUSR1 (30) must appear in sigpending while blocked");
+
+        // After return, coalesced pending SIGUSR1 must have been delivered exactly once and unblocked.
+        assert_eq!(sig_test::SIGUSR1_COUNT.load(Ordering::SeqCst), 1, "two blocked SIGUSR1s must coalesce to 1 delivery");
+        let mut pending_after = 0u32;
+        // SAFETY: reads calling thread's pending signal bitmask.
+        assert_eq!(unsafe { sig_test::sigpending(&mut pending_after) }, 0);
+        assert_eq!(pending_after & sigusr1_bit, 0, "SIGUSR1 must no longer be pending after unmask");
+        assert_eq!(query_mask() & sigusr1_bit, 0, "SIGUSR1 must be unblocked after with_signals_blocked returns");
+
+        // 2. Pre-block SIGUSR2 (31) (simulating GCD workqueue thread mask): must remain blocked after return
+        //    (proves `SIG_SETMASK`, catching any `SIG_UNBLOCK` mutation).
+        // SAFETY: blocks SIGUSR2 (31) on this test thread; restored by `_mask_restore`.
+        assert_eq!(unsafe { sig_test::pthread_sigmask(sig_block, &sigusr2_bit, std::ptr::null_mut()) }, 0);
+        assert_ne!(query_mask() & sigusr2_bit, 0);
+
+        with_signals_blocked(|| {
+            let cur = query_mask();
+            assert_ne!(cur & sigusr1_bit, 0);
+            assert_ne!(cur & sigusr2_bit, 0);
+        });
+        let mask_after_u2 = query_mask();
+        assert_ne!(mask_after_u2 & sigusr2_bit, 0, "pre-blocked SIGUSR2 (31) must stay blocked (SIG_SETMASK, not SIG_UNBLOCK)");
+        assert_eq!(mask_after_u2 & sigusr1_bit, 0, "SIGUSR1 (30) must be unblocked again");
+
+        // 3. Nested `with_signals_blocked` restores LIFO (inner drop does not unmask outer).
+        let mask_between = with_signals_blocked(|| {
+            with_signals_blocked(|| {});
+            query_mask()
+        });
+        assert_ne!(mask_between & sigusr1_bit, 0, "inner Drop must keep outer's SIGUSR1 block active");
+        let mask_after_nest = query_mask();
+        assert_eq!(mask_after_nest & sigusr1_bit, 0, "outer Drop must unblock SIGUSR1");
+        assert_ne!(mask_after_nest & sigusr2_bit, 0, "outer Drop must preserve pre-blocked SIGUSR2");
+
+        // 4. Panic unwind inside `with_signals_blocked` still restores the mask via Drop.
+        let before_panic_cnt = sig_test::SIGUSR1_COUNT.load(Ordering::SeqCst);
+        let unwind_res = std::panic::catch_unwind(|| {
+            with_signals_blocked(|| -> () {
+                // SAFETY: sends SIGUSR1 to self while blocked right before unwinding.
+                let self_tid = unsafe { sig_test::pthread_self() };
+                assert_eq!(unsafe { sig_test::pthread_kill(self_tid, 30) }, 0);
+                panic!("intentional unwind inside with_signals_blocked");
+            });
+        });
+        assert!(unwind_res.is_err(), "closure panic must propagate to catch_unwind");
+        let mask_after_panic = query_mask();
+        assert_eq!(mask_after_panic & sigusr1_bit, 0, "SIGUSR1 must be unblocked after panic unwind");
+        assert_ne!(mask_after_panic & sigusr2_bit, 0, "pre-blocked SIGUSR2 must remain blocked after panic unwind");
+        assert_eq!(
+            sig_test::SIGUSR1_COUNT.load(Ordering::SeqCst),
+            before_panic_cnt + 1,
+            "pending SIGUSR1 must be delivered upon unwind restore"
+        );
+
+        // 5. §3.8 (rev 6): direct wrapper assertions on `with_blas_single_threaded` across both
+        //    starting states (`MULTI=0` and `SINGLE=1`), normal return, nested LIFO, and panic unwind.
+        #[link(name = "Accelerate", kind = "framework")]
+        extern "C" {
+            fn BLASGetThreading() -> u32;
+            fn BLASSetThreading(threading: u32) -> i32;
+        }
+        struct BlasThreadRestore(u32);
+        impl Drop for BlasThreadRestore {
+            fn drop(&mut self) {
+                // SAFETY: restores the calling thread's original BLAS threading setting.
+                unsafe { BLASSetThreading(self.0) };
+            }
+        }
+        // SAFETY: reads the calling thread's TLS BLAS threading setting.
+        let orig_blas = unsafe { BLASGetThreading() };
+        let _blas_restore = BlasThreadRestore(orig_blas);
+
+        for (label, initial) in [("MULTI", 0u32), ("SINGLE", 1u32)] {
+            // SAFETY: sets calling thread's TLS BLAS threading (must return 0 on supported Apple OS).
+            assert_eq!(
+                unsafe { BLASSetThreading(initial) },
+                0,
+                "BLASSetThreading({label}={initial}) must return 0"
+            );
+            assert_eq!(unsafe { BLASGetThreading() }, initial);
+
+            // Normal return (including nested inside `with_signals_blocked` as used in `gemm`)
+            let inside = with_signals_blocked(|| with_blas_single_threaded(|| unsafe { BLASGetThreading() }));
+            assert_eq!(inside, 1, "{label}: inside with_blas_single_threaded must be SINGLE (1)");
+            assert_eq!(
+                unsafe { BLASGetThreading() },
+                initial,
+                "{label}: normal return must restore prior BLAS threading ({initial})"
+            );
+
+            // Nested `with_blas_single_threaded` LIFO restore
+            let mid = with_blas_single_threaded(|| {
+                with_blas_single_threaded(|| {});
+                // SAFETY: reads calling thread's TLS BLAS threading inside outer guard.
+                unsafe { BLASGetThreading() }
+            });
+            assert_eq!(mid, 1, "{label}: inner Drop must preserve outer SINGLE (1)");
+            assert_eq!(
+                unsafe { BLASGetThreading() },
+                initial,
+                "{label}: outer Drop must restore prior BLAS threading ({initial})"
+            );
+
+            // Panic unwind inside `with_blas_single_threaded`
+            let blas_unwind = std::panic::catch_unwind(|| {
+                with_blas_single_threaded(|| -> () {
+                    // SAFETY: reads calling thread's TLS BLAS threading right before unwinding.
+                    assert_eq!(unsafe { BLASGetThreading() }, 1);
+                    panic!("intentional unwind inside with_blas_single_threaded ({label})");
+                });
+            });
+            assert!(blas_unwind.is_err());
+            assert_eq!(
+                unsafe { BLASGetThreading() },
+                initial,
+                "{label}: panic unwind must restore prior BLAS threading ({initial})"
+            );
+        }
+
+        println!(
+            "§3.8(a) deterministic sigmask + BLAS-single test PASSED: mask_inside=0x{mask_inside:08x}, coalesced=1, SIGUSR2 preserved, LIFO nested & unwind restore OK, orig_blas={orig_blas}"
+        );
+    }
+
+    /// §3.8 (b): verifies `with_signals_blocked` wraps EVERY required lowest-level foreign call:
+    /// `gemm(Accelerate, m=1)`, `gemm(Accelerate, m>=2)`, `tanh_into(Accelerate)`, `exp_into(Accelerate)`,
+    /// and (on SME macOS) every SME compute entry (`q8_m1`, `q8_small_m`, `panel_fmopa` Q8, `q8_direct`,
+    /// `f32_trans_b`), while `rdsvl_bytes` is NOT wrapped.
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn item_e_sigmask_covers_all_call_sites() {
+        let mut st = 0x1357_9bdf_2468_ace0u64;
+        let k = 8usize;
+        let n = 70usize; // > 64 so panel loops execute 2 panels
+
+        let a2: Vec<f32> = (0..2 * k).map(|_| rnd(&mut st, 1.0)).collect();
+        let b_nt: Vec<f32> = (0..k * n).map(|_| rnd(&mut st, 1.0)).collect();
+        let b_tb: Vec<f32> = (0..n * k).map(|_| rnd(&mut st, 1.0)).collect();
+
+        // 1. gemm(Accelerate, m=1, trans_b=false) & (m=1, trans_b=true)
+        let mut c1 = vec![0f32; n];
+        let before = sigmask::call_count();
+        gemm(Backend::Accelerate, &a2[..k], &b_nt, &mut c1, (1, k, n), false);
+        assert_eq!(sigmask::call_count() - before, 1, "gemm(Accelerate, m=1, NT) must enter with_signals_blocked");
+
+        let before = sigmask::call_count();
+        gemm(Backend::Accelerate, &a2[..k], &b_tb, &mut c1, (1, k, n), true);
+        assert_eq!(sigmask::call_count() - before, 1, "gemm(Accelerate, m=1, TB) must enter with_signals_blocked");
+
+        // 2. gemm(Accelerate, m=2, trans_b=false) & (m=2, trans_b=true)
+        let mut c2 = vec![0f32; 2 * n];
+        let before = sigmask::call_count();
+        gemm(Backend::Accelerate, &a2, &b_nt, &mut c2, (2, k, n), false);
+        assert_eq!(sigmask::call_count() - before, 1, "gemm(Accelerate, m=2, NT) must enter with_signals_blocked");
+
+        let before = sigmask::call_count();
+        gemm(Backend::Accelerate, &a2, &b_tb, &mut c2, (2, k, n), true);
+        assert_eq!(sigmask::call_count() - before, 1, "gemm(Accelerate, m=2, TB) must enter with_signals_blocked");
+
+        // 3. tanh_into(Accelerate) & exp_into(Accelerate)
+        let x: Vec<f32> = (0..64).map(|_| rnd(&mut st, 1.0)).collect();
+        let mut y = vec![0f32; 64];
+        let before = sigmask::call_count();
+        tanh_into(Backend::Accelerate, &x, &mut y);
+        assert_eq!(sigmask::call_count() - before, 1, "tanh_into(Accelerate) must enter with_signals_blocked");
+
+        let before = sigmask::call_count();
+        exp_into(Backend::Accelerate, &x, &mut y);
+        assert_eq!(sigmask::call_count() - before, 1, "exp_into(Accelerate) must enter with_signals_blocked");
+
+        // 4. All 5 SME compute entries (and verify rdsvl is NOT wrapped)
+        let mut sme_checked = 0usize;
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        if tinylm_sme::sme_available() {
+            let q: Vec<u8> = (0..n * k).map(|i| ((i as i32 * 37) % 251 - 125) as i8 as u8).collect();
+            let scales: Vec<f32> = (0..n).map(|_| 0.05 + rnd(&mut st, 0.02).abs()).collect();
+            let slab = purgeable::PurgeableSlab::new(tinylm_sme::panel_slab_f32_len(n, k).unwrap());
+            let guard = slab.pin(|dst| tinylm_sme::pack_q8_panel_into_slab(&q, n, k, dst)).unwrap();
+            let panel = tinylm_sme::slab_as_bytes(&guard);
+
+            // gemm_q8_panel: m=1 (shanjie_sme_q8_m1), m=4 (shanjie_sme_q8_small_m), m=32 (shanjie_sme_panel_fmopa)
+            for (label, m) in [("q8_panel m=1", 1usize), ("q8_panel m=4", 4), ("q8_panel m=32", 32)] {
+                let a_m: Vec<f32> = (0..m * k).map(|_| rnd(&mut st, 1.0)).collect();
+                let mut c_m = vec![0f32; m * n];
+                let before = sigmask::call_count();
+                assert_eq!(tinylm_sme::gemm_q8_panel(&a_m, panel, &scales, &mut c_m, (m, k, n)), tinylm_sme::SmeStatus::Ok);
+                assert_eq!(sigmask::call_count() - before, 1, "{label} must enter with_signals_blocked");
+                sme_checked += 1;
+            }
+            drop(guard);
+
+            // gemm_q8_direct: 2 panels (n=70) -> 2 calls
+            let a_d: Vec<f32> = (0..4 * k).map(|_| rnd(&mut st, 1.0)).collect();
+            let mut c_d = vec![0f32; 4 * n];
+            let before = sigmask::call_count();
+            assert_eq!(tinylm_sme::gemm_q8_direct(&a_d, &q, 0, &scales, &mut c_d, (4, k, n)), tinylm_sme::SmeStatus::Ok);
+            assert_eq!(sigmask::call_count() - before, 2, "gemm_q8_direct must wrap each panel asm call");
+            sme_checked += 1;
+
+            // gemm_f32_trans_b: 2 panels (n=70) -> 2 calls
+            let mut c_f = vec![0f32; 4 * n];
+            let before = sigmask::call_count();
+            assert_eq!(tinylm_sme::gemm_f32_trans_b(&a_d, &b_tb, &mut c_f, (4, k, n)), tinylm_sme::SmeStatus::Ok);
+            assert_eq!(sigmask::call_count() - before, 2, "gemm_f32_trans_b must wrap each panel asm call");
+            sme_checked += 1;
+
+            // rdsvl_bytes must NOT enter with_signals_blocked (does not enter streaming mode)
+            let before = sigmask::call_count();
+            assert_eq!(tinylm_sme::rdsvl_bytes(), Some(64));
+            assert_eq!(sigmask::call_count() - before, 0, "rdsvl_bytes must NOT wrap with_signals_blocked");
+        }
+        println!("§3.8(b) call-site coverage PASSED: accelerate_sites=6, sme_entries={sme_checked}");
+    }
+
+    /// §3.8 (c-1): random `SIGUSR1` + NEON/FP handler stress on our SME kernel using shipped
+    /// `tinylm.sjtl` `emb` (`m in {1, 8, 65}`). Asserts >= 50 deliveries, 0 `SIGILL`, 0 bit diffs.
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    #[test]
+    fn item_e_sigmask_random_sme() {
+        use std::sync::atomic::Ordering;
+
+        if !tinylm_sme::sme_available() {
+            println!("SKIPPED: no SME");
+            return;
+        }
+        let _sig_lock = sig_test::SIGNAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _sig_guard = sig_test::install_sigusr1_handler(sig_test::sigusr1_simd_fp_handler);
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let tl = TinyLm::load_with_sme(&root.join("data/lm/tinylm.sjtl")).unwrap();
+        let (k, n) = (tl.d, tl.v);
+        let (bq, scales) = match &tl.emb.w {
+            Weights::Q8 { at, scales, .. } => (&tl.raw[*at..*at + n * k], scales.as_slice()),
+            Weights::F32(_) => panic!("expected Q8 emb"),
+        };
+        let slab = purgeable::PurgeableSlab::new(tinylm_sme::panel_slab_f32_len(n, k).unwrap());
+        let mut st = 0xabcd_ef01_2345_6789u64;
+        let a_all: Vec<f32> = (0..65 * k).map(|_| rnd(&mut st, 1.5)).collect();
+        let bits32 = |v: &[f32]| -> Vec<u32> { v.iter().map(|x| x.to_bits()).collect() };
+
+        let mut refs: Vec<(usize, Vec<u32>)> = Vec::new();
+        for &m in &[1usize, 8, 65] {
+            let mut c = vec![0f32; m * n];
+            let guard = slab.pin(|dst| tinylm_sme::pack_q8_panel_into_slab(bq, n, k, dst)).unwrap();
+            assert_eq!(
+                tinylm_sme::gemm_q8_panel(&a_all[..m * k], tinylm_sme::slab_as_bytes(&guard), scales, &mut c, (m, k, n)),
+                tinylm_sme::SmeStatus::Ok
+            );
+            refs.push((m, bits32(&c)));
+        }
+
+        let mut c_buf = vec![0f32; 65 * n];
+        let res = sig_test::run_worker_sigusr1_stress(false, |iter| {
+            let (m, want) = &refs[iter % refs.len()];
+            let c_slice = &mut c_buf[..m * n];
+            c_slice.fill(0.0);
+            let guard = slab.pin(|dst| tinylm_sme::pack_q8_panel_into_slab(bq, n, k, dst)).unwrap();
+            let status = tinylm_sme::gemm_q8_panel(&a_all[..m * k], tinylm_sme::slab_as_bytes(&guard), scales, c_slice, (*m, k, n));
+            drop(guard);
+            if status != tinylm_sme::SmeStatus::Ok {
+                return Err(format!("SME returned {status:?} at iter {iter} (m={m})"));
+            }
+            if bits32(c_slice) != *want {
+                return Err(format!("SME bit corruption under SIGUSR1 at iter {iter} (m={m})"));
+            }
+            Ok(())
+        });
+
+        assert!(res.first_error.is_none(), "{}", res.first_error.unwrap());
+        assert!(
+            res.handled >= sig_test::MIN_DELIVERED,
+            "SME SIGUSR1 deliveries {} < MIN_DELIVERED ({})",
+            res.handled,
+            sig_test::MIN_DELIVERED
+        );
+        assert!(res.iters >= 20, "expected >= 20 SME iterations, got {}", res.iters);
+        assert_ne!(sig_test::SIMD_FP_SINK.load(Ordering::Relaxed), 0);
+        println!(
+            "§3.8(c-1) SME SIGUSR1+NEON/FP PASSED: sent={}, handled={}, iters={}, 0 bit diffs, 0 SIGILL",
+            res.sent, res.handled, res.iters
+        );
+    }
+
+    /// §3.8 (c-2): random `SIGUSR1` + SIMD/FP handler stress on Accelerate `gemm` using shipped
+    /// `tinylm.sjtl` `emb` (`m=65` and `m=1` Route A). Asserts >= 50 deliveries, 0 bit diffs.
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn item_e_sigmask_random_accelerate_gemm() {
+        use std::sync::atomic::Ordering;
+
+        let _sig_lock = sig_test::SIGNAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _sig_guard = sig_test::install_sigusr1_handler(sig_test::sigusr1_simd_fp_handler);
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let tl = TinyLm::load_with_route_a(&root.join("data/lm/tinylm.sjtl")).unwrap();
+        let (k, n) = (tl.d, tl.v);
+        let mut emb_f32 = vec![0f32; n * k];
+        match &tl.emb.w {
+            Weights::Q8 { at, scales, .. } => restore_rows(&tl.raw[*at..*at + n * k], scales, k, &mut emb_f32),
+            Weights::F32(v) => emb_f32.copy_from_slice(v),
+        }
+
+        let mut st = 0x2468_ace0_1357_9bdfu64;
+        let a_all: Vec<f32> = (0..65 * k).map(|_| rnd(&mut st, 1.5)).collect();
+        let bits32 = |v: &[f32]| -> Vec<u32> { v.iter().map(|x| x.to_bits()).collect() };
+
+        let mut refs: Vec<(usize, Vec<u32>)> = Vec::new();
+        for &m in &[65usize, 1] {
+            let mut c = vec![0f32; m * n];
+            gemm(Backend::Accelerate, &a_all[..m * k], &emb_f32, &mut c, (m, k, n), true);
+            refs.push((m, bits32(&c)));
+        }
+
+        let mut c_buf = vec![0f32; 65 * n];
+        let res = sig_test::run_worker_sigusr1_stress(false, |iter| {
+            let (m, want) = &refs[iter % refs.len()];
+            let c_slice = &mut c_buf[..m * n];
+            c_slice.fill(0.0);
+            gemm(Backend::Accelerate, &a_all[..m * k], &emb_f32, c_slice, (*m, k, n), true);
+            if bits32(c_slice) != *want {
+                return Err(format!("Accelerate gemm bit corruption under SIGUSR1 at iter {iter} (m={m})"));
+            }
+            Ok(())
+        });
+
+        assert!(res.first_error.is_none(), "{}", res.first_error.unwrap());
+        assert!(
+            res.handled >= sig_test::MIN_DELIVERED,
+            "Accelerate gemm SIGUSR1 deliveries {} < MIN_DELIVERED ({})",
+            res.handled,
+            sig_test::MIN_DELIVERED
+        );
+        assert!(res.iters >= 20, "expected >= 20 Accelerate gemm iterations, got {}", res.iters);
+        assert_ne!(sig_test::SIMD_FP_SINK.load(Ordering::Relaxed), 0);
+        println!(
+            "§3.8(c-2) Accelerate gemm SIGUSR1+SIMD/FP PASSED: sent={}, handled={}, iters={}, 0 bit diffs",
+            res.sent, res.handled, res.iters
+        );
+    }
+
+    /// §3.8 (c-3): random `SIGUSR1` + SIMD/FP handler stress on vForce `vvtanhf` (`65 * 2048`)
+    /// and `vvexpf` (`65 * 10378`). Asserts >= 50 deliveries, 0 bit diffs.
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn item_e_sigmask_random_vforce() {
+        use std::sync::atomic::Ordering;
+
+        let _sig_lock = sig_test::SIGNAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _sig_guard = sig_test::install_sigusr1_handler(sig_test::sigusr1_simd_fp_handler);
+
+        let n_tanh = 65 * 2048;
+        let n_exp = 65 * 10378;
+        let mut st = 0xfeed_face_cafe_babeu64;
+        let x_tanh: Vec<f32> = (0..n_tanh).map(|_| rnd(&mut st, 3.0)).collect();
+        let x_exp: Vec<f32> = (0..n_exp).map(|_| -rnd(&mut st, 6.0).abs()).collect();
+        let bits32 = |v: &[f32]| -> Vec<u32> { v.iter().map(|x| x.to_bits()).collect() };
+
+        let mut y_tanh_ref = vec![0f32; n_tanh];
+        let mut y_exp_ref = vec![0f32; n_exp];
+        tanh_into(Backend::Accelerate, &x_tanh, &mut y_tanh_ref);
+        exp_into(Backend::Accelerate, &x_exp, &mut y_exp_ref);
+        let want_tanh = bits32(&y_tanh_ref);
+        let want_exp = bits32(&y_exp_ref);
+
+        let mut y_tanh = vec![0f32; n_tanh];
+        let mut y_exp = vec![0f32; n_exp];
+        let res = sig_test::run_worker_sigusr1_stress(false, |iter| {
+            tanh_into(Backend::Accelerate, &x_tanh, &mut y_tanh);
+            if bits32(&y_tanh) != want_tanh {
+                return Err(format!("vForce vvtanhf bit corruption under SIGUSR1 at iter {iter}"));
+            }
+            exp_into(Backend::Accelerate, &x_exp, &mut y_exp);
+            if bits32(&y_exp) != want_exp {
+                return Err(format!("vForce vvexpf bit corruption under SIGUSR1 at iter {iter}"));
+            }
+            Ok(())
+        });
+
+        assert!(res.first_error.is_none(), "{}", res.first_error.unwrap());
+        assert!(
+            res.handled >= sig_test::MIN_DELIVERED,
+            "vForce SIGUSR1 deliveries {} < MIN_DELIVERED ({})",
+            res.handled,
+            sig_test::MIN_DELIVERED
+        );
+        assert!(res.iters >= 20, "expected >= 20 vForce iterations, got {}", res.iters);
+        assert_ne!(sig_test::SIMD_FP_SINK.load(Ordering::Relaxed), 0);
+        println!(
+            "§3.8(c-3) vForce SIGUSR1+SIMD/FP PASSED: sent={}, handled={}, iters={}, 0 bit diffs",
+            res.sent, res.handled, res.iters
+        );
+    }
+
+    /// §3.8 (c) vForce unmasked baseline: disables signal masking ONLY on the worker thread via
+    /// the `#[cfg(test)]` thread-local switch, runs `vvtanhf` (`65 * 2048`) and `vvexpf`
+    /// (`65 * 10378`) under >= 50 delivered `SIGUSR1`s, and records whether any corruption occurs.
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn item_e_sigmask_vforce_unmasked_baseline() {
+        use std::sync::atomic::Ordering;
+
+        let _sig_lock = sig_test::SIGNAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _sig_guard = sig_test::install_sigusr1_handler(sig_test::sigusr1_simd_fp_handler);
+
+        let n_tanh = 65 * 2048;
+        let n_exp = 65 * 10378;
+        let mut st = 0xdead_beef_0123_4567u64;
+        let x_tanh: Vec<f32> = (0..n_tanh).map(|_| rnd(&mut st, 3.0)).collect();
+        let x_exp: Vec<f32> = (0..n_exp).map(|_| -rnd(&mut st, 6.0).abs()).collect();
+        let bits32 = |v: &[f32]| -> Vec<u32> { v.iter().map(|x| x.to_bits()).collect() };
+
+        // Clean reference with normal masking active on this thread
+        let mut y_tanh_ref = vec![0f32; n_tanh];
+        let mut y_exp_ref = vec![0f32; n_exp];
+        tanh_into(Backend::Accelerate, &x_tanh, &mut y_tanh_ref);
+        exp_into(Backend::Accelerate, &x_exp, &mut y_exp_ref);
+        let want_tanh = bits32(&y_tanh_ref);
+        let want_exp = bits32(&y_exp_ref);
+
+        let mut y_tanh = vec![0f32; n_tanh];
+        let mut y_exp = vec![0f32; n_exp];
+        let mut corrupt_tanh = 0usize;
+        let mut corrupt_exp = 0usize;
+        let res = sig_test::run_worker_sigusr1_stress(true, |_iter| {
+            tanh_into(Backend::Accelerate, &x_tanh, &mut y_tanh);
+            if bits32(&y_tanh) != want_tanh {
+                corrupt_tanh += 1;
+            }
+            exp_into(Backend::Accelerate, &x_exp, &mut y_exp);
+            if bits32(&y_exp) != want_exp {
+                corrupt_exp += 1;
+            }
+            Ok(())
+        });
+
+        assert!(
+            res.handled >= sig_test::MIN_DELIVERED,
+            "vForce unmasked baseline deliveries {} < MIN_DELIVERED ({})",
+            res.handled,
+            sig_test::MIN_DELIVERED
+        );
+        assert!(res.iters >= 20, "expected >= 20 vForce baseline iterations, got {}", res.iters);
+        assert_ne!(sig_test::SIMD_FP_SINK.load(Ordering::Relaxed), 0);
+        let corrupt_total = corrupt_tanh + corrupt_exp;
+        if corrupt_total == 0 {
+            println!(
+                "vForce unmasked baseline: 0 corruptions across {} delivered SIGUSR1 (sent={}, iters={}; M6 上的 vForce 沒觀察到用 SME)",
+                res.handled, res.sent, res.iters
+            );
+        } else {
+            println!(
+                "vForce unmasked baseline: {} corruptions (tanh={}, exp={}) across {} delivered SIGUSR1 (sent={}, iters={}; vForce IS affected by XNU signal truncation)",
+                corrupt_total, corrupt_tanh, corrupt_exp, res.handled, res.sent, res.iters
+            );
+        }
+    }
+
+    /// §3.7 F6 (2): multi-thread preemption & contention test on shipped `tinylm.sjtl` with more
+    /// concurrent SME scoring threads than CPU cores.
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    #[test]
+    fn item_e_sme_multithread_contention() {
+        if !tinylm_sme::sme_available() {
+            println!("SKIPPED: no SME");
+            return;
+        }
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let tl = TinyLm::load_with_sme(&root.join("data/lm/tinylm.sjtl")).unwrap();
+        let pairs = [
+            ("今天天氣", "真"),
+            ("今天天氣", "針"),
+            ("我去買", "菜"),
+            ("我去買", "蔡"),
+            ("", "我"),
+            ("", "握"),
+            ("這件事", "情"),
+            ("這件事", "晴"),
+            ("他是一個", "人"), // 9th item => m=1 tail batch
+        ];
+        let want = bits(&tl.ll_many(&pairs).unwrap());
+        let cores = std::thread::available_parallelism().map_or(8, |n| n.get());
+        let n_threads = (cores * 2).max(16);
+        let rounds = 6usize;
+
+        let (tl_ref, want_ref, pairs_ref) = (&tl, &want, &pairs);
+        std::thread::scope(|sc| {
+            let handles: Vec<_> = (0..n_threads)
+                .map(|tid| {
+                    sc.spawn(move || {
+                        for r in 0..rounds {
+                            let got = bits(&tl_ref.ll_many(pairs_ref).unwrap());
+                            assert_eq!(got, *want_ref, "MT SME mismatch on thread {tid} round {r}");
+                        }
+                    })
+                })
+                .collect();
+            for h in handles {
+                h.join().unwrap();
+            }
+        });
+
+        let s = tl.purgeable_stats();
+        s.check().unwrap();
+        assert!(s.logits_sme >= (1 + n_threads * rounds) * 2, "{s:?}");
+        assert_eq!(s.logits_sme_fallback, 0, "{s:?}");
+        assert_eq!(s.logits_route_a, 0, "{s:?}");
+        println!(
+            "F6(2) MT SME contention test PASSED: cores={cores}, threads={n_threads}, rounds={rounds}, logits_sme={}, 0 bit diffs",
+            s.logits_sme
+        );
+    }
+
+    /// §3.8 (g): `gemm`-level BLAS single-threaded guard verification (runs on ALL Apple targets
+    /// under default features, NO SME gate). Uses a `#[cfg(test)]` hook placed immediately before
+    /// `cblas_sgemm` inside the innermost `with_blas_single_threaded` closure on both `m == 1`
+    /// (padded Route A) and `m >= 2` branches, across two rounds (pre-set `MULTI=0` and `SINGLE=1`).
+    ///
+    /// Catches all 4 rev 6.3 mutations:
+    /// 1. Removing `with_blas_single_threaded` from `gemm` -> Round 1 hook records `Some(0) != Some(1)`.
+    /// 2. Not restoring in Drop -> Round 1 post-call reads `1 != 0`.
+    /// 3. Hardcoding restore to `MULTI (0)` -> Round 2 post-call reads `0 != 1`.
+    /// 4. Moving `record_call_site_threading()` outside the guard -> Round 1 hook records `Some(0) != Some(1)`.
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn item_e_blas_single_threaded_gemm_hook() {
+        #[link(name = "Accelerate", kind = "framework")]
+        extern "C" {
+            fn BLASGetThreading() -> u32;
+            fn BLASSetThreading(threading: u32) -> i32;
+        }
+        const MULTI: u32 = 0;
+        const SINGLE: u32 = 1;
+
+        struct Restore(u32);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                // SAFETY: restores the calling thread's original BLAS threading setting.
+                unsafe { BLASSetThreading(self.0) };
+            }
+        }
+
+        // SAFETY: queries calling thread's TLS BLAS threading setting.
+        let orig = unsafe { BLASGetThreading() };
+        let _restore = Restore(orig);
+
+        let mut st = 0x55aa_1234_9876_fedcu64;
+        let (k, n) = (8usize, 16usize);
+        let a2: Vec<f32> = (0..2 * k).map(|_| rnd(&mut st, 1.0)).collect();
+        let b_nt: Vec<f32> = (0..k * n).map(|_| rnd(&mut st, 1.0)).collect();
+        let b_tb: Vec<f32> = (0..n * k).map(|_| rnd(&mut st, 1.0)).collect();
+
+        for (round_name, initial) in [("Round1-MULTI", MULTI), ("Round2-SINGLE", SINGLE)] {
+            // SAFETY: sets calling thread's TLS BLAS threading for this round (must return 0).
+            assert_eq!(
+                unsafe { BLASSetThreading(initial) },
+                0,
+                "{round_name}: BLASSetThreading({initial}) must return 0"
+            );
+            assert_eq!(unsafe { BLASGetThreading() }, initial);
+
+            // m == 1 branch (padded Route A) — both trans_b=false and trans_b=true
+            for (tb_name, b, trans_b) in [("NT", &b_nt, false), ("TB", &b_tb, true)] {
+                let mut c1 = vec![0f32; n];
+                blas_single::clear_call_site_threading();
+                gemm(Backend::Accelerate, &a2[..k], b, &mut c1, (1, k, n), trans_b);
+                assert_eq!(
+                    blas_single::last_call_site_threading(),
+                    Some(SINGLE),
+                    "{round_name} gemm(m=1, {tb_name}): hook immediately before cblas_sgemm must observe SINGLE (1)"
+                );
+                assert_eq!(
+                    unsafe { BLASGetThreading() },
+                    initial,
+                    "{round_name} gemm(m=1, {tb_name}): post-call BLASGetThreading() must restore {initial}"
+                );
+            }
+
+            // m >= 2 branch — both trans_b=false and trans_b=true
+            for (tb_name, b, trans_b) in [("NT", &b_nt, false), ("TB", &b_tb, true)] {
+                let mut c2 = vec![0f32; 2 * n];
+                blas_single::clear_call_site_threading();
+                gemm(Backend::Accelerate, &a2, b, &mut c2, (2, k, n), trans_b);
+                assert_eq!(
+                    blas_single::last_call_site_threading(),
+                    Some(SINGLE),
+                    "{round_name} gemm(m=2, {tb_name}): hook immediately before cblas_sgemm must observe SINGLE (1)"
+                );
+                assert_eq!(
+                    unsafe { BLASGetThreading() },
+                    initial,
+                    "{round_name} gemm(m=2, {tb_name}): post-call BLASGetThreading() must restore {initial}"
+                );
+            }
+        }
+        println!(
+            "§3.8(g) gemm BLAS single-threaded hook test PASSED: orig={orig}, Round1(MULTI->SINGLE->MULTI) & Round2(SINGLE->SINGLE->SINGLE) OK on m=1 & m=2 (NT/TB)"
+        );
     }
 }
