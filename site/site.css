@@ -294,7 +294,7 @@ pre.cite { white-space: pre-wrap; overflow-wrap: anywhere; }
 /* 贊助區塊（安裝頁） */
 .sponsor-box { margin: 32px 0 0; max-width: var(--prose-max); padding: 18px 20px; border: 1px solid var(--line); border-left: 3px solid var(--seal); border-radius: 0 12px 12px 0; background: var(--surface-elevated); display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px 20px; }
 .sponsor-box-copy { flex: 1 1 260px; min-width: 0; }
-.sponsor-box-title { margin: 0 0 4px; font-family: var(--serif); font-weight: 900; font-size: 18px; color: var(--ink); }
 .sponsor-box-copy p { margin: 0; font-size: 15px; color: var(--ink-2); }
+.sponsor-box-copy .sponsor-box-title { margin: 0 0 4px; font-family: var(--serif); font-weight: 900; font-size: 18px; color: var(--ink); }
 .btn.sponsor { background: var(--seal-soft); border-color: var(--seal); color: var(--ink); font-weight: 600; flex-shrink: 0; }
 .btn.sponsor:hover { background: var(--seal); color: var(--seal-ink); border-color: var(--seal); }

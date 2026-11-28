@@ -315,6 +315,12 @@ kbd {
   color: var(--seal-hover);
 }
 
+@media (max-width: 360px) {
+  .site-nav {
+    gap: 12px;
+  }
+}
+
 .topbar-actions {
   display: flex;
   align-items: center;
@@ -3232,11 +3238,12 @@ h2 {
   display: flex;
   flex-wrap: wrap;
   gap: 10px;
-  flex-shrink: 0;
+  flex: 0 1 auto;
+  max-width: 100%;
 }
 
 .sponsor-card {
-  margin-top: 24px;
+  margin: 0 0 32px;
   padding: 20px 24px;
   border-radius: 14px;
   border: 1px solid var(--line-strong);
