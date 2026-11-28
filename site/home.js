@@ -2220,7 +2220,7 @@
     var sandhiEl = document.getElementById("lab-sandhi-out");
     if (sandhiEl) {
       sandhiEl.innerHTML = settings.toneSandhi
-        ? '<span class="lab-pair"><code>ㄨㄛˊ ㄒㄧㄤˇ</code> → 我想</span><span class="lab-pair"><code>ㄌㄧˋ ㄏㄞ˙</code> → 厲害</span><span class="lab-pair"><code>ㄖㄜˋ ㄊㄥ ㄊㄥ</code> → 熱騰騰</span><span class="lab-pair"><code>ㄋㄟˋ ㄍㄜ˙</code> → 那個</span>'
+        ? '<span class="lab-pair"><code>ㄨㄛˊ ㄒㄧㄤˇ</code> <span class="lab-out">→ 我想</span></span> <span class="lab-pair"><code>ㄌㄧˋ ㄏㄞ˙</code> <span class="lab-out">→ 厲害</span></span> <span class="lab-pair"><code>ㄖㄜˋ ㄊㄥ ㄊㄥ</code> <span class="lab-out">→ 熱騰騰</span></span> <span class="lab-pair"><code>ㄋㄟˋ ㄍㄜ˙</code> <span class="lab-out">→ 那個</span></span>'
         : "已關閉變調與口語讀音：僅接受字典本調（照本調打照舊）。";
     }
   }

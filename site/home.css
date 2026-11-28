@@ -2359,8 +2359,16 @@ h2 {
 
 .lab-pair {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 4px;
+  gap: 2px 4px;
+  max-width: 100%;
+}
+
+.lab-keys,
+.lab-out {
+  display: inline-flex;
+  align-items: center;
   white-space: nowrap;
 }
 
