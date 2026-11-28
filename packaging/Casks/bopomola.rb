@@ -1,17 +1,17 @@
-cask "shanjie" do
+cask "bopomola" do
   version "0.0.0"
   sha256 "0000000000000000000000000000000000000000000000000000000000000000"
 
-  url "https://github.com/Nanako0129/shanjie/releases/download/v#{version}/shanjie-#{version}.zip"
+  url "https://github.com/Nanako0129/BopoMola/releases/download/v#{version}/shanjie-#{version}.zip"
   name "善解輸入法"
   name "BopoMola"
   desc "Zhuyin input method that converts whole sentences on the device"
-  homepage "https://shanjie.nyanako.com/"
+  homepage "https://bopomola.nyanako.com/"
 
   # The input method updates itself with Sparkle (docs/spec/install-and-update.md §2.2, §3.7, §7.2–§7.4).
   # What a plain `brew upgrade` then does with this cask is to be measured;
   # naming it upgrades it (documented for auto_updates):
-  # `brew upgrade --cask nanako0129/tap/shanjie`.
+  # `brew upgrade --cask nanako0129/tap/bopomola`.
   auto_updates true
   depends_on arch: :arm64
   depends_on macos: :tahoe

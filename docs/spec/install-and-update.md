@@ -78,6 +78,7 @@
 - Sparkle 以 `exact: "2.10.0"` 釘在 `macos/Package.swift`（2.9.0 起才有簽章的 feed；2.9.2、2.9.5、2.9.6 修過安全問題），用官方預編的 framework（二進位由 Sparkle 自己的 `Package.swift` 內的 checksum 釘住）；`macos/Package.resolved` 進版控，`build-app.sh`、`build-installer.sh` 與 CI 都用 `--force-resolved-versions`。這是 `Package.swift` 唯一的外部相依，只有 `Shanjie` 與 `ShanjieUpdater` 兩個 target 連結它，`ShanjieKit` 與測試不連結。
 - `ShanjieUpdateBuild` 為 `release` 或 `test` 才啟動更新服務（§3.1）；本機用 `build-app.sh`、`install-ime.sh` 裝的 `local` 版永遠不讀正式 feed。
 - 信任根常數（`SUFeedURL`、`SUPublicEDKey`、團隊 ID）只在上面三處與 `RootStage.requirement`、`Helper.requirementText` 以字面值出現；改一處要同步改其餘。
+- **永久營運不變條件**：永久不得在 `Nanako0129` 帳號下重新建立名為 `shanjie` 的儲存庫，並避免更名 `Nanako0129` 帳號，否則已出貨 v0.4.7–v0.9.1 內建的舊 `SUFeedURL`（`raw.githubusercontent.com/Nanako0129/shanjie/main/appcast.xml`）轉址會失效。
 
 ### 2.3 entitlements
 
@@ -502,7 +503,7 @@ sign 工作不 checkout、不跑任何 repo 的程式：只用 Apple 的工具�
 
 - **金鑰成對檢查**（乾跑與推 tag 都跑，在簽章 keychain 刪掉之後）：用 workflow 內嵌的 CryptoKit（`Curve25519.Signing.PrivateKey(rawRepresentation:)`，不是 repo 的程式）從 secret 推出公鑰，與正式 zip 裡 Info.plist 的 `SUPublicEDKey` 比對，不同就失敗（否則這把私鑰簽的更新會被出貨的 App 全部拒絕）。私鑰從 stdin 進、只輸出公鑰；乾跑不用正式金鑰簽任何東西。
 - **簽 feed**（獨立一步，條件 `github.event_name == 'push'`，在簽章 keychain 刪掉之後）：工具是 Sparkle 官方 release 的 tarball（版本與 `Package.resolved` 相同，SHA-256 以字面值寫在 workflow 裡）的 `generate_appcast`；舊的 `appcast.xml` 與這個 tag 的發版說明（改名成 `shanjie-<版本>.md`）用 sparse checkout 取、當資料讀。輸入資料夾只放舊 feed、這一個 zip（與 publish 上傳的同一份位元組，不放安裝程式的 zip）與發版說明。私鑰從 stdin 交給工具（`--ed-key-file -`），不寫進檔案。參數：
-  - `--download-url-prefix https://github.com/Nanako0129/shanjie/releases/download/v<版本>/`（不給的話網址會從 `SUFeedURL` 的資料夾拼出來，指到不存在的檔案）；
+  - `--download-url-prefix https://github.com/Nanako0129/BopoMola/releases/download/v<版本>/`（不給的話網址會從 `SUFeedURL` 的資料夾拼出來，指到不存在的檔案）；
   - `--embed-release-notes`（markdown 嵌進新項目；Sparkle 用文字檢視顯示，沒有網頁檢視、遠端資源或 JavaScript）；
   - `--maximum-versions 0`（保留所有版本）與 `--versions <版本>`（替舊版本線補發的版本不會被刪掉或略過）；
   - App 有 `SURequireSignedFeed`，所以 feed 自動簽章。
@@ -528,11 +529,11 @@ sign 工作不 checkout、不跑任何 repo 的程式：只用 Apple 的工具�
 
 ## 8. Homebrew
 
-`packaging/Casks/shanjie.rb` 是範本（`version`、`sha256` 兩行是佔位值 `0.0.0`／64 個 0）；`scripts/render-cask.sh <MAJOR.MINOR.PATCH> <sha256>` 只替換這兩行後印到 stdout，格式不對或範本裡不是各恰好一行就結束碼 1 且沒有輸出（`SHANJIE_CASK_TEMPLATE` 只給測試用）。CI 與 release 都用這支腳本，cask 的內容只有範本一處。
+`packaging/Casks/bopomola.rb` 是範本（`version`、`sha256` 兩行是佔位值 `0.0.0`／64 個 0）；`scripts/render-cask.sh <MAJOR.MINOR.PATCH> <sha256>` 只替換這兩行後印到 stdout，格式不對或範本裡不是各恰好一行就結束碼 1 且沒有輸出（`SHANJIE_CASK_TEMPLATE` 只給測試用）。CI 與 release 都用這支腳本，cask 的內容只有範本一處。
 
-- 安裝指令：`brew install --cask nanako0129/tap/shanjie`。範本必須放在路徑含 `Casks/` 的位置，`brew style` 才套 cask 規則。
+- 安裝指令：`brew install --cask nanako0129/tap/bopomola`。範本必須放在路徑含 `Casks/` 的位置，`brew style` 才套 cask 規則。`Nanako0129/homebrew-tap` 內附 `cask_renames.json`（`{"shanjie": "bopomola"}`），既有以舊名 `shanjie` 安裝的 Homebrew 使用者在 `brew update` 時會自動移轉到 `bopomola`。
 - 內容：`url` 指向 Release 的 `shanjie-#{version}.zip`；`name`「善解輸入法」、「BopoMola」；`depends_on arch: :arm64`、`macos: :tahoe`；`input_method "善解輸入法.app"`（Homebrew 搬到 `~/Library/Input Methods`，只做帳號層；`/Library` 用安裝程式。brew 裝的時候 `/Library` 已有一份會變成兩份，cask 不擋）。
-- `auto_updates true`：brew 不再主動升級，交給 Sparkle。因此一般的 `brew upgrade` 可能略過這個 cask；指名升級用 `brew upgrade --cask nanako0129/tap/shanjie`。實際行為未量（範本的註解標明）。
+- `auto_updates true`：brew 不再主動升級，交給 Sparkle。因此一般的 `brew upgrade` 可能略過這個 cask；指名升級用 `brew upgrade --cask nanako0129/tap/bopomola`。實際行為未量（範本的註解標明）。
 - **不在 cask 裡執行 `shanjie install`**：`postflight do` 會被 `brew style` 判為違規，`postflight_steps` 在 Homebrew 的沙盒裡執行（`HOME` 是暫存資料夾、擋住讀取真正的家目錄），`~` 開頭的指令路徑也不展開；就算放行，TIS 在那個沙盒裡能不能註冊也沒有量過。所以由 `caveats` 請使用者執行 `"$HOME/Library/Input Methods/善解輸入法.app/Contents/MacOS/shanjie" install`，結束碼 3 時到系統設定 → 鍵盤 → 輸入方式加入。
 - 升級後由新版接手：`postflight_steps` 裡一步 `terminate_process`（`match: :full`，帶一句 notice），pattern 是 `^[^ ]*/Library/Input Methods/(善解輸入法|shanjie)\.app/Contents/MacOS/shanjie$`。結尾錨定執行檔，所以帶參數的 `shanjie install` 與別的程式只是在參數裡提到這個路徑都不符合；開頭 `[^ ]*` 可為空，所以系統層的 `/Library/Input Methods` 也符合；`.shanjie-previous` 裡的上一版不符合；家目錄路徑含空白的帳號不會被結束（要手動結束舊程序或登出）。pattern 不錨定家目錄，因為 postflight 在 Homebrew 沙盒裡、HOME 是暫存資料夾，而 `pkill` 本來就只能結束自己帳號的程序。為什麼在 postflight 而不用 `uninstall on_upgrade`：升級時 Homebrew 從已安裝那一版的 receipt 讀解除安裝步驟，`on_upgrade` 在 JSON 裡是字串，`uninstall_phase` 只認 Symbol 或 Array，所以被略過（Homebrew 7.0.7 實測）；就算修好，`Uninstall` 也排在把新 bundle 搬進來之前，只會讓舊版有機會被重新啟動。postflight 是安裝階段最後一步，系統之後啟動的一定是新版。
 - `uninstall signal: ["TERM", "com.nyanako.inputmethod.shanjie"]`：解除安裝時結束執行中的程序。

@@ -38,7 +38,7 @@ MODE="$ID.zhuyin"
 MIGRATION="$APP/Contents/Resources/container-migration.plist"
 # Production Sparkle values, written out again rather than read from build-app.sh, so a wrong value there fails here.
 SPARKLE_PUBLIC_KEY='cM3S7qQf78Hi2yH5gwD+nZm5T/6Vw05tD9ZWET3Rcew='
-SPARKLE_FEED_URL='https://raw.githubusercontent.com/Nanako0129/shanjie/main/appcast.xml'
+SPARKLE_FEED_URL='https://raw.githubusercontent.com/Nanako0129/BopoMola/main/appcast.xml'
 
 # --- 2: Info.plist and Resources (one input mode, the folder and the zh-Hant / en names; with
 # docs/spec/install-and-update.md §2.1: the migration list only for the shipping ID)

@@ -496,7 +496,7 @@ def main():
     check("links to an id that is not on the page", sum(1 for h in re.findall(r'href="#([^"]+)"', s) if h not in ids), 0)
     check("unresolved \\ref left in the text", len(re.findall(r"\[(?:sec|eq|tab|fig|app):", s)), 0)
     # Anything a browser fetches must be a path on this site ("/x", not "//host/x"); <a href> may point anywhere.
-    local = r'(?:/(?!/)|https://shanjie\.nyanako\.com/)'
+    local = r'(?:/(?!/)|https://bopomola\.nyanako\.com/)'
     outside = re.findall(rf'\b(?:src|srcset|poster|data|xlink:href)="(?!{local})[^"]*"|<link[^>]*\bhref="(?!{local})[^"]*"'
                          r'|url\(|@import|<iframe|<object|<embed|<image\b', s)
     check("attributes that load something from another site", len(outside), 0)

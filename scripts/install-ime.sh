@@ -243,7 +243,7 @@ if [ "$rc" -ne 0 ]; then
     echo "learned words and default settings: the sandboxed version moved them into" >&2
     echo "~/Library/Containers/$SHIPPING_ID on its first run. What the older version learns stays in the" >&2
     echo "old place and is not moved again on the next upgrade. To move the data back:" >&2
-    echo "https://github.com/Nanako0129/shanjie/blob/main/docs/sandbox-restore.md" >&2
+    echo "https://github.com/Nanako0129/BopoMola/blob/main/docs/sandbox-restore.md" >&2
   fi
   exit 1
 fi

@@ -5,6 +5,7 @@ __pycache__/
 .DS_Store
 .claude/
 .wrangler/
+.deploy.env
 data/lm/
 /build/
 /macos/.build/
