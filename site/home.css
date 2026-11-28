@@ -583,32 +583,6 @@ h2 {
   }
 }
 
-.hero-eyebrow {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-}
-
-.mola-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  padding: 3px 10px 3px 8px;
-  border-radius: 999px;
-  border: 1px solid var(--ocean-line);
-  background: var(--ocean-soft);
-  color: var(--ocean);
-  font-size: 12.5px;
-  font-weight: 600;
-  line-height: 1.4;
-}
-
-.mola-pill em {
-  font-style: italic;
-  font-weight: 500;
-}
-
 .mola-mark {
   display: inline-block;
   flex-shrink: 0;
@@ -1873,7 +1847,8 @@ h2 {
 
   html.has-js #tab-free,
   html.has-js #panel-free,
-  html.has-js .corpus-load-btn {
+  html.has-js .corpus-load-btn,
+  html.has-js .trap-try-link {
     display: none !important;
   }
 
