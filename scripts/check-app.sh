@@ -240,6 +240,12 @@ BAD=$(find "$APP" ! -type l ! -perm -o+r -print -quit)
 [ -z "$(find "$APP" -type f -perm -u+x ! -perm -o+x)" ] || fail "an executable in the bundle lacks o+x"
 [ -z "$(find "$APP" ! -type l \( -perm -g+w -o -perm -o+w \))" ] || fail "a file in the bundle is writable by group or others"
 [ -z "$(find "$APP" \( -perm -u+s -o -perm -g+s \))" ] || fail "a file in the bundle is setuid or setgid"
+# Contract ITEM-E §3.7 F9(a): the test-only tinylm-force-route-a feature must never ship in the app binary.
+# Capture `nm` first so `set -o pipefail` + `grep -q` SIGPIPE can never fail open, and fail closed if `nm` fails.
+NM_OUT="$(nm "$BIN")" || fail "nm failed on $BIN"
+if grep -q 'SHANJIE_FORCE_ROUTE_A' <<< "$NM_OUT"; then
+  fail "the executable carries SHANJIE_FORCE_ROUTE_A (built with tinylm-force-route-a)"
+fi
 echo "check 3: ok"
 
 if [ "${SKIP_RUN:-}" = 1 ]; then

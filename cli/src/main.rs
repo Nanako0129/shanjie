@@ -1079,6 +1079,9 @@ fn run_lm(args: &[String], len: &Lenient) -> Result<(), String> {
             if threads > 1 { format!(" (threads {threads}: measured under contention)") } else { String::new() }
         );
     }
+    if let Some((model, _, _)) = &tl {
+        eprintln!("tinylm: backend={}", model.logits_backend().as_str());
+    }
     if tl.is_some() && !want_scores {
         eprintln!("tinylm: rerank skipped={skipped}");
     }

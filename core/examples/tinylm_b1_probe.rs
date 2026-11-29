@@ -152,6 +152,7 @@ mod probe {
                 empty_rebuilds: 0,
                 fallbacks: 1,
                 currently_volatile: SLABS,
+                ..PurgeableStats::default()
             };
             return if judge(&synthetic) { 0 } else { 1 };
         }

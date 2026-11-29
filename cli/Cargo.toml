@@ -15,3 +15,6 @@ path = "src/bin/replay.rs"
 
 [dependencies]
 core = { path = "../core" }
+
+[features]
+tinylm-force-route-a = ["core/tinylm-force-route-a"]
