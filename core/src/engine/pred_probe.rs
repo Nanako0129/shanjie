@@ -4,6 +4,7 @@
 //! (`core/examples/pred_probe.rs`) reads them with `pred_probe_take`. Nothing here is in the shipping build.
 
 use super::*;
+use crate::digits::DecideProbe;
 use std::cell::RefCell;
 use std::time::Instant;
 
@@ -43,10 +44,24 @@ pub struct PredCall {
     pub recs: Vec<PredStart>,
 }
 
+/// One entry into the digit layer (`digit_start` or `digit_run_key`, the `drun_*` it dispatches to included), with the `Scorer::decide` calls inside it
+/// (contract slowkey-0 §1.1).
+#[derive(Clone, Debug)]
+pub struct DigitKey {
+    /// `start` (`digit_start`) or `run` (`digit_run_key`).
+    pub entry: &'static str,
+    /// Wall time of the whole entry.
+    pub nanos: u64,
+    pub decides: Vec<DecideProbe>,
+}
+
 #[derive(Default)]
 pub(super) struct PredProbe {
     cur: Option<PredCall>,
     done: Vec<PredCall>,
+    /// Open digit-layer entries (a stack, so a nested entry cannot take the outer one's decides) and the closed ones.
+    dopen: Vec<DigitKey>,
+    ddone: Vec<DigitKey>,
 }
 
 pub(super) type ProbeCell = RefCell<PredProbe>;
@@ -83,6 +98,32 @@ impl Engine {
         if let Some(c) = self.pred_probe.borrow_mut().cur.as_mut() {
             c.recs.push(PredStart { kind, nanos, scan, pa });
         }
+    }
+
+    pub(super) fn pred_probe_digit_begin(&self, entry: &'static str) -> Instant {
+        self.pred_probe.borrow_mut().dopen.push(DigitKey { entry, nanos: 0, decides: Vec::new() });
+        Instant::now()
+    }
+
+    pub(super) fn pred_probe_digit_end(&self, t: Instant) {
+        let nanos = t.elapsed().as_nanos() as u64;
+        let mut p = self.pred_probe.borrow_mut();
+        if let Some(mut k) = p.dopen.pop() {
+            k.nanos = nanos;
+            p.ddone.push(k);
+        }
+    }
+
+    pub(super) fn pred_probe_decide(&self, d: &DecideProbe) {
+        if let Some(k) = self.pred_probe.borrow_mut().dopen.last_mut() {
+            k.decides.push(d.clone());
+        }
+    }
+
+    /// The digit-layer entries since the last take, in order.
+    #[doc(hidden)]
+    pub fn pred_probe_take_digits(&mut self) -> Vec<DigitKey> {
+        std::mem::take(&mut self.pred_probe.borrow_mut().ddone)
     }
 
     /// The `recompute_pred` calls since the last take, in order.

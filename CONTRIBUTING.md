@@ -81,6 +81,8 @@ for a in 1 2 3; do for p in chat formal; do for s in on off; do $B run --arm $a 
 $B report $OUT      # 各類鍵的 p50／p95（開、關、差）、停下的數、各種起點的佔比、各呼叫點的時間、最慢 20 鍵
 ```
 
+`report` 另印數字層的表（SLOWKEY-0，契約 `slowkey-0.md`）：音節中間鍵按「數字鍵開頭／字母鍵開頭 × 單位長」的 p50／p95／最慢（預測列開、關各一份）、數字鍵開頭鍵的拆分（預測列、`decide` 裡的 `lp_d`、`tail_units`、`lp_z` 兩支各自的掃桶與逐詞取分、其他）與掃過的桶條目數、相容詞數的中位數、最慢 20 鍵的拆分與尾段，最後是第 1 臂 4 個程序各一個的停止統計量（任何一個 > 0.5 或沒有符合的鍵就印 STOP）。
+
 `shanjie-replay --pred` 開預測列（設定標記 `+pred`），給延遲關卡一個帶預測列的基準；見 `docs/spec/evaluation.md` §4。量延遲時照量測規則：Mac 閒置、單執行緒、不同時跑別的評測。
 
 ## 程式結構
