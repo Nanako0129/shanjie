@@ -15,9 +15,8 @@ path = "src/bin/replay.rs"
 
 [features]
 phase-timing = ["core/phase-timing"]
+tinylm-force-route-a = ["core/tinylm-force-route-a"]
 
 [dependencies]
 core = { path = "../core" }
 
-[features]
-tinylm-force-route-a = ["core/tinylm-force-route-a"]
