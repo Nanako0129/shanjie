@@ -45,6 +45,10 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 fail() { echo "error: $*" >&2; exit 1; }
 
+# Contract ITEM-E §3.7 F9(d): refuse caller-supplied RUSTFLAGS / CARGO_ENCODED_RUSTFLAGS (which could smuggle cfg flags).
+[ -z "${RUSTFLAGS:-}" ] && [ -z "${CARGO_ENCODED_RUSTFLAGS:-}" ] \
+  || fail "RUSTFLAGS and CARGO_ENCODED_RUSTFLAGS must be unset when building the app"
+
 # The model is not in git (docs/spec/models.md); check it before spending time on the build.
 [ -f data/lm/bigram.sjlm ] || fail "data/lm/bigram.sjlm is missing. Download the sj-lm-7-9.7m release asset:
   gh release download sj-lm-7-9.7m -R Nanako0129/BopoMola -p bigram.sjlm -D data/lm"

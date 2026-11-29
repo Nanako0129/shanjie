@@ -7,7 +7,8 @@
 //!   OUT=$(mktemp -d)
 //!   B=target/release/examples/pred_probe
 //!   $B run --arm 1|2|3 --profile chat|formal --pred on|off --out $OUT   one arm, one setting, one process; run on and off alternately
-//!   $B report $OUT                                                      p50/p95 per class (on, off, difference), the stop statistic, the shares
+//!   $B report $OUT                                                      p50/p95 per class (on, off, difference), the stop statistic, the shares,
+//!                                                                       and the SLOWKEY-0 tables of the digit layer (contract slowkey-0 §1.2, §4)
 //!
 //! Arms: 1 the public rows `eval/dev/user-typing.txt` then dev302, typed key by key (the context from the rows file); 2 the same rows with learning on, a
 //! first pass that re-picks like `shanjie-replay --correct` (space opens the window, space pages, the right item is chosen with `Engine::pick`, then Enter), a second
@@ -77,6 +78,8 @@ struct Ev {
     row_len: usize,
     units: String,
     calls: Vec<core::engine::pred_probe::PredCall>,
+    /// The digit-layer entries of the event (contract slowkey-0 §1.1).
+    digits: Vec<core::engine::pred_probe::DigitKey>,
 }
 
 struct Probe {
@@ -103,6 +106,7 @@ fn kind_name(k: core::engine::pred_probe::PredKind) -> &'static str {
 impl Probe {
     fn log(&mut self, ev: char, class: Class, nanos: u64) {
         let calls = self.e.pred_probe_take();
+        let digits = self.e.pred_probe_take_digits();
         let (row, sel) = self.e.pred_probe_row();
         self.seq += 1;
         if self.pred_on {
@@ -110,7 +114,7 @@ impl Probe {
             let sel = sel.map_or("-".to_string(), |s| s.to_string());
             let _ = writeln!(self.pred_txt, "{}\t{}\t{}\t{ev}\t{sel}\t{}", self.pass, self.row, self.seq, items.join(" "));
         }
-        self.evs.push(Ev { pass: self.pass, row: self.row, seq: self.seq, ev, class, nanos, row_len: row.len(), units: self.e.pending_units().join("+"), calls });
+        self.evs.push(Ev { pass: self.pass, row: self.row, seq: self.seq, ev, class, nanos, row_len: row.len(), units: self.e.pending_units().join("+"), calls, digits });
     }
 
     fn key(&mut self, k: Key, class: Class) -> R<()> {
@@ -284,6 +288,7 @@ fn build(profile: Profile, learn: bool, pred_on: bool) -> R<Probe> {
     e.set_tone3(true).map_err(f)?;
     e.set_rerank_level(RerankLevel::Standard).map_err(f)?;
     e.set_today(Some(DAY));
+    let _ = e.pred_probe_take_digits();
     let _ = e.pred_probe_take(); // the builder's `set_prediction(false)` is not a measurement
     let mut p = Probe { e, pred_on, pass: 1, row: 0, seq: 0, cur: None, evs: Vec::new(), pred_txt: String::new() };
     p.setting(|e| e.set_prediction(pred_on))?;
@@ -423,6 +428,20 @@ fn write_rows(evs: &[Ev]) -> String {
             let _ = writeln!(s, "C\t{}\t{}\t{}\t{}", c.site, c.nanos, c.starts, c.symbols);
             for r in &c.recs {
                 let _ = writeln!(s, "S\t{}\t{}\t{}\t{}", kind_name(r.kind), r.nanos, r.scan as u8, r.pa as u8);
+            }
+        }
+        // The digit layer (slowkey-0): D one entry, X one `decide` call in it, Z one split of that call.
+        for d in &v.digits {
+            let _ = writeln!(s, "D\t{}\t{}", d.entry, d.nanos);
+            for x in &d.decides {
+                let _ = writeln!(s, "X\t{}\t{}\t{}", x.total_ns, x.tail_units_ns, x.splits.len());
+                for z in &x.splits {
+                    let _ = writeln!(
+                        s,
+                        "Z\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                        z.m, z.tail_syms, z.closed as u8, z.lpd_ns, z.lpz_run as u8, z.lpz_ns, z.digit_branch as u8, z.bucket, z.compat, z.scan_ns, z.score_ns, z.tail
+                    );
+                }
             }
         }
     }
@@ -570,7 +589,8 @@ struct Parsed {
 }
 
 fn parse_rows(text: &str) -> Parsed {
-    use core::engine::pred_probe::{PredCall, PredKind, PredStart};
+    use core::digits::{DecideProbe, SplitProbe};
+    use core::engine::pred_probe::{DigitKey, PredCall, PredKind, PredStart};
     let mut evs: Vec<Ev> = Vec::new();
     let leak = |s: &str| -> &'static str { SITES.iter().map(|x| x.0).find(|x| *x == s).unwrap_or("?") };
     for l in text.lines() {
@@ -590,6 +610,7 @@ fn parse_rows(text: &str) -> Parsed {
                 row_len: f[8].parse().unwrap(),
                 units: f.get(9).unwrap_or(&"").to_string(),
                 calls: Vec::new(),
+                digits: Vec::new(),
             }),
             "C" => evs.last_mut().unwrap().calls.push(PredCall { site: leak(f[1]), nanos: f[2].parse().unwrap(), starts: f[3].parse().unwrap(), symbols: f[4].parse().unwrap(), recs: Vec::new() }),
             "S" => {
@@ -601,10 +622,237 @@ fn parse_rows(text: &str) -> Parsed {
                 };
                 evs.last_mut().unwrap().calls.last_mut().unwrap().recs.push(PredStart { kind, nanos: f[2].parse().unwrap(), scan: f[3] == "1", pa: f[4] == "1" });
             }
+            "D" => evs.last_mut().unwrap().digits.push(DigitKey { entry: if f[1] == "start" { "start" } else { "run" }, nanos: f[2].parse().unwrap(), decides: Vec::new() }),
+            "X" => evs.last_mut().unwrap().digits.last_mut().unwrap().decides.push(DecideProbe { total_ns: f[1].parse().unwrap(), tail_units_ns: f[2].parse().unwrap(), splits: Vec::new() }),
+            "Z" => evs.last_mut().unwrap().digits.last_mut().unwrap().decides.last_mut().unwrap().splits.push(SplitProbe {
+                m: f[1].parse().unwrap(),
+                tail_syms: f[2].parse().unwrap(),
+                closed: f[3] == "1",
+                lpd_ns: f[4].parse().unwrap(),
+                lpz_run: f[5] == "1",
+                lpz_ns: f[6].parse().unwrap(),
+                digit_branch: f[7] == "1",
+                bucket: f[8].parse().unwrap(),
+                compat: f[9].parse().unwrap(),
+                scan_ns: f[10].parse().unwrap(),
+                score_ns: f[11].parse().unwrap(),
+                tail: f.get(12).unwrap_or(&"").to_string(),
+            }),
             _ => {}
         }
     }
     Parsed { evs }
+}
+
+// ---------- report: the digit layer (contract slowkey-0 §1.2, §4) ----------
+
+/// (digit-key-first, length) of the last pending unit: its first symbol sits on a digit key of the standard layout (the keys 1 2 5 8 9 0 are ㄅㄉㄓㄚㄞㄢ;
+/// the tone keys 3 4 6 7 are digits too but no unit starts with a tone). `None` without a pending unit.
+fn first_unit(units: &str) -> Option<(bool, usize)> {
+    let u = units.rsplit('+').next()?;
+    let first = u.chars().next()?;
+    Some((Layout::Standard.key_of_symbol(first).is_some_and(|k| k.is_ascii_digit()), u.chars().count()))
+}
+
+/// One key's time (ns) split as the contract's §1.2 asks; `+=` adds keys up.
+#[derive(Default, Clone, Copy)]
+struct Br {
+    n: usize,
+    whole: f64,
+    /// All `recompute_pred` calls of the key (the prediction row).
+    pred: f64,
+    /// All digit-layer entries (`digit_start`, `digit_run_key`).
+    dig: f64,
+    /// All `decide` calls inside them.
+    dec: f64,
+    lpd: f64,
+    tail: f64,
+    /// `lp_z` with digits in front (`p_w_given_vd`): the whole, the `compat_words` scan, the per-word scoring.
+    zd: f64,
+    zd_scan: f64,
+    zd_score: f64,
+    /// `lp_z` with no digit in front (`prob_back`).
+    zp: f64,
+    zp_scan: f64,
+    zp_score: f64,
+}
+
+impl Br {
+    fn of(v: &Ev) -> Br {
+        let mut b = Br { n: 1, whole: v.nanos as f64, pred: v.calls.iter().map(|c| c.nanos as f64).sum(), ..Default::default() };
+        for d in &v.digits {
+            b.dig += d.nanos as f64;
+            for x in &d.decides {
+                b.dec += x.total_ns as f64;
+                b.tail += x.tail_units_ns as f64;
+                for z in &x.splits {
+                    b.lpd += z.lpd_ns as f64;
+                    if z.lpz_run {
+                        let (t, sc, so) = if z.digit_branch { (&mut b.zd, &mut b.zd_scan, &mut b.zd_score) } else { (&mut b.zp, &mut b.zp_scan, &mut b.zp_score) };
+                        (*t, *sc, *so) = (*t + z.lpz_ns as f64, *sc + z.scan_ns as f64, *so + z.score_ns as f64);
+                    }
+                }
+            }
+        }
+        b
+    }
+    fn add(&mut self, o: &Br) {
+        self.n += o.n;
+        for (a, b) in [
+            (&mut self.whole, o.whole),
+            (&mut self.pred, o.pred),
+            (&mut self.dig, o.dig),
+            (&mut self.dec, o.dec),
+            (&mut self.lpd, o.lpd),
+            (&mut self.tail, o.tail),
+            (&mut self.zd, o.zd),
+            (&mut self.zd_scan, o.zd_scan),
+            (&mut self.zd_score, o.zd_score),
+            (&mut self.zp, o.zp),
+            (&mut self.zp_scan, o.zp_scan),
+            (&mut self.zp_score, o.zp_score),
+        ] {
+            *a += b;
+        }
+    }
+    /// The contract's "其他": the key minus the prediction row minus the digit-layer entries.
+    fn other(&self) -> f64 {
+        (self.whole - self.pred - self.dig).max(0.0)
+    }
+    fn line(&self) -> String {
+        let ms = |x: f64| x / 1e6;
+        let pc = |x: f64| 100.0 * x / self.whole.max(1.0);
+        let dec_misc = (self.dec - self.lpd - self.tail - self.zd - self.zp).max(0.0);
+        format!(
+            "keys {} whole {:.1} ms | pred row {:.1} ({:.0}%) | digit layer {:.1} ({:.0}%): outside decide {:.1}, decide {:.1} = lp_d {:.1} + tail_units {:.1} + lp_z digits-in-front {:.1} (scan {:.1}, per-word {:.1}) + lp_z plain {:.1} (scan {:.1}, per-word {:.1}) + misc {:.1} | other {:.1} ({:.0}%)",
+            self.n,
+            ms(self.whole),
+            ms(self.pred),
+            pc(self.pred),
+            ms(self.dig),
+            pc(self.dig),
+            ms((self.dig - self.dec).max(0.0)),
+            ms(self.dec),
+            ms(self.lpd),
+            ms(self.tail),
+            ms(self.zd),
+            ms(self.zd_scan),
+            ms(self.zd_score),
+            ms(self.zp),
+            ms(self.zp_scan),
+            ms(self.zp_score),
+            ms(dec_misc),
+            ms(self.other()),
+            pc(self.other())
+        )
+    }
+}
+
+/// The tables of §1.2 for one process (`label`: row on or off): the mid-syllable keys by first-symbol key and unit length, the breakdown of the
+/// digit-key-first ones, and the medians of bucket entries and compatible words per `lp_z` branch.
+fn digit_tables(label: &str, p: &Parsed) {
+    let mid: Vec<&Ev> = p.evs.iter().filter(|v| v.ev == 'k' && v.class == Class::Mid).collect();
+    for digit in [true, false] {
+        for len in 1..=3usize {
+            let mut ms: Vec<f64> = mid.iter().filter(|v| first_unit(&v.units).is_some_and(|(d, l)| d == digit && l.min(3) == len)).map(|v| v.nanos as f64 / 1e6).collect();
+            let (p50, p95) = (pct(&mut ms, 0.5), pct(&mut ms, 0.95));
+            println!(
+                "mid keys {label} {} unit len {}{}: n {:>5} p50 {p50:.3} p95 {p95:.3} max {:.3} sum {:.1} ms",
+                if digit { "digit-first " } else { "letter-first" },
+                len,
+                if len == 3 { "+" } else { " " },
+                ms.len(),
+                ms.iter().copied().fold(f64::NAN, f64::max),
+                ms.iter().sum::<f64>()
+            );
+        }
+    }
+    for len in 1..=3usize {
+        let mut sum = Br::default();
+        let (mut zd, mut zp): ((Vec<f64>, Vec<f64>), (Vec<f64>, Vec<f64>)) = Default::default();
+        for v in mid.iter().filter(|v| first_unit(&v.units).is_some_and(|(d, l)| d && l.min(3) == len)) {
+            sum.add(&Br::of(v));
+            for z in v.digits.iter().flat_map(|d| &d.decides).flat_map(|x| &x.splits).filter(|z| z.lpz_run) {
+                let t = if z.digit_branch { &mut zd } else { &mut zp };
+                t.0.push(z.bucket as f64);
+                t.1.push(z.compat as f64);
+            }
+        }
+        println!("breakdown {label} digit-first unit len {len}{}: {}", if len == 3 { "+" } else { "" }, sum.line());
+        for (name, t) in [("digits-in-front", &mut zd), ("plain", &mut zp)] {
+            println!("  lp_z {name}: splits {} median bucket entries {} median compatible words {}", t.0.len(), pct(&mut t.0, 0.5), pct(&mut t.1, 0.5));
+        }
+    }
+}
+
+/// The slowest 20 key events of one process with their breakdown and tails (public rows or the synthetic file).
+fn slowest(p: &Parsed) {
+    let mut ks: Vec<&Ev> = p.evs.iter().filter(|v| v.ev == 'k').collect();
+    ks.sort_by(|x, y| y.nanos.cmp(&x.nanos));
+    for v in ks.iter().take(20) {
+        let b = Br::of(v);
+        let ms = |x: f64| x / 1e6;
+        println!(
+            "slow row {} seq {} class {} key {:.3} ms: pred row {:.3} digit layer {:.3} (decide {:.3}: lp_d {:.3} tail_units {:.3} lp_z digits {:.3} plain {:.3}) other {:.3} units {}",
+            v.row,
+            v.seq,
+            v.class.name(),
+            ms(b.whole),
+            ms(b.pred),
+            ms(b.dig),
+            ms(b.dec),
+            ms(b.lpd),
+            ms(b.tail),
+            ms(b.zd),
+            ms(b.zp),
+            ms(b.other()),
+            v.units
+        );
+        for z in v.digits.iter().flat_map(|d| &d.decides).flat_map(|x| &x.splits).filter(|z| z.lpz_run) {
+            println!(
+                "    split m {} tail {} ({} symbols{}) {} lp_z {:.3} ms (scan {:.3}, per-word {:.3}) bucket {} compatible {}",
+                z.m,
+                z.tail,
+                z.tail_syms,
+                if z.closed { ", closed" } else { "" },
+                if z.digit_branch { "digits-in-front" } else { "plain" },
+                z.lpz_ns as f64 / 1e6,
+                z.scan_ns as f64 / 1e6,
+                z.score_ns as f64 / 1e6,
+                z.bucket,
+                z.compat
+            );
+        }
+    }
+}
+
+/// The stop statistic of contract slowkey-0 §4, per process of arm 1 (chat and formal, row on and off): over the digit-key-first mid-syllable keys with a
+/// unit of length 2 and a whole key above 5 ms, the sum of "other" over the sum of the whole keys, and how many keys. A process above 0.5, or with no
+/// such key, stops the slice.
+fn slowkey_stop(dir: &Path, names: &[String]) -> R<()> {
+    let files: Vec<&String> = names.iter().filter(|n| n.starts_with("arm1-") && n.ends_with(".rows.tsv")).collect();
+    let mut stop = files.len() != 4;
+    if stop {
+        println!("SLOWKEY-0 stop statistic: expected the 4 arm-1 processes, found {}", files.len());
+    }
+    for f in files {
+        let t = std::fs::read_to_string(dir.join(f)).map_err(|_| "read")?;
+        let mut p = parse_rows(&t);
+        let last = p.evs.iter().map(|v| v.pass).max().unwrap_or(1);
+        p.evs.retain(|v| v.pass == last);
+        let sel: Vec<&Ev> = p.evs.iter().filter(|v| v.ev == 'k' && v.class == Class::Mid && v.nanos > 5_000_000 && first_unit(&v.units) == Some((true, 2))).collect();
+        let (mut other, mut whole) = (0.0, 0.0);
+        for v in &sel {
+            let b = Br::of(v);
+            (other, whole) = (other + b.other(), whole + b.whole);
+        }
+        let ratio = other / whole;
+        let flag = sel.is_empty() || ratio > 0.5;
+        stop |= flag;
+        println!("SLOWKEY-0 stop statistic {f}: keys {} sum other / sum whole key {}{}", sel.len(), if sel.is_empty() { "n/a".to_string() } else { format!("{ratio:.3}") }, if flag { "  STOP (above 0.5 or no key)" } else { "" });
+    }
+    println!("SLOWKEY-0 stop statistic: {}", if stop { "STOP, report before SLOWKEY-1" } else { "no process stops (all at or below 0.5, each with keys)" });
+    Ok(())
 }
 
 fn report(dir: &Path) -> R<()> {
@@ -664,7 +912,15 @@ fn report(dir: &Path) -> R<()> {
             let st: usize = v.calls.iter().map(|c| c.starts).sum();
             println!("slow row {} seq {} class {} key {:.3} ms recompute {:.3} ms starts {st} units {}", v.row, v.seq, v.class.name(), v.nanos as f64 / 1e6, c as f64 / 1e6, v.units);
         }
+        // SLOWKEY-0 (contract §1.2): the digit layer, row on and off.
+        digit_tables("row on ", &a);
+        if let Some(b) = &b {
+            digit_tables("row off", b);
+        }
+        println!("slowest 20 keys with the digit-layer breakdown (row on):");
+        slowest(&a);
     }
+    slowkey_stop(dir, &names)?;
     Ok(())
 }
 

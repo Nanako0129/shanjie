@@ -615,6 +615,14 @@ fn tiered<'i>(
     out
 }
 
+#[cfg(feature = "pred-probe")]
+impl Index {
+    /// Probe (contract slowkey-0 §1.1): how many entries `compat_words` scans for `units`, the length of the first unit's `by_prefix` bucket (0 with none).
+    pub(crate) fn probe_first_bucket_len(&self, units: &[Unit]) -> usize {
+        units.first().and_then(|u| self.by_prefix.get(u.chars.as_slice())).map_or(0, Vec::len)
+    }
+}
+
 /// The words compatible (prefix reading) with `units`, one entry per word in bucket order: (word, score, model id). The first compatible
 /// entry of a word is its best, so the score is the word's best compatible lp (predict3.reference of the Python baseline).
 pub fn compat_words<'i>(idx: &'i Index, units: &[Unit]) -> Vec<(&'i str, f64, Option<u32>)> {

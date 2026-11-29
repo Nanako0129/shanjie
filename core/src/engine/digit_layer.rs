@@ -272,6 +272,8 @@ impl Engine {
     }
 
     fn trace(&mut self, run: &DRun, flush: usize, dec: &Decision) {
+        #[cfg(feature = "pred-probe")]
+        self.pred_probe_decide(&dec.probe);
         if let Some(t) = &mut self.dtrace {
             t.push(DigitEvent {
                 ctx: run.ctx.clone(),
@@ -321,8 +323,22 @@ impl Engine {
         Ok(o)
     }
 
-    /// A key that opens a run (hook 2 of `dispatch`): a key of the alphabet with no unfinished syllable and no window. `None`: not ours.
+    /// `digit_start_body`, timed (feature `pred-probe`).
+    #[cfg(feature = "pred-probe")]
     pub(super) fn digit_start(&mut self, k: Key) -> Result<Option<Output>, EngineError> {
+        let t = self.pred_probe_digit_begin("start");
+        let r = self.digit_start_body(k);
+        self.pred_probe_digit_end(t);
+        r
+    }
+
+    #[cfg(not(feature = "pred-probe"))]
+    pub(super) fn digit_start(&mut self, k: Key) -> Result<Option<Output>, EngineError> {
+        self.digit_start_body(k)
+    }
+
+    /// A key that opens a run (hook 2 of `dispatch`): a key of the alphabet with no unfinished syllable and no window. `None`: not ours.
+    fn digit_start_body(&mut self, k: Key) -> Result<Option<Output>, EngineError> {
         if !(self.digits_active() && k.kind == KeyKind::Char && k.modifiers == 0 && is_alphabet(k.ch)) {
             return Ok(None);
         }
@@ -350,8 +366,22 @@ impl Engine {
         Ok(Some(self.view(true, String::new())))
     }
 
-    /// Hook 1 of `dispatch`: every key while a run is open (docs/spec/english-mixed.md §7.4).
+    /// `digit_run_key_body`, timed (feature `pred-probe`).
+    #[cfg(feature = "pred-probe")]
     pub(super) fn digit_run_key(&mut self, k: Key) -> Result<Output, EngineError> {
+        let t = self.pred_probe_digit_begin("run");
+        let r = self.digit_run_key_body(k);
+        self.pred_probe_digit_end(t);
+        r
+    }
+
+    #[cfg(not(feature = "pred-probe"))]
+    pub(super) fn digit_run_key(&mut self, k: Key) -> Result<Output, EngineError> {
+        self.digit_run_key_body(k)
+    }
+
+    /// Hook 1 of `dispatch`: every key while a run is open (docs/spec/english-mixed.md §7.4).
+    fn digit_run_key_body(&mut self, k: Key) -> Result<Output, EngineError> {
         let c = (k.kind == KeyKind::Char && k.modifiers == 0).then_some(k.ch);
         match (k.kind, c) {
             (KeyKind::Char, Some(c)) if is_alphabet(c) => self.drun_alphabet(c),
