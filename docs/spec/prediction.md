@@ -278,6 +278,7 @@ App 提供開關，預設關：`Shell(showsAbbreviation: Shell.shipsAbbreviation
 - `set_profile` 的快照同時清掉預測列再重算。
 - `shanjie_engine_pick` 的規則見 §4.3，回傳碼：1（engine 或 out 為 NULL）、2（沒有候選窗也沒有預測列，或 index 超出）、4（內部錯誤，引擎重置）；錯誤時 `*out` 是 NULL。
 - `core/include/shanjie.h` 的註解與 `core/tests/c/abi_smoke.c`（第一鍵就有預測列、`set_prediction` 的 0、1、2 回傳碼）一致。ABI 的整體說明見 `docs/spec/c-abi.md`。
+- `shanjie_engine_set_pred_async`、`pred_take`、`pred_run`、`pred_apply`、`pred_free`、`pred_pending`、`pred_catch_ups`：預測列在背景算，見 §12 與 `docs/spec/c-abi.md` §5.5。
 - 殼：`PredictionStore`，`DefaultsPredictionStore` 的 UserDefaults 鍵是 `prediction`，沒存過算開；選單項目「即時預測」（勾選表示開）與設定視窗「選字」區的同名開關同步；啟動與每次 `build()` 都送一次。
 
 ## 8. 殼：預測列的外觀
@@ -368,3 +369,61 @@ Google 文件使用 EditContext，回給輸入法的組字範圍是 `{1, n}`（�
 - 英文段的預測列（§3.5）：混合詞只在內容是純大寫字母時有，多打一個小寫字母或注音鍵之後不依它篩選、直接消失（Shift+K 再打 `g` 不會只留 ㄍ 開頭的詞）；英文補完只看字母，內容有數字（`Gta6`）就沒有。游標不在尾端時整列沒有。英文補完的來源是出貨的字表，不看前文、不學習。
 - 詞庫候選窗的清單不用語言模型排序。
 - 瀏覽器第一個音節的位置問題見 §9.6。
+
+## 12. 預測列移到背景算
+
+音節中間鍵的預測列重算幾乎佔滿 `Engine::key` 的時間（每鍵約 1 ms，98% 在一般起點的 `predict_capped`）。核心可以改成：按鍵當下只做規劃、先回傳組字結果，查詢交給任何執行緒，算完再由引擎的執行緒套用。每個引擎各自選擇，預設不開，行為和本節之前逐位元組相同。
+
+### 12.1 三段
+
+`recompute_pred` 分成三段，結果和同步重算逐項相同。
+
+1. **規劃**（`plan_pred`，主執行緒，在原本呼叫 `recompute_pred` 的地方）：先清空列，再做除了 `predict_*_capped` 之外的每一件事，每個起點得到一份查詢說明（`PQuery`）：單位、模式、`limit`、`max_chars`、查詢種類（一般、數字、英文）、歷史詞（擁有的字串）、這個起點的內容鍵與目前顯示的字、「有沒有紀錄比得上」的 `gate`（讀 `learner.records()`）。縮寫的每一種切法各是一份說明。預測索引在這一段先建好。沒有任何一份說明時（游標不在尾端、候選窗開著、沒有模型、預測關著）列當場是空的，不產生工作；英文段開著時的列（§3.5）照舊在這一段同步算。
+2. **計算**（`PredJob::run`，任何執行緒，不碰引擎）：對每份說明呼叫 `predict_capped`、`predict_digits_capped` 或 `predict_english_capped`，把每份的結果（詞、分數、是否後繼詞、讀音）原樣帶回。工作只放擁有的資料與 `Arc`（模型狀態、數字與英文的表與快取、說明），編譯期斷言 `PredJob` 與 `PredResult` 是 `Send`。
+3. **套用**（`finish_pred`，主執行緒）：§3.3 的步驟 2 到 7：`learned_weight` 與 `PREDICT_MAX` 截取、「不是目前顯示的字」過濾、縮寫切法的合併、L 的去重與最大權重、學習項目不受 3 個位置的上限、穩定排序、去重、截到 `PREDICT_MAX`。凡是讀 `learner` 與 `today` 的部分都在這一段，所以學習資料不必進工作。
+
+同步呼叫點（§12.5）在同一個呼叫裡依序做完三段，所以關著時的行為就是原本的行為。
+
+### 12.2 開關
+
+`Engine::set_pred_async(bool)`，C ABI 的 `shanjie_engine_set_pred_async`，預設關。打開時 `key`、`pick`、`apply_rerank` 規劃之後不在呼叫裡算，輸出的預測列是空的（`candidate_count` 0）；`take_pred_job` 取走工作、`PredJob::run` 算、`apply_pred_job` 套用（C ABI：`pred_take`、`pred_run`、`pred_apply`、`pred_free`，見 `docs/spec/c-abi.md` §5.5）。開關本身不改列的任何狀態：欠著的列仍欠著，已取走的工作仍有效。只有 macOS 殼打開它；Windows、評測 CLI 與重播預設不開。
+
+### 12.3 還欠著與過期
+
+- 引擎有一個世代 `pred_gen`（和語意校正的 `generation` 分開，從同一個全程序的計數器取值，所以不同引擎的工作不會對上）和一個旗標「還欠著」`pred_owed`：規劃出了工作，之後沒有被套用、補算或清空。還欠著時 `pred` 是空的、`pred_sel` 是 `None`。
+- **清空列的每一處都經過 `clear_pred`**：它清掉列與選取，同時結束欠著（旗標清掉、手上的工作丟掉）並更新 `pred_gen`。`recompute_pred`（同步重算）一開頭就清空，所以同步重算也讓舊工作過期。
+- **會改列讀的東西、卻保留原本那份列的進入點，在還欠著時先補算**（§12.4），再做自己的改動，所以保留下來的列和同步模式相同。
+- 其他進入點不讀列讀的任何欄位（例如 `set_candidate_vertical`、`set_key_scheme`、規則 1 的直通鍵、規則 1o 吃掉的鍵、Page Up／Down 直通），不補算、不更新世代，欠著的列和手上的工作都不受影響。
+- `apply_pred_job` 只在工作的世代等於 `pred_gen` 而且還欠著時才套用：套用時清掉旗標、更新世代、設好列、回傳快照。否則什麼都不改，回 `None`（C ABI 的 5）。核心只保留最後一份工作，新的規劃取代舊的，`take_pred_job` 取走後就沒有。
+- `pred_pending()` 回傳旗標，只讀。
+
+### 12.4 讀列的鍵先補算
+
+還欠著時，只在兩個地方同步補算（照 `recompute_pred` 做，同時結束欠著、更新世代，然後照原本的規則處理）：
+
+- **補算點 1**：`dispatch_key` 裡進入列的按鍵處理之後、取走 `old`（上一份列）的正前面。這一點之後的每條路徑都經過它：Tab 進入、↓ 與空白開窗、直排的 ↑↓、用 `old` 還原列的鍵（什麼都沒做的鍵、詞庫沒有的音節提早返回、`up_swap`）。在這一點之前返回的路徑不補算：Page Up／Down 直通、規則 1 的直通、被吃掉的規則 1o；進入列的按鍵（數字選取、⌘⌫、←→）只在列已經算好、沒有欠著時才進得去。
+- **補算點 2**：`pick` 在候選窗關著時，讀 `pred.len()` 之前。補算之後 `index` 仍超出列時，`pick` 回傳目前的快照（而不是 `None`）：列剛被補算出來，呼叫端手上的輸出已經不是現在的狀態。
+- 輸出快照（`view`、`handled`、`passthrough`）裡的 `pred_view()` 不算讀列：還欠著時輸出照實給空列。
+- 補算讓選字、開窗、遺忘、還原列的結果都和打字快慢無關，和同步模式完全相同。代價是下一鍵在工作套用之前就到的時候，那一鍵多花一次同步重算；`pred_catch_ups()` 計次。
+
+改了列讀的東西卻保留列的設定，在還欠著時先補算：`set_english`、`set_abbreviation`、`set_candidate_length_cap`、`set_left_context`、`learning_open`、`learning_clear`、`set_today`、`set_scan_gate`、`set_digit_table`、`load_lm`、`set_lm`、`load_tinylm`、`apply_rerank`（改 `path` 之前）。
+
+### 12.5 各呼叫點
+
+| 呼叫點 | 處置 |
+|---|---|
+| `key` 結尾的重算 | 規劃，工作交出去（有 `set_pred_async` 時） |
+| `pick`（候選窗開著、選完之後的新列） | 規劃，工作交出去 |
+| `apply_rerank` | 還欠著時先用舊 `path` 補算；列不是空的才規劃 |
+| `end_run_then`、`forget_pred`、`forget_window`、`drun_boundary`、`settle_with`、`set_prediction`、`set_candidate_length_cap` | 同步（原本的 `recompute_pred`），同時結束欠著 |
+
+### 12.6 殼
+
+殼在等待預測列的期間（取到工作之後、套用之前）不把上一份列收起來，照舊畫著，但不接受點選，這樣快速打字時列不會在每一鍵之間閃一下消失。
+
+### 12.7 驗證
+
+- 關著時不變：`shanjie-replay` 與評測 CLI 的 `--rowstats` 逐位元組相同；探針的預測列檔逐項相同。
+- `shanjie-replay --pred --pred-async-now`（每個可能產生工作的呼叫之後立刻取工作、算、套用）與 `--pred` 的 `--rowstats` 逐位元組相同；`--pred-async-drop`（工作一律丟掉，只剩補算）也一樣（`docs/spec/evaluation.md` §4）。
+- 探針（`core/examples/pred_probe.rs`，`CONTRIBUTING.md`）的 `--pred-async now|drop`：列的預測列檔與同步模式逐項相同（`drop` 只比讀列事件之後的列，篩法在 `core/src/engine/pred_probe.rs` 並有測試），送出的字相同；`now` 另記 `Engine::key`、`PredJob::run`、`apply_pred_job` 各自的時間。
+- 單元測試：`core/tests/engine_pred_async.rs`（還欠著時送鍵與設定的結果和同步模式逐欄位相同、會讓列過期的進入點、不讓列過期的進入點、套用順序顛倒、和語意校正交錯）、`core/src/ffi.rs` 的 `pred_codes_through_the_c_abi`、`PredJob: Send` 的編譯期斷言。

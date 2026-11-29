@@ -9,7 +9,7 @@ use crate::predict::{
     Mode, Unit,
 };
 use crate::fuzzy::{FUZZY_ADJACENT, FUZZY_ALL, FUZZY_ONE_SYM};
-use crate::lm::{decode_segment_fuzzy, history, pool_order, rerank_pool, fuzzy_path, CappedLexicon, DecodedWord, Demote, End, Learn, Lm, Profile, RecurGrams, Scored, Sinit, SinitLayer};
+use crate::lm::{decode_segment_fuzzy, history, pool_order, rerank_pool, fuzzy_path, CappedLexicon, DecodedWord, Demote, End, Learn, Lm, Profile, RecurGrams, Scored, Scoring, Sinit, SinitLayer};
 use crate::trigram::TriMemo;
 use crate::digits::DigitTable;
 use crate::english_next::EnglishTable;
@@ -321,8 +321,127 @@ const _: () = {
         sync::<TinyLm>();
         send::<RerankJob>();
         send::<RerankResult>();
+        // docs/spec/prediction.md §12.1: the prediction row's job runs on another thread, so it holds only what is `Send`.
+        send::<PredJob>();
+        send::<PredResult>();
     }
 };
+
+// ---- docs/spec/prediction.md §12: the prediction row off the key path ----
+
+/// Which part of the row a query feeds (docs/spec/prediction.md §3.1, §3.3): the long starts, the cursor start, one cut of the abbreviation composer's
+/// cursor start (the cuts are merged, docs/spec/prediction.md §6), or a position inside a word.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PGroup {
+    Long,
+    Cursor,
+    Cut,
+    Mid,
+}
+
+/// What a query calls: the general `predict_capped` (with the history word), the digit context's `predict_digits_capped` (with its history word), or
+/// `predict_english_capped` for the English token `word` (its follower list is found again in the job's table) and the history word.
+enum PCall {
+    General(String),
+    Digits(String),
+    English(String, String),
+}
+
+/// One start's query: everything `recompute_pred` decided about it on the main thread, up to the call of `predict_*_capped`. Owned data only.
+struct PQuery {
+    group: PGroup,
+    /// `Pred::start` of its items.
+    start: usize,
+    /// The start's context key (`Pred::key`).
+    key: String,
+    /// The text the start's span shows now: an item that spells it is no prediction (docs/spec/prediction.md §3.3 step 1). Empty for a cut.
+    shown: String,
+    /// Whether a record of the learner can match this start (`PREDICT_SCAN` instead of `PREDICT_MAX`); decides whether items are weighed.
+    gate: bool,
+    call: PCall,
+    units: Vec<Unit>,
+    mode: Mode,
+    limit: usize,
+    max_chars: Option<usize>,
+}
+
+/// The queries of one plan, in the order `recompute_pred` runs them: long starts, the cursor start, positions inside words.
+struct PredPlan {
+    qs: Vec<PQuery>,
+}
+
+/// One entry a `predict_*_capped` call returned. `score` and `is_succ` mean something for a general query only: the cuts of the abbreviation composer
+/// are merged by them.
+struct PHit {
+    word: String,
+    score: f64,
+    is_succ: bool,
+    reading: Vec<String>,
+}
+
+/// What the prediction row needs from a background thread (docs/spec/prediction.md §12.1): only owned data and `Arc`s, never a borrow of the engine,
+/// so it can run on another thread and outlive the engine. Holds input text, so no `Debug`.
+pub struct PredJob {
+    generation: u64,
+    st: LmState,
+    cfg: Scoring,
+    dtable: Option<Arc<DigitTable>>,
+    dcache: Option<Arc<DigitCache>>,
+    etable: Option<Arc<EnglishTable>>,
+    ecache: Option<Arc<EnWords>>,
+    plan: Arc<PredPlan>,
+}
+
+/// The output of `PredJob::run`, for `Engine::apply_pred_job`. Holds input text, so no `Debug`.
+pub struct PredResult {
+    generation: u64,
+    plan: Arc<PredPlan>,
+    hits: Vec<Vec<PHit>>,
+    /// Measurement only: the time of each query's `predict_*_capped` call, for the probe's records.
+    #[cfg(feature = "pred-probe")]
+    nanos: Vec<u64>,
+}
+
+impl PredJob {
+    /// docs/spec/prediction.md §12.1: every query's `predict_*_capped`, its entries handed back as they came. Touches no engine; the prediction index was
+    /// built when the job was planned, so this never builds it.
+    pub fn run(&self) -> PredResult {
+        let idx = self.st.capped.predict_index(&self.st.lm);
+        let lm = &self.st.lm;
+        let hit3 = |(word, _, reading): (String, f64, Vec<String>)| PHit { word, score: 0.0, is_succ: false, reading };
+        let mut hits = Vec::with_capacity(self.plan.qs.len());
+        #[cfg(feature = "pred-probe")]
+        let mut nanos = Vec::with_capacity(self.plan.qs.len());
+        for q in &self.plan.qs {
+            #[cfg(feature = "pred-probe")]
+            let started = std::time::Instant::now();
+            let h: Vec<PHit> = match &q.call {
+                PCall::Digits(dv) => match (self.dtable.as_deref(), self.dcache.as_deref()) {
+                    (Some(t), Some(c)) => predict_digits_capped(idx, lm, t, &c.words, self.cfg, dv, &q.units, q.limit, q.max_chars).into_iter().map(hit3).collect(),
+                    _ => Vec::new(),
+                },
+                PCall::English(word, v) => match (self.etable.as_deref().and_then(|t| t.get(word)), self.ecache.as_deref()) {
+                    (Some(f), Some(c)) => predict_english_capped(idx, lm, f, &c.words, self.cfg, v, &q.units, q.mode, q.limit, q.max_chars).into_iter().map(hit3).collect(),
+                    _ => Vec::new(),
+                },
+                PCall::General(v) => predict_capped(idx, lm, self.cfg, v, &q.units, q.mode, q.limit, q.max_chars)
+                    .into_iter()
+                    .map(|(word, score, is_succ, reading)| PHit { word, score, is_succ, reading })
+                    .collect(),
+            };
+            #[cfg(feature = "pred-probe")]
+            nanos.push(started.elapsed().as_nanos() as u64);
+            hits.push(h);
+        }
+        PredResult { generation: self.generation, plan: self.plan.clone(), hits, #[cfg(feature = "pred-probe")] nanos }
+    }
+
+    /// Test hook (the FFI panic test): every query's context key and shown text, so an injected panic payload carries input text.
+    #[cfg(test)]
+    pub(crate) fn texts(&self) -> String {
+        self.plan.qs.iter().map(|q| format!("{}{}", q.key, q.shown)).collect()
+    }
+}
 
 pub const MOD_SHIFT: u32 = 1;
 pub const MOD_CONTROL: u32 = 2;
@@ -977,6 +1096,16 @@ pub struct Engine {
     scan_gate: bool,
     /// Set by the key rules that recompute the row; `key` recomputes after the rule ran.
     pred_dirty: bool,
+    /// docs/spec/prediction.md §12: the row is planned on the key path and computed elsewhere (`set_pred_async`, default off).
+    pred_async: bool,
+    /// docs/spec/prediction.md §12.3: renewed (from the process-wide counter, like `generation`) whenever something the row reads changes or the row is cleared, planned or applied.
+    pred_gen: u64,
+    /// docs/spec/prediction.md §12.3: a job was planned for the current `pred_gen` and the row has not been applied, caught up or cleared since. While set, `pred` is empty and `pred_sel` is `None`.
+    pred_owed: bool,
+    /// The job of the last plan, until `take_pred_job` or the next change.
+    pred_job: Option<PredJob>,
+    /// How many times a key, a pick or a setting had to compute an owed row itself (docs/spec/prediction.md §12.4); only counted, never read by the engine.
+    pred_catch_ups: u64,
     #[cfg(feature = "pred-probe")]
     pred_probe: pred_probe::ProbeCell,
     /// S4: the Han tail (≤ 2 chars) of the text before the insertion point, from `set_left_context`.
@@ -1596,6 +1725,11 @@ impl Engine {
             cand_len_cap: false,
             scan_gate: true,
             pred_dirty: false,
+            pred_async: false,
+            pred_gen: next_generation(),
+            pred_owed: false,
+            pred_job: None,
+            pred_catch_ups: 0,
             #[cfg(feature = "pred-probe")]
             pred_probe: Default::default(),
             left: String::new(),
@@ -1722,6 +1856,7 @@ impl Engine {
     /// docs/spec/models.md §3.5, §8.1). A pairing check, not an integrity check of the `.sjtl`. Leaves the rerank switch and the display as
     /// they are.
     pub fn load_tinylm(&mut self, path: &Path) -> Result<(), EngineError> {
+        self.catch_up_pred(); // docs/spec/prediction.md §12.4: `set_tinylm` clears `left_full`, which the row reads; an owed row is computed first
         self.invalidate();
         let st = self.lm.as_ref().ok_or(EngineError::LoadFailed)?;
         let model = TinyLm::load_paired(path, &st.lm).map_err(|_| EngineError::LoadFailed)?;
@@ -1888,6 +2023,9 @@ impl Engine {
         if changes.is_empty() {
             return Ok(None);
         }
+        // docs/spec/prediction.md §12.4: a row still owed is computed from the path as it is now, before the path changes, so the test below (is there a
+        // row to recompute) answers as it does without `set_pred_async`.
+        self.catch_up_pred();
         // Right to left, so the earlier ranges still point at their words.
         for c in changes.into_iter().rev() {
             self.path.splice(c.at..c.at + c.expect.len(), c.words.into_iter().map(|(word, lp, delta, syllables, sinit, mixed)| PathWord { word, lp, sinit, is_punct: false, delta, syllables, mixed }));
@@ -1898,10 +2036,47 @@ impl Engine {
         if !self.pred.is_empty() {
             #[cfg(feature = "pred-probe")]
             let pp = self.pred_probe_begin("rerank_apply");
-            self.recompute_pred();
+            self.refresh_pred();
             #[cfg(feature = "pred-probe")]
             self.pred_probe_end(pp);
         }
+        self.handled().map(Some)
+    }
+
+    // ---- docs/spec/prediction.md §12: the prediction row off the key path ----
+
+    /// Whether `key`, `pick` and `apply_rerank` leave the prediction row to `take_pred_job`, `PredJob::run` and `apply_pred_job` (default off: the row is
+    /// computed inside the call, as it always was). It changes nothing the row has now: a row that is owed stays owed and a job already made stays valid.
+    pub fn set_pred_async(&mut self, on: bool) {
+        self.pred_async = on;
+    }
+
+    /// The job of the last plan, once. `None` when the last row needed none (it is empty, an English run's, or was computed inside the call) or the job was taken.
+    pub fn take_pred_job(&mut self) -> Option<PredJob> {
+        self.pred_job.take()
+    }
+
+    /// docs/spec/prediction.md §12.3: whether the row is owed: planned, and neither applied, computed by a key or setting that needed it, nor cleared since.
+    /// While it is, the output carries an empty row. Reads only.
+    pub fn pred_pending(&self) -> bool {
+        self.pred_owed
+    }
+
+    /// How many times a key, a pick or a setting computed an owed row itself (docs/spec/prediction.md §12.4). Reads only.
+    pub fn pred_catch_ups(&self) -> u64 {
+        self.pred_catch_ups
+    }
+
+    /// docs/spec/prediction.md §12.3: puts the row `r` computed into the engine and returns the snapshot with it. `None` (nothing changes) when the row is no
+    /// longer owed for this plan: something it reads changed, a key or setting computed or cleared it, or this result was applied already.
+    pub fn apply_pred_job(&mut self, r: PredResult) -> Result<Option<Output>, EngineError> {
+        if r.generation != self.pred_gen || !self.pred_owed {
+            return Ok(None);
+        }
+        self.pred_owed = false;
+        self.pred_job = None;
+        self.pred_gen = next_generation();
+        self.finish_pred(r);
         self.handled().map(Some)
     }
 
@@ -1913,6 +2088,7 @@ impl Engine {
     /// The C ABI passes "" for NULL and for text that is not UTF-8, so all three leave every one of them empty. A key that starts a composition on
     /// an empty one without this call first clears them (`key`).
     pub fn set_left_context(&mut self, text: &str) {
+        self.catch_up_pred(); // docs/spec/prediction.md §12.4: changes `left` and `left_full`, which the row reads and keeps; an owed row is computed first
         let k = context_key(text);
         self.left = if k == crate::learn::SENTINEL { String::new() } else { k };
         (self.left_full, self.left_cut) = match self.tinylm.as_ref().and_then(|m| m.left_len()) {
@@ -1985,6 +2161,7 @@ impl Engine {
     /// is always a full rewrite). On error the previous learner and store stay. `must_rewrite` and
     /// bit0 are left as they are: only a successful full rewrite or clear clears them.
     pub fn learning_open(&mut self, dir: &Path) -> Result<Opened, StoreError> {
+        self.catch_up_pred(); // docs/spec/prediction.md §12.4: replaces the learner, which the row reads and keeps; an owed row is computed first
         self.invalidate();
         let (store, records, opened) = LearnStore::open(dir)?;
         self.learner = Learner::from_records(records);
@@ -1999,6 +2176,7 @@ impl Engine {
     /// deleting the files fails. Without a store (no successful `learning_open`) it is an error: there
     /// is no file it could have deleted, and the shell must not show the clear as done.
     pub fn learning_clear(&mut self) -> Result<(), StoreError> {
+        self.catch_up_pred(); // docs/spec/prediction.md §12.4: empties the learner, which the row reads and keeps; an owed row is computed first
         self.invalidate();
         if self.store.is_some() {
             self.must_rewrite = true;
@@ -2030,6 +2208,7 @@ impl Engine {
 
     /// Test hook (docs/spec/prediction.md §3.3 step 1): false turns the "could a record match" gate off.
     pub fn set_scan_gate(&mut self, on: bool) {
+        self.catch_up_pred(); // docs/spec/prediction.md §12.4: `scan_gate` is read by the row's plan, which keeps the row; an owed row is computed first
         self.scan_gate = on;
     }
 
@@ -2051,6 +2230,7 @@ impl Engine {
 
     /// Test-purpose clock: day number to use instead of the local day.
     pub fn set_today(&mut self, day: Option<i64>) {
+        self.catch_up_pred(); // docs/spec/prediction.md §12.4: `today` is read by the row's apply, which keeps the row; an owed row is computed first
         self.today = day;
     }
 
@@ -2327,6 +2507,7 @@ impl Engine {
     /// Failure leaves the previous state. The composition display is not recomputed;
     /// the next change to it decodes with the new model.
     pub fn load_lm(&mut self, path: &Path) -> Result<(), EngineError> {
+        self.catch_up_pred(); // docs/spec/prediction.md §12.4: a new model changes what the row queries and keeps the row; an owed row is computed first
         self.invalidate();
         if self.data_dir.is_none() {
             return Err(EngineError::LoadFailed);
@@ -2447,6 +2628,7 @@ impl Engine {
     /// Test-purpose injection for `with_lexicon` engines: a prebuilt model and its capped lexicon
     /// (built by `CappedLexicon::new` from this engine's lexicon).
     pub fn set_lm(&mut self, lm: Arc<Lm>, capped: Arc<CappedLexicon>) {
+        self.catch_up_pred(); // docs/spec/prediction.md §12.4: as `load_lm`
         self.setting_changed();
         self.invalidate();
         self.lm = Some(LmState { lm, capped });
@@ -2532,6 +2714,7 @@ impl Engine {
     /// Whether a non-advancing symbol opens a new unfinished unit (default off, docs/spec/prediction.md §6).
     /// Turning it off with two or more units drops them all (as Esc does); otherwise nothing changes. Returns the snapshot.
     pub fn set_abbreviation(&mut self, on: bool) -> Result<Output, EngineError> {
+        self.catch_up_pred(); // docs/spec/prediction.md §12.4: `abbr` is read by the row (`digits_active`, the cuts) and the row may stay; an owed row is computed first
         self.setting_changed();
         self.abbr = on;
         if !on {
@@ -2549,6 +2732,7 @@ impl Engine {
     /// docs/spec/prediction.md §3.3, §7). Recomputes the prediction row when the composition is non-empty and prediction is
     /// on; otherwise only remembers `on`. Returns the snapshot.
     pub fn set_candidate_length_cap(&mut self, on: bool) -> Result<Output, EngineError> {
+        self.catch_up_pred(); // docs/spec/prediction.md §12.4: `cand_len_cap` is read by the row and the row may stay; an owed row is computed first
         self.setting_changed();
         self.cand_len_cap = on;
         if !self.composition_empty() && self.predict_on {
@@ -2565,6 +2749,7 @@ impl Engine {
     /// abbreviation composer off (`shadow_on`). Off clears the shadow and
     /// keeps an open English run as a token. Returns the snapshot.
     pub fn set_english(&mut self, on: bool) -> Result<Output, EngineError> {
+        self.catch_up_pred(); // docs/spec/prediction.md §12.4: `english` is read by the row (`digits_active`, so `digit_pred_v`) and the row may stay; an owed row is computed first
         self.english = on;
         self.setting_changed();
         if !on {
@@ -3741,7 +3926,7 @@ impl Engine {
                 crate::ph!(PRED);
                 #[cfg(feature = "pred-probe")]
                 let pp = self.pred_probe_begin("key");
-                self.recompute_pred();
+                self.refresh_pred(); // docs/spec/prediction.md §12.5: the one call site that is the point of `set_pred_async`
                 #[cfg(feature = "pred-probe")]
                 self.pred_probe_end(pp);
                 (o.candidates, o.selected, o.total) = self.pred_view();
@@ -3862,9 +4047,14 @@ impl Engine {
         any
     }
 
+    /// Every place that empties the row comes through here. docs/spec/prediction.md §12.3: it also ends what was owed (the job in the shell's hands goes
+    /// stale) and renews `pred_gen`.
     fn clear_pred(&mut self) {
         self.pred.clear();
         self.pred_sel = None;
+        self.pred_owed = false;
+        self.pred_job = None;
+        self.pred_gen = next_generation();
     }
 
     /// docs/spec/macos-shell.md §8.6.4: the output value of a prediction row, 2 when the setting is vertical and
@@ -3922,10 +4112,46 @@ impl Engine {
     }
 
     /// docs/spec/prediction.md §3.1, §3.3: one `predict` per start (decoded word starts, positions inside words,
-    /// the cursor), merged and reordered by what was learned.
+    /// the cursor), merged and reordered by what was learned. Plan, compute and apply in this call: the way every call site that
+    /// stays synchronous gets its row (docs/spec/prediction.md §12.5).
     /// Empty while off, without a model, when the cursor is not at the end, the candidate window is open or an English run is
     /// open (docs/spec/english-mixed.md §4.1: Tab then ends the run first, there is no row to enter).
     fn recompute_pred(&mut self) {
+        if let Some(job) = self.plan_pred() {
+            let r = job.run();
+            self.finish_pred(r);
+        }
+    }
+
+    /// The call sites that may leave the row to a background thread (docs/spec/prediction.md §12.5: `key`, `pick`, `apply_rerank`): with `set_pred_async`
+    /// the row is planned now and owed until `apply_pred_job`, else it is computed now, as `recompute_pred` does.
+    fn refresh_pred(&mut self) {
+        if !self.pred_async {
+            return self.recompute_pred();
+        }
+        if let Some(job) = self.plan_pred() {
+            self.pred_owed = true;
+            self.pred_job = Some(job);
+        }
+    }
+
+    /// docs/spec/prediction.md §12.4: a row that is still owed is computed now, before anything reads it or changes what it reads. `recompute_pred`
+    /// clears the owed flag and renews `pred_gen`, so the job in the shell's hands goes stale.
+    fn catch_up_pred(&mut self) {
+        if !self.pred_owed {
+            return;
+        }
+        self.pred_catch_ups += 1;
+        #[cfg(feature = "pred-probe")]
+        let pp = self.pred_probe_begin("catch_up");
+        self.recompute_pred();
+        #[cfg(feature = "pred-probe")]
+        self.pred_probe_end(pp);
+    }
+
+    /// docs/spec/prediction.md §12.1, the plan: everything `recompute_pred` does on the main thread, up to the `predict_*_capped` calls. Clears the row
+    /// first (as it always did) and returns the queries as a job, or `None` when there is none to run: the row is then final (empty, or an English run's).
+    fn plan_pred(&mut self) -> Option<PredJob> {
         self.clear_pred();
         if !self.run.is_empty() {
             #[cfg(feature = "pred-probe")]
@@ -3933,10 +4159,11 @@ impl Engine {
             self.pred = self.run_row(); // docs/spec/prediction.md §3.5
             #[cfg(feature = "pred-probe")]
             self.pred_probe_rec(pred_probe::PredKind::RunRow, pt, false, false);
-            return;
+            return None;
         }
         let n = self.syls.len();
-        let (Some(st), true) = (self.lm.clone(), self.predict_on && self.cursor == n && self.cands.is_none() && self.run.is_empty()) else { return };
+        let (Some(st), true) = (self.lm.clone(), self.predict_on && self.cursor == n && self.cands.is_none() && self.run.is_empty()) else { return None };
+        // Built here, on the key path, as before: the job's thread never builds it.
         let idx = st.capped.predict_index(&st.lm);
         let cfg = st.lm.scoring(self.profile);
         // docs/spec/english-mixed.md §7.6: right behind digits (tokens, or buffered keys that show as digits) the cursor start is read in the digit
@@ -3971,32 +4198,37 @@ impl Engine {
             .collect();
         let disp: Vec<char> = self.display.chars().collect();
         let off = |i: usize| (0..i).map(|j| self.token_width(j)).sum::<usize>().min(disp.len());
-        let (learned, today) = (!self.learner.is_empty(), self.today());
-        let query = |s: usize| -> Vec<Pred> {
+        let learned = !self.learner.is_empty();
+        // One start's query, made now (the gate reads the learner, which only the main thread changes); `None` where the start gives no row.
+        let query = |s: usize, group: PGroup| -> Option<PQuery> {
             #[cfg(feature = "pred-probe")]
             self.pred_probe_query();
             if (s..n).any(|i| self.is_punct(i)) {
-                return Vec::new();
+                return None;
             }
             let mut units: Vec<Unit> = self.syls[s..n].iter().filter_map(|y| unit_of_syllable(y)).collect();
             if units.len() != n - s {
-                return Vec::new();
+                return None;
             }
             units.extend(pending.iter().map(|chars| Unit { chars: chars.clone(), done: false, tone: None }));
             let digits_here = s == n && dv.is_some() && dcache.is_some() && dtable.is_some();
             // docs/spec/semantic-rerank.md §5.2: the English word before the composition gives no row of its own on an empty composition
             // (today the same start returns nothing below: no units and no English token).
             if s == 0 && units.is_empty() && !digits_here {
-                return Vec::new();
+                return None;
             }
             // The digit context goes first (docs/spec/english-mixed.md §8).
-            let english = etable.as_deref().zip(ecache.as_deref()).filter(|_| !digits_here).and_then(|(t, c)| Some((t.get(&self.english_before(s)?)?, &c.words)));
+            let english = etable.as_deref().zip(ecache.as_deref()).filter(|_| !digits_here).and_then(|(t, _)| {
+                let w = self.english_before(s)?;
+                t.get(&w)?;
+                Some(w)
+            });
             if units.is_empty() && !digits_here && english.is_none() {
-                return Vec::new();
+                return None;
             }
             let before: String = disp[..off(s)].iter().collect();
             let key = context_key(&format!("{}{before}", self.left));
-            let v = history(if key == crate::learn::SENTINEL { "" } else { &key }, &st.lm);
+            let v = history(if key == crate::learn::SENTINEL { "" } else { &key }, &st.lm).to_string();
             let shown: String = disp[off(s)..off(n)].iter().collect();
             // A start no record can match scans 9 and weighs nothing: its row is the slice-1 one, cheaper.
             // New-word records are no context record (docs/spec/learning.md §8.3): they never open the wider scan.
@@ -4005,44 +4237,109 @@ impl Engine {
                     || self.learner.records().iter().any(|r| r.context != NEWWORD && !r.context.starts_with(EN_PREFIX) && reading_matches_in(&units, &r.reading, mode)));
             let limit = if gate { PREDICT_SCAN } else { PREDICT_MAX };
             let max_chars = self.cand_len_cap.then_some(units.len());
-            #[cfg(feature = "pred-probe")]
-            let (pk, pt) = (
-                match (&dv, &dcache, &dtable, english) {
-                    (Some(_), Some(_), Some(_), _) if digits_here => pred_probe::PredKind::Digits,
-                    (_, _, _, Some(_)) => pred_probe::PredKind::English,
-                    _ => pred_probe::PredKind::General,
-                },
-                std::time::Instant::now(),
-            );
-            let hits: Vec<(String, Vec<String>)> = match (&dv, &dcache, &dtable, english) {
-                (Some(dv), Some(c), Some(t), _) if digits_here => {
-                    predict_digits_capped(idx, &st.lm, t, &c.words, cfg, dv, &units, limit, max_chars)
-                        .into_iter()
-                        .map(|(w, _, r)| (w, r))
-                        .collect()
-                }
-                (_, _, _, Some((f, w))) => {
-                    predict_english_capped(idx, &st.lm, f, w, cfg, v, &units, mode, limit, max_chars)
-                        .into_iter()
-                        .map(|(w, _, r)| (w, r))
-                        .collect()
-                }
-                _ => predict_capped(idx, &st.lm, cfg, v, &units, mode, limit, max_chars).into_iter().map(|(w, _, _, r)| (w, r)).collect(),
+            let call = match english {
+                _ if digits_here => PCall::Digits(dv.clone().unwrap_or_default()),
+                Some(word) => PCall::English(word, v),
+                None => PCall::General(v),
             };
-            #[cfg(feature = "pred-probe")]
-            self.pred_probe_rec(pk, pt, gate, mode == Mode::PA);
-            hits.into_iter()
-                .enumerate()
-                .filter_map(|(i, (word, reading))| {
-                    // Step 2: keep the slice-1 window and anything learned; the index counts before step 3 filters.
-                    let weight = if gate { self.learned_weight(&key, None, &reading, &word, today) } else { 0.0 };
-                    (i < PREDICT_MAX || weight > 0.0).then_some(Pred { word, reading, start: s, key: key.clone(), weight })
-                })
-                .filter(|p| p.word != shown)
-                .collect()
+            Some(PQuery { group, start: s, key, shown, gate, call, units, mode, limit, max_chars })
         };
         // Path starts are strictly increasing (every token is at least one position wide), so no start repeats.
-        let mut long: Vec<Pred> = long_starts.into_iter().flat_map(&query).collect();
+        let mut qs: Vec<PQuery> = long_starts.into_iter().filter_map(|s| query(s, PGroup::Long)).collect();
+        if pending.is_empty() && dv.is_none() && etable.is_none() {
+            // no cursor start
+        } else if self.abbr && !pending.is_empty() {
+            let digits_here = dv.is_some() && dcache.is_some() && dtable.is_some();
+            let english_here = !digits_here
+                && etable.as_deref().zip(ecache.as_deref()).and_then(|(t, _)| self.english_before(n).and_then(|w| t.get(&w))).is_some();
+            if digits_here || english_here {
+                qs.extend(query(n, PGroup::Cursor));
+            } else {
+                let symbols: Vec<char> = pending.iter().flatten().copied().collect();
+                let (cuts, _) = abbr_cuts(&symbols, n, ABBR_MAX_UNITS, MAX_SYLLABLES, |s| idx.has_toneless_syllable(s));
+                if cuts.len() <= 1 {
+                    qs.extend(query(n, PGroup::Cursor));
+                } else {
+                    let before: String = disp[..off(n)].iter().collect();
+                    let key = context_key(&format!("{}{before}", self.left));
+                    let v = history(if key == crate::learn::SENTINEL { "" } else { &key }, &st.lm).to_string();
+                    #[cfg(feature = "pred-probe")]
+                    self.pred_probe_query(); // the cursor start, queried once per cut below
+                    for cut in &cuts {
+                        let units: Vec<Unit> = cut.iter().map(|c| Unit { chars: c.chars().collect(), done: false, tone: None }).collect();
+                        let mode_c = if units.len() > 1 { Mode::PA } else { Mode::P };
+                        let max_chars = self.cand_len_cap.then_some(units.len());
+                        let gate = learned
+                            && (!self.scan_gate
+                                || self.learner.records().iter().any(|r| {
+                                    r.context != NEWWORD && !r.context.starts_with(EN_PREFIX) && reading_matches_in(&units, &r.reading, mode_c)
+                                }));
+                        let limit = if gate { PREDICT_SCAN } else { PREDICT_MAX };
+                        qs.push(PQuery { group: PGroup::Cut, start: n, key: key.clone(), shown: String::new(), gate, call: PCall::General(v.clone()), units, mode: mode_c, limit, max_chars });
+                    }
+                }
+            }
+        } else {
+            qs.extend(query(n, PGroup::Cursor));
+        }
+        // docs/spec/prediction.md §3.1: the positions inside words come last, far to near.
+        qs.extend(mid.into_iter().filter_map(|s| query(s, PGroup::Mid)));
+        if qs.is_empty() {
+            return None;
+        }
+        Some(PredJob { generation: self.pred_gen, st, cfg, dtable, dcache, etable, ecache, plan: Arc::new(PredPlan { qs }) })
+    }
+
+    /// docs/spec/prediction.md §12.1, the apply: steps 2 to 7 of docs/spec/prediction.md §3.3 on what the queries returned, which set `self.pred`.
+    /// Everything that reads the learner stays here, so the job carries none of it.
+    fn finish_pred(&mut self, r: PredResult) {
+        let today = self.today();
+        #[cfg(feature = "pred-probe")]
+        for (q, &nanos) in r.plan.qs.iter().zip(&r.nanos) {
+            let kind = match q.call {
+                PCall::Digits(_) => pred_probe::PredKind::Digits,
+                PCall::English(..) => pred_probe::PredKind::English,
+                PCall::General(_) => pred_probe::PredKind::General,
+            };
+            self.pred_probe_push(kind, nanos, q.gate, q.group == PGroup::Cut || q.mode == Mode::PA);
+        }
+        // Step 2: keep the slice-1 window and anything learned; the index counts before step 3 filters.
+        let weigh = |q: &PQuery, i: usize, h: &PHit| -> Option<Pred> {
+            let weight = if q.gate { self.learned_weight(&q.key, None, &h.reading, &h.word, today) } else { 0.0 };
+            (i < PREDICT_MAX || weight > 0.0).then(|| Pred { word: h.word.clone(), reading: h.reading.clone(), start: q.start, key: q.key.clone(), weight })
+        };
+        let items = |q: &PQuery, hits: &[PHit]| -> Vec<Pred> {
+            hits.iter().enumerate().filter_map(|(i, h)| weigh(q, i, h)).filter(|p| p.word != q.shown).collect()
+        };
+        let (mut long, mut cursor_items, mut mid_items) = (Vec::new(), Vec::new(), Vec::new());
+        let mut cuts: HashMap<String, (Pred, f64, bool)> = HashMap::new();
+        for (q, hits) in r.plan.qs.iter().zip(&r.hits) {
+            match q.group {
+                PGroup::Long => long.extend(items(q, hits)),
+                PGroup::Cursor => cursor_items.extend(items(q, hits)),
+                PGroup::Mid => mid_items.extend(items(q, hits)),
+                // docs/spec/prediction.md §6: the abbreviation's cuts merge, a word kept once, a successor-class hit before a plain one, then by score.
+                PGroup::Cut => {
+                    for (i, h) in hits.iter().enumerate() {
+                        if let Some(p) = weigh(q, i, h).filter(|p| !p.word.is_empty()) {
+                            let better = |o: &(Pred, f64, bool)| (h.is_succ && !o.2) || (h.is_succ == o.2 && h.score > o.1);
+                            if cuts.get(&h.word).is_none_or(better) {
+                                cuts.insert(h.word.clone(), (p, h.score, h.is_succ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut mixed: Vec<(Pred, f64, bool)> = cuts.into_values().collect();
+        mixed.sort_by(|a, b| {
+            b.2.cmp(&a.2)
+                .then(b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal))
+                .then_with(|| a.0.word.chars().count().cmp(&b.0.word.chars().count()))
+                .then_with(|| a.0.reading.join("-").cmp(&b.0.reading.join("-")))
+                .then_with(|| a.0.word.cmp(&b.0.word))
+        });
+        cursor_items.extend(mixed.into_iter().map(|(p, _, _)| p));
         // Step 4: L keeps the first position of a word and the largest weight of its copies.
         let mut best: HashMap<String, f64> = HashMap::new();
         for p in &long {
@@ -4056,74 +4353,6 @@ impl Engine {
         // stable sort below puts the learned ones first, so a partition gives the same row as "learned, then L[0..3]".
         let (head, tail): (Vec<_>, Vec<_>) = long.into_iter().enumerate().partition(|(i, p)| p.weight > 0.0 || *i < PREDICT_LONG_CAP);
         let (head, tail) = (head.into_iter().map(|x| x.1), tail.into_iter().map(|x| x.1));
-        let cursor_items = if pending.is_empty() && dv.is_none() && etable.is_none() {
-            Vec::new()
-        } else if self.abbr && !pending.is_empty() {
-            let digits_here = dv.is_some() && dcache.is_some() && dtable.is_some();
-            let english_here = !digits_here
-                && etable.as_deref().zip(ecache.as_deref()).and_then(|(t, _)| self.english_before(n).and_then(|w| t.get(&w))).is_some();
-            if digits_here || english_here {
-                query(n)
-            } else {
-                let symbols: Vec<char> = pending.iter().flatten().copied().collect();
-                let (cuts, _) = abbr_cuts(&symbols, n, ABBR_MAX_UNITS, MAX_SYLLABLES, |s| idx.has_toneless_syllable(s));
-                if cuts.len() <= 1 {
-                    query(n)
-                } else {
-                    let before: String = disp[..off(n)].iter().collect();
-                    let key = context_key(&format!("{}{before}", self.left));
-                    let v = history(if key == crate::learn::SENTINEL { "" } else { &key }, &st.lm);
-                    let mut best: HashMap<String, (Pred, f64, bool)> = HashMap::new();
-                    #[cfg(feature = "pred-probe")]
-                    self.pred_probe_query(); // the cursor start, queried once per cut below
-                    for cut in &cuts {
-                        let units: Vec<Unit> = cut.iter().map(|c| Unit { chars: c.chars().collect(), done: false, tone: None }).collect();
-                        let mode_c = if units.len() > 1 { Mode::PA } else { Mode::P };
-                        let max_chars = self.cand_len_cap.then_some(units.len());
-                        let gate = learned
-                            && (!self.scan_gate
-                                || self.learner.records().iter().any(|r| {
-                                    r.context != NEWWORD && !r.context.starts_with(EN_PREFIX) && reading_matches_in(&units, &r.reading, mode_c)
-                                }));
-                        let limit = if gate { PREDICT_SCAN } else { PREDICT_MAX };
-                        #[cfg(feature = "pred-probe")]
-                        let (pt, mut pseen) = (std::time::Instant::now(), false);
-                        for (i, (word, score, is_succ, reading)) in
-                            predict_capped(idx, &st.lm, cfg, v, &units, mode_c, limit, max_chars).into_iter().enumerate()
-                        {
-                            #[cfg(feature = "pred-probe")]
-                            if !std::mem::replace(&mut pseen, true) {
-                                self.pred_probe_rec(pred_probe::PredKind::General, pt, gate, true);
-                            }
-                            let weight = if gate { self.learned_weight(&key, None, &reading, &word, today) } else { 0.0 };
-                            if (i < PREDICT_MAX || weight > 0.0) && !word.is_empty() {
-                                let better = |o: &(Pred, f64, bool)| (is_succ && !o.2) || (is_succ == o.2 && score > o.1);
-                                if best.get(&word).is_none_or(better) {
-                                    best.insert(word.clone(), (Pred { word, reading, start: n, key: key.clone(), weight }, score, is_succ));
-                                }
-                            }
-                        }
-                        #[cfg(feature = "pred-probe")]
-                        if !pseen {
-                            self.pred_probe_rec(pred_probe::PredKind::General, pt, gate, true);
-                        }
-                    }
-                    let mut mixed: Vec<(Pred, f64, bool)> = best.into_values().collect();
-                    mixed.sort_by(|a, b| {
-                        b.2.cmp(&a.2)
-                            .then(b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal))
-                            .then_with(|| a.0.word.chars().count().cmp(&b.0.word.chars().count()))
-                            .then_with(|| a.0.reading.join("-").cmp(&b.0.reading.join("-")))
-                            .then_with(|| a.0.word.cmp(&b.0.word))
-                    });
-                    mixed.into_iter().map(|(p, _, _)| p).collect()
-                }
-            }
-        } else {
-            query(n)
-        };
-        // docs/spec/prediction.md §3.1: the positions inside words come last, far to near.
-        let mid_items = mid.into_iter().flat_map(&query);
         let mut all: Vec<Pred> = head.chain(cursor_items).chain(tail).chain(mid_items).collect();
         all.sort_by(|a, b| b.weight.total_cmp(&a.weight)); // step 6: stable
         let mut words = HashSet::new();
@@ -4774,6 +5003,9 @@ impl Engine {
                 return self.handled();
             }
         }
+        // docs/spec/prediction.md §12.4 (catch-up point 1): every path from here on reads the row (`old`) or gives it back, so an owed row is computed first,
+        // with the state the previous key left. The paths above return before this line and leave the owed row as it is (docs/spec/prediction.md §12.3).
+        self.catch_up_pred();
         // Every other change clears the row; the rules below that recompute or keep it say so.
         let old = std::mem::take(&mut self.pred);
         if k.kind == KeyKind::Tab && m == 0 && !old.is_empty() && self.cands.is_none() {
@@ -5238,9 +5470,13 @@ impl Engine {
     pub fn pick(&mut self, index: usize) -> Result<Option<Output>, EngineError> {
         self.cap_snapshot();
         let Some(c) = &self.cands else {
+            // docs/spec/prediction.md §12.4 (catch-up point 2): with the window closed the click reads the row, so an owed row is computed first.
+            let owed = self.pred_owed;
+            self.catch_up_pred();
             // docs/spec/prediction.md §1.1: a click on the prediction row selects at once, entered or not.
             if index >= self.pred.len() {
-                return Ok(None);
+                // Nothing to pick; but when the catch-up just made the row, the output the click came from is out of date: send the new one (§12.4).
+                return if owed { self.handled().map(Some) } else { Ok(None) };
             }
             self.last_digits = None; // docs/spec/english-mixed.md §7.7: the next state-changing key clears the other reading of the syllable that closed
             self.last_short = None;
@@ -5265,7 +5501,7 @@ impl Engine {
         } else if std::mem::take(&mut self.pred_dirty) {
             #[cfg(feature = "pred-probe")]
             let pp = self.pred_probe_begin("pick");
-            self.recompute_pred(); // an item that changed the composition without a key: a short word's English token, a row item, a digit alternative
+            self.refresh_pred(); // an item that changed the composition without a key: a short word's English token, a row item, a digit alternative
             #[cfg(feature = "pred-probe")]
             self.pred_probe_end(pp);
             if let Ok(o) = &mut r {
