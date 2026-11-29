@@ -3,7 +3,7 @@
 //! test states the display it relies on, so a model change fails there first. Each engine is about 700 MB, so at most
 //! ENGINES_AT_ONCE tests hold one (theirs or the CLI processes they start) at a time.
 use cli::common::{load_lenient, root};
-use cli::replay::{build_engine, keys_of, move_cost, replay_row, summary_line, Cfg, Rerank, RowOut};
+use cli::replay::{build_engine, keys_of, move_cost, replay_row, summary_line, Cfg, PredAsync, Rerank, RowOut};
 use core::engine::{Engine, Key, KeyKind, MAX_SYLLABLES};
 use core::eval::Lenient;
 use core::lm::Profile;
@@ -76,8 +76,8 @@ fn tone1() -> Row {
     row("|跟我說我再換|ㄍㄣ ㄨㄛˇ ㄕㄨㄛ ㄨㄛˇ ㄗㄞˋ ㄏㄨㄢˋ")
 }
 
-const EACH: Cfg = Cfg { correct: false, rerank: Rerank::Each, strict: false };
-const FIX: Cfg = Cfg { correct: true, rerank: Rerank::Each, strict: false };
+const EACH: Cfg = Cfg { correct: false, rerank: Rerank::Each, pred_async: PredAsync::Off, strict: false };
+const FIX: Cfg = Cfg { correct: true, rerank: Rerank::Each, pred_async: PredAsync::Off, strict: false };
 
 fn go(e: &mut Engine, r: &Row, len: &Lenient, cfg: Cfg) -> RowOut {
     replay_row(e, r.ctx, &r.syls, r.gold, len, cfg).unwrap()
@@ -254,7 +254,7 @@ fn rerank_each_applies_while_typing_and_final_only_at_the_end() {
     // rule with the term off, where it is rewritten three times (2026-11-06; the row before it, 2026-11-02, was rewritten once with the term on).
     e.set_reading_decode(false);
     let each = go(&mut e, &r, &len, EACH);
-    let fin = go(&mut e, &r, &len, Cfg { correct: false, rerank: Rerank::Final, strict: false });
+    let fin = go(&mut e, &r, &len, Cfg { correct: false, rerank: Rerank::Final, pred_async: PredAsync::Off, strict: false });
     let (mid, changed, shown) = by_hand(&mut e, &r, true);
     assert!(each.rewrites >= 2, "this row is rewritten at least twice while it is typed (3 measured, with the reading term off)");
     assert_eq!((each.typing_applies, each.rewrites, &each.first), (mid, changed, &shown));
@@ -740,6 +740,32 @@ fn pred_option_changes_only_the_tag() {
     assert!(off.contains("+ctx+acg+it+meme+beauty+nopred+noen+lm:") && !off.contains("+pred"), "{off}");
     assert!(on.contains("+ctx+acg+it+meme+beauty+pred+noen+lm:") && !on.contains("+nopred"), "{on}");
     assert_eq!(off.replace("+nopred", "+pred"), on, "only the tag differs");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Rule (docs/spec/evaluation.md §4.6): `--pred-async-now` and `--pred-async-drop` need `--pred` and exclude each other. They change only the tag: with the row's background job
+/// taken, run and applied at once (now), or taken and never applied (drop), the first displays, hence the summary numbers and the top-1 hash, are those of `--pred` alone.
+#[test]
+fn pred_async_options_change_only_the_tag_and_need_pred() {
+    let dir = std::env::temp_dir().join(format!("shanjie-replay-predasync-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let rows = dir.join("rows.txt");
+    std::fs::write(&rows, "|你好|ㄋㄧˇ ㄏㄠˇ\n|明天早上我要先去銀行辦事|ㄇㄧㄥˊ ㄊㄧㄢ ㄗㄠˇ ㄕㄤˋ ㄨㄛˇ ㄧㄠˋ ㄒㄧㄢ ㄑㄩˋ ㄧㄣˊ ㄏㄤˊ ㄅㄢˋ ㄕˋ\n").unwrap();
+    let rows = rows.to_str().unwrap();
+    let _g = slot();
+    let replay = env!("CARGO_BIN_EXE_shanjie-replay");
+    let base = run(replay, &["--rows", rows, "--pred"]);
+    for (flag, tag) in [("--pred-async-now", "+pred+async:now"), ("--pred-async-drop", "+pred+async:drop")] {
+        let out = run(replay, &["--rows", rows, "--pred", flag]);
+        assert!(out.contains(&format!("{tag}+noen+lm:")), "{out}");
+        assert_eq!(base.replace("+pred+noen", &format!("{tag}+noen")), out, "{flag}: only the tag differs");
+    }
+    // Refused: without --pred, and the two together (the message names the option, the exit is not 0).
+    for args in [vec!["--pred-async-now"], vec!["--pred-async-drop"], vec!["--pred", "--pred-async-now", "--pred-async-drop"]] {
+        let o = Command::new(replay).args(["--rows", rows]).args(&args).output().unwrap();
+        assert!(!o.status.success(), "{args:?} must be refused");
+        assert!(String::from_utf8_lossy(&o.stderr).contains("--pred-async"), "{args:?}: the error names the option");
+    }
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

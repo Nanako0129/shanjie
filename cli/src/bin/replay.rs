@@ -4,7 +4,7 @@
 //! shanjie-replay (--rows FILE | --dev N) [--profile chat|formal] [--no-tinylm] [--learn off|on] [--rerank each|final]
 //!                [--learn-file FILE] [--learn-guard on|off] [--correct] [--colloquial FILE | --no-colloquial] [--no-reading-decode] [--rowstats FILE] [--keys FILE]
 //!                [--firsts FILE] [--packs LIST] [--rerank-level conservative|standard|aggressive] [--sinit-stretches FILE]
-//!                [--no-recur] [--no-pool-recur] [--no-tone3] [--key-times FILE] [--pred]
+//!                [--no-recur] [--no-pool-recur] [--no-tone3] [--key-times FILE] [--pred [--pred-async-now | --pred-async-drop]]
 //!
 //! A row's reading may hold the marks `，。？！：、` as tokens of their own (sent as the App sends them, so the mark stays in the composition).
 //! `--rerank-level` (default standard, the App's) is evaluation only (`EPS_SINIT_FINE` 4, `EPS_SINIT_MID` 4 and `EPS_SINIT_COARSE` 2 are constants: docs/spec/learning.md §7.4);
@@ -15,6 +15,10 @@
 //!
 //! `--pred` (latency measurement) turns the prediction row on, recomputed after every key as the App does (`Engine::set_prediction(true)`); the tag then reads `+pred` where it
 //! reads `+nopred`. Without it the replay runs with the row off and the output is what it was.
+//! `--pred-async-now` and `--pred-async-drop` (acceptance only, docs/spec/evaluation.md §4.6; both need `--pred`, and not together) turn on `Engine::set_pred_async`: the engine plans the
+//! row instead of computing it in the call. `now` takes the job after every key and every `apply_rerank`, runs and applies it before anything is recorded (the background thread is always in
+//! time); `drop` takes it and never applies it (never in time: only the catch-ups of the keys that read the row remain). Both must leave `--rowstats` byte for byte as `--pred` alone has
+//! it; the tag reads `+pred+async:now` or `+pred+async:drop` so a run is never taken for another.
 //!
 //! The engine is the App's: with the small model on, `data/lm/colloquial.sjlm` is loaded when the file exists (`Shell.build()` always loads it
 //! after the small model), `--colloquial FILE` loads that table instead and `--no-colloquial` leaves it out. Loaded, the models line and the
@@ -34,7 +38,7 @@
 //! Third-tone and colloquial sandhi (docs/spec/decoder.md §6.6) are on, as in the App, and the tag ends `+t3c` after the reading marks; `--no-tone3` (evaluation only,
 //! `Engine::set_tone3(false)`) turns it off and leaves the mark out.
 use cli::common::{dev_rows, format_rowstats, load_lenient, read_rows, root};
-use cli::replay::{build_engine_packs, format_key_times, format_keys, format_sinit_stretches, replay_row, sinit_line, summary_line, Cfg, Rerank, RowIn};
+use cli::replay::{build_engine_packs, format_key_times, format_keys, format_sinit_stretches, replay_row, sinit_line, summary_line, Cfg, PredAsync, Rerank, RowIn};
 use core::engine::{PACK_ACG, PACK_BEAUTY, PACK_IT, PACK_MEME, PACK_QUOTES};
 use core::eval::sha256_hex;
 use core::learn_store::{Opened, FILE};
@@ -75,7 +79,7 @@ fn sha8(p: &Path) -> Result<String, String> {
 
 fn run() -> Result<(), String> {
     let (mut rows_file, mut dev, mut profile_name) = (None::<String>, None::<usize>, "chat".to_string());
-    let (mut tl, mut learn, mut cfg) = (true, false, Cfg { correct: false, rerank: Rerank::Each, strict: false });
+    let (mut tl, mut learn, mut cfg) = (true, false, Cfg { correct: false, rerank: Rerank::Each, pred_async: PredAsync::Off, strict: false });
     let (mut rowstats, mut keys, mut firsts) = (None::<String>, None::<String>, None::<String>);
     let (mut sinit_stretches, mut key_times, mut recur) = (None::<String>, None::<String>, true);
     let mut pool_recur = true;
@@ -124,6 +128,12 @@ fn run() -> Result<(), String> {
             "--no-pool-recur" => pool_recur = false,
             "--no-tone3" => tone3 = false,
             "--pred" => pred = true,
+            "--pred-async-now" | "--pred-async-drop" => {
+                if cfg.pred_async != PredAsync::Off {
+                    return Err("--pred-async-now and --pred-async-drop cannot be combined".into());
+                }
+                cfg.pred_async = if a == "--pred-async-now" { PredAsync::Now } else { PredAsync::Drop };
+            }
             "--key-times" => key_times = Some(val()?),
             "--rerank-level" => {
                 level = Some(match val()?.as_str() {
@@ -155,6 +165,9 @@ fn run() -> Result<(), String> {
             }
             _ => return Err("unknown argument".into()),
         }
+    }
+    if cfg.pred_async != PredAsync::Off && !pred {
+        return Err("--pred-async-now and --pred-async-drop need --pred".into());
     }
     let profile = match profile_name.as_str() {
         "chat" => Profile::Chat,
@@ -230,10 +243,17 @@ fn run() -> Result<(), String> {
     e.set_tone3(tone3).map_err(|_| "set_tone3 failed")?;
     if pred {
         e.set_prediction(true).map_err(|_| "set_prediction failed")?;
+        e.set_pred_async(cfg.pred_async != PredAsync::Off);
     }
+    let pred_tag = match (pred, cfg.pred_async) {
+        (false, _) => "+nopred",
+        (true, PredAsync::Off) => "+pred",
+        (true, PredAsync::Now) => "+pred+async:now",
+        (true, PredAsync::Drop) => "+pred+async:drop",
+    };
     let tag = format!(
         "replay-{profile_name}+ctx{packs}{}+noen+lm:{lm8}{}{}{}{}{}{}{}{}{}{}{}",
-        if pred { "+pred" } else { "+nopred" },
+        pred_tag,
         tl8.as_ref().map_or("-notinylm".to_string(), |h| format!("+tl:{h}")),
         if learn { "+learn" } else { "" },
         if cfg.rerank == Rerank::Final { "+rerank:final" } else { "" },

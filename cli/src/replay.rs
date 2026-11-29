@@ -16,10 +16,23 @@ pub enum Rerank {
     Final,
 }
 
+/// What the replay does with the prediction row's job when the engine plans one (`Engine::set_pred_async`; docs/spec/evaluation.md §4.6, `--pred-async-now` and
+/// `--pred-async-drop`; only with the row on).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PredAsync {
+    /// The engine computes the row inside the call, as without the option.
+    Off,
+    /// After every call that may plan one (`key`, `apply_rerank`), before anything is recorded: take, run, apply. The background thread is always in time.
+    Now,
+    /// Taken and never applied. The background thread is never in time: only the catch-ups of keys that read the row remain.
+    Drop,
+}
+
 #[derive(Clone, Copy)]
 pub struct Cfg {
     pub correct: bool,
     pub rerank: Rerank,
+    pub pred_async: PredAsync,
     /// `--strict` (evaluation only): the first display, the sent text and the `--correct` target are compared character for character, not
     /// through `Lenient` (`core::eval::char_map` and eval/variants.tsv).
     pub strict: bool,
@@ -183,6 +196,7 @@ struct Session<'a> {
     cursor: usize,
     n: usize,
     key_micros: Vec<u128>,
+    pred_async: PredAsync,
 }
 
 impl Session<'_> {
@@ -195,12 +209,31 @@ impl Session<'_> {
         let t = std::time::Instant::now();
         let o = self.e.key(k);
         self.key_micros.push(t.elapsed().as_micros());
-        let o = o.map_err(|_| "engine error on a key".to_string())?;
+        let mut o = o.map_err(|_| "engine error on a key".to_string())?;
+        self.settle_pred(Some(&mut o))?;
         if k.kind != KeyKind::Enter {
             self.committed.push_str(&o.commit);
         }
         self.cur = Some(o);
         self.keys += counted as usize;
+        Ok(())
+    }
+
+    /// `PredAsync`: with `Now` the prediction row's job is taken, run and applied, and the row it brings goes into `o` the way `Engine::key` puts a row into its
+    /// output (candidates, selected, total, vertical); with `Drop` it is taken and left; `Off` has none. Called right after the engine call, before `o` is recorded.
+    fn settle_pred(&mut self, o: Option<&mut Output>) -> Result<(), String> {
+        match self.pred_async {
+            PredAsync::Off => {}
+            PredAsync::Drop => drop(self.e.take_pred_job()),
+            PredAsync::Now => {
+                if let Some(job) = self.e.take_pred_job() {
+                    let applied = self.e.apply_pred_job(job.run()).map_err(|_| "engine error on apply_pred_job".to_string())?;
+                    if let (Some(done), Some(o)) = (applied, o) {
+                        (o.candidates, o.selected, o.total, o.vertical) = (done.candidates, done.selected, done.total, done.vertical);
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -214,12 +247,16 @@ impl Session<'_> {
         self.overturned = result.sinit_overturned();
         self.diag = result.sinit_diag();
         match self.e.apply_rerank(result).map_err(|_| "engine error on apply_rerank".to_string())? {
-            Some(o) => {
+            Some(mut o) => {
+                self.settle_pred(Some(&mut o))?;
                 self.rewrites += (o.preedit != before) as usize;
                 self.cur = Some(o);
                 Ok(true)
             }
-            None => Ok(false),
+            None => {
+                self.settle_pred(None)?;
+                Ok(false)
+            }
         }
     }
 
@@ -319,7 +356,7 @@ pub fn replay_row(e: &mut Engine, ctx: &str, syls: &[String], gold: &str, len: &
     e.set_left_context(ctx);
     let ctx_micros = t.elapsed().as_micros();
     let max_len = e.max_window_len();
-    let mut s = Session { e, cur: None, committed: String::new(), max_len, keys: 0, rewrites: 0, overturned: 0, diag: Vec::new(), cursor: syls.len(), n: syls.len(), key_micros: Vec::new() };
+    let mut s = Session { e, cur: None, committed: String::new(), max_len, keys: 0, rewrites: 0, overturned: 0, diag: Vec::new(), cursor: syls.len(), n: syls.len(), key_micros: Vec::new(), pred_async: cfg.pred_async };
     let (mut out, last) = (RowOut { ideal: typed.len() + 1, ..RowOut::default() }, typed.len() - 1);
     let mut committed_syls = 0; // syllables complete when the engine last committed
     for (k, key) in typed.into_iter().enumerate() {
