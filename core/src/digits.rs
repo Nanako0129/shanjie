@@ -8,6 +8,8 @@ use crate::learn::is_han;
 use crate::lm::{Lm, Scoring};
 use crate::predict::{compat_words, units_of, Index, Unit};
 use std::collections::HashSet;
+#[cfg(feature = "pred-probe")]
+use std::time::Instant;
 
 /// The alphabet A: the keys that are digits and also Zhuyin keys or tone keys of the standard layout.
 pub const ALPHABET: &str = "0123456789./-";
@@ -350,6 +352,46 @@ pub struct Split {
 pub struct Decision {
     pub splits: Vec<Split>,
     pub pick: Option<usize>,
+    /// What this call measured about itself (feature `pred-probe`, contract slowkey-0 §1.1); never read by the scoring.
+    #[cfg(feature = "pred-probe")]
+    pub probe: DecideProbe,
+}
+
+/// One split of one `decide` call, as the probe saw it (feature `pred-probe`).
+#[cfg(feature = "pred-probe")]
+#[derive(Clone, Debug, Default)]
+pub struct SplitProbe {
+    pub m: usize,
+    /// Symbols in the tail, the closing tone key or Space not counted.
+    pub tail_syms: usize,
+    /// The tail ends in a tone key or Space.
+    pub closed: bool,
+    pub lpd_ns: u64,
+    /// `lp_z` ran (a tail with units); false for the all-digit split.
+    pub lpz_run: bool,
+    pub lpz_ns: u64,
+    /// `lp_z` took the digits-in-front branch (`unigram_back` + `p_w_given_vd`); false: the plain branch (`prob_back`).
+    pub digit_branch: bool,
+    /// Entries in the first unit's `by_prefix` bucket (what `compat_words` scans).
+    pub bucket: usize,
+    /// Words `compat_words` returned.
+    pub compat: usize,
+    /// `lp_z`: the `compat_words` call.
+    pub scan_ns: u64,
+    /// `lp_z`: the loop over the compatible words.
+    pub score_ns: u64,
+    /// The tail as symbols (a closing Space as `_`).
+    pub tail: String,
+}
+
+/// One `decide` call, as the probe saw it (feature `pred-probe`).
+#[cfg(feature = "pred-probe")]
+#[derive(Clone, Debug, Default)]
+pub struct DecideProbe {
+    pub total_ns: u64,
+    /// `tail_units` and `tail_units_in_columns`, all the tails together.
+    pub tail_units_ns: u64,
+    pub splits: Vec<SplitProbe>,
 }
 
 /// The scorer over a table, a model, the prediction index and the legal tails.
@@ -390,6 +432,27 @@ pub fn lp_z_words<'i>(lm: &Lm, idx: &'i Index, cfg: Scoring, c: &str, units: &[U
 }
 
 impl Scorer<'_> {
+    /// `lp_z` with its time split into the `compat_words` scan and the per-word scoring, written into `rec` (feature `pred-probe`). The same
+    /// terms in the same order as `lp_z`, so the value is the same bit for bit.
+    #[cfg(feature = "pred-probe")]
+    fn lp_z_probe(&self, c: &str, digit_ctx: bool, units: &[Unit], rec: &mut SplitProbe) -> f64 {
+        rec.digit_branch = digit_ctx;
+        rec.bucket = self.idx.probe_first_bucket_len(units);
+        let ctx = self.lm.context_of(c);
+        let t0 = Instant::now();
+        let words = compat_words(self.idx, units);
+        rec.scan_ns = t0.elapsed().as_nanos() as u64;
+        rec.compat = words.len();
+        let t1 = Instant::now();
+        let mut tot = 0.0;
+        for (w, lp, wid) in words {
+            let pb = self.lm.unigram_back(self.cfg, wid, lp);
+            tot += if digit_ctx { self.table.p_w_given_vd(w, c, pb) } else { self.lm.prob_back(ctx, wid, pb) };
+        }
+        rec.score_ns = t1.elapsed().as_nanos() as u64;
+        if tot > 0.0 { tot.log10() } else { f64::NEG_INFINITY }
+    }
+
     /// lpD (docs/spec/english-mixed.md §7.3): 0 with no digit key; else log P(D | C) + log P_len(d | ended) + the log P_ch of the first d keys, in key order.
     pub(crate) fn lp_d(&self, c: &str, dkeys: &[char], ended: bool) -> f64 {
         if dkeys.is_empty() {
@@ -424,6 +487,12 @@ impl Scorer<'_> {
     /// the closing key last); a legal result is one more split, scored `rho` lower (`rho_sym` when the run starts with `.` `/` `-`).
     #[allow(clippy::too_many_arguments)]
     pub fn decide(&self, c: &str, emitted: &[char], buf: &[char], extra: Option<char>, prev_d: Option<usize>, closing: bool, complete: bool, reorder: Option<(f64, f64)>) -> Decision {
+        #[cfg(feature = "pred-probe")]
+        let t_all = Instant::now();
+        #[cfg(feature = "pred-probe")]
+        let mut tail_ns = 0u64;
+        #[cfg(feature = "pred-probe")]
+        let mut per: Vec<SplitProbe> = Vec::new();
         let n = buf.len();
         let boundary = extra == Some(' ');
         // (m, t, units)
@@ -437,10 +506,28 @@ impl Scorer<'_> {
                 if ends_closed && !complete {
                     continue;
                 }
-                if let Some(units) = self.legal.tail_units(&tail) {
+                #[cfg(feature = "pred-probe")]
+                let tu = {
+                    let t0 = Instant::now();
+                    let r = self.legal.tail_units(&tail);
+                    tail_ns += t0.elapsed().as_nanos() as u64;
+                    r
+                };
+                #[cfg(not(feature = "pred-probe"))]
+                let tu = self.legal.tail_units(&tail);
+                if let Some(units) = tu {
                     cands.push((m, tail.len(), Some(units), 0.0));
                 } else if let (Some((rho, rho_sym)), true) = (reorder, ends_closed) {
-                    if let Some(units) = self.legal.tail_units_in_columns(&tail) {
+                    #[cfg(feature = "pred-probe")]
+                    let tc = {
+                        let t0 = Instant::now();
+                        let r = self.legal.tail_units_in_columns(&tail);
+                        tail_ns += t0.elapsed().as_nanos() as u64;
+                        r
+                    };
+                    #[cfg(not(feature = "pred-probe"))]
+                    let tc = self.legal.tail_units_in_columns(&tail);
+                    if let Some(units) = tc {
                         let sym = matches!(emitted.first().or(buf.first()), Some('.' | '/' | '-'));
                         cands.push((m, tail.len(), Some(units), if sym { rho_sym } else { rho }));
                     }
@@ -451,20 +538,61 @@ impl Scorer<'_> {
             cands.push((n, 0, None, 0.0)); // all digits, the space is a boundary (the t = 0 split of buf + space)
         }
         if cands.is_empty() {
-            return Decision { splits: Vec::new(), pick: None };
+            return Decision {
+                splits: Vec::new(),
+                pick: None,
+                #[cfg(feature = "pred-probe")]
+                probe: DecideProbe { total_ns: t_all.elapsed().as_nanos() as u64, tail_units_ns: tail_ns, splits: per },
+            };
         }
         let mut splits = Vec::with_capacity(cands.len());
         for (m, t, units, rho) in &cands {
             let digits: Vec<char> = emitted.iter().chain(&buf[..*m]).copied().collect();
+            #[cfg(feature = "pred-probe")]
+            let t_d = Instant::now();
             let lpd = self.lp_d(c, &digits, *t > 0 || boundary);
+            #[cfg(feature = "pred-probe")]
+            let lpd_ns = t_d.elapsed().as_nanos() as u64;
+            #[cfg(feature = "pred-probe")]
+            let (lpz, rec) = {
+                let tail_keys: Vec<char> = buf[*m..].iter().copied().chain(extra).collect();
+                let closed = tail_keys.last().is_some_and(|&k| k == ' ' || tone_mark_of_key(k).is_some());
+                let mut rec = SplitProbe {
+                    m: *m,
+                    tail_syms: tail_keys.len() - usize::from(closed),
+                    closed,
+                    lpd_ns,
+                    tail: tail_keys.iter().map(|&k| symbol_of_key(k).or_else(|| tone_mark_of_key(k)).unwrap_or(if k == ' ' { '_' } else { k })).collect(),
+                    ..Default::default()
+                };
+                let z = match units {
+                    Some(u) if *t > 0 => {
+                        let t_z = Instant::now();
+                        let z = self.lp_z_probe(c, !digits.is_empty(), u, &mut rec);
+                        rec.lpz_ns = t_z.elapsed().as_nanos() as u64;
+                        rec.lpz_run = true;
+                        z
+                    }
+                    _ => 0.0,
+                };
+                (z, rec)
+            };
+            #[cfg(not(feature = "pred-probe"))]
             let lpz = match units {
                 Some(u) if *t > 0 => self.lp_z(c, !digits.is_empty(), u),
                 _ => 0.0,
             };
+            #[cfg(feature = "pred-probe")]
+            per.push(rec);
             splits.push(Split { m: *m, t: *t, score: lpd + lpz - rho });
         }
         let pick = Self::choose(&splits, emitted.len(), prev_d, closing, closing || extra.is_some());
-        Decision { splits, pick: Some(pick) }
+        Decision {
+            splits,
+            pick: Some(pick),
+            #[cfg(feature = "pred-probe")]
+            probe: DecideProbe { total_ns: t_all.elapsed().as_nanos() as u64, tail_units_ns: tail_ns, splits: per },
+        }
     }
 
     /// The rejoin test of the digit tokens a run just made (docs/spec/english-mixed.md §7.4 "待歸鍵"), at the closing key of the syllable typed right behind
