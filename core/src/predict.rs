@@ -617,9 +617,10 @@ fn tiered<'i>(
 
 #[cfg(feature = "pred-probe")]
 impl Index {
-    /// Probe (contract slowkey-0 §1.1): how many entries `compat_words` scans for `units`, the length of the first unit's `by_prefix` bucket (0 with none).
+    /// Probe (contract slowkey-0 §1.1): how many entries `compat_words` scans for `units`: the entries `bucket` walks for the first unit, that is the
+    /// core's part without the readings a pack layer replaced plus the layer's part (0 with no bucket).
     pub(crate) fn probe_first_bucket_len(&self, units: &[Unit]) -> usize {
-        units.first().and_then(|u| self.by_prefix.get(u.chars.as_slice())).map_or(0, Vec::len)
+        units.first().and_then(|u| self.bucket(u.chars.as_slice())).map_or(0, |b| b.count())
     }
 }
 
@@ -938,5 +939,27 @@ mod tests {
         check_reading_order(&idx);
         let left_out = idx.base.reading_count() - idx.rd_to_lex.len();
         assert_eq!(left_out, 4, "the four bare-tone readings");
+    }
+
+    /// The probe counts the entries `compat_words` walks. A pack layer that replaces a reading leaves the core's entries of that reading out and
+    /// brings its own in, so the count equals the bucket of the index built from one text.
+    #[cfg(feature = "pred-probe")]
+    #[test]
+    fn the_probe_counts_the_bucket_the_scan_walks_with_a_pack_layer() {
+        let lm = lm();
+        let (base, overlay, pack) = ("ㄅㄚ 八 -3\nㄇㄚ 媽 -3\n", "ㄅㄚ\t䶵\t-4\twikt\n", "ㄅㄚ\t㐀\t-4\tacg\n");
+        let both = format!("{overlay}{pack}");
+        let core = Arc::new(Lexicon::parse_with(base, Some(overlay)).unwrap());
+        let one = Arc::new(Lexicon::parse_with(base, Some(&both)).unwrap());
+        let layered = Arc::new(core.with_layer(pack).unwrap());
+        let cap = |l: &Arc<Lexicon>| CappedLexicon::with_packs(l.clone(), &both, "", &lm, None).unwrap();
+        let (ca, cb) = (cap(&one), cap(&layered));
+        let (ia, ib) = (ca.predict_index(&lm), cb.predict_index(&lm));
+        let u = [Unit { chars: vec!['ㄅ'], done: false, tone: None }];
+        let n = ia.by_prefix.get(&['ㄅ'][..]).map_or(0, Vec::len);
+        assert_eq!(n, 3, "premise: 八, 䶵 and 㐀 in the one-text bucket");
+        assert_eq!(ia.probe_first_bucket_len(&u), n, "one text");
+        assert_eq!(ib.probe_first_bucket_len(&u), n, "layered: the core's replaced entries out, the layer's in");
+        assert!(compat_words(ib, &u).len() <= ib.probe_first_bucket_len(&u));
     }
 }
