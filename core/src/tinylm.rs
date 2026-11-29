@@ -1828,15 +1828,17 @@ impl TinyLm {
         // §3.2 (rev 6.5): on Apple Accelerate, small models (`d < APPLE_PREFIX_KV_MIN_D`) can cross
         // Accelerate's small-matrix micro-kernel boundary when prefix/suffix row counts shrink;
         // on all backends, skip the prefix-KV split when fewer than `MIN_SAVED_PREFIX_ROWS` prefix
-        // rows are saved (prefix pass weight-reread overhead exceeds savings). Both `apple_small_model`
-        // and `short_prefix` fall back to `ll_batch` without running the §3.2/§3.3 split.
+        // rows are saved (on the M1 runner, route A, dev302, the prefix pass rereads the weights and
+        // cost more than it saved; see the constant for the numbers). Both `apple_small_model` and
+        // `short_prefix` fall back to `ll_batch` without running the §3.2/§3.3 split.
         #[cfg(target_vendor = "apple")]
         let apple_small_model = be == Backend::Accelerate && self.d < APPLE_PREFIX_KV_MIN_D;
         #[cfg(not(target_vendor = "apple"))]
         let apple_small_model = false;
         let short_prefix = saved_prefix_rows(&groups) < MIN_SAVED_PREFIX_ROWS;
-        // §3.1 singleton fast path + §3.2 Apple small-model & short-prefix gates: run single-pass `ll_batch`.
-        if apple_small_model || short_prefix || !groups.iter().any(|g| g.members.len() >= 2) {
+        // §3.2 Apple small-model & short-prefix gates: run single-pass `ll_batch`. The §3.1 singleton case
+        // (no group with two members) is inside `short_prefix`: it saves 0 rows.
+        if apple_small_model || short_prefix {
             let mut out = Vec::with_capacity(seqs.len());
             for chunk in seqs.chunks(BATCH) {
                 out.extend(self.ll_batch(be, chunk));
