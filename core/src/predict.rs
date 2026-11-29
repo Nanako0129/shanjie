@@ -322,6 +322,153 @@ pub(crate) fn predict_capped(
     tiered(idx, units, mode, limit, max_chars, classify).into_iter().map(|(e, s, t)| (idx.word(e).to_string(), s, t == 0, reading_of(idx, e))).collect()
 }
 
+/// One compatible entry of a scan, 16 bytes: the entry's number in `Index::ents`, its tier and its score (`classify`). `tier` is `UNSCORED`
+/// for an entry that a word's earlier compatible entry shadowed, which `classify` never saw.
+#[derive(Clone, Copy)]
+pub(crate) struct ScanEnt {
+    i: u32,
+    tier: u8,
+    score: f64,
+}
+const UNSCORED: u8 = u8::MAX;
+
+/// `predict_capped` that also returns every compatible entry before the dedupe (bucket order), for the next key's `prev`. With
+/// `prev`, the scan list of units that `units` extends (same `v`, `cfg`, `mode`, `max_chars`, index and every unit but the last, whose
+/// symbols only grew: the caller checks), the entries are filtered from it instead of the bucket: the bucket of a longer first prefix is
+/// a subsequence of the shorter one's, and an entry that fits the longer last unit fits the shorter. The same compatibility test, the same
+/// dedupe (the first compatible entry of a word wins, so a word may change its entry and score) and `tiered`'s ordering follow, so the row is
+/// the one the bucket scan gives. `limit` applies after, so it does not matter to `prev`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn predict_capped_scan(
+    idx: &Index,
+    lm: &Lm,
+    cfg: impl Into<Scoring>,
+    v: &str,
+    units: &[Unit],
+    mode: Mode,
+    limit: usize,
+    max_chars: Option<usize>,
+    prev: Option<&[ScanEnt]>,
+) -> (Vec<(String, f64, bool, Vec<String>)>, Vec<ScanEnt>) {
+    let cfg = cfg.into();
+    let (succ, ctx) = (lm.successor_ids(v), lm.context_of(v));
+    let classify = |e: &Ent| {
+        let wid = (e.wid != u32::MAX).then_some(e.wid);
+        (!wid.is_some_and(|w| succ.binary_search(&w).is_ok()) as usize, lm.word_by_id(cfg, ctx, wid, e.lp))
+    };
+    let mut seen = HashSet::new();
+    let mut tiers: [Vec<(f64, &Ent)>; 3] = Default::default();
+    let mut all: Vec<ScanEnt> = Vec::new();
+    let mut visit = |i: u32, known: Option<(usize, f64)>| {
+        let e = &idx.ents[i as usize];
+        let syls = idx.syl_ids(e);
+        if !(compat_prefix(units, syls, &idx.syls) || (mode == Mode::PA && compat_abbr(units, syls, &idx.syls))) {
+            return;
+        }
+        if seen.insert(e.wix) {
+            let (t, s) = known.unwrap_or_else(|| classify(e));
+            tiers[t].push((s, e));
+            all.push(ScanEnt { i, tier: t as u8, score: s });
+        } else {
+            all.push(ScanEnt { i, tier: known.map_or(UNSCORED, |(t, _)| t as u8), score: known.map_or(0.0, |(_, s)| s) });
+        }
+    };
+    match prev {
+        Some(prev) => prev.iter().for_each(|x| visit(x.i, (x.tier != UNSCORED).then_some((x.tier as usize, x.score)))),
+        None => {
+            let Some(bucket) = units.first().and_then(|u| idx.by_prefix.get(u.chars.as_slice())) else { return (Vec::new(), Vec::new()) };
+            for &i in bucket {
+                if !max_chars.is_some_and(|mc| idx.ents[i as usize].wlen as usize > mc) {
+                    visit(i, None);
+                }
+            }
+        }
+    }
+    let rows = order_tiers(tiers, limit).into_iter().map(|(e, s, t)| (idx.word(e).to_string(), s, t == 0, reading_of(idx, e))).collect();
+    (rows, all)
+}
+
+/// What the entries of a scan depend on besides the units: the language model (pointer and fingerprint), the capped lexicon
+/// the index belongs to (pointer) and the scoring of the profile.
+pub(crate) type ScanWho = (usize, usize, (u64, usize, usize), Scoring);
+
+/// The last scan of one start (docs/contracts/pred-latency-1.md §1.2).
+struct ScanSlot {
+    round: u64,
+    who: ScanWho,
+    v: String,
+    mode: Mode,
+    max_chars: Option<usize>,
+    units: Vec<Unit>,
+    ents: Vec<ScanEnt>,
+}
+
+impl ScanSlot {
+    /// Whether `units` only lengthen the last unit of this slot's: everything else the entries depend on equal, both last units
+    /// unfinished (a tone key, which finishes one, is no extension) and the new symbols start with the old.
+    fn extended_by(&self, who: &ScanWho, v: &str, mode: Mode, max_chars: Option<usize>, units: &[Unit]) -> bool {
+        self.who == *who
+            && self.v == v
+            && self.mode == mode
+            && self.max_chars == max_chars
+            && match (self.units.split_last(), units.split_last()) {
+                (Some((a, a_init)), Some((b, b_init))) => {
+                    a_init == b_init && !a.done && !b.done && a.tone.is_none() && b.tone.is_none() && b.chars.starts_with(&a.chars)
+                }
+                _ => false,
+            }
+    }
+}
+
+/// One slot per start; `hits` counts the scans that were filtered from a slot (a test hook).
+#[derive(Default)]
+pub(crate) struct ScanCache {
+    slots: HashMap<usize, ScanSlot>,
+    hits: u64,
+}
+
+impl ScanCache {
+    pub(crate) fn clear(&mut self) {
+        self.slots.clear();
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    pub(crate) fn hits(&self) -> u64 {
+        self.hits
+    }
+
+    /// Drops the slots that the recompute `round` did not write: the starts of an earlier composition.
+    pub(crate) fn keep_round(&mut self, round: u64) {
+        self.slots.retain(|_, c| c.round == round);
+    }
+}
+
+/// `predict_capped` for start `s` through the cache: the slot of `s` serves as `prev` when `units` extend it (`ScanSlot::extended_by`),
+/// and is replaced by this scan either way.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn predict_capped_cached(
+    cache: &mut ScanCache,
+    round: u64,
+    s: usize,
+    who: &ScanWho,
+    idx: &Index,
+    lm: &Lm,
+    v: &str,
+    units: &[Unit],
+    mode: Mode,
+    limit: usize,
+    max_chars: Option<usize>,
+) -> Vec<(String, f64, bool, Vec<String>)> {
+    let prev = cache.slots.remove(&s).filter(|c| c.extended_by(who, v, mode, max_chars, units));
+    cache.hits += prev.is_some() as u64;
+    let (rows, ents) = predict_capped_scan(idx, lm, who.3, v, units, mode, limit, max_chars, prev.as_ref().map(|c| c.ents.as_slice()));
+    cache.slots.insert(s, ScanSlot { round, who: *who, v: v.to_string(), mode, max_chars, units: units.to_vec(), ents });
+    rows
+}
+
 fn reading_of(idx: &Index, e: &Ent) -> Vec<String> {
     idx.base.reading_syllables(idx.rd_to_lex[e.rd as usize] as usize).into_iter().map(String::from).collect()
 }
@@ -352,6 +499,11 @@ fn tiered<'i>(
             tiers[t].push((s, e));
         }
     }
+    order_tiers(tiers, limit)
+}
+
+/// Each tier ordered by (-score, word length, reading, word) and cut to `limit`, the tiers in order, at most `limit` in all.
+fn order_tiers(mut tiers: [Vec<(f64, &Ent)>; 3], limit: usize) -> Vec<(&Ent, f64, usize)> {
     let mut out: Vec<(&Ent, f64, usize)> = Vec::new();
     for (t, tier) in tiers.iter_mut().enumerate() {
         let order = |a: &(f64, &Ent), b: &(f64, &Ent)| {
@@ -500,6 +652,7 @@ pub(crate) fn predict_english_capped(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lm::history;
 
     fn data_root() -> std::path::PathBuf {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf()
@@ -590,5 +743,178 @@ mod tests {
         check_reading_order(&idx);
         let left_out = idx.base.reading_count() - idx.rd_to_lex.len();
         assert_eq!(left_out, 4, "the four bare-tone readings");
+    }
+
+    /// docs/contracts/pred-latency-1.md §4: the scan cache of one engine, at most 8 starts, holds at most the largest `by_prefix` bucket
+    /// (the cursor start, whose first unit is unfinished) plus 7 times the largest list of a completed first syllable (every other start),
+    /// 16 bytes an entry (`ScanEnt`) and up to twice that in `Vec` capacity, on the shipped lexicon: no more than 4 MiB.
+    #[test]
+    fn the_scan_cache_of_the_shipped_lexicon_stays_within_4_mib() {
+        // `engine.rs` `recompute_pred` queries the starts in `long_starts` (the last two path tokens' starts, and the starts of
+        // earlier tokens within `PREDICT_BACK` of the end), in `mid` (the other positions of `n - PREDICT_BACK .. n`) and the cursor `n`:
+        // at most 2 + `PREDICT_BACK` (5) + 1 = 8 (contract §4). Only the cursor start's first unit is unfinished.
+        const MAX_STARTS: usize = 8;
+        const MAX_BYTES: usize = 4 << 20;
+        let (dir, packs) = (data_root().join("data/lexicon"), data_root().join("data/packs"));
+        let mask = 31;
+        let (lex, pack_text) = crate::engine::load_lexicon_packs(&dir, Some((&packs, mask))).unwrap();
+        let overlay = crate::engine::capping_overlay(&dir, &pack_text).unwrap();
+        let demote = crate::lm::Demote::parse(&std::fs::read_to_string(dir.join("demote.tsv")).unwrap()).unwrap();
+        let lm = lm();
+        let oov = crate::engine::read_packs_detailed(&packs, mask & crate::engine::PACK_OOV).unwrap();
+        let capped = CappedLexicon::with_packs(lex, &overlay, &oov, &lm, Some(&demote)).unwrap();
+        let idx = Index::new(&capped, &lm);
+        let per_ent = std::mem::size_of::<ScanEnt>();
+        let largest_bucket = idx.by_prefix.values().map(Vec::len).max().unwrap();
+        // A completed first unit matches the readings whose first syllable is exactly it (`unit_ok`), so the list holds at most the
+        // entries of one first syllable (more units only narrow it, and the abbreviation reading needs every unit unfinished).
+        let mut by_first: HashMap<u32, usize> = HashMap::new();
+        idx.ents.iter().for_each(|e| *by_first.entry(idx.syl_ids(e)[0]).or_default() += 1);
+        let largest_done = by_first.values().copied().max().unwrap();
+        // A list grown by `push` may hold up to twice its length in capacity: the bound counts that.
+        let bound = 2 * (largest_bucket + (MAX_STARTS - 1) * largest_done) * per_ent;
+        eprintln!("scan cache bound: largest by_prefix bucket {largest_bucket}, largest completed-first-syllable list {largest_done}, {per_ent} bytes an entry, {MAX_STARTS} starts: {bound} bytes ({:.2} MiB)", bound as f64 / (1 << 20) as f64);
+        assert_eq!(per_ent, 16);
+        assert!(bound <= MAX_BYTES, "{bound} bytes");
+    }
+
+    type Row = (String, f64, bool, Vec<String>);
+
+    fn shipped() -> &'static (Lm, Index) {
+        static S: std::sync::OnceLock<(Lm, Index)> = std::sync::OnceLock::new();
+        S.get_or_init(|| {
+            let (dir, packs) = (data_root().join("data/lexicon"), data_root().join("data/packs"));
+            let mask = 31;
+            let (lex, pack_text) = crate::engine::load_lexicon_packs(&dir, Some((&packs, mask))).unwrap();
+            let overlay = crate::engine::capping_overlay(&dir, &pack_text).unwrap();
+            let demote = crate::lm::Demote::parse(&std::fs::read_to_string(dir.join("demote.tsv")).unwrap()).unwrap();
+            let lm = lm();
+            let oov = crate::engine::read_packs_detailed(&packs, mask & crate::engine::PACK_OOV).unwrap();
+            let capped = CappedLexicon::with_packs(lex, &overlay, &oov, &lm, Some(&demote)).unwrap();
+            let idx = Index::new(&capped, &lm);
+            (lm, idx)
+        })
+    }
+
+    /// Types `steps` (each the units of one key, the last unit pending) one after the other into one cache, as the engine does for a start:
+    /// every row must equal the bucket scan's (`predict_capped`) and the number of keys served from the cache is returned.
+    #[allow(clippy::too_many_arguments)]
+    fn run_steps(idx: &Index, lm: &Lm, v: &str, mode: Mode, limit: usize, max_chars: &dyn Fn(&[Unit]) -> Option<usize>, steps: &[&str]) -> u64 {
+        let who: ScanWho = (0, 0, lm.identity(), lm.scoring(crate::lm::Profile::Chat));
+        let mut cache = ScanCache::default();
+        for (round, step) in steps.iter().enumerate() {
+            let units = units_of(step);
+            let mc = max_chars(&units);
+            let want = predict_capped(idx, lm, who.3, v, &units, mode, limit, mc);
+            let got = predict_capped_cached(&mut cache, round as u64, 0, &who, idx, lm, v, &units, mode, limit, mc);
+            assert_eq!(got, want, "{step}");
+        }
+        cache.hits()
+    }
+
+    #[test]
+    fn a_scan_filtered_from_the_last_key_gives_the_row_of_the_bucket_scan() {
+        let (lm, idx) = shipped();
+        let v = history("", lm);
+        let none = |_: &[Unit]| None;
+        let len = |u: &[Unit]| Some(u.len());
+        // Extensions of the last unit, alone and behind finished syllables, in both modes and with the length cap; limits on both sides of
+        // what the gate switches between.
+        let chains: [&[&str]; 8] = [
+            &["ㄅ", "ㄅㄚ", "ㄅㄚˋ"],
+            &["ㄋ", "ㄋㄧ", "ㄋㄧˇ", "ㄋㄧˇㄏ", "ㄋㄧˇㄏㄠ", "ㄋㄧˇㄏㄠˇ"],
+            &["ㄕ", "ㄕㄨ", "ㄕㄨㄛ", "ㄕㄨㄛ"],
+            &["ㄨㄛˇㄒ", "ㄨㄛˇㄒㄧ", "ㄨㄛˇㄒㄧㄤ"],
+            &["ㄅ", "ㄅㄚ", "ㄅ", "ㄅㄚ"],
+            &["ㄇ", "ㄇㄚ", "ㄇㄚˇ", "ㄇㄚˇㄇ", "ㄇㄚˇㄇㄚ"],
+            &["ㄏ", "ㄏㄠ", "ㄏㄠˇ", "ㄏㄠˇㄔ", "ㄏㄠˇㄔㄧ"],
+            &["ㄧ", "ㄧㄡ", "ㄧㄡˇ"],
+        ];
+        let mut served = 0;
+        for chain in chains {
+            for limit in [9, 50] {
+                served += run_steps(idx, lm, v, Mode::P, limit, &none, chain);
+                served += run_steps(idx, lm, v, Mode::P, limit, &len, chain);
+            }
+        }
+        assert!(served > 20, "the cache served only {served} keys");
+    }
+
+    #[test]
+    fn a_scan_of_two_unfinished_units_in_pa_mode_is_filtered_the_same() {
+        // The abbreviation reading: every unit unfinished, only the last grows (the engine's `multi` case).
+        let (lm, idx) = shipped();
+        let v = history("", lm);
+        let mut units: Vec<Vec<Unit>> = Vec::new();
+        for last in ["ㄋ", "ㄋㄧ", "ㄋㄧㄠ"] {
+            units.push(["ㄅ", last].iter().map(|c| Unit { chars: c.chars().collect(), done: false, tone: None }).collect());
+        }
+        let who: ScanWho = (0, 0, lm.identity(), lm.scoring(crate::lm::Profile::Formal));
+        for max_chars in [None, Some(2)] {
+            let mut cache = ScanCache::default();
+            for (round, u) in units.iter().enumerate() {
+                let want = predict_capped(idx, lm, who.3, v, u, Mode::PA, 9, max_chars);
+                assert_eq!(predict_capped_cached(&mut cache, round as u64, 0, &who, idx, lm, v, u, Mode::PA, 9, max_chars), want);
+            }
+            assert_eq!(cache.hits(), 2);
+        }
+    }
+
+    #[test]
+    fn a_word_whose_first_compatible_entry_changes_is_scored_by_the_new_one() {
+        // 把 has ㄅㄧ at -1 (first in the bucket) and ㄅㄚˇ at -3: for `ㄅ` both fit and the word keeps ㄅㄧ; for `ㄅㄚ` only ㄅㄚˇ fits, and the
+        // second entry (never classified by the first scan) becomes the word's entry with its own score and reading.
+        let lm = lm();
+        let idx = toy("ㄅㄧ 把 -1.0\nㄅㄚˇ 把 -3.0\nㄅㄚ 巴 -2.0\n", &lm);
+        let v = history("", &lm);
+        let who: ScanWho = (0, 0, lm.identity(), lm.scoring(crate::lm::Profile::Chat));
+        let mut cache = ScanCache::default();
+        let mut rows: Vec<Vec<Row>> = Vec::new();
+        for (round, step) in ["ㄅ", "ㄅㄚ"].iter().enumerate() {
+            let units = units_of(step);
+            let want = predict_capped(&idx, &lm, who.3, v, &units, Mode::P, 9, None);
+            let got = predict_capped_cached(&mut cache, round as u64, 0, &who, &idx, &lm, v, &units, Mode::P, 9, None);
+            assert_eq!(got, want);
+            rows.push(got);
+        }
+        assert_eq!(cache.hits(), 1);
+        let bar = |rows: &[Row]| rows.iter().find(|r| r.0 == "把").map(|r| (r.1, r.3.clone())).unwrap();
+        let (first, second) = (bar(&rows[0]), bar(&rows[1]));
+        assert_eq!(first.1, ["ㄅㄧ"]);
+        assert_eq!(second.1, ["ㄅㄚˇ"]);
+        assert!(first.0 > second.0, "the score must follow the entry: {first:?} {second:?}");
+    }
+
+    #[test]
+    fn a_key_that_is_no_extension_scans_the_bucket_again() {
+        let (lm, idx) = shipped();
+        let v = history("", lm);
+        let who: ScanWho = (0, 0, lm.identity(), lm.scoring(crate::lm::Profile::Chat));
+        let mut cache = ScanCache::default();
+        let run = |cache: &mut ScanCache, who: &ScanWho, v: &str, step: &str, mode: Mode, mc: Option<usize>| {
+            let units = units_of(step);
+            let before = cache.hits();
+            let got = predict_capped_cached(cache, 0, 0, who, idx, lm, v, &units, mode, 9, mc);
+            assert_eq!(got, predict_capped(idx, lm, who.3, v, &units, mode, 9, mc), "{step}");
+            cache.hits() - before
+        };
+        assert_eq!(run(&mut cache, &who, v, "ㄅ", Mode::P, None), 0);
+        assert_eq!(run(&mut cache, &who, v, "ㄅㄚ", Mode::P, None), 1, "an extension");
+        assert_eq!(run(&mut cache, &who, v, "ㄅ", Mode::P, None), 0, "Backspace");
+        assert_eq!(run(&mut cache, &who, v, "ㄅㄚ", Mode::P, Some(2)), 0, "another length cap");
+        assert_eq!(run(&mut cache, &who, v, "ㄅㄚˋ", Mode::P, Some(2)), 0, "a tone finishes the unit");
+        assert_eq!(run(&mut cache, &who, v, "ㄅㄚˋㄅ", Mode::P, Some(2)), 0, "a new unit");
+        assert_eq!(run(&mut cache, &who, v, "ㄅㄚˋㄅㄚ", Mode::P, Some(2)), 1, "an extension behind a finished unit");
+        assert_eq!(run(&mut cache, &who, v, "ㄅㄚˋㄅㄧ", Mode::P, Some(2)), 0, "other symbols, not a longer unit");
+        let v2 = history("我", lm);
+        assert_ne!(v2, v);
+        assert_eq!(run(&mut cache, &who, v2, "ㄅㄚˋㄅㄧㄠ", Mode::P, Some(2)), 0, "another history word");
+        assert_eq!(run(&mut cache, &who, v2, "ㄅㄚˋㄅㄧㄠ", Mode::P, Some(2)), 1, "the same units again fit too");
+        let other = (0, 0, lm.identity(), lm.scoring(crate::lm::Profile::Formal));
+        assert_eq!(run(&mut cache, &other, v2, "ㄅㄚˋㄅㄧㄠ", Mode::P, Some(2)), 0, "another profile");
+        assert_eq!(run(&mut cache, &other, v2, "ㄅㄚˋㄅㄧㄠ", Mode::PA, Some(2)), 0, "another mode");
+        cache.clear();
+        assert_eq!(run(&mut cache, &other, v2, "ㄅㄚˋㄅㄧㄠ", Mode::PA, Some(2)), 0, "a cleared cache");
+        assert_eq!(cache.len(), 1);
     }
 }

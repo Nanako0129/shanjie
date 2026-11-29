@@ -3439,3 +3439,117 @@ fn abbreviation_behind_an_english_word_gives_the_english_follower_row() {
     let got = row(&typ(&mut e, &[], "ㄕㄨ"));
     assert_eq!(got, abbr_mix_oracle(&e, "我說", "ㄕㄨ", true));
 }
+
+// ---------- the scan cache (docs/contracts/pred-latency-1.md §3.4) ----------
+
+enum Ev {
+    K(Key),
+    Syms(&'static str),
+    Prof(Profile),
+    Predict(bool),
+    Cap(bool),
+    Reset,
+    SetLm,
+}
+
+/// One event on the engine; `Syms` types each symbol as its own key. Returns what the shell would show.
+fn apply(e: &mut Engine, ev: &Ev) -> (String, Vec<String>) {
+    let s = shared();
+    let o = match ev {
+        Ev::K(k) => send(e, vec![*k]),
+        Ev::Syms(t) => send(e, pend_keys(t)),
+        Ev::Prof(p) => e.set_profile(*p).unwrap(),
+        Ev::Predict(on) => e.set_prediction(*on).unwrap(),
+        Ev::Cap(on) => e.set_candidate_length_cap(*on).unwrap(),
+        Ev::Reset => e.reset(ResetMode::Discard),
+        Ev::SetLm => {
+            e.set_lm(s.lm.clone(), s.capped.clone());
+            return (String::new(), Vec::new());
+        }
+    };
+    (o.preedit, o.candidates)
+}
+
+/// Runs `script` on an engine that keeps its scan cache and on one that drops it before every event; the rows must be the same after
+/// every event. Returns the cached engine's hits (the cache must have served something) after checking that the other served nothing.
+fn scan_script(mut mk: impl FnMut() -> Engine, script: &[Ev]) -> u64 {
+    let (mut cached, mut fresh) = (mk(), mk());
+    for (i, ev) in script.iter().enumerate() {
+        fresh.clear_scan_cache();
+        let (got, want) = (apply(&mut cached, ev), apply(&mut fresh, ev));
+        assert_eq!(got, want, "after event {i}");
+        // The events that end what a scan was made for leave nothing behind (the ones that recompute the row write a new one).
+        if matches!(ev, Ev::Reset | Ev::SetLm) {
+            assert_eq!(cached.scan_cache_len(), 0, "after event {i}");
+        }
+    }
+    assert_eq!(fresh.scan_cache_hits(), 0);
+    cached.scan_cache_hits()
+}
+
+fn the_script() -> Vec<Ev> {
+    use Ev::*;
+    let (tone2, space, bs, left, right, esc, enter) = (
+        Key::ch(L.key_of_tone('ˊ').unwrap(), 0),
+        kind(KeyKind::Space),
+        kind(KeyKind::Backspace),
+        kind(KeyKind::Left),
+        kind(KeyKind::Right),
+        kind(KeyKind::Esc),
+        kind(KeyKind::Enter),
+    );
+    vec![
+        // Extensions of one unit, a tone, a second syllable, Backspace twice, the unit again.
+        Syms("ㄋ"), Syms("ㄧ"), Syms("ㄠ"), K(tone2), Syms("ㄏ"), Syms("ㄠ"), K(space), Syms("ㄨ"), Syms("ㄛ"), K(bs), K(bs), Syms("ㄛ"),
+        // Profile, prediction and length cap in the middle of a unit; the unit goes on afterwards.
+        Syms("ㄇ"), Prof(Profile::Formal), Syms("ㄚ"), Predict(false), Predict(true), Syms("ㄇ"), Cap(true), Syms("ㄚ"), Cap(false), Syms("ㄇ"),
+        // The cursor leaves and comes back; Esc, Enter and a reset drop the composition.
+        K(left), K(right), Syms("ㄚ"), K(esc), Syms("ㄅ"), Syms("ㄚ"), K(enter), Syms("ㄅ"), Syms("ㄚ"), Reset, Syms("ㄅ"), SetLm, Syms("ㄚ"), Prof(Profile::Chat), Syms("ㄅ"),
+    ]
+}
+
+#[test]
+fn rows_with_the_scan_cache_equal_rows_without_it_after_every_kind_of_event() {
+    let hits = scan_script(|| { let mut e = engine(); e.set_left_context("我想"); e }, &the_script());
+    assert!(hits > 8, "the cache served only {hits} scans");
+}
+
+#[test]
+fn the_abbreviation_composer_and_the_scan_cache_give_the_same_rows() {
+    use Ev::*;
+    // Its cursor start goes through `abbr_cuts` and does not use the cache (docs/contracts/pred-latency-1.md §1.2: the general start only);
+    // the starts behind finished syllables do, and the rows are the same with and without it.
+    let script = [Syms("ㄅ"), Syms("ㄋ"), Syms("ㄧ"), Syms("ㄠ"), Predict(false), Predict(true), Syms("ㄅ"), K(kind(KeyKind::Backspace)), K(kind(KeyKind::Backspace))];
+    scan_script(|| abbr_engine("我想"), &script);
+    let script = [K(kind(KeyKind::Space)), Syms("ㄋ"), Syms("ㄧ"), K(Key::ch(L.key_of_tone('ˇ').unwrap(), 0)), Syms("ㄏ"), Syms("ㄠ"), Syms("ㄇ"), K(kind(KeyKind::Backspace))];
+    scan_script(|| abbr_engine("我想"), &script);
+}
+
+#[test]
+fn after_an_event_that_drops_the_scans_no_row_is_served_from_one_made_before_it() {
+    // Each case leaves the engine in the state it was in when the slot was written (same units, model, profile, left text), so only the
+    // dropping can keep the next scan from being served from it. A hit would also be a correct row; the counter says where it came from.
+    use Ev::*;
+    let (esc, enter, lt, rt) = (kind(KeyKind::Esc), kind(KeyKind::Enter), kind(KeyKind::Left), kind(KeyKind::Right));
+    let cases: Vec<(&str, Vec<Ev>)> = vec![
+        ("Left then Right", vec![K(lt), K(rt)]),
+        ("Esc, the symbol again", vec![K(esc), Syms("ㄅ")]),
+        ("Enter, the symbol again", vec![K(enter), Syms("ㄅ")]),
+        ("reset, the symbol again", vec![Reset, Syms("ㄅ")]),
+        ("model set again, then a longer unit", vec![SetLm, Syms("ㄚ")]),
+        ("prediction off and on", vec![Predict(false), Predict(true)]),
+        ("same profile again", vec![Prof(Profile::Chat)]),
+        ("length cap on and off", vec![Cap(true), Cap(false)]),
+    ];
+    for (name, evs) in cases {
+        let mut e = engine();
+        e.set_left_context("我想");
+        typ(&mut e, &[], "ㄅ");
+        assert!(e.scan_cache_len() > 0, "{name}: the symbol wrote no slot");
+        let before = e.scan_cache_hits();
+        for ev in &evs {
+            apply(&mut e, ev);
+        }
+        assert_eq!(e.scan_cache_hits(), before, "{name}: a scan was served from one made before the event");
+    }
+}

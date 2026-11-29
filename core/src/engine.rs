@@ -5,8 +5,8 @@ use crate::colloquial::{self, Colloquial, ColloquialTable};
 use crate::learn::{context_key, is_single, digit_of, last_chars, english_of, english_or_space, is_han, is_space_unit, fine_key, mid_key, local_day, newword_score, next_key, record_key, Learner, Level, Record, EN_PREFIX, NEXT_PREFIX, SENTINEL, NEWWORD, NEWWORD_BREAK, NEWWORD_DIGITS, NEWWORD_MAX, NEWWORD_MIN, NEWWORD_SHADOW, PUNCT_PREFIX};
 use crate::learn_store::{LearnStore, Opened, StoreError, JOURNAL_MAX};
 use crate::predict::{
-    abbr_cuts, predict_capped, predict_digits_capped, predict_english_capped, reading_matches_in, unit_of_syllable, DigitWords,
-    Mode, Unit,
+    abbr_cuts, predict_capped, predict_capped_cached, predict_digits_capped, predict_english_capped, reading_matches_in, unit_of_syllable, DigitWords,
+    Mode, ScanCache, Unit,
 };
 use crate::fuzzy::{FUZZY_ADJACENT, FUZZY_ALL, FUZZY_ONE_SYM};
 use crate::lm::{decode_segment_fuzzy, history, pool_order, rerank_pool, fuzzy_path, CappedLexicon, DecodedWord, Demote, End, Learn, Lm, Profile, RecurGrams, Scored, Sinit, SinitLayer};
@@ -23,6 +23,7 @@ pub mod pred_probe;
 use digit_layer::{DRun, DigitAlt, DigitCache, DigitEvent, Late, LateEvent};
 use crate::tinylm::{manual_mask, Learning, RerankLevel, TinyLm, TOPK};
 use crate::{decode_beam, Builder, Lexicon, ManualSet, NoLearning, OverlayLayer, VariantOrder, BEAM_S1};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
@@ -982,6 +983,11 @@ pub struct Engine {
     scan_gate: bool,
     /// Set by the key rules that recompute the row; `key` recomputes after the rule ran.
     pred_dirty: bool,
+    /// docs/spec/prediction.md §3.1: the last scan of each start, so a symbol added to the unfinished unit filters it instead of
+    /// scanning the bucket (docs/contracts/pred-latency-1.md). In a `RefCell` because the row's `query` is an `Fn`.
+    scan_cache: RefCell<ScanCache>,
+    /// Number of `recompute_pred` runs, to tell the slots one run wrote from older ones.
+    scan_round: u64,
     #[cfg(feature = "pred-probe")]
     pred_probe: pred_probe::ProbeCell,
     /// S4: the Han tail (≤ 2 chars) of the text before the insertion point, from `set_left_context`.
@@ -1536,6 +1542,8 @@ impl Engine {
             cand_len_cap: false,
             scan_gate: true,
             pred_dirty: false,
+            scan_cache: Default::default(),
+            scan_round: 0,
             #[cfg(feature = "pred-probe")]
             pred_probe: Default::default(),
             left: String::new(),
@@ -1644,6 +1652,7 @@ impl Engine {
     fn setting_changed(&mut self) {
         self.last_short = None;
         self.last_auto = None;
+        self.scan_cache.get_mut().clear(); // profile, model, prediction on/off, candidate length cap: the scans were made under the old ones
     }
 
     fn invalidate(&mut self) {
@@ -1966,6 +1975,22 @@ impl Engine {
 
     pub fn learner(&self) -> &Learner {
         &self.learner
+    }
+
+    /// Test hooks for the scan cache: how many scans it served, how many slots it holds, and a manual drop.
+    #[doc(hidden)]
+    pub fn scan_cache_hits(&self) -> u64 {
+        self.scan_cache.borrow().hits()
+    }
+
+    #[doc(hidden)]
+    pub fn scan_cache_len(&self) -> usize {
+        self.scan_cache.borrow().len()
+    }
+
+    #[doc(hidden)]
+    pub fn clear_scan_cache(&mut self) {
+        self.scan_cache.get_mut().clear();
     }
 
     /// Test hook (docs/spec/prediction.md §3.3 step 1): false turns the "could a record match" gate off.
@@ -2308,6 +2333,7 @@ impl Engine {
         // Built now, not at the first key: the index takes hundreds of ms (docs/spec/prediction.md §3.1).
         capped.predict_index(&lm);
         self.lm = Some(LmState { lm, capped: Arc::new(capped) });
+        self.scan_cache.get_mut().clear();
         self.set_tinylm(None); // Tuned for the previous model
         self.digit_cache = None;
         self.en_words = None;
@@ -3602,6 +3628,11 @@ impl Engine {
             self.clear_left();
         }
         self.pred_dirty = false;
+        // docs/contracts/pred-latency-1.md §1.2: only a symbol typed into the unfinished unit extends a scan; a tone, Backspace, a cursor
+        // move, Enter and every other key drops them (a symbol that is a tone has finished its unit, which `extended_by` refuses).
+        if k.kind != KeyKind::Char {
+            self.scan_cache.get_mut().clear();
+        }
         self.ld_now = self.last_digits.take();
         self.late_in = self.late.take();
         self.d_emitted = 0;
@@ -3768,7 +3799,14 @@ impl Engine {
         any
     }
 
+    /// Also drops the scan cache: a pick, a commit, a reset and the like end the composition the scans belong to. `recompute_pred` clears
+    /// the row itself (`clear_row`) and keeps the cache for the next key.
     fn clear_pred(&mut self) {
+        self.clear_row();
+        self.scan_cache.get_mut().clear();
+    }
+
+    fn clear_row(&mut self) {
         self.pred.clear();
         self.pred_sel = None;
     }
@@ -3832,7 +3870,7 @@ impl Engine {
     /// Empty while off, without a model, when the cursor is not at the end, the candidate window is open or an English run is
     /// open (docs/spec/english-mixed.md §4.1: Tab then ends the run first, there is no row to enter).
     fn recompute_pred(&mut self) {
-        self.clear_pred();
+        self.clear_row();
         if !self.run.is_empty() {
             #[cfg(feature = "pred-probe")]
             let pt = std::time::Instant::now();
@@ -3845,6 +3883,9 @@ impl Engine {
         let (Some(st), true) = (self.lm.clone(), self.predict_on && self.cursor == n && self.cands.is_none() && self.run.is_empty()) else { return };
         let idx = st.capped.predict_index(&st.lm);
         let cfg = st.lm.scoring(self.profile);
+        let who = (Arc::as_ptr(&st.lm) as usize, Arc::as_ptr(&st.capped) as usize, st.lm.identity(), cfg);
+        self.scan_round += 1;
+        let round = self.scan_round;
         // docs/spec/english-mixed.md §7.6: right behind digits (tokens, or buffered keys that show as digits) the cursor start is read in the digit
         // context (v, D); buffered digits are not syllables, so no start in front of them is queried (choosing one would splice over them).
         let (dv, dcache) = match self.digit_pred_v(&st) {
@@ -3933,7 +3974,10 @@ impl Engine {
                         .map(|(w, _, r)| (w, r))
                         .collect()
                 }
-                _ => predict_capped(idx, &st.lm, cfg, v, &units, mode, limit, max_chars).into_iter().map(|(w, _, _, r)| (w, r)).collect(),
+                _ => predict_capped_cached(&mut self.scan_cache.borrow_mut(), round, s, &who, idx, &st.lm, v, &units, mode, limit, max_chars)
+                    .into_iter()
+                    .map(|(w, _, _, r)| (w, r))
+                    .collect(),
             };
             #[cfg(feature = "pred-probe")]
             self.pred_probe_rec(pk, pt, gate, mode == Mode::PA);
@@ -4036,6 +4080,7 @@ impl Engine {
         all.retain(|p| words.insert(p.word.clone())); // step 7
         all.truncate(PREDICT_MAX);
         self.pred = all;
+        self.scan_cache.get_mut().keep_round(round);
     }
 
     /// Weight of `word` for `reading` under context `key` (sentence-start key: `next` is the syllable after the word, `None` for a
