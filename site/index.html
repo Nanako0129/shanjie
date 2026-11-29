@@ -315,7 +315,7 @@
 
           <article class="trap-item" data-trap-panel="1">
             <div class="trap-meta">
-              <span class="trap-bopomofo">他一邊聊天一邊吃飯 ＋ … ㄑㄧˋ ㄍㄨㄢˇ …</span>
+              <span class="trap-bopomofo">他一邊聊天一邊吃飯 ＋ …… ㄑㄧˋ ㄍㄨㄢˇ ……</span>
               <a class="ctrl-btn trap-try-link" href="/try?keys=w8%E2%90%A3+t%E2%90%A3+w94+dj94+g6+j4+d83+rup4+fu4+ej03+dk6+xk7+cl3+ru.3&amp;ctx=%E4%BB%96%E4%B8%80%E9%82%8A%E8%81%8A%E5%A4%A9%E4%B8%80%E9%82%8A%E5%90%83%E9%A3%AF">到線上試打實測 →</a>
             </div>
             <div class="trap-compare">
@@ -328,7 +328,7 @@
                 <span class="cmp-text">他吃太快食物卡進<strong>氣管</strong>咳了好久</span>
               </div>
             </div>
-            <p class="trap-note">前文「一邊聊天一邊吃飯」送進會意小模型重排，同音「氣管／企管」依語境精準分流。</p>
+            <p class="trap-note">前文有「一邊聊天一邊吃飯」，停頓時會意小模型會把「氣管」排回第一名，不再出「企管」。</p>
           </article>
 
           <article class="trap-item" data-trap-panel="2">
@@ -351,7 +351,7 @@
 
           <article class="trap-item" data-trap-panel="3">
             <div class="trap-meta">
-              <span class="trap-bopomofo">那位老爺爺白鬍子長長的 ＋ … ㄒㄧㄢ ㄖㄣˊ …</span>
+              <span class="trap-bopomofo">那位老爺爺白鬍子長長的 ＋ …… ㄒㄧㄢ ㄖㄣˊ ……</span>
               <a class="ctrl-btn trap-try-link" href="/try?keys=w8%E2%90%A3+y94+g0%E2%90%A3+g%3B4+vu.%E2%90%A3+vu%2F6+vu%3B4+ek4+vu0%E2%90%A3+bp6+u%E2%90%A3+u%3B4&amp;ctx=%E9%82%A3%E4%BD%8D%E8%80%81%E7%88%BA%E7%88%BA%E7%99%BD%E9%AC%8D%E5%AD%90%E9%95%B7%E9%95%B7%E7%9A%84">到線上試打實測 →</a>
             </div>
             <div class="trap-compare">
@@ -364,7 +364,7 @@
                 <span class="cmp-text">他在山上修行像個<strong>仙人</strong>一樣</span>
               </div>
             </div>
-            <p class="trap-note">同一行游標前最多讀 64 個已送出的字，「白鬍子長長的」搭配修行語境導向「仙人」；前文出現過「先人」時，後文同音詞優先沿用「先人」。</p>
+            <p class="trap-note">游標前同一行最多讀 64 個已送出的字，這裡看到「白鬍子長長的」和「修行」就會選「仙人」；要是前文已經寫過「先人」，後面打同音詞也會照前文沿用。</p>
           </article>
         </div>
       </div>
@@ -375,8 +375,8 @@
   <section id="story" class="section story-section" aria-labelledby="story-heading">
     <div class="container">
       <div class="section-head">
-        <h2 id="story-heading">三層本機引擎，跟著每一鍵接力選字</h2>
-        <p class="section-sub">7 個本機模型與詞庫全部隨 App 內附。每一鍵先用詞庫與語言模型解出整句，停頓時再讓 3,057 萬參數小模型看前文重排；改選只留在本機。</p>
+        <h2 id="story-heading">選字的這三步都在本機跑</h2>
+        <p class="section-sub">7 個本機模型與詞庫全部隨 App 內附，按鍵解碼、停頓重排與改選記憶都在這台 Mac 上完成。</p>
       </div>
 
       <div class="story-grid">
@@ -443,7 +443,7 @@
                   <div class="cand-item is-promoted">
                     <span class="cand-num">2 → 1</span>
                     <span class="cand-word">再來吃</span>
-                    <span class="cand-score">前文「下次…」語意更順</span>
+                    <span class="cand-score">前文「下次……」語意更順</span>
                   </div>
                   <div class="cand-item is-demoted">
                     <span class="cand-num">1 → 2</span>
@@ -476,7 +476,7 @@
                   </div>
                 </div>
                 <div class="stage-telemetry">
-                  <span>除了檢查更新，善解不連網</span>
+                  <span>學習檔存在沙盒資料夾</span>
                   <span class="tel-badge">只存在這台 Mac</span>
                 </div>
               </div>
@@ -488,11 +488,10 @@
         <div class="story-steps">
           <article class="story-step is-active" data-step="1" id="step-1">
             <h3><span class="step-index">01</span>每一鍵：1.9 ms 整句解碼</h3>
-            <p class="step-lead">詞庫列出每一段可能的詞，語言模型「通語」<code>SJ-LM-7-9.7M</code> 依 9,709,510 組詞搭配算出整句分數，產生前 64 名整句候選。</p>
+            <p class="step-lead">詞庫列出每一段可能的詞，語言模型「通語」<code>SJ-LM-7-9.7M</code> 依 9,709,510 組搭配算出整句分數，先挑出前 64 名候選。</p>
             <ul class="step-specs">
-              <li><strong>讀游標前最多 64 字</strong>：接著你已經送出的前文選第一個詞，同一行出現過的詞再打同音詞時優先寫同一個字（前文重現）。</li>
-              <li><strong>讀音與字形並看</strong>：每個字也計算讀成你打的音的機率，即使語意校正關著也生效。</li>
-              <li><strong>穩定極快</strong>：開發集重播 8,336 鍵實測，聊天每鍵 p95 1.91 ms、書面 1.93 ms。</li>
+              <li>同一行游標前最多讀 64 個已送出的字；前面出現過的詞，後文再打同音詞時會優先沿用同一個寫法。</li>
+              <li>每個字同時算讀成這個音的機率，語意校正關著也有效。重播開發集 8,336 鍵，聊天每鍵 p95 1.91 ms、書面 1.93 ms。</li>
             </ul>
             <div class="step-mini-diagram" aria-hidden="true">
               <div class="mini-line"><span>輸入</span><code>我在路上，下次 ㄗㄞˋ ㄌㄞˊ ㄔ</code></div>
@@ -502,12 +501,8 @@
 
           <article class="story-step" data-step="2" id="step-2">
             <h3><span class="step-index">02</span>停頓時：語意校正</h3>
-            <p class="step-lead">打完字稍微停頓或準備送出時，約 3,057 萬參數的小型字元語言模型「會意」<code>SJ-SR-10-31M</code> 在背景看更長的前文重排。</p>
-            <ul class="step-specs">
-              <li><strong>讀游標前最多 62 字</strong>：把句子前面語境帶進來，判斷哪一句最自然。</li>
-              <li><strong>只在前 8 名間重排</strong>：絕不憑空生出沒打過的字，有把握才把第 2 名換到第 1 名。</li>
-              <li><strong>不拖慢打字・強度可調</strong>：背景執行不阻塞按鍵；設定視窗可選保守、標準（預設）、積極，也能完全關閉。</li>
-            </ul>
+            <p class="step-lead">打完稍微停一下或準備送出前，約 3,057 萬參數的小型字元語言模型「會意」<code>SJ-SR-10-31M</code> 在背景讀游標前最多 62 字，從既有的前 8 名候選裡重排。</p>
+            <p class="step-lead">它不會憑空生出沒打過的字，有把握才把後面的候選換到第一名。背景執行不卡按鍵，設定裡可以選保守、標準（預設）、積極，或整個關掉。</p>
             <div class="step-mini-diagram" aria-hidden="true">
               <div class="mini-line"><span>會意重排</span><code>前 8 名候選（讀前文 62 字）</code></div>
               <div class="mini-line is-ok"><span>2 → 1</span><strong>前文更通順才換掉第一名</strong></div>
@@ -516,15 +511,14 @@
 
           <article class="story-step" data-step="3" id="step-3">
             <h3><span class="step-index">03</span>改選時：記住，但不出這台 Mac</h3>
-            <p class="step-lead">你在候選窗的每一次改選、從預測列選的詞，善解只會依前文記在這台 Mac 自己的資料夾。</p>
+            <p class="step-lead">你在候選窗改選過的字、從預測列挑的詞，只依前文記在這台 Mac 自己的沙盒資料夾。</p>
             <ul class="step-specs">
-              <li><strong>單字只同前文套用</strong>：單字改選只在緊接相同前文時套用，不會因為改了一次就污染所有句子。</li>
-              <li><strong>逐字拼出自動學新詞</strong>：你逐字改選拼出的 2–4 字詞會學成新詞，下次整段直接打得出來。</li>
-              <li><strong>隨時可忘記・可清除</strong>：候選窗按 <kbd>⌘</kbd><kbd>⌫</kbd> 忘記單詞，或由選單一次全部清除；除了檢查更新，善解不連網。</li>
+              <li>單字只在緊接相同前文時套用，不會改過一次就蓋掉別的句子；逐字改選拼出的 2–4 字詞會學成新詞，下次整段打得出來。</li>
+              <li>候選窗按 <kbd>⌘</kbd><kbd>⌫</kbd> 忘記單詞，也能在輸入選單一次清掉全部記憶。</li>
             </ul>
             <div class="step-mini-diagram" aria-hidden="true">
               <div class="mini-line"><span>記憶規則</span><code>單字限同前文・2–4 字拼出成詞</code></div>
-              <div class="mini-line is-ok"><span>隱私邊界</span><strong>除了檢查更新，善解不連網</strong></div>
+              <div class="mini-line is-ok"><span>資料位置</span><strong>只存在這台 Mac</strong></div>
             </div>
           </article>
         </div>
@@ -686,13 +680,8 @@
           <details class="faq-item">
             <summary>和 macOS 內建注音、傳統詞頻注音輸入法差在哪裡？</summary>
             <div class="faq-body">
-              <p>傳統以詞頻為主的注音輸入法多半只看當前組字區裡的這一段；善解輸入法（BopoMola）則以「看前文整句解碼＋本機背景重排＋依前文記憶」三層接力處理同音字：</p>
-              <ul>
-                <li><strong>讀取游標前文與前文重現</strong>：每按一鍵就在本機用「通語」語言模型（<code>SJ-LM-7-9.7M</code>）重算整句，並讀取同一行游標前最多 64 個已送出的字（終端機含 Orca 僅讀緊接 2 個漢字；密碼欄不讀前文），同時讓同一行前面出現過的詞在後文打同音詞時維持一致寫法。</li>
-                <li><strong>停頓時本機小模型重排</strong>：停頓或送出前，約 3,057 萬參數的字元語言模型「會意」（<code>SJ-SR-10-31M</code>）在背景讀取游標前最多 62 個字元，從既有的前 8 名候選之間挑最通順的一句，絕不產生沒打過的新字。</li>
-                <li><strong>依前文分開的選字記憶</strong>：候選窗改選過的單字只在前文完全相同時才會套用，不會改選一次就影響其他句子；逐字改選拼出的 2–4 字詞會學成新詞，隨時可按 <kbd>⌘</kbd><kbd>⌫</kbd> 忘記。</li>
-                <li><strong>原生中英混打與開源本機執行</strong>：同一組字區直接支援中英混打、200 多個產品與品牌的正式大小寫、82 個中英混合詞（免切換輸入法），並內建五類詞包與「變調與口語讀音」。整個引擎採 Apache-2.0 開源授權，7 個模型皆在本機執行；除了檢查更新，善解不連網。</li>
-              </ul>
+              <p>傳統詞頻輸入法多半只看組字區裡眼前這一段，同音字常要打完再回頭改。善解每一鍵都會接著游標前已送出的文字解碼（終端機含 Orca 只讀緊接 2 個漢字；密碼欄不讀前文），停頓時再讓本機小模型重排前 8 名，而且改選記憶只對相同前文生效，不會改一次就整機跑偏。</p>
+              <p>同一組字區也直接支援中英混打（200 多個品牌正式大小寫、82 個中英混合詞）與五類內建詞包，不用反覆切輸入法；完整選字流程與 7 個本機模型的說明見<a href="/how">怎麼選字</a>。</p>
             </div>
           </details>
 
@@ -730,7 +719,7 @@
         <img class="closing-seal" src="/assets/shanjie-icon-128.png" alt="善解輸入法 Liquid Glass「解」字印章" width="76" height="76" decoding="async">
         <div class="privacy-seal-body">
           <div class="privacy-eyebrow">
-            <h3 id="privacy-heading">善解，所以選對。</h3>
+            <h3 id="privacy-heading">打的字都留在本機</h3>
             <span class="mola-companion-tag">
               <svg class="mola-mark" viewBox="0 0 64 64" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M51 30 C49 21.5 40 17.5 31 17.5 C29.5 11.5 26.5 6 22 6 C19.5 6 18.5 12 18.5 18.5 C14 20.5 13.5 24 16.5 26 C12.5 28 12.5 32 16.5 34 C13.5 36 14 39.5 18.5 41.5 C18.5 48 19.5 53.5 22 53.5 C26.5 53.5 29.5 48 31 42.5 C40 42.5 49 38.5 51 30 Z" />

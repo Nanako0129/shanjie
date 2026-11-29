@@ -3,10 +3,10 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>線上試打：自由試打、實測例句庫與全功能工坊｜善解輸入法（BopoMola）</title>
-<meta name="description" content="在瀏覽器裡直接試打善解輸入法（BopoMola）：54 句實測對照、瀏覽器 WASM 真引擎即時解碼、情境對決，以及 v0.9.1 全功能互動示範工坊。">
-<meta property="og:title" content="線上試打：自由試打、實測例句庫與全功能工坊｜善解輸入法（BopoMola）">
-<meta property="og:description" content="在瀏覽器裡直接試打善解輸入法（BopoMola）：54 句實測對照、瀏覽器 WASM 真引擎即時解碼、情境對決與全功能互動示範。">
+<title>線上試打：自由試打、實測例句庫與功能示範｜善解輸入法（BopoMola）</title>
+<meta name="description" content="在瀏覽器裡直接試打善解輸入法（BopoMola）：54 句實測對照、瀏覽器 WASM 真引擎即時解碼、情境對決，以及 v0.9.1 九項已出貨功能互動示範。">
+<meta property="og:title" content="線上試打：自由試打、實測例句庫與功能示範｜善解輸入法（BopoMola）">
+<meta property="og:description" content="在瀏覽器裡直接試打善解輸入法（BopoMola）：54 句實測對照、瀏覽器 WASM 真引擎即時解碼、情境對決與功能互動示範。">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://bopomola.nyanako.com/try">
 <meta property="og:site_name" content="善解輸入法（BopoMola）">
@@ -16,8 +16,8 @@
 <meta property="og:image:height" content="630">
 <meta property="og:image:alt" content="善解輸入法（BopoMola）：朱紅「解」字印章與海藍曼波魚副識別，標語「善解，所以選對。」">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:title" content="線上試打：自由試打、實測例句庫與全功能工坊｜善解輸入法（BopoMola）">
-<meta name="twitter:description" content="在瀏覽器裡直接試打善解輸入法（BopoMola）：54 句實測對照、瀏覽器 WASM 真引擎即時解碼、情境對決與全功能互動示範。">
+<meta name="twitter:title" content="線上試打：自由試打、實測例句庫與功能示範｜善解輸入法（BopoMola）">
+<meta name="twitter:description" content="在瀏覽器裡直接試打善解輸入法（BopoMola）：54 句實測對照、瀏覽器 WASM 真引擎即時解碼、情境對決與功能互動示範。">
 <meta name="twitter:image" content="https://bopomola.nyanako.com/og.png?v=2">
 <link rel="canonical" href="https://bopomola.nyanako.com/try">
 <meta name="theme-color" content="#F6F1E7" media="(prefers-color-scheme: light)">
@@ -380,8 +380,8 @@
   <section class="section lab-section" id="features" aria-labelledby="features-heading">
     <div class="container">
       <div class="section-head">
-        <h2 id="features-heading">全功能互動示範工坊</h2>
-        <p class="section-sub">v0.9.1 已經出貨的每一項細節都在這裡——點切換即時看預設值、行為差異與設定開關位置。</p>
+        <h2 id="features-heading">九項已出貨功能示範</h2>
+        <p class="section-sub">v0.9.1 裡的功能都在這裡，點下方頁籤就能直接試行為與預設開關。</p>
       </div>
 
       <div class="lab-shell">
@@ -424,7 +424,7 @@
                 <p class="lab-result" id="lab-pangu-live">我用claude在macOS上寫PR，下午3點發版</p>
               </div>
             </div>
-            <p class="lab-foot-note">開啟「中英文之間自動加空格」時生效；未開啟時照你原本打出的字送出，不擅自加空白。</p>
+            <p class="lab-foot-note">預設不開，免得擅自幫你多塞空白；要用的話進「善解設定 → 選字」打開。</p>
           </article>
 
           <!-- Lab 2: Context (64 chars + Context Recurrence) -->
@@ -432,7 +432,7 @@
             <div class="lab-pane-head">
               <div>
                 <h3>看前文選字：游標前最多 64 字與前文重現</h3>
-                <p class="lab-meta-line">預設：<strong>開</strong>・終端機（含 Orca）僅讀緊接 2 個漢字・密碼欄不讀前文</p>
+                <p class="lab-meta-line">預設<strong>開</strong>；終端機（含 Orca）只讀緊接 2 個漢字，密碼欄不讀前文。</p>
               </div>
               <div class="seg-group" role="group" aria-label="切換前文語境">
                 <button type="button" class="seg-btn is-active" data-lab-ctx="myth">前文：神話傳說裡的</button>
@@ -444,7 +444,7 @@
               <div class="lab-line"><span>讀取游標前已送出的字：</span><strong id="lab-ctx-prev">神話傳說裡的</strong></div>
               <div class="lab-line"><span>接著打注音：</span><code id="lab-ctx-zhuyin">ㄒㄧㄢ ㄖㄣˊ</code></div>
               <div class="lab-line is-ok"><span>善解選出：</span><strong id="lab-ctx-out">仙人</strong></div>
-              <p class="lab-explain" id="lab-ctx-note">分好幾次送出的句子仍接得上；同一行、游標前 64 字出現過的詞（例如「維基」）再打同音詞時優先寫同一個寫法。</p>
+              <p class="lab-explain" id="lab-ctx-note">分幾次送出的句子還是接得上。同一行前面 64 字裡出現過的詞（像「維基」），後面再打同音詞會沿用同一個寫法。</p>
             </div>
           </article>
 
@@ -453,7 +453,7 @@
             <div class="lab-pane-head">
               <div>
                 <h3>停頓時語意校正：會意 <code>SJ-SR-10-31M</code></h3>
-                <p class="lab-meta-line">約 3,057 萬參數・讀游標前最多 62 字・重排前 8 名・絕不產生新字</p>
+                <p class="lab-meta-line">約 3,057 萬參數，讀游標前最多 62 字，只重排前 8 名、不自己造詞。</p>
               </div>
               <div class="seg-group" role="group" aria-label="示範語意校正強度">
                 <button type="button" class="seg-btn" data-setting-rerank="off">關閉</button>
@@ -475,7 +475,7 @@
                 <div class="rerank-col">
                   <span class="lab-card-label">停頓原地重排組字區（<span id="lab-rerank-mode-label">標準</span>）</span>
                   <p class="lab-result" id="lab-rerank-after">我失眠了一夜</p>
-                  <p class="lab-explain" id="lab-rerank-explain">讀入游標前最後 62 個字元後，會意小模型只在既有的前 8 名整句候選之間挑最通順的一句，直接更新組字區底線文字。</p>
+                  <p class="lab-explain" id="lab-rerank-explain">讀進前面最後 62 字後，會意只從前 8 名裡挑最順的一句，直接換掉組字區底線上的字。</p>
                 </div>
               </div>
             </div>
@@ -578,20 +578,20 @@
           <article class="lab-pane" data-lab-pane="fuzzy">
             <div class="lab-pane-head">
               <div>
-                <h3>四組模糊輸入與標準排列鄰鍵打錯容錯</h3>
-                <p class="lab-meta-line">設定預設：<strong>全關</strong>・可於設定 → 選字 → 模糊輸入分別開啟</p>
+                <h3>四組模糊輸入與標準排列鄰鍵容錯</h3>
+                <p class="lab-meta-line">全部預設<strong>關閉</strong>，有需要再到「設定 → 選字 → 模糊輸入」逐項打開。</p>
               </div>
             </div>
             <div class="lab-demo-grid">
               <div class="lab-card">
                 <label class="toggle-chip"><input type="checkbox" id="lab-fuzzy-toggle" data-setting-bool="fuzzy"><span>開啟四組模糊音（ㄣ/ㄥ・ㄓ/ㄗ・ㄔ/ㄘ・ㄕ/ㄙ）</span></label>
                 <p class="lab-example">打 <code>ㄧㄥ ㄨㄟˋ</code> 或 <code>ㄓ ㄉㄠˋ</code>（打成 <code>ㄗ ㄉㄠˋ</code>）</p>
-                <p class="lab-result" id="lab-fuzzy-result">預設關閉：嚴格區分 ㄣ/ㄥ 與捲舌平舌音。</p>
+                <p class="lab-result" id="lab-fuzzy-result">未開啟時，ㄣ/ㄥ 與捲舌、平舌音照原音嚴格區分。</p>
               </div>
               <div class="lab-card">
                 <label class="toggle-chip"><input type="checkbox" id="lab-adj-toggle" data-setting-bool="adjacentKey"><span>開啟鄰鍵打錯容錯（僅標準排列）</span></label>
-                <p class="lab-example">標準排列同一列鄰鍵按偏（例如欲打「奶茶」誤按鄰鍵 <code>ㄋㄞˇ ㄐㄚˊ</code>）</p>
-                <p class="lab-result" id="lab-adj-result">預設關閉：只在開啟時容許標準排列同一列鄰鍵容錯。</p>
+                <p class="lab-example">標準排列同一列鄰鍵按偏（例如想打「奶茶」按成 <code>ㄋㄞˇ ㄐㄚˊ</code>）</p>
+                <p class="lab-result" id="lab-adj-result">只適用標準排列，打開才會容許同一列鄰鍵按偏。</p>
               </div>
             </div>
           </article>
@@ -600,8 +600,8 @@
           <article class="lab-pane" data-lab-pane="memory">
             <div class="lab-pane-head">
               <div>
-                <h3>選字記憶：依前文分開記，絕不污染別句</h3>
-                <p class="lab-meta-line">逐字改選拼出 2–4 字自動成新詞・候選窗按 <kbd>⌘</kbd><kbd>⌫</kbd> 逐詞忘記或一次清除</p>
+                <h3>選字記憶：依前文分開記，不影響別句</h3>
+                <p class="lab-meta-line">逐字改選拼出的 2–4 字自動存成新詞；候選窗按 <kbd>⌘</kbd><kbd>⌫</kbd> 就能忘掉。</p>
               </div>
               <button type="button" class="ctrl-btn" id="lab-mem-reset">⌘⌫ 清除示範記憶</button>
             </div>
@@ -615,8 +615,8 @@
               </div>
               <div class="lab-card">
                 <span class="lab-card-label">情境 B：前文「這家店我以前」＋ <code>ㄔㄤˊ ㄔㄤˊ</code></span>
-                <p class="lab-result" id="lab-mem-b-out">常常（完全不受情境 A 影響）</p>
-                <p class="lab-explain">單字與改選只在緊接相同前文時套用；逐字拼出 2–4 字詞（如人名）會自動記成新詞。</p>
+                <p class="lab-result" id="lab-mem-b-out">常常（不受情境 A 影響）</p>
+                <p class="lab-explain">單字只在緊接相同前文時套用；逐字拼出的人名或 2–4 字詞則會學成新詞。</p>
               </div>
             </div>
           </article>
