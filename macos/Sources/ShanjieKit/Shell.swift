@@ -667,7 +667,8 @@ public final class Shell {
     /// What `build()` sent to each engine it made, in order (test hook, like `fuzzySent`).
     private(set) var tone3Sent: [Bool] = []
     private let acgPackStore: AcgPackStore
-    /// The ACG word pack (default on): parsed into the lexicon, so a change rebuilds the engine like a layout change.
+    /// The ACG word pack (default on): a layer over the always-on lexicon that is fixed when the engine is created, so a change builds another engine
+    /// (in the background, sharing the lexicon and the models: only the layer is built).
     private(set) var acgPackOn = true
     /// The pack's source date for the grey menu line (docs/spec/lexicon-and-packs.md §4.5): `latest_source_revision` of `Resources/packs/acg.json`
     /// as a UTC date, read once at init. `nil` (file or field missing or unreadable) means no line.
@@ -676,13 +677,13 @@ public final class Shell {
     /// The classic quote pack (default off, docs/spec/lexicon-and-packs.md §7.2, §4.1, §4.2): a bit of the same packs mask as the ACG pack, so a change rebuilds the engine too.
     private(set) var quotePackOn = false
     private let itPackStore: ItPackStore
-    /// The IT+AI word pack (default on, docs/spec/lexicon-and-packs.md §4.2, §4.3): parsed into the lexicon like the ACG pack, so a change rebuilds the engine.
+    /// The IT+AI word pack (default on, docs/spec/lexicon-and-packs.md §4.2, §4.3): a layer over the lexicon like the ACG pack, so a change builds another engine.
     private(set) var itPackOn = true
     private let beautyPackStore: BeautyPackStore
-    /// The beauty and skincare word pack (default on, docs/spec/lexicon-and-packs.md §4.2, §8.3): parsed into the lexicon like the IT pack, so a change rebuilds the engine.
+    /// The beauty and skincare word pack (default on, docs/spec/lexicon-and-packs.md §4.2, §8.3): a layer over the lexicon like the IT pack, so a change builds another engine.
     private(set) var beautyPackOn = true
     private let memePackStore: MemePackStore
-    /// The meme and livestream slang pack (default on, docs/spec/lexicon-and-packs.md §4.2, §9.3): parsed into the lexicon like the beauty pack, so a change rebuilds the engine.
+    /// The meme and livestream slang pack (default on, docs/spec/lexicon-and-packs.md §4.2, §9.3): a layer over the lexicon like the beauty pack, so a change builds another engine.
     private(set) var memePackOn = true
     /// The packs in the settings order: mask bit, file in the packs directory, menu title. `packMask`, the missing-file check and the menu line all read this.
     private static let packTable: [(bit: UInt32, file: String, title: String)] = [

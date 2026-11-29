@@ -120,10 +120,14 @@
 
 ### 5.4 共用部分的 handle
 
-- 用途：切換詞包時建新引擎不再重讀模型檔。`shanjie_engine_share` 在引擎自己的執行緒取出可共用的部分（只複製參照，不讀檔，微秒級）；`shanjie_engine_new_shared` 在任何執行緒用它建新引擎；`shanjie_shared_free` 釋放。做法和重排工作相同：取出在引擎的執行緒、使用在任何執行緒、handle 不借用引擎。
-- 內容（`engine::Shared`）：n-gram 模型（內含的通語 `.sjlm`、辨類 `classes.sjc`、承接 `kn.sjkn` 與兩張連文表 `trigram*.sjt3` 皆為唯讀 mmap）、會意的小模型（其 `tinylm.sjtl` 為唯讀 mmap）、常談的表（其 `.sjlm` 為唯讀 mmap）、數字表、英文後接詞表（後四樣來源引擎有載入才有），讀音表，以及資料目錄的路徑。全部是建好後不變的資料，所以來源引擎釋放之後仍可使用；`Send + Sync` 來自欄位的型別，沒有新增 `unsafe impl`：上述唯讀映射檔皆經同一個 `mmap::Mapped`（它的 `unsafe impl Send + Sync` 只讀不寫）進到模型、常談表與小模型裡；會意在 Apple 平台的可清除記憶體狀態全在 `Mutex` 裡（只有整數），`Send + Sync` 來自欄位型別。會意模型檔在小模型活著的期間一直映射著（handle 與用它建的引擎都算），所以那段時間檔案不可原地改寫或截斷（`docs/spec/models.md` §2.2）。
+- 用途：切換詞包時建新引擎不再重讀模型檔，也不再重建常開的詞庫。`shanjie_engine_share` 在引擎自己的執行緒取出可共用的部分（只複製參照，不讀檔，微秒級）；`shanjie_engine_new_shared` 在任何執行緒用它建新引擎；`shanjie_shared_free` 釋放。做法和重排工作相同：取出在引擎的執行緒、使用在任何執行緒、handle 不借用引擎。
+- 內容（`engine::Shared`）：n-gram 模型（內含的通語 `.sjlm`、辨類 `classes.sjc`、承接 `kn.sjkn` 與兩張連文表 `trigram*.sjt3` 皆為唯讀 mmap）、會意的小模型（其 `tinylm.sjtl` 為唯讀 mmap）、常談的表（其 `.sjlm` 為唯讀 mmap）、數字表、英文後接詞表（後四樣來源引擎有載入才有），讀音表，常開的詞庫（主詞庫：基底、疊加層、變調層、名單層，不含詞包列與重排保護詞）、它封頂後的結果（連同預測索引與數字合法表的主詞庫部分，建好之後才有），以及資料目錄的路徑。全部是建好後不變的資料，所以來源引擎釋放之後仍可使用；`Send + Sync` 來自欄位的型別，沒有新增 `unsafe impl`：上述唯讀映射檔皆經同一個 `mmap::Mapped`（它的 `unsafe impl Send + Sync` 只讀不寫）進到模型、常談表與小模型裡；會意在 Apple 平台的可清除記憶體狀態全在 `Mutex` 裡（只有整數），`Send + Sync` 來自欄位型別。會意模型檔在小模型活著的期間一直映射著（handle 與用它建的引擎都算），所以那段時間檔案不可原地改寫或截斷（`docs/spec/models.md` §2.2）。
 - 讀音表只在來源引擎與新引擎的詞包列都沒有單音節讀音的列時沿用（讀音表只讀單音節讀音下的單字詞，鍵是音節編號，詞包的音節編號接在基底之後）；否則照 `load_lm` 從詞庫與檔案重建。出貨的五個詞包都沒有單音節的列（`core/tests/engine_share.rs` 斷言）。
-- `new_shared` 等同 `new_packs`（資料目錄是來源引擎的）之後接 `load_lm`、`load_tinylm`、`load_colloquial`：詞庫（`mcbpmf-data.txt`、`overlay-add.tsv`、`sandhi-add.tsv`、`names-add.tsv` 逐行讀；啟用的詞包檔整檔讀進一份暫時的文字，引擎交出之前釋放；詞包的詞留在詞庫裡成為詞索引上的位元，不留詞包文字）、封頂詞庫（再逐行讀 `overlay-add.tsv`、`names-add.tsv`，不留它們的文字）、讀音表（不能沿用時，逐行再讀 `mcbpmf-data.txt`）、預測索引、數字的合法表與詞、常談的詞集、中英混合詞表、降權表與重排保護詞照從檔案建的做法重建；`demote.tsv`、`variant-order.tsv`、`rerank-protect.tsv`、`mixed-words.tsv` 與 `std-exempt.tsv`（讀音表沿用時也讀一次並解析）照讀。不重讀的只有上面列的模型與表。
+- `new_shared` 的結果等同 `new_packs`（資料目錄是來源引擎的）之後接 `load_lm`、`load_tinylm`、`load_colloquial`，輸出逐鍵相同（`core/tests/engine_share.rs`）。它建的只有詞包那一層（`docs/spec/lexicon-and-packs.md` §1.5）：詞包層、層的封頂、預測索引與數字合法表的層部分、數字後接詞裡被層改掉的詞；常談的 k 直接讀引擎自己帶層的詞庫；中英混合詞表、降權表與重排保護詞對疊好的詞庫重做。
+  - 讀的檔：啟用的詞包檔（整檔讀進一份暫時的文字，引擎交出之前釋放；層記著封頂與常談 k 要的資料，不留詞包文字）、`demote.tsv`、`variant-order.tsv`、`rerank-protect.tsv`、`mixed-words.tsv` 與 `std-exempt.tsv`（讀音表沿用時也讀一次並解析）。
+  - 不讀的檔：模型與表（上面列的），以及常開詞庫與封頂用的四個檔 `mcbpmf-data.txt`、`overlay-add.tsv`、`sandhi-add.tsv`、`names-add.tsv`。所以取出共用部分之後這四個檔壞掉或不見，`new_shared` 不會發現（從檔案建的 `new_packs`，與 `load_lm` 重新封頂時，照舊逐行讀 `overlay-add.tsv`、`names-add.tsv`）。
+  - 例外：讀音表不能沿用而要重建時（上一條），重建照 `load_lm` 的做法逐行讀 `mcbpmf-data.txt`，讀不了回 3。出貨的詞包不會走到這裡。
+  - 詞包檔不得有 `colloq` 列（第三聲常談列）：層的建構遇到就失敗，回 3（`docs/spec/lexicon-and-packs.md` §1.5）。
 - 全有或全無：每一步都成功才回 0；任何一步失敗回非 0、`*out` 是 NULL，已建好的部分全部丟掉，不會交出「有詞庫、沒有模型」的引擎。這一點和從檔案建不同（那條路的 `load_lm`、`load_tinylm`、`load_colloquial` 各自失敗時引擎仍留著）。所以回 0 時，handle 裡有的每一樣在新引擎上都算載入成功。
 - 新引擎的狀態和 `new_packs` ＋ 三個 `load_*` 都成功之後相同：設定都是核心預設值，選字記憶沒有開檔；殼照現在把每一個設定重送一遍。輸出（解碼、候選、預測）和同一個遮罩從檔案建的引擎逐鍵相同（`core/tests/engine_share.rs`）。
 - 所有權：`share` 交出的每個 handle 由呼叫端恰好 `shanjie_shared_free` 一次。同一個 handle 可以給好幾次 `new_shared` 用，一次一個呼叫。`shared_free` 只能在用它的每一個 `new_shared` 都返回之後呼叫。
@@ -139,7 +143,7 @@
 - `load_colloquial`（常談表）與 `load_lm`、`load_tinylm` 的先後無關；它會讓進行中的重排工作作廢。
 - 語意校正強度（`set_rerank_level`）在沒有小模型時也記下；`load_lm`、`load_tinylm` 保留它。殼在每次建引擎、`load_tinylm` 之後送一次存起來的強度。
 - 設定函式在每次建立引擎之後都要呼叫一遍（重建的引擎一律從核心預設值開始）；`set_left_context` 在可能開始組字的鍵之前呼叫（沒有修飾鍵或只有 Shift 的字元鍵而且不在組字中；不是每個鍵），核心在送出、重設、碼 4、規則 22 直通之後自己清掉前文；沒有先呼叫就在空組字區開始組字時（例如 Ctrl+\、Backspace 刪到空之後），核心在這個鍵進來時把前文清掉，舊前文不會用在新的組字上；`set_learning` 由殼在每個按鍵之前取樣隱私閘門後呼叫。
-- 換排列、換詞包（建立時的參數）要建另一個引擎；詞包的詞在建立時併入詞庫，所以開關在引擎生命期內固定。換詞包時可以先在引擎的執行緒 `share`，在另一條執行緒 `new_shared`（§5.4），新引擎建好後再釋放舊的；`new_shared` 回 0 的引擎已經載入了模型、小模型與常談表（handle 裡有的），不必再呼叫 `load_*`，設定照樣要重送。
+- 換排列、換詞包（建立時的參數）要建另一個引擎；詞包的詞在建立時疊在常開的詞庫上（`docs/spec/lexicon-and-packs.md` §1.5），開關在引擎生命期內固定。換詞包時可以先在引擎的執行緒 `share`，在另一條執行緒 `new_shared`（§5.4），新引擎建好後再釋放舊的；`new_shared` 回 0 的引擎已經載入了模型、小模型與常談表（handle 裡有的），不必再呼叫 `load_*`，設定照樣要重送。
 - `set_profile` 在載入語言模型之前設定也會被記住，載入後生效。
 
 ### 6.2 建立時的預設值

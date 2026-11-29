@@ -42,7 +42,7 @@
 ### 2.3 異體排序表（`variant-order.tsv`）
 
 - 格式：每行 `讀音<TAB>少用寫法<TAB>常用寫法<TAB>來源`，讀音用詞庫寫法（音節以 `-` 相接）；空行與 `#` 行略過。意思：這個讀音下，少用寫法的分數不高於常用寫法的分數減 `VARIANT_GAP` = 0.01，即 `min(原分數, 常用寫法在同一讀音下的最高分 − 0.01)`。出貨的檔有 35 組。
-- 載入規則（Rust `VariantOrder::parse`、Python `load_variant_order` 一樣嚴格）：剛好 4 欄、欄位首尾沒有空白類字元、同一個（讀音, 少用寫法）只能一行、少用 ≠ 常用、某行的常用寫法不能是另一行的少用寫法（不連鎖）；兩個寫法在這個讀音下都要存在於載入後的詞庫（基底或任一疊加層），否則引擎建立失敗（回傳 3）。缺檔也是 3。不帶表的 `Lexicon::parse` 行為不變。
+- 載入規則（Rust `VariantOrder::parse`、Python `load_variant_order` 一樣嚴格）：剛好 4 欄、欄位首尾沒有空白類字元、同一個（讀音, 少用寫法）只能一行、少用 ≠ 常用、某行的常用寫法不能是另一行的少用寫法（不連鎖）；兩個寫法在這個讀音下都要是常開詞庫的列（基底、`overlay-add.tsv`、`sandhi-add.tsv` 或 `names-add.tsv`；詞包的列不算），否則引擎建立失敗（回傳 3）。資料規則：這張表不點名只有詞包才有的寫法，因為常開詞庫先獨立建好、詞包是疊在上面的一層（`docs/spec/lexicon-and-packs.md` §1.5），那樣的一列不管詞包開不開都載入失敗；`core/tests/pack_layer.rs` 的 `every_shipped_variant_order_row_holds_without_a_pack` 斷言出貨的表每一列在不帶詞包的詞庫上成立，`a_variant_order_row_naming_a_spelling_only_the_layer_has_fails_the_load` 固定失敗的情形。詞包列也不能是某一列的寫法之一：同一個（讀音, 詞）是重複列。缺檔也是 3。不帶表的 `Lexicon::parse` 行為不變。
 - 套用三次：
   1. 未封頂詞庫，各讀音排序之前（`Lexicon::parse_with_variants`），候選窗的詞庫段因此常用寫法在前。
   2. 封頂之後（`CappedLexicon::with_packs`、`readings()`、Python `cap_overlay`）再套一次：常用寫法若是疊加層的詞，封頂可能把它壓到少用寫法下面。
@@ -64,12 +64,13 @@
 - 詞包列寫在詞包檔（目前 `acg-add.tsv`、`quotes-add.tsv`、`it-add.tsv`、`meme-add.tsv`、`beauty-add.tsv`）的第 4 欄標籤。只有動漫詞包（`PACK_OOV`）的列用到下面的強制標籤 `acg-oov`；資訊、迷因、美妝詞包等照一般疊加層封頂。
 - **強制詞**（第 4 欄 `acg-oov`）：解碼時被當成通語不認得的詞，分數就是詞包檔給的值，不封頂、不扣罰分。具體地，每個要用詞 id 的地方一律改用 `CappedLexicon::model_id`（強制詞回 `None`，其他詞回 `Lm::word_id`）：解碼的詞項與句尾項、解碼狀態記下的前一詞與前前詞、段落開頭的固定詞或前文詞、右邊接續的固定詞（`End::Next`）、`Engine::total_score` 走路徑的每個詞（`word3_in`／`eos3_in`／`word_learned_by_id` 吃 `Option<u32>`）。Python `cap_overlay` 與 `decode` 對同一組字串照樣當未知詞。
 - **非強制的詞包詞**（第 4 欄 `acg`）：照一般疊加層封頂，`model_id` 是 `Lm::word_id`；唯一差別是通語沒看過的（次數 0）不扣 `UNSEEN_OVERLAY_PENALTY`。
+- 哪些詞是強制詞、哪些是 `PACK_OOV` 詞包的詞，由詞包層在建立時記下（依字串，`Lexicon::with_layer_exempt`：`PACK_OOV` 的詞包先讀，它們的列是文字的前綴），引擎封頂時從層讀，不留詞包文字；`acg-oov` 標籤只在 `PACK_OOV` 詞包的列上有意義。
 - 不受影響的地方：`history()`（左邊前文以詞包詞結尾時仍記那個字串，只有拿它算分的地方經 `model_id` 變成未知詞）、候選窗、預測列、學習、降權表、會意的輸入、常談項。
 - 強制詞的集合由詞包建置工具標出，規則：
   - 處置讀音＝詞包碰撞表中有指定第一名（`first_named`）的讀音，加上讓位清單 `acg-yield.tsv` 的讀音；處置讀音上的每個詞包字串是候選強制詞，以字串封閉（同字串在別的讀音上的列也標）。
   - 排第一（`first_named`）、通語認得（凍結次數 > 0）、而且封頂分數 `log10(c/N)` ≥ `S_len − 0.5` 的字串不強制，保留通語統計；它若在別的處置讀音上排在後面，照樣強制。強制列排在「沒強制的第一名封頂後的分數」之下。
 - 詞包列的分級分數（`build_acg_pack.py regrade`）：`g(w) = max(S_len, log10(c(w)/N) + B)`，`S_len` 依字數（基底同字數詞條分數的第 25 百分位；2 字 −7.17、3 字 −7.04、4 字 −6.61），`c`、`N` 取自凍結次數表 `acg-counts.tsv`（只有子命令 `freeze-counts` 會寫，檔雜湊釘在工具裡；一般建置只讀它，不看 `data/lm` 是哪一版），不在表裡的詞一律 `S_len`；`B` = 0（出貨值）。同一讀音內先依處置名次、再依原分數排，第 i 列 = `min(分級值, 第 i−1 列 − TIE)`（`TIE` = 1e-6），所以分級只會整個讀音一起抬高或壓低，不改讀音內先後。原本相對 `S_len` 的差距只可能是 0、0.5（「一」「不」變調列）、3.0（`NEW_BEHIND_SHIPPED`：新詞在已出貨詞的讀音上只當候選）、3.5；重算時變調列減 0.5，扣過 3.0 的列再扣 3.0（處置第一名不扣），讓位清單上的（讀音, 詞）再扣 3.0。`regrade` 不改任何列的讀音與詞，只換分數。
-- 封頂的輸入（`Engine::install_lm`，`CappedLexicon::with_word_masks`）：`overlay-add.tsv` 與 `names-add.tsv` 各逐行（以 `\n` 或 `\r\n` 結尾，行尾處理同 `str::lines`）串流讀進同一個緩衝，第 2 欄的詞記成 `Lexicon` 詞索引（`by_word`）上的位元遮罩，再與詞包位元表（`pack_all_bits` 與 `pack_extra` 裡的詞，見 `docs/spec/lexicon-and-packs.md` §1.3）取聯集；強制與動漫詞包的判斷讀 `pack_oov_bits`、`pack_forced_bits`。檔案缺或不是 UTF-8 是載入失敗（C ABI 回 3）。結果與把這些檔與詞包文字交給 `CappedLexicon::with_packs` 逐欄相同；建好封頂詞庫之後，遮罩與降權表隨即釋放，不留到讀音表與預測索引建置之時。
+- 封頂的輸入（`Engine::install_lm`，`CappedCore::with_word_masks`，再由 `CappedLexicon::layered` 疊上詞包層）：`overlay-add.tsv` 與 `names-add.tsv` 各逐行（以 `\n` 或 `\r\n` 結尾，行尾處理同 `str::lines`）串流讀進同一個緩衝，第 2 欄的詞記成主詞庫詞索引（`by_word`）上的位元遮罩；詞包的詞、強制與動漫詞包的判斷由詞包層自己記著（`ROW_PACK`、`ROW_EXEMPT`、`ROW_FORCED`，`docs/spec/lexicon-and-packs.md` §1.4、§1.5），不再與遮罩取聯集。檔案缺或不是 UTF-8 是載入失敗（C ABI 回 3）。結果與把這些檔與詞包文字交給 `CappedLexicon::with_packs` 逐項相同（查詢層級：每個讀音的封頂條目與分數、降權、強制詞；`core/tests/pack_layer.rs`、`core/src/lm.rs` 的測試）；建好封頂詞庫之後，遮罩與降權表隨即釋放，不留到讀音表與預測索引建置之時。
 - 關閉詞包時全部行為與沒有這個機制逐位元組相同。
 - 取捨：強制詞才當未知詞，因為通語認得的名字（出現上百次）當成未知會丟掉它自己的二元組與接續機率，詞包加分補不回；而同音名字的順序要由詞包的分數排定時，詞包詞不能被通語的統計蓋過。
 

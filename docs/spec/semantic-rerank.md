@@ -192,8 +192,8 @@ k（前文鍵）怎麼來見 5.2。k 對版本 1 到 4 的模型：`SENTINEL`（
 
 ### 4.6 載入、打包、CLI 與重播
 
-- `Engine::load_colloquial(path)`：k 的詞集直接取自引擎自己的 `Lexicon`（`Colloquial::with_table_lexicon`，`Lexicon::is_overlay_only`；引擎建立時的 `mcbpmf-data.txt`、`overlay-add.tsv` 與詞包列都已併在裡面），不再重讀這兩個檔；可在 `load_lm`、`load_tinylm` 之前或之後呼叫。失敗（沒有詞庫資料夾，或 `colloquial.sjlm` 讀不到或格式錯）回 `LoadFailed`，原本的表（或沒有）保持不變，並作廢進行中的工作。載入常談表的額外尖峰記憶體見 `docs/spec/lexicon-and-packs.md` §1.3 的量測。
-- 表與詞集分開：讀進來的表（`ColloquialTable`，建好後不變）可以由多個引擎共用（`Arc`）；k 的詞集在每個引擎自己的 `Lexicon` 裡（`overlay_bits`、`overlay_extra`；`OverlayMask::Bits(Arc<Lexicon>)`），所以依每個引擎自己的詞包各有一份，不另外配置集合。`Colloquial::with_table`（`OverlayMask::Set`）保留給沒有 `Lexicon` 的測試與工具。從另一個引擎的共用部分建引擎（`Engine::new_shared`，`docs/spec/c-abi.md` §5.4）時沿用來源引擎的表、詞集取自新引擎自己的 `Lexicon`，和 `load_colloquial` 是同一段程式（`Engine::colloquial_on`）。
+- `Engine::load_colloquial(path)`：k 的詞集直接取自引擎自己的 `Lexicon`（`Colloquial::with_table_lexicon`，`Lexicon::is_overlay_only`；引擎建立時的 `mcbpmf-data.txt`、`overlay-add.tsv` 與詞包層都在那份詞庫裡），不再重讀這兩個檔，引擎也不留詞包文字；可在 `load_lm`、`load_tinylm` 之前或之後呼叫。失敗（沒有詞庫資料夾，或 `colloquial.sjlm` 讀不到或格式錯）回 `LoadFailed`，原本的表（或沒有）保持不變，並作廢進行中的工作。載入常談表的額外尖峰記憶體見 `docs/spec/lexicon-and-packs.md` §1.3 的量測。
+- 表與詞集分開：讀進來的表（`ColloquialTable`，建好後不變）可以由多個引擎共用（`Arc`）；k 的詞集是詞庫上的位元，不另外配置集合：主詞庫的 `overlay_bits`（以主詞庫的 `by_word` 為索引，建好後不變）由所有引擎共用；詞包層有自己的位元（以層的 `by_word` 為索引，每個引擎一份）。`is_overlay_only` 在帶層的詞庫上先查層、再查主詞庫（`docs/spec/lexicon-and-packs.md` §1.5），所以詞包的詞算不算 k 與整份文字建的詞庫逐詞相同（`core/tests/pack_layer.rs` 對 32 種遮罩比過每個詞）。`Colloquial::with_table`（`OverlayMask::Set`）保留給沒有 `Lexicon` 的測試與工具。從另一個引擎的共用部分建引擎（`Engine::new_shared`，`docs/spec/c-abi.md` §5.4）時沿用來源引擎的表、詞集取自新引擎自己帶層的 `Lexicon`，和 `load_colloquial` 是同一段程式（`Engine::colloquial_on`）。
 - FFI `shanjie_engine_load_colloquial(engine, path)`：回傳碼同 `load_tinylm`（見 7）；子程序輸出不帶路徑。
 - App：殼的 `build()` 在 `load_tinylm` **成功之後**才載入 `Resources/colloquial.sjlm`；失敗只記一行（靜態字串加回傳碼），照沒有常談表重排。沒有獨立的設定開關：跟著語意校正開關與強度走。
 - selftest（8.4）要求常談在效：載入回 0，且在聊天、標準強度、前文「這間店的蛋糕很好吃」下打 dev302 第 108 列的讀音，第一次顯示是「你要不要嚐嚐看」（n-gram 與不帶常談的重排都是「你要不要常常看」）。
