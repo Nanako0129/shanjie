@@ -3252,6 +3252,10 @@ h2 {
   max-width: 740px;
 }
 
+.faq-body p + p {
+  margin-top: 10px;
+}
+
 .faq-body ul {
   margin: 10px 0 0;
   padding-left: 1.3em;
