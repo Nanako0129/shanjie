@@ -1488,22 +1488,14 @@ impl TinyLm {
         TinyLm::parse_backed_with_backend(raw, default_logits_backend())
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_vendor = "apple"))]
     fn parse_with_route_a(bytes: &[u8]) -> Result<TinyLm, TinyLmError> {
-        #[cfg(target_vendor = "apple")]
-        let be = LogitsBackend::RouteA;
-        #[cfg(not(target_vendor = "apple"))]
-        let be = LogitsBackend::Plain;
-        TinyLm::parse_backed_with_backend(SjtlBytes::Mem(bytes.to_vec()), be)
+        TinyLm::parse_backed_with_backend(SjtlBytes::Mem(bytes.to_vec()), LogitsBackend::RouteA)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_vendor = "apple"))]
     fn load_with_route_a(path: &Path) -> Result<TinyLm, TinyLmError> {
-        #[cfg(target_vendor = "apple")]
-        let be = LogitsBackend::RouteA;
-        #[cfg(not(target_vendor = "apple"))]
-        let be = LogitsBackend::Plain;
-        TinyLm::parse_backed_with_backend(SjtlBytes::Map(map_bounded(path)?), be)
+        TinyLm::parse_backed_with_backend(SjtlBytes::Map(map_bounded(path)?), LogitsBackend::RouteA)
     }
 
     #[cfg(all(test, target_arch = "aarch64", target_os = "macos"))]
@@ -1833,15 +1825,18 @@ impl TinyLm {
             return Ok(vec![0.0; seqs.len()]);
         }
         let groups = group_by_effective_prefix(&seqs);
-        // §3.2 (rev 6.4): on Apple Accelerate, small models (`d < APPLE_PREFIX_KV_MIN_D`) can cross
-        // Accelerate's small-matrix micro-kernel boundary when prefix/suffix row counts shrink; fall
-        // back to `ll_batch` without running the §3.2/§3.3 split. `Backend::Plain` is unrestricted.
+        // §3.2 (rev 6.5): on Apple Accelerate, small models (`d < APPLE_PREFIX_KV_MIN_D`) can cross
+        // Accelerate's small-matrix micro-kernel boundary when prefix/suffix row counts shrink;
+        // on all backends, skip the prefix-KV split when fewer than `MIN_SAVED_PREFIX_ROWS` prefix
+        // rows are saved (prefix pass weight-reread overhead exceeds savings). Both `apple_small_model`
+        // and `short_prefix` fall back to `ll_batch` without running the §3.2/§3.3 split.
         #[cfg(target_vendor = "apple")]
         let apple_small_model = be == Backend::Accelerate && self.d < APPLE_PREFIX_KV_MIN_D;
         #[cfg(not(target_vendor = "apple"))]
         let apple_small_model = false;
-        // §3.1 singleton fast path + §3.2 Apple small-model gate: run single-pass `ll_batch`.
-        if apple_small_model || !groups.iter().any(|g| g.members.len() >= 2) {
+        let short_prefix = saved_prefix_rows(&groups) < MIN_SAVED_PREFIX_ROWS;
+        // §3.1 singleton fast path + §3.2 Apple small-model & short-prefix gates: run single-pass `ll_batch`.
+        if apple_small_model || short_prefix || !groups.iter().any(|g| g.members.len() >= 2) {
             let mut out = Vec::with_capacity(seqs.len());
             for chunk in seqs.chunks(BATCH) {
                 out.extend(self.ll_batch(be, chunk));
@@ -2328,7 +2323,7 @@ impl TinyLm {
     ///   or `SVL != 64`), drops any pin, counts `logits_sme_fallback`, restores `emb` into a temporary
     ///   heap buffer, and runs Route A (F8b).
     /// - `LogitsBackend::RouteA`: counts `logits_route_a` and runs `mul` (where `gemm` pads `m == 1` to `2`).
-    fn mul_logits(&self, be: Backend, a: &[f32], c: &mut [f32], dims: (usize, usize, usize)) {
+    fn mul_logits(&self, #[cfg_attr(not(target_vendor = "apple"), allow(unused_variables))] be: Backend, a: &[f32], c: &mut [f32], dims: (usize, usize, usize)) {
         #[cfg(target_vendor = "apple")]
         if be == Backend::Accelerate {
             use std::sync::atomic::Ordering::Relaxed;
@@ -2439,27 +2434,46 @@ fn gelu(be: Backend, x: &mut [f32]) {
     x.iter_mut().zip(&t).for_each(|(v, t)| *v = 0.5 * *v * (1.0 + t));
 }
 
-/// ITEM-E §3.2 (rev 6.4 / 6.4.1): minimum model dimension `d` for which Apple `Backend::Accelerate`
+/// ITEM-E §3.2 (rev 6.5): minimum model dimension `d` for which Apple `Backend::Accelerate`
 /// runs the §3.2/§3.3 shared prefix-KV and shared first-token logits split.
 ///
-/// Measured on Apple M6 / macOS 27.0 (identical under both MULTI and SINGLE BLAS threading):
-/// - Small-matrix micro-kernel switches (up to 4,235 ULP vs larger `m`): `d = 16` at `m < 16`,
-///   `d = 32` at `m <= 11`, `d = 64` at `m*k*n <= 24,576` (`proj`/`qkv`/`logits`), and `d = 96`
-///   (`proj`) at `m = 2`.
-/// - Single 0-ULP equivalence class ranges measured:
-///   - `d = 128`: `proj`/`qkv`/`fc1`/`fc2` and `logits(V=120, 256)` measured for `m = 2..=128`.
-///   - `d = 256` and `d = 384`: `proj` measured for `m = 2..=600`.
-///   - `d = 512` (shipped `tinylm.sjtl`): `qkv`/`proj`/`fc1`/`fc2` measured for `m = 2..=1024`,
-///     and `logits(V=10378)` measured for `m = 2..=128`.
+/// Measured on Apple M6 / macOS 27.0 (identical under MULTI and SINGLE BLAS threading):
+/// - Small-matrix micro-kernel switches up to 4,235 ULP: `d = 16` at `m < 16`, `d = 32` at
+///   `m <= 11`, `d = 64` at `m*k*n <= 24,576`, and `d = 96` `proj` at `m = 2`.
+/// - Single 0-ULP class ranges:
+///   - `d = 128`: all 5 shapes (`proj`/`qkv`/`fc1`/`fc2`/`logits(V=120,256)`) `m = 2..=128`.
+///   - `d = 256`/`384`: `proj` `m = 2..=600`.
+///   - `d = 512` (shipped `tinylm.sjtl`): all 5 shapes (`qkv`/`proj`/`fc1`/`fc2` `m = 2..=1024`,
+///     `logits(V=10378)` `m = 2..=128`).
 ///
-/// The threshold is set to `256` rather than `128` because `d = 128` `proj` at `m = 2` is
-/// `m*k*n = 32,768` (only 1.3x above M6's `24,576` switch point, and M1–M3 CI runners are
-/// unmeasured), while `d = 256` at `m = 2` is `131,072` and the shipped model (`d = 512`) is
-/// `524,288`. Consequently, on Apple `Backend::Accelerate`, batch-composition invariance of `(k, c)`
-/// scores holds only for `d >= 256` (small models `d <= 96` can still vary with batch size on
-/// Accelerate, matching pre-ITEM-E behavior). `Backend::Plain` is unrestricted.
+/// Measured on GitHub macOS runner (Apple M1, Route A, identical under MULTI and SINGLE BLAS
+/// threading):
+/// - `d = 256` `fc1` (`K = 256, N = 1024, trans_b = false`) switches to a different micro-kernel
+///   at `m = 2..=16` and 16-row tail blocks of larger `m` (59/1024 elements differ, max 50 ULP).
+/// - Measured shapes for `d = 128`, `384`, `512` and other `d = 256` shapes are single-class.
+///
+/// `d = 512` has all 5 shapes measured single-class and row-position-invariant on both M1 and M6,
+/// and shipped `tinylm.sjtl` on M1 `dev302` has 0 differences across all 236 rows. Dimensions below
+/// 512 are unverified across all shapes on at least one Apple Silicon generation, so Apple
+/// `Backend::Accelerate` batch-composition invariance holds only for `d >= 512`; `Backend::Plain`
+/// is unrestricted.
 #[cfg(target_vendor = "apple")]
-const APPLE_PREFIX_KV_MIN_D: usize = 256;
+const APPLE_PREFIX_KV_MIN_D: usize = 512;
+
+/// ITEM-E §3.2 (rev 6.5): minimum prefix rows saved (`saved_prefix_rows(&groups)`) required to
+/// enter the §3.2/§3.3 shared prefix-KV + shared first-token logits split (applies to ALL
+/// backends: Apple SME, Apple Route A, and `Backend::Plain`).
+///
+/// Measured on M1 runner `dev302`:
+/// - 177/236 rows have `[BOS]`-only prefix (`r_pre = 1`, `saved = 7` for 8 candidates), where the
+///   prefix pass rereads all 4 linear layers (~5.6 ms p50) to save ~1.7 ms, regressing `dev302`
+///   p50 by +16–25% and adding ~6 MiB allocator dirty pages.
+/// - Sweeping 0/8/16/32/64/96 on the M1 runner, threshold 32 runs 59 rows via shared prefix-KV,
+///   improves `dev302` p50 by 0.83 ms vs commit 1, improves p95 by 3.8–5.7 ms, keeps RSS delta at
+///   +1.7 MiB, and produces byte-identical picks (8/16/32 partition `dev302` identically, so 32
+///   leaves headroom).
+/// - `Backend::Plain` is row-count-invariant so applying this gate changes zero score bits.
+const MIN_SAVED_PREFIX_ROWS: usize = 32;
 
 /// Test-only (ITEM-E §5 #3 rev 6.4): thread-local counter of invocations that actually enter
 /// the §3.2/§3.3 shared prefix-KV + shared first-token logits path (not `pub`, not in `PurgeableStats`).
@@ -2505,6 +2519,13 @@ fn group_by_effective_prefix(seqs: &[(Vec<u32>, usize)]) -> Vec<PrefixGroup> {
         }
     }
     groups
+}
+
+/// Prefix rows saved across `groups` by running each shared prefix `[BOS] + k_eff` (including
+/// `[BOS]`, after per-candidate truncation to `ctx - 1 - |c|`) once instead of once per member
+/// (ITEM-E §3.2 rev 6.5).
+fn saved_prefix_rows(groups: &[PrefixGroup]) -> usize {
+    groups.iter().map(|g| g.members.len().saturating_sub(1) * g.prefix.len()).sum()
 }
 
 /// Which of `cands` (the n-gram's first candidates of one stretch; `syl` are the readings its first one used, `Lexicon::path_readings`) the rerank must not choose (docs/spec/decoder.md §3.6
@@ -4240,6 +4261,7 @@ mod tests {
 
         let ra = TinyLm::load_with_route_a(&path).unwrap();
         assert_eq!(ra.logits_backend(), LogitsBackend::RouteA);
+        #[cfg_attr(not(all(target_arch = "aarch64", target_os = "macos")), allow(unused_variables))]
         let ra_bits = check_model("RouteA", &ra);
         assert!(ra.purgeable_stats().logits_route_a > 0);
         assert_eq!(ra.purgeable_stats().logits_sme, 0);
@@ -4782,6 +4804,7 @@ mod tests {
         assert_eq!(sigmask::call_count() - before, 1, "exp_into(Accelerate) must enter with_signals_blocked");
 
         // 4. All 5 SME compute entries (and verify rdsvl is NOT wrapped)
+        #[cfg_attr(not(all(target_arch = "aarch64", target_os = "macos")), allow(unused_mut))]
         let mut sme_checked = 0usize;
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         if tinylm_sme::sme_available() {
@@ -5283,12 +5306,12 @@ mod tests {
         assert_eq!(g_v6[1].prefix, vec![BOS, 5, 6, 39, 7, 8, 9]); // truncated past first [SEP]
     }
 
-    /// ITEM-E §3.1–§3.3 / §5 #3 (rev 6.4): prefix-KV + shared first-token logits matches
+    /// ITEM-E §3.1–§3.3 / §5 #3 (rev 6.5): prefix-KV + shared first-token logits matches
     /// per-candidate `ll_many_with` bit-for-bit across v1 & v6 models (`F32` & `Int8`), short &
     /// long keys, mixed/singleton/shared groups, UNK, `[SEP]`, empty candidates, `ctx - 1`
     /// boundary, and `TooLong`:
     /// - `Backend::Plain` (all platforms): both `d = 64` and `d = 256` random v1 & v6 models.
-    /// - Apple `RouteA` & `Sme`: `d = 256` random v1 & v6 models (`d >= APPLE_PREFIX_KV_MIN_D`)
+    /// - Apple `RouteA` & `Sme`: `d = 512` random v1 & v6 models (`d >= APPLE_PREFIX_KV_MIN_D`)
     ///   plus shipped `data/lm/tinylm.sjtl` (`d = 512`).
     #[test]
     fn item_e_prefix_kv_matches_per_candidate_bit_for_bit() {
@@ -5297,8 +5320,10 @@ mod tests {
 
         let check_model = |label: &str, m: &TinyLm, be: Backend, is_v6: bool| {
             let ctx = m.ctx();
-            let short_k = word(&[0, 1, 2]);
+            // 7 chars -> pre_len = 8; with 6 cands, saved = 5 * 8 = 40 >= MIN_SAVED_PREFIX_ROWS (32).
+            let short_k = word(&[0, 1, 2, 3, 4, 5, 6]);
             let long_k: String = (0..ctx - 1).map(|i| ch((i % 30) as u32)).collect();
+            // 8 chars -> pre_len = 9; with 5 cands, saved = 4 * 9 = 36 >= MIN_SAVED_PREFIX_ROWS (32).
             let unk_k: String = [ch(1), '\u{9fff}', ch(2), ch(3), '\u{9fff}', ch(4), ch(5), ch(6)].into_iter().collect();
 
             let c1a = word(&[10]);
@@ -5315,24 +5340,27 @@ mod tests {
 
             // (case_name, expect_shared_path_call, k, cands)
             let mut cases: Vec<(&str, usize, String, Vec<String>)> = vec![
-                // Single shared group: short k, mixed lengths 1..4, shared first token
+                // Single shared group: short k, mixed lengths 1..4, shared first token (saved = 40 >= 32)
                 ("short_k_shared", 1, short_k.clone(), vec![c1a.clone(), c1b.clone(), c2a.clone(), c3a.clone(), c4a.clone(), c2b.clone()]),
-                // Mixed multi-candidate groups + singleton group under full-length k
+                // Mixed multi-candidate groups + singleton group under full-length k (saved >= 92)
                 ("long_k_mixed", 1, long_k.clone(), vec![c1a.clone(), c2a.clone(), c1b.clone(), c3a.clone(), c2b.clone(), c4a.clone(), c1c.clone()]),
                 // All-singleton groups (exercises singleton fast path -> delta == 0)
                 ("long_k_singletons", 0, long_k.clone(), vec![c1a.clone(), c2a.clone(), c3a.clone(), c4a.clone()]),
-                // UNK in k and c + shared first token across 5 candidates
+                // UNK in k and c + shared first token across 5 candidates (saved = 36 >= 32)
                 ("unk_and_shared_first", 1, unk_k, vec![c1a.clone(), c2a.clone(), c2b.clone(), c_unk1, c_unk2]),
-                // Empty candidate mixed with shared-prefix non-empty candidates
+                // Empty candidate mixed with shared-prefix non-empty candidates (saved >= 61)
                 ("empty_mixed", 1, long_k.clone(), vec![String::new(), c1a.clone(), c1b.clone(), c2a.clone(), c2b.clone()]),
                 // SEC-11 all-empty candidates (short-circuits before counter -> delta == 0)
                 ("all_empty", 0, long_k.clone(), vec![String::new(), String::new()]),
-                // Exact ctx - 1 candidate (k truncated to empty => [BOS] only) alongside shorter candidates
+                // Exact ctx - 1 candidate (k truncated to empty => [BOS] only) alongside shorter candidates (saved >= 59)
                 ("ctx_minus_1_boundary", 1, long_k.clone(), vec![c_max, c2a.clone(), c2b.clone(), c3a.clone(), c3b.clone()]),
             ];
 
             if is_v6 {
-                let k_sep_short: String = [ch(0), SEP_CHAR, ch(1), ch(2)].into_iter().collect();
+                // 11 chars -> pre_len = 12; with 4 cands, saved = 3 * 12 = 36 >= MIN_SAVED_PREFIX_ROWS (32).
+                let k_sep_short: String = [ch(0), SEP_CHAR, ch(1), ch(2), ch(3), SEP_CHAR, ch(4), ch(5), ch(6), ch(7), ch(8)]
+                    .into_iter()
+                    .collect();
                 let k_sep_long: String = (0..ctx - 1)
                     .map(|i| if i % 4 == 1 { SEP_CHAR } else { ch((i % 30) as u32) })
                     .collect();
@@ -5344,6 +5372,14 @@ mod tests {
 
             for (case_name, want_shared, k, owned_cands) in &cases {
                 let cands: Vec<&str> = owned_cands.iter().map(String::as_str).collect();
+                if *want_shared == 1 {
+                    let seqs: Vec<_> = cands.iter().map(|c| m.sequence(k, c).unwrap()).collect();
+                    let saved = saved_prefix_rows(&group_by_effective_prefix(&seqs));
+                    assert!(
+                        saved >= MIN_SAVED_PREFIX_ROWS,
+                        "{label} [{be:?}] case={case_name}: test input saved={saved} < MIN_SAVED_PREFIX_ROWS={MIN_SAVED_PREFIX_ROWS}"
+                    );
+                }
                 let items: Vec<(&str, &str)> = cands.iter().map(|&c| (k.as_str(), c)).collect();
                 let want = m.ll_many_with(be, &items).unwrap();
                 let before = prefix_kv_counter::count();
@@ -5374,54 +5410,50 @@ mod tests {
             }
         };
 
-        // Backend::Plain (all platforms): d = 64 (random_file scale) AND d = 256 random v1 & v6 models.
-        let models_d64: [(&str, Vec<u8>, bool); 4] = [
-            ("v1_f32_d64", random_file_dims(Store::F32, 2, 4, 64, 12, 120), false),
-            ("v1_q8_d64", random_file_dims(Store::Int8, 2, 4, 64, 12, 120), false),
-            ("v6_f32_d64", random_file_v6(Store::F32, 2, 4, 64, 16, 120, 12, 3), true),
-            ("v6_q8_d64", random_file_v6(Store::Int8, 2, 4, 64, 16, 120, 12, 3), true),
+        // Backend::Plain (all platforms): d = 64 (random_file for v1, random_file_v6 for v6) AND d = 256 random v1 & v6 models.
+        let models_plain: [(&str, Vec<u8>, bool); 8] = [
+            ("v1_f32_d64", random_file(false), false),
+            ("v1_q8_d64", random_file(true), false),
+            ("v6_f32_d64", random_file_v6(Store::F32, 2, 4, 64, 32, 120, 28, 4), true),
+            ("v6_q8_d64", random_file_v6(Store::Int8, 2, 4, 64, 32, 120, 28, 4), true),
+            ("v1_f32_d256", random_file_dims(Store::F32, 2, 4, 256, 32, 120), false),
+            ("v1_q8_d256", random_file_dims(Store::Int8, 2, 4, 256, 32, 120), false),
+            ("v6_f32_d256", random_file_v6(Store::F32, 2, 4, 256, 32, 120, 28, 4), true),
+            ("v6_q8_d256", random_file_v6(Store::Int8, 2, 4, 256, 32, 120, 28, 4), true),
         ];
-        for (name, bytes, is_v6) in &models_d64 {
+        for (name, bytes, is_v6) in &models_plain {
             let m_plain = TinyLm::parse(bytes).unwrap();
             check_model(&format!("{name}/plain"), &m_plain, Backend::Plain, *is_v6);
         }
 
-        let models_d256: [(&str, Vec<u8>, bool); 4] = [
-            ("v1_f32_d256", random_file_dims(Store::F32, 2, 4, 256, 12, 120), false),
-            ("v1_q8_d256", random_file_dims(Store::Int8, 2, 4, 256, 12, 120), false),
-            ("v6_f32_d256", random_file_v6(Store::F32, 2, 4, 256, 16, 120, 12, 3), true),
-            ("v6_q8_d256", random_file_v6(Store::Int8, 2, 4, 256, 16, 120, 12, 3), true),
-        ];
-
-        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-        let mut printed_skip = false;
-
-        for (name, bytes, is_v6) in &models_d256 {
-            // Portable Backend::Plain on every platform (Linux, Windows, macOS)
-            let m_plain = TinyLm::parse(bytes).unwrap();
-            check_model(&format!("{name}/plain"), &m_plain, Backend::Plain, *is_v6);
-
-            // Apple Route A (d = 256 >= APPLE_PREFIX_KV_MIN_D)
-            #[cfg(target_vendor = "apple")]
-            {
-                let m_ra = TinyLm::parse_with_route_a(bytes).unwrap();
-                check_model(&format!("{name}/route-a"), &m_ra, Backend::Accelerate, *is_v6);
-            }
-
-            // macOS aarch64 SME (d = 256 >= APPLE_PREFIX_KV_MIN_D)
-            #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-            if tinylm_sme::sme_available() {
-                let m_sme = TinyLm::parse_with_sme(bytes).unwrap();
-                check_model(&format!("{name}/sme"), &m_sme, Backend::Accelerate, *is_v6);
-            } else if !printed_skip {
-                println!("SKIPPED: no SME");
-                printed_skip = true;
-            }
-        }
-
-        // Shipped v6 boundary model (`data/lm/tinylm.sjtl`, d = 512) on Apple Route A & SME
+        // Apple Route A & SME: d = 512 random v1 & v6 models (d >= APPLE_PREFIX_KV_MIN_D) plus shipped model.
         #[cfg(target_vendor = "apple")]
         {
+            let models_d512: [(&str, Vec<u8>, bool); 4] = [
+                ("v1_f32_d512", random_file_dims(Store::F32, 2, 8, 512, 32, 120), false),
+                ("v1_q8_d512", random_file_dims(Store::Int8, 2, 8, 512, 32, 120), false),
+                ("v6_f32_d512", random_file_v6(Store::F32, 2, 8, 512, 32, 120, 28, 4), true),
+                ("v6_q8_d512", random_file_v6(Store::Int8, 2, 8, 512, 32, 120, 28, 4), true),
+            ];
+
+            #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+            let mut printed_skip = false;
+
+            for (name, bytes, is_v6) in &models_d512 {
+                let m_ra = TinyLm::parse_with_route_a(bytes).unwrap();
+                check_model(&format!("{name}/route-a"), &m_ra, Backend::Accelerate, *is_v6);
+
+                #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+                if tinylm_sme::sme_available() {
+                    let m_sme = TinyLm::parse_with_sme(bytes).unwrap();
+                    check_model(&format!("{name}/sme"), &m_sme, Backend::Accelerate, *is_v6);
+                } else if !printed_skip {
+                    println!("SKIPPED: no SME");
+                    printed_skip = true;
+                }
+            }
+
+            // Shipped v6 boundary model (`data/lm/tinylm.sjtl`, d = 512) on Apple Route A & SME
             let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
             let path = root.join("data/lm/tinylm.sjtl");
             let cands = ["真", "針", "真的", "針的", "真好看", "針好看", "真的很好", "真棒"];
@@ -5431,6 +5463,12 @@ mod tests {
                 let k_long4 = m.key_for_len(long_before, 4);
                 let k_long1 = m.key_for_len(long_before, 1);
                 for (tag, k) in [("short", "今天天氣"), ("long_k4_shared", k_long4.as_str()), ("long_k1_split", k_long1.as_str())] {
+                    let seqs: Vec<_> = cands.iter().map(|&c| m.sequence(k, c).unwrap()).collect();
+                    let saved = saved_prefix_rows(&group_by_effective_prefix(&seqs));
+                    assert!(
+                        saved >= MIN_SAVED_PREFIX_ROWS,
+                        "shipped/{label}/{tag}: test input saved={saved} < MIN_SAVED_PREFIX_ROWS={MIN_SAVED_PREFIX_ROWS}"
+                    );
                     let items: Vec<(&str, &str)> = cands.iter().map(|&c| (k, c)).collect();
                     let want = m.ll_many_with(Backend::Accelerate, &items).unwrap();
                     let before = prefix_kv_counter::count();
@@ -5452,26 +5490,36 @@ mod tests {
         }
     }
 
-    /// ITEM-E §3.2 / §5 #3 (rev 6.4): verifies the Apple small-model gate (`APPLE_PREFIX_KV_MIN_D = 256`):
-    /// - `d = 64` on `Backend::Accelerate` (default/SME and Route A) bypasses the shared prefix-KV
-    ///   path (counter delta == 0) and matches `ll_many_with` bit-for-bit;
-    /// - `d = 64` on `Backend::Plain` is unrestricted and enters the shared prefix-KV path (delta == 1);
-    /// - `d = 256` on `Backend::Accelerate` (v1 & v6, Route A and SME) enters the shared prefix-KV
+    /// ITEM-E §3.2 / §5 #3 (rev 6.5): verifies the Apple small-model gate (`APPLE_PREFIX_KV_MIN_D = 512`):
+    /// - `d = 64` and `d = 256` on `Backend::Accelerate` (default/SME and Route A) bypass the shared
+    ///   prefix-KV path (counter delta == 0) and match `ll_many_with` bit-for-bit;
+    /// - `d = 64` and `d = 256` on `Backend::Plain` are unrestricted and enter the shared prefix-KV
+    ///   path (delta == 1) and match `ll_many_with` bit-for-bit;
+    /// - `d = 512` on `Backend::Accelerate` (v1 & v6, Route A and SME) enters the shared prefix-KV
     ///   path (delta == 1) and matches `ll_many_with` bit-for-bit.
     #[cfg(target_vendor = "apple")]
     #[test]
     fn item_e_apple_small_model_prefix_kv_gate() {
         let ch = |i: u32| char::from_u32(0x4e00 + i).unwrap();
         let word = |ids: &[u32]| -> String { ids.iter().map(|&i| ch(i)).collect() };
-        let k = word(&[0, 1, 2]);
+        // 10 chars -> pre_len = 11; 5 cands -> saved = 4 * 11 = 44 >= MIN_SAVED_PREFIX_ROWS (32).
+        let k = word(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
         let c1a = word(&[10]);
         let c1b = word(&[11]);
-        let c2a = word(&[10, 12]);
-        let c2b = word(&[10, 13]);
-        let cands = [c1a.as_str(), c1b.as_str(), c2a.as_str(), c2b.as_str()];
+        let c1c = word(&[12]);
+        let c2a = word(&[10, 13]);
+        let c2b = word(&[10, 14]);
+        let cands = [c1a.as_str(), c1b.as_str(), c1c.as_str(), c2a.as_str(), c2b.as_str()];
         let items: Vec<(&str, &str)> = cands.iter().map(|&c| (k.as_str(), c)).collect();
 
         let check_gate = |label: &str, m: &TinyLm, be: Backend, want_delta: usize| {
+            let seqs: Vec<_> = cands.iter().map(|c| m.sequence(&k, c).unwrap()).collect();
+            let saved = saved_prefix_rows(&group_by_effective_prefix(&seqs));
+            assert!(
+                saved >= MIN_SAVED_PREFIX_ROWS,
+                "{label} ({be:?}, d={}): test input saved={saved} < MIN_SAVED_PREFIX_ROWS={MIN_SAVED_PREFIX_ROWS}",
+                m.d
+            );
             let want = m.ll_many_with(be, &items).unwrap();
             let before = prefix_kv_counter::count();
             let got = m.rerank_ll_with(be, &cands, &k).unwrap();
@@ -5488,36 +5536,212 @@ mod tests {
         // 1. d = 64 on Backend::Accelerate -> bypassed (delta == 0)
         let f32_64 = random_file(false);
         let q8_64 = random_file(true);
-        let d_f32_def = check_gate("d64_f32_default", &TinyLm::parse(&f32_64).unwrap(), Backend::Accelerate, 0);
-        let d_q8_def = check_gate("d64_q8_default", &TinyLm::parse(&q8_64).unwrap(), Backend::Accelerate, 0);
-        let d_q8_ra = check_gate("d64_q8_route_a", &TinyLm::parse_with_route_a(&q8_64).unwrap(), Backend::Accelerate, 0);
+        let d64_f32_def = check_gate("d64_f32_default", &TinyLm::parse(&f32_64).unwrap(), Backend::Accelerate, 0);
+        let d64_q8_def = check_gate("d64_q8_default", &TinyLm::parse(&q8_64).unwrap(), Backend::Accelerate, 0);
+        let d64_q8_ra = check_gate("d64_q8_route_a", &TinyLm::parse_with_route_a(&q8_64).unwrap(), Backend::Accelerate, 0);
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         if tinylm_sme::sme_available() {
             check_gate("d64_q8_sme", &TinyLm::parse_with_sme(&q8_64).unwrap(), Backend::Accelerate, 0);
         }
 
         // 2. d = 64 on Backend::Plain -> unrestricted (delta == 1)
-        let d_plain_64 = check_gate("d64_q8_plain", &TinyLm::parse(&q8_64).unwrap(), Backend::Plain, 1);
+        let d64_plain = check_gate("d64_q8_plain", &TinyLm::parse(&q8_64).unwrap(), Backend::Plain, 1);
 
-        // 3. d = 256 (v1 & v6) on Backend::Accelerate -> enters shared prefix-KV (delta == 1)
-        let v1_256 = random_file_dims(Store::Int8, 2, 4, 256, 16, 120);
-        let v6_256 = random_file_v6(Store::Int8, 2, 4, 256, 16, 120, 12, 3);
-        let d_v1_ra = check_gate("d256_v1_route_a", &TinyLm::parse_with_route_a(&v1_256).unwrap(), Backend::Accelerate, 1);
-        let d_v6_ra = check_gate("d256_v6_route_a", &TinyLm::parse_with_route_a(&v6_256).unwrap(), Backend::Accelerate, 1);
+        // 3. d = 256 (v1 & v6) on Backend::Accelerate -> bypassed (delta == 0); on Backend::Plain -> enters (delta == 1)
+        let v1_256 = random_file_dims(Store::Int8, 2, 4, 256, 32, 120);
+        let v6_256 = random_file_v6(Store::Int8, 2, 4, 256, 32, 120, 28, 4);
+        let d256_v1_def = check_gate("d256_v1_default", &TinyLm::parse(&v1_256).unwrap(), Backend::Accelerate, 0);
+        let d256_v6_def = check_gate("d256_v6_default", &TinyLm::parse(&v6_256).unwrap(), Backend::Accelerate, 0);
+        let d256_v1_ra = check_gate("d256_v1_route_a", &TinyLm::parse_with_route_a(&v1_256).unwrap(), Backend::Accelerate, 0);
+        let d256_v6_ra = check_gate("d256_v6_route_a", &TinyLm::parse_with_route_a(&v6_256).unwrap(), Backend::Accelerate, 0);
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         if tinylm_sme::sme_available() {
-            check_gate("d256_v1_sme", &TinyLm::parse_with_sme(&v1_256).unwrap(), Backend::Accelerate, 1);
-            check_gate("d256_v6_sme", &TinyLm::parse_with_sme(&v6_256).unwrap(), Backend::Accelerate, 1);
+            check_gate("d256_v1_sme", &TinyLm::parse_with_sme(&v1_256).unwrap(), Backend::Accelerate, 0);
+            check_gate("d256_v6_sme", &TinyLm::parse_with_sme(&v6_256).unwrap(), Backend::Accelerate, 0);
+        }
+        let d256_v1_plain = check_gate("d256_v1_plain", &TinyLm::parse(&v1_256).unwrap(), Backend::Plain, 1);
+        let d256_v6_plain = check_gate("d256_v6_plain", &TinyLm::parse(&v6_256).unwrap(), Backend::Plain, 1);
+
+        // 4. d = 512 (v1 & v6) on Backend::Accelerate -> enters shared prefix-KV (delta == 1)
+        let v1_512 = random_file_dims(Store::Int8, 2, 8, 512, 32, 120);
+        let v6_512 = random_file_v6(Store::Int8, 2, 8, 512, 32, 120, 28, 4);
+        let d512_v1_ra = check_gate("d512_v1_route_a", &TinyLm::parse_with_route_a(&v1_512).unwrap(), Backend::Accelerate, 1);
+        let d512_v6_ra = check_gate("d512_v6_route_a", &TinyLm::parse_with_route_a(&v6_512).unwrap(), Backend::Accelerate, 1);
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        if tinylm_sme::sme_available() {
+            check_gate("d512_v1_sme", &TinyLm::parse_with_sme(&v1_512).unwrap(), Backend::Accelerate, 1);
+            check_gate("d512_v6_sme", &TinyLm::parse_with_sme(&v6_512).unwrap(), Backend::Accelerate, 1);
         } else {
             println!("SKIPPED: no SME");
         }
 
         println!(
-            "§3.2 Apple small-model gate PASSED (APPLE_PREFIX_KV_MIN_D={APPLE_PREFIX_KV_MIN_D}): d64_accel=({d_f32_def},{d_q8_def},{d_q8_ra}), d64_plain={d_plain_64}, d256_accel=({d_v1_ra},{d_v6_ra})"
+            "§3.2 Apple small-model gate PASSED (APPLE_PREFIX_KV_MIN_D={APPLE_PREFIX_KV_MIN_D}): d64_accel=({d64_f32_def},{d64_q8_def},{d64_q8_ra}), d64_plain={d64_plain}, d256_accel=({d256_v1_def},{d256_v6_def},{d256_v1_ra},{d256_v6_ra}), d256_plain=({d256_v1_plain},{d256_v6_plain}), d512_accel=({d512_v1_ra},{d512_v6_ra})"
         );
     }
 
-    /// ITEM-E §5 #3 (e): after warmup on a `d = 256` (`>= APPLE_PREFIX_KV_MIN_D`) int8 model, two
+    /// ITEM-E §3.2 / §5 #3 (rev 6.5): directly verifies `saved_prefix_rows(&groups)` against
+    /// hand-computed examples (empty, all-singleton, `[BOS]`-only, `[BOS]` inclusion boundary,
+    /// multi-group truncated `long_k`, and empty candidate omission + v6 `[SEP]` truncation).
+    #[test]
+    fn item_e_saved_prefix_rows_formula() {
+        let ch = |i: u32| char::from_u32(0x4e00 + i).unwrap();
+        let word = |ids: &[u32]| -> String { ids.iter().map(|&i| ch(i)).collect() };
+
+        // 1. Empty groups -> 0
+        assert_eq!(saved_prefix_rows(&[]), 0);
+
+        let m = TinyLm::parse(&random_file_dims(Store::F32, 1, 2, 16, 40, 80)).unwrap();
+        let long_k: String = (0..39).map(|i| ch((i % 35) as u32)).collect();
+
+        // 2. All singleton groups -> 0
+        let s1 = word(&[40]);
+        let s2 = word(&[41, 42]);
+        let s3 = word(&[43, 44, 45]);
+        let seqs_single: Vec<_> = [s1.as_str(), s2.as_str(), s3.as_str()]
+            .into_iter()
+            .map(|c| m.sequence(&long_k, c).unwrap())
+            .collect();
+        let g_single = group_by_effective_prefix(&seqs_single);
+        assert_eq!(g_single.len(), 3);
+        assert_eq!(saved_prefix_rows(&g_single), 0);
+
+        // 3. Empty k ([BOS] only, pre_len = 1) with 8 candidates -> (8 - 1) * 1 = 7 (dev302 common case)
+        let bos_cands: Vec<String> = (40..48).map(|i| word(&[i])).collect();
+        let seqs_bos: Vec<_> = bos_cands.iter().map(|c| m.sequence("", c).unwrap()).collect();
+        let g_bos = group_by_effective_prefix(&seqs_bos);
+        assert_eq!(g_bos.len(), 1);
+        assert_eq!(g_bos[0].prefix, vec![BOS]);
+        assert_eq!(g_bos[0].members.len(), 8);
+        assert_eq!(saved_prefix_rows(&g_bos), 7);
+
+        // 4. Single shared group: k len 7 (pre_len = 8) with 5 candidates -> (5 - 1) * 8 = 32 (omitting [BOS] would yield 28)
+        let k7 = word(&[0, 1, 2, 3, 4, 5, 6]);
+        let seqs_k7: Vec<_> = bos_cands[..5].iter().map(|c| m.sequence(&k7, c).unwrap()).collect();
+        let g_k7 = group_by_effective_prefix(&seqs_k7);
+        assert_eq!(g_k7.len(), 1);
+        assert_eq!(g_k7[0].prefix.len(), 8);
+        assert_eq!(g_k7[0].members.len(), 5);
+        assert_eq!(saved_prefix_rows(&g_k7), 32);
+
+        // 5. Multi-group with truncated long_k (ctx = 40, k len 39):
+        //    2 cands len 23 (pre_len = 17 -> saved = 17) + 2 cands len 25 (pre_len = 15 -> saved = 15)
+        //    + 1 singleton cand len 20 (saved = 0) -> 17 + 15 + 0 = 32 (omitting [BOS] -> 30; first-group-only -> 17).
+        let c23a: String = (0..23).map(|i| ch((40 + i % 15) as u32)).collect();
+        let c23b: String = (0..23).map(|i| ch((41 + i % 15) as u32)).collect();
+        let c25a: String = (0..25).map(|i| ch((55 + i % 15) as u32)).collect();
+        let c25b: String = (0..25).map(|i| ch((56 + i % 15) as u32)).collect();
+        let c20: String = (0..20).map(|i| ch((42 + i % 15) as u32)).collect();
+        let seqs_multi: Vec<_> = [c23a.as_str(), c23b.as_str(), c25a.as_str(), c25b.as_str(), c20.as_str()]
+            .into_iter()
+            .map(|c| m.sequence(&long_k, c).unwrap())
+            .collect();
+        let g_multi = group_by_effective_prefix(&seqs_multi);
+        assert_eq!(g_multi.len(), 3);
+        assert_eq!((g_multi[0].prefix.len(), g_multi[0].members.len()), (17, 2));
+        assert_eq!((g_multi[1].prefix.len(), g_multi[1].members.len()), (15, 2));
+        assert_eq!((g_multi[2].prefix.len(), g_multi[2].members.len()), (20, 1));
+        assert_eq!(saved_prefix_rows(&g_multi), 32);
+
+        // 6. Empty candidate omitted from groups + v6 [SEP] truncation counted accurately
+        let m6 = TinyLm::parse(&random_file_v6(Store::F32, 1, 2, 16, 40, 80, 36, 4)).unwrap();
+        let sep_id = 79u32; // V - 1 for v = 80
+        let k_sep: String = (0..39)
+            .map(|i| if i == 23 { SEP_CHAR } else { ch((i % 30) as u32) })
+            .collect();
+        let seqs_v6: Vec<_> = ["", c23a.as_str(), c23b.as_str(), c25a.as_str()]
+            .into_iter()
+            .map(|c| m6.sequence(&k_sep, c).unwrap())
+            .collect();
+        let g_v6 = group_by_effective_prefix(&seqs_v6);
+        assert_eq!(g_v6.len(), 2, "empty candidate must be omitted from PrefixGroups");
+        assert_eq!(g_v6[0].members, vec![1, 2]);
+        assert_eq!(g_v6[0].prefix.len(), 17);
+        assert_eq!(g_v6[0].prefix[1], sep_id); // c23 keeps [SEP] at start of k_eff
+        assert_eq!(g_v6[1].members, vec![3]);
+        assert_eq!(g_v6[1].prefix.len(), 15);
+        assert!(!g_v6[1].prefix.contains(&sep_id)); // c25 truncates past [SEP]
+        assert_eq!(saved_prefix_rows(&g_v6), 17);
+    }
+
+    /// ITEM-E §3.2 / §5 #3 (rev 6.5): verifies the cross-platform short-prefix gate
+    /// (`MIN_SAVED_PREFIX_ROWS = 32`):
+    /// - `saved < 32` (`empty_k_8_cands` -> 7, `saved_31_below_threshold` -> 31) falls back to
+    ///   `ll_batch` (`delta == 0`);
+    /// - `saved >= 32` (`saved_32_single_group` -> 32, `saved_32_multi_group` -> 32) enters the
+    ///   shared prefix-KV path (`delta == 1`);
+    /// - All four cases match `ll_many_with` bit-for-bit on `Backend::Plain` (all platforms) and
+    ///   on Apple `d = 512` `RouteA` & `Sme`.
+    #[test]
+    fn item_e_short_prefix_gate() {
+        let ch = |i: u32| char::from_u32(0x4e00 + i).unwrap();
+        let word = |ids: &[u32]| -> String { ids.iter().map(|&i| ch(i)).collect() };
+
+        let k_empty = String::new();
+        let cands_8: Vec<String> = (10..18).map(|i| word(&[i])).collect();
+
+        let k_30: String = (0..30).map(|i| ch(i as u32)).collect();
+        let cands_2 = vec![word(&[40]), word(&[41])];
+
+        let k_7 = word(&[0, 1, 2, 3, 4, 5, 6]);
+        let cands_5: Vec<String> = (40..45).map(|i| word(&[i])).collect();
+
+        let k_39: String = (0..39).map(|i| ch((i % 35) as u32)).collect();
+        let c23a: String = (0..23).map(|i| ch((40 + i) as u32)).collect();
+        let c23b: String = (0..23).map(|i| ch((41 + i) as u32)).collect();
+        let c25a: String = (0..25).map(|i| ch((60 + i) as u32)).collect();
+        let c25b: String = (0..25).map(|i| ch((61 + i) as u32)).collect();
+        let cands_multi = vec![c23a, c23b, c25a, c25b];
+
+        let cases: [(&str, &str, &[String], usize, usize); 4] = [
+            ("empty_k_8_cands", &k_empty, &cands_8, 7, 0),
+            ("saved_31_below_threshold", &k_30, &cands_2, 31, 0),
+            ("saved_32_single_group", &k_7, &cands_5, 32, 1),
+            ("saved_32_multi_group", &k_39, &cands_multi, 32, 1),
+        ];
+
+        let check_gate = |label: &str, m: &TinyLm, be: Backend| {
+            for &(case_name, k, owned_cands, want_saved, want_delta) in &cases {
+                let cands: Vec<&str> = owned_cands.iter().map(String::as_str).collect();
+                let seqs: Vec<_> = cands.iter().map(|c| m.sequence(k, c).unwrap()).collect();
+                let saved = saved_prefix_rows(&group_by_effective_prefix(&seqs));
+                assert_eq!(
+                    saved, want_saved,
+                    "{label} [{be:?}] case={case_name}: saved={saved} != expected {want_saved}"
+                );
+                let items: Vec<(&str, &str)> = cands.iter().map(|&c| (k, c)).collect();
+                let want = m.ll_many_with(be, &items).unwrap();
+                let before = prefix_kv_counter::count();
+                let got = m.rerank_ll_with(be, &cands, k).unwrap();
+                let delta = prefix_kv_counter::count() - before;
+                assert_eq!(
+                    delta, want_delta,
+                    "{label} [{be:?}] case={case_name}: shared prefix-KV counter delta={delta} != expected {want_delta} (MIN_SAVED_PREFIX_ROWS={MIN_SAVED_PREFIX_ROWS})"
+                );
+                assert_eq!(bits(&got), bits(&want), "{label} [{be:?}] case={case_name} bit mismatch");
+            }
+        };
+
+        // Mandatory on all platforms: Backend::Plain
+        let d64_bytes = random_file_dims(Store::Int8, 2, 4, 64, 40, 120);
+        check_gate("d64_q8_plain", &TinyLm::parse(&d64_bytes).unwrap(), Backend::Plain);
+
+        // Apple Route A & SME on d = 512 (>= APPLE_PREFIX_KV_MIN_D)
+        #[cfg(target_vendor = "apple")]
+        {
+            let d512_bytes = random_file_dims(Store::Int8, 2, 8, 512, 40, 120);
+            check_gate("d512_q8_route_a", &TinyLm::parse_with_route_a(&d512_bytes).unwrap(), Backend::Accelerate);
+
+            #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+            if tinylm_sme::sme_available() {
+                check_gate("d512_q8_sme", &TinyLm::parse_with_sme(&d512_bytes).unwrap(), Backend::Accelerate);
+            } else {
+                println!("SKIPPED: no SME");
+            }
+        }
+    }
+
+    /// ITEM-E §5 #3 (e): after warmup on a `d = 512` (`>= APPLE_PREFIX_KV_MIN_D`) int8 model, two
     /// subsequent `rerank_ll` calls exercise the shared prefix-KV path, allocate no new slabs,
     /// trigger no unprompted restores (`restore_calls` delta <= `empty_rebuilds` delta, immune to
     /// real OS memory pressure), keep `fallbacks == 0`, and stay within the §3.2/§3.5 pin-count
@@ -5527,7 +5751,7 @@ mod tests {
     fn prefix_kv_no_extra_restore() {
         let ch = |i: u32| char::from_u32(0x4e00 + i).unwrap();
         let word = |ids: &[u32]| -> String { ids.iter().map(|&i| ch(i)).collect() };
-        let bytes = random_file_dims(Store::Int8, 2, 4, 256, 64, 120);
+        let bytes = random_file_dims(Store::Int8, 2, 8, 512, 64, 120);
         let k: String = (0..62).map(|i| ch((i % 50) as u32)).collect();
         let c1a = word(&[60]);
         let c1b = word(&[61]);
@@ -5537,6 +5761,13 @@ mod tests {
         let cands = [c1a.as_str(), c1b.as_str(), c2a.as_str(), c2b.as_str(), c3a.as_str()];
 
         let check = |label: &str, m: &TinyLm| {
+            let seqs: Vec<_> = cands.iter().map(|c| m.sequence(&k, c).unwrap()).collect();
+            let saved = saved_prefix_rows(&group_by_effective_prefix(&seqs));
+            assert!(
+                saved >= MIN_SAVED_PREFIX_ROWS,
+                "{label}: test input saved={saved} < MIN_SAVED_PREFIX_ROWS={MIN_SAVED_PREFIX_ROWS}"
+            );
+
             // Warmup call: allocates and populates every slab once via the shared prefix-KV path.
             let c_warm0 = prefix_kv_counter::count();
             let _ = m.rerank_ll_with(Backend::Accelerate, &cands, &k).unwrap();
@@ -5622,7 +5853,7 @@ mod tests {
     }
 
     /// ITEM-E §5 #3 (f): forcing slabs empty (both `emb` — SME int8 panel on SME path / f32 on
-    /// Route A — and layer 0 `qkv`) between the prefix pass and the suffix pass on a `d = 256`
+    /// Route A — and layer 0 `qkv`) between the prefix pass and the suffix pass on a `d = 512`
     /// (`>= APPLE_PREFIX_KV_MIN_D`) int8 model recovers cleanly and stays bit-for-bit identical
     /// to per-candidate `ll_many_with`.
     #[cfg(target_vendor = "apple")]
@@ -5630,7 +5861,7 @@ mod tests {
     fn prefix_kv_survives_purge_between_passes() {
         let ch = |i: u32| char::from_u32(0x4e00 + i).unwrap();
         let word = |ids: &[u32]| -> String { ids.iter().map(|&i| ch(i)).collect() };
-        let bytes = random_file_dims(Store::Int8, 2, 4, 256, 64, 120);
+        let bytes = random_file_dims(Store::Int8, 2, 8, 512, 64, 120);
         let k: String = (0..62).map(|i| ch((i % 50) as u32)).collect();
         let c1a = word(&[60]);
         let c1b = word(&[61]);
@@ -5641,6 +5872,13 @@ mod tests {
         let items: Vec<(&str, &str)> = cands.iter().map(|&c| (k.as_str(), c)).collect();
 
         let check = |label: &str, m: &TinyLm| {
+            let seqs: Vec<_> = cands.iter().map(|c| m.sequence(&k, c).unwrap()).collect();
+            let saved = saved_prefix_rows(&group_by_effective_prefix(&seqs));
+            assert!(
+                saved >= MIN_SAVED_PREFIX_ROWS,
+                "{label}: test input saved={saved} < MIN_SAVED_PREFIX_ROWS={MIN_SAVED_PREFIX_ROWS}"
+            );
+
             // Compute per-candidate reference (also allocates & warms all slabs).
             let want = bits(&m.ll_many_with(Backend::Accelerate, &items).unwrap());
             let eb0 = m.purgeable_stats().empty_rebuilds;
