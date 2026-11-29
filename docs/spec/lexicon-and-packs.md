@@ -26,7 +26,7 @@
 - `mixed-words.tsv`（中英混合詞，`docs/spec/english-mixed.md` §5.7）也不是詞庫的一層：候選清單多一項，解碼器在英文 token 後面把它的列當成一個可以選的詞（`docs/spec/decoder.md` §4.7），Shift＋字母的英文段照它切分、列預測；選用，缺檔或有一列不合規就整張不載入、不回錯誤。
 - 載入順序（`engine::load_lexicon_split`）：基底（`mcbpmf-data.txt`）；接著依序 `overlay-add.tsv`、`sandhi-add.tsv`、`names-add.tsv`（評測 CLI 的 `--no-names` 略過名單層）、詞包列（動漫詞包先讀，其餘詞包依 `PACK_FILES` 的順序：動漫、經典台詞、資訊、迷因、美妝）、評測專用的 `--extra-overlay` 檔。每一層依序串流餵給 `Builder`（`feed_base_line`／`feed_overlay_line`，層別 `OverlayLayer`），不再把各層接成一個 21 MB 的大字串；效果等同依這個順序把各層文字串接成一份，每一段之間補一個換行。基底與前三層（`mcbpmf-data.txt`、`overlay-add.tsv`、`sandhi-add.tsv`、`names-add.tsv`）單趟用 64 KiB 的 `BufReader`（`engine::stream_lines`）逐行讀進 `Builder`，沒有任何一個檔案的整份文字留在記憶體裡；詞包列與 `--extra-overlay` 檔在它們之後讀（`feed_overlay`）。讀檔失敗回報的是依這個順序最先壞的檔；壞列與壞基底分數的停止規則照舊：壞基底分數最先回報，壞疊加層列使後面所有層的列都不再餵入（檔案照樣讀完），`OverlayDuplicate` 先於 `BadOverlayRow`。同一個讀音下的所有列最後一起穩定排序（見 §1.3）。
 - 一個要求的詞包，檔案不存在時什麼都不貢獻（引擎和沒有它逐位元組相同）；檔案存在卻讀不了或解析失敗是載入失敗。C ABI 與評測 CLI 的差別在 §4.1。
-- 封頂用的文字（`engine::capping_overlay`）= `overlay-add.tsv`、`names-add.tsv`、詞包列（沒有 `sandhi-add.tsv`）。封頂規則見 §1.4。封頂用的文字另外讀、另外接（`capping_overlay` 與 `pack_text` 仍留著，串流化歸 ITEM-F4），不是詞庫載入的那一份。
+- 封頂用的文字（`engine::capping_overlay`）= `overlay-add.tsv`、`names-add.tsv`、詞包列（沒有 `sandhi-add.tsv`）。封頂規則見 §1.4。`Engine::install_lm`（`load_lm`）不再另外接這份文字：`overlay-add.tsv` 與 `names-add.tsv` 逐行串流讀成 `by_word` 的位元遮罩（見 `docs/spec/decoder.md` §2.5），詞包的詞直接取自 `Lexicon` 的詞包位元表（§1.3），沒有任何一個檔案或詞包的整份文字留在引擎裡。`engine::capping_overlay` 與 `capping_overlay_detailed` 仍在，只給評測 CLI 與測試用。
 - 疊加層、名單層、詞包彼此的詞串不可重複：同一個（讀音, 詞）在兩個檔都有，核心載入時回 `OverlayDuplicate`（引擎建立失敗）；封頂又是依字串封頂所有讀音，所以各建置工具另外要求「新層的詞串不在任何既有層的任何讀音下」。`data/packs/meme-add.tsv`（迷因詞包，位元 8）存在時，各工具把它的詞也當作已佔用；它的內容與建置見 §9。
 
 ### 1.2 檔案格式與解析規則
@@ -54,6 +54,8 @@
 | `words` | 一整塊 UTF-8，`(off, len)` 切出詞 |
 | `by_word` | 每個不同詞的勝出列的位置，依詞的位元組排序，每個 4 位元組 |
 | `overlay_bits` | 每個 `by_word` 項一個位元（`Vec<u64>`）：該詞有疊加層（`overlay-add.tsv`）或詞包的列、`mcbpmf-data.txt` 在任何讀音下都沒有它；`sandhi-add.tsv`、`names-add.tsv` 與 `--extra-overlay` 的列不設這個位元。標籤 `colloq` 的列照它所在層的規則算（建置時補位）。`Lexicon::is_overlay_only(w)` 讀它（對 `by_word` 二分搜尋，命中就查位元），是常談項 k 的詞集（`docs/spec/semantic-rerank.md` §4.1） |
+| `pack_all_bits`、`pack_oov_bits`、`pack_forced_bits` | 每個 `by_word` 項一個位元（`Vec<u64>`），記詞包的詞：`pack_all_bits` 是任何啟用的詞包有該詞的列；`pack_oov_bits` 是動漫詞包（`PACK_OOV`）有該詞的列；`pack_forced_bits` 是動漫詞包有該詞標籤 `acg-oov`（強制詞）的列。沒有任何一列帶某個旗標時，那個向量是空的（0 B）。由 `load_lexicon_split` 餵詞包列時（動漫詞包的那一段用 `OverlayLayer::PackOov`，其餘詞包用 `PackOther`）在 `Builder::finish` 記下；封頂（§1.4）只讀這三張表，不再讀詞包文字 |
+| `pack_extra` | 標籤 `colloq` 的詞包列，其詞不在 `by_word` 裡（沒有位元可記）時，改記在這張小的排序表：`(詞, 旗標)`，旗標同上三種；正式資料是空的、不佔堆 |
 | `overlay_extra` | 同一種詞、但詞庫丟掉了它的列（`colloq` 列的字數不等於音節數），所以不在 `by_word` 裡：排序的字串陣列，正式資料是空的、不佔堆；`is_overlay_only` 在 `by_word` 找不到時二分搜尋它 |
 
 - 查詢全用二分搜尋：讀音（`&[String]` 每次解碼先轉成編號，不認得的音節是 `u32::MAX`）、詞（依位元組）；由詞反查讀音用 `readings[].start` 的 `partition_point`。
@@ -68,7 +70,7 @@
 解碼用的詞庫是 `CappedLexicon`（`core/src/lm.rs`），與載入的詞庫共用字串，只改分數並重排：
 
 - 字串出現在封頂文字第 2 欄的詞（疊加層、名單層、詞包的詞，不論那個詞是新增的還是和基底同詞），在它所有的讀音下分數取 `min(分數, log10(次數 / N))`；通語沒看過的（次數 0）扣 `UNSEEN_OVERLAY_PENALTY`（1.0）。
-- 唯一的例外是動漫詞包（`PACK_OOV`）：標籤 `acg-oov` 的列（強制詞）不封頂、不扣罰分，解碼時當成通語不認得的詞；標籤 `acg`、通語沒看過的詞保留詞包給的分數（不扣 1.0）；其餘 `acg` 的詞照一般疊加層封頂。經典台詞與資訊詞包沒有例外：看過的詞封頂在語料頻率，沒看過的扣 1.0。引擎只把動漫詞包的那一段文字交給 `with_packs`（`pack_oov_len`），所以其他詞包不會被當成例外。
+- 唯一的例外是動漫詞包（`PACK_OOV`）：標籤 `acg-oov` 的列（強制詞）不封頂、不扣罰分，解碼時當成通語不認得的詞；標籤 `acg`、通語沒看過的詞保留詞包給的分數（不扣 1.0）；其餘 `acg` 的詞照一般疊加層封頂。經典台詞與資訊詞包沒有例外：看過的詞封頂在語料頻率，沒看過的扣 1.0。例外只看 `Lexicon` 的 `pack_oov_bits` 與 `pack_forced_bits`（只有動漫詞包的列會設這兩種位元），所以其他詞包不會被當成例外；`pack_all_bits` 只用來判斷這個詞是不是詞包的詞（算疊加層詞）。
 - 完整的算法（`model_id`、強制詞的前後文、分級分數）見 `docs/spec/decoder.md`。
 - 異體排序表在封頂之後再套一次，同樣見 `docs/spec/decoder.md`。
 
@@ -599,7 +601,7 @@
 - 動漫詞包的衝突偵測釘在舊的規則模型，出貨模型上的重驗要另外跑 `--recheck`（§5.6）；兩者在少數讀音上第一名不同，那些讀音靠 `acg-keep-both.tsv`、`FIRST_NAMED_EXCEPTIONS` 與讓位清單吸收。
 - 要求的詞包檔不存在時，引擎靜默當作沒有（回 0），只有評測 CLI 會報錯；殼用「檔案存在」判斷哪些詞包算載入（§4.2）。
 - 詞包的更新只隨 App 出貨：repo 裡沒有排程重建詞包的流程，也沒有使用者端獨立更新詞包的管道；輸入法讀的是 bundle 內的 `Resources/packs/`。
-- 引擎一輩子留著整份詞包文字（四個詞包檔合計約 2.9 MB）供封頂與常談表載入使用，沒有只留需要的部分。
+- 引擎只留 `Lexicon` 的詞包位元表（§1.3，每個向量每個 `by_word` 詞一個位元；沒有任何一列帶某個旗標的向量是空的，沒有詞包時三張都是空的），不留詞包文字。`Engine::build` 仍把詞包檔讀成一份暫時的文字，只給 `pack_single` 用，`build` 返回前釋放。載入後的實測記憶體以量測紀錄為準，這裡只描述結構。
 - 名單層與網路用語的收錄準則（論壇用量門檻、同音讓不讓第一名）是來源檔的內容準則，建置工具只檢查格式、重複與分數，不檢查用量。挖掘與分類的腳本不隨 repo 散布。
 - 經典台詞詞包的衝突偵測只在動漫與資訊詞包都開的組合下做；只開台詞時，被另外兩包的詞蓋過的基底詞，可能被台詞分句擠掉而建置看不到（分句 2–10 字且與基底詞同讀音的少，未量）。
 - 資訊詞包的頻率門檻 50 與加分 3 是在探索格點上選的；詞包的詞只在模型沒看過時才拿到完整加分。

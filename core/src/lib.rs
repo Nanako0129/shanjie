@@ -104,7 +104,28 @@ pub struct Lexicon {
     /// The words of that kind that sit in no `by_word` entry: colloquial-tagged rows the lexicon dropped (their word does not have one
     /// character per syllable). Sorted; empty for the shipped data.
     overlay_extra: Box<[Box<str>]>,
+    /// The words of the enabled packs, as `Engine::install_lm` needs them for the capping (`CappedLexicon::with_word_masks`); empty without a pack.
+    pack: PackWordBits,
 }
+
+/// Which packs' rows a word is in, one bit per distinct word of `Lexicon::by_word` (the word's rank), set while the lexicon is built
+/// (`Builder::finish`), so the engine does not keep the pack text. Each vector is empty (0 B) when no row has that property.
+/// `all`: any row of an enabled pack. `oov`: a row of an enabled `PACK_OOV` pack (`OverlayLayer::PackOov`). `forced`: such a row tagged
+/// `lm::PACK_OOV_TAG`. `extra`: the words of colloquial-tagged pack rows that sit in no `by_word` entry (the row was dropped, or only that row has
+/// the word), each with its `PW_*` flags; sorted, one entry per word. Empty for the shipped data.
+#[derive(Default)]
+pub(crate) struct PackWordBits {
+    all: Vec<u64>,
+    oov: Vec<u64>,
+    forced: Vec<u64>,
+    extra: Box<[(Box<str>, u8)]>,
+}
+
+/// The flags of a pack row (the bits of `PackWordBits::all`, `oov`, `forced`), kept in `Builder::src` above `SRC_OVL_PACK` (`SRC_PW_SHIFT`).
+pub(crate) const PW_ALL: u8 = 1;
+pub(crate) const PW_OOV: u8 = 2;
+pub(crate) const PW_FORCED: u8 = 4;
+const SRC_PW_SHIFT: u32 = 2;
 
 /// The words added by hand (`manual` rows of overlay-add.tsv) and the rerank-protect words (`Lexicon::with_protected`) as (word, reading):
 /// the small model's rerank must not take one out of the n-gram's first choice (`tinylm::manual_mask`). Built where the lexicon is loaded
@@ -209,13 +230,16 @@ struct Raw {
     key_len: u32,
 }
 
-/// Where an overlay row comes from (`Builder::feed_overlay`): only `Overlay` and `Pack` rows count for `Lexicon::is_overlay_only`.
+/// Where an overlay row comes from (`Builder::feed_overlay`): only `Overlay`, `PackOov` and `PackOther` rows count for `Lexicon::is_overlay_only`.
+/// `PackOov` is a row of an enabled `PACK_OOV` pack (the text `engine::read_packs_split` reads first), `PackOther` one of any other pack;
+/// both are pack rows for `Lexicon::pack_all_bits`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum OverlayLayer {
     Overlay,
     Sandhi,
     Names,
-    Pack,
+    PackOov,
+    PackOther,
     Extra,
 }
 
@@ -231,7 +255,7 @@ pub(crate) struct Builder {
     key_pool: Vec<u32>,
     raw: Vec<Raw>,
     words: String,
-    /// `SRC_*` flags of each row of `raw`.
+    /// `SRC_*` flags of each row of `raw` (the `PW_*` flags of a pack row above them, `SRC_PW_SHIFT`).
     src: Vec<u8>,
     base_n: usize,
     /// The base score error, reported first (`parse` returned it before reading any overlay row).
@@ -239,8 +263,8 @@ pub(crate) struct Builder {
     /// A bad overlay row stops reading the overlay (later layers too) but is reported only if no earlier row is a duplicate.
     bad_row: Option<Error>,
     manual: ManualSet,
-    /// The colloquial rows (reading, word, score, counts for `is_overlay_only`) in file order, put in after everything else (`finish`).
-    colloq: Vec<(String, String, f64, bool)>,
+    /// The colloquial rows (reading, word, score, counts for `is_overlay_only`, `PW_*` flags of a pack row) in file order, put in after everything else (`finish`).
+    colloq: Vec<(String, String, f64, bool, u8)>,
 }
 
 impl Builder {
@@ -303,13 +327,18 @@ impl Builder {
         if self.bad_base.is_some() || self.bad_row.is_some() {
             return;
         }
-        let counts = matches!(layer, OverlayLayer::Overlay | OverlayLayer::Pack);
+        let counts = matches!(layer, OverlayLayer::Overlay | OverlayLayer::PackOov | OverlayLayer::PackOther);
+        let pack_flags = |tag: &str| match layer {
+            OverlayLayer::PackOov => PW_ALL | PW_OOV | if tag == lm::PACK_OOV_TAG { PW_FORCED } else { 0 },
+            OverlayLayer::PackOther => PW_ALL,
+            _ => 0,
+        };
         // The rows carry `tone3::DELTA_NEUTRAL`; the evaluation CLI's `--neutral-delta` moves them with the constant (0.0 otherwise).
         let shift = tone3::DELTA_NEUTRAL - tone3::neutral_delta();
         match overlay_row(line) {
-            Some((r, w, s, tag)) if tag == tone3::COLLOQ_TAG => self.colloq.push((r.to_string(), w.to_string(), s + shift, counts)),
+            Some((r, w, s, tag)) if tag == tone3::COLLOQ_TAG => self.colloq.push((r.to_string(), w.to_string(), s + shift, counts, pack_flags(tag))),
             Some((r, w, s, tag)) => {
-                self.push(r, w, s, if counts { SRC_OVL_PACK } else { 0 });
+                self.push(r, w, s, (if counts { SRC_OVL_PACK } else { 0 }) | pack_flags(tag) << SRC_PW_SHIFT);
                 if tag == MANUAL_TAG {
                     self.manual.push(w, r);
                 }
@@ -437,6 +466,15 @@ fn apply_variant_order_scanning(raw: &mut [Raw], words: &str, key_pool: &[u32], 
     Ok(())
 }
 
+/// Sets the bits of the `PW_*` flags `pw` for the word of `by_word` index `wi` (a vector no row needs is empty and never reached).
+fn set_pack_bits(pack: &mut PackWordBits, wi: usize, pw: u8) {
+    for (flag, bits) in [(PW_ALL, &mut pack.all), (PW_OOV, &mut pack.oov), (PW_FORCED, &mut pack.forced)] {
+        if pw & flag != 0 {
+            bits[wi >> 6] |= 1 << (wi & 63);
+        }
+    }
+}
+
 impl Builder {
     pub(crate) fn finish(self, variants: Option<&VariantOrder>, apply: ApplyVariants) -> Result<Lexicon, Error> {
         let Builder { syl_ids, syl_names, key_pool, mut raw, words, src, base_n, bad_base, bad_row, manual, colloq: colloq_rows } = self;
@@ -449,7 +487,7 @@ impl Builder {
         let (colloq_ents, colloq_word_bytes, colloq_fkeys, colloq_readings) = {
             let (mut cnt, mut wbytes, mut fklen, mut rc) = (0usize, 0usize, 0usize, 0usize);
             let mut seen: HashSet<&str> = HashSet::new();
-            for (r, w, _, _) in &colloq_rows {
+            for (r, w, _, _, _) in &colloq_rows {
                 let klen = r.split('-').count();
                 if w.chars().count() == klen {
                     cnt += 1;
@@ -480,6 +518,10 @@ impl Builder {
         // Per distinct word (`by_word` index `wi`): the bit of `overlay_only` (some overlay or pack row, no base row) and of "has a base row".
         let mut overlay_bits = vec![0u64; nw / 64 + 1];
         let mut base_bits = vec![0u64; nw / 64 + 1];
+        // The pack bits (`PackWordBits`), each allocated only when some row has the flag.
+        let seen_pw = (src.iter().fold(0u8, |a, &f| a | f) >> SRC_PW_SHIFT) | colloq_rows.iter().fold(0u8, |a, r| a | r.4);
+        let words_of = |flag: u8| if seen_pw & flag != 0 { vec![0u64; nw / 64 + 1] } else { Vec::new() };
+        let mut pack = PackWordBits { all: words_of(PW_ALL), oov: words_of(PW_OOV), forced: words_of(PW_FORCED), extra: Box::default() };
         let mut i = 0;
         while i < n {
             let mut cur = widx[i];
@@ -498,6 +540,7 @@ impl Builder {
             } else if flags & SRC_OVL_PACK != 0 {
                 overlay_bits[wi >> 6] |= 1 << (wi & 63);
             }
+            set_pack_bits(&mut pack, wi, flags >> SRC_PW_SHIFT);
             winners.push(cur);
             i = j;
         }
@@ -574,13 +617,29 @@ impl Builder {
                 let e = &ents[p as usize];
                 &words[e.off as usize..(e.off + e.len) as usize]
             };
-            for (_, w, _, _) in colloq_rows.iter().filter(|r| r.3) {
+            let mut pack_extra: Vec<(Box<str>, u8)> = Vec::new();
+            for (_, w, _, _, pw) in colloq_rows.iter().filter(|r| r.3) {
                 match by_word.binary_search_by(|&p| at(p).cmp(w.as_str())) {
-                    Ok(wi) if base_bits[wi >> 6] >> (wi & 63) & 1 == 0 => overlay_bits[wi >> 6] |= 1 << (wi & 63),
-                    Ok(_) => {}
-                    Err(_) => overlay_extra.push(w.as_str().into()),
+                    Ok(wi) => {
+                        if base_bits[wi >> 6] >> (wi & 63) & 1 == 0 {
+                            overlay_bits[wi >> 6] |= 1 << (wi & 63);
+                        }
+                        set_pack_bits(&mut pack, wi, *pw);
+                    }
+                    Err(_) => {
+                        overlay_extra.push(w.as_str().into());
+                        if *pw != 0 {
+                            pack_extra.push((w.as_str().into(), *pw));
+                        }
+                    }
                 }
             }
+            pack_extra.sort();
+            pack_extra.dedup_by(|b, a| a.0 == b.0 && {
+                a.1 |= b.1;
+                true
+            });
+            pack.extra = pack_extra.into_boxed_slice();
         }
         drop(base_bits);
         overlay_extra.sort();
@@ -590,7 +649,7 @@ impl Builder {
         // The colloquial rows: their own syllable numbers after the lexicon's, their readings sorted by key (file order kept under one), best score first.
         let mut colloq_syls: HashMap<String, u32> = HashMap::new();
         let mut rows: Vec<(Vec<u32>, Ent)> = Vec::with_capacity(colloq_ents);
-        for (reading, word, score, _) in colloq_rows.iter().map(|(r, w, s, c)| (r.as_str(), w.as_str(), *s, *c)) {
+        for (reading, word, score, _) in colloq_rows.iter().map(|(r, w, s, c, _)| (r.as_str(), w.as_str(), *s, *c)) {
             let mut key = Vec::new();
             for s in reading.split('-') {
                 let next = (syl_names.len() + colloq_syls.len()) as u32;
@@ -613,7 +672,7 @@ impl Builder {
             ents.push(*ent);
         }
         drop(rows);
-        let mut lex = Lexicon { max_len, syl_ids, syl_names, key_pool: fkeys, readings, ents, words, by_word, manual: Arc::new(manual), variants: Vec::new(), tol: OnceLock::new(), colloq, colloq_syls, main_ents, overlay_bits, overlay_extra: overlay_extra.into_boxed_slice() };
+        let mut lex = Lexicon { max_len, syl_ids, syl_names, key_pool: fkeys, readings, ents, words, by_word, manual: Arc::new(manual), variants: Vec::new(), tol: OnceLock::new(), colloq, colloq_syls, main_ents, overlay_bits, overlay_extra: overlay_extra.into_boxed_slice(), pack };
         let found: Vec<(usize, VariantRow)> = variants.map_or(&[][..], |v| &v.rows[..]).iter().filter_map(|(_, v)| Some((lex.find(&lex.ids(&v.reading))?, v.clone()))).collect();
         lex.variants = found;
         lex.words.shrink_to_fit();
@@ -735,6 +794,28 @@ impl Lexicon {
     }
     pub(crate) fn reading_syl_ids(&self, r: usize) -> &[u32] {
         self.key_of(&self.readings[r])
+    }
+    /// The pack words (`PackWordBits`) by `find_wix` index: any enabled pack, an enabled `PACK_OOV` pack, and a forced row of one; empty with no such row.
+    pub(crate) fn pack_all_bits(&self) -> &[u64] {
+        &self.pack.all
+    }
+    pub(crate) fn pack_oov_bits(&self) -> &[u64] {
+        &self.pack.oov
+    }
+    pub(crate) fn pack_forced_bits(&self) -> &[u64] {
+        &self.pack.forced
+    }
+    /// The `PW_*` flags of a pack word that has no `find_wix` index (a colloquial-tagged pack row), 0 for any other word.
+    pub(crate) fn pack_extra_flags(&self, w: &str) -> u8 {
+        self.pack.extra.binary_search_by(|(x, _)| (**x).cmp(w)).map_or(0, |i| self.pack.extra[i].1)
+    }
+    /// Those words with their flags.
+    pub(crate) fn pack_extra(&self) -> &[(Box<str>, u8)] {
+        &self.pack.extra
+    }
+    /// The number of distinct words (the length of the `find_wix` index space).
+    pub(crate) fn word_count(&self) -> usize {
+        self.by_word.len()
     }
     pub(crate) fn main_ents(&self) -> usize {
         self.main_ents

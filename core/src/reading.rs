@@ -8,6 +8,7 @@
 use crate::Lexicon;
 use crate::eval::sha256_hex;
 use std::collections::{HashMap, HashSet};
+use std::io::BufRead;
 
 /// Weight of the reading term in the path score (R1 README, R1c: lambda 2.0 of the registered grid, arm B-f; R1d fixes it, no selection).
 pub const LAMBDA: f64 = 2.0;
@@ -41,7 +42,7 @@ fn is_floor(score: f64) -> bool {
 /// `Lexicon::parse_with` reads), once per position whose character is w and whose syllable is r; the value is log10 M(r, w) minus the largest
 /// over w's readings in `lex`. A (reading, word) that repeats in `base` counts once, at its largest score; the masses add up in the order the
 /// pairs first occur in the file, which is the order the research sums in. Keyed by (syllable id, character).
-fn build_floor_mc(lex: &Lexicon, base: &str) -> HashMap<(u32, char), f64> {
+fn build_floor_mc(lex: &Lexicon, base: impl BufRead) -> std::io::Result<HashMap<(u32, char), f64>> {
     // The single-character rows of one-syllable readings, per character; a reading's entries are best first, so the first row of a word is its score.
     let mut by_char: HashMap<char, Vec<(u32, f64)>> = HashMap::new();
     for (r, rd) in lex.readings.iter().enumerate() {
@@ -61,9 +62,11 @@ fn build_floor_mc(lex: &Lexicon, base: &str) -> HashMap<(u32, char), f64> {
     }
     by_char.retain(|_, v| v.iter().any(|&(_, s)| is_floor(s)));
     if by_char.is_empty() {
-        return HashMap::new();
+        // Nothing to count, but the whole file is still read: text that is not UTF-8 is an error here as it is anywhere else.
+        for_each_line(base, |_| {})?;
+        return Ok(HashMap::new());
     }
-    let rows = multi_rows(base, |c| by_char.contains_key(&c));
+    let rows = multi_rows_reader(base, |c| by_char.contains_key(&c))?;
     let mut extra: HashMap<(u32, char), f64> = HashMap::new();
     for (reading, word, score) in rows {
         for (c, syl) in word.chars().zip(reading.split('-')) {
@@ -82,34 +85,53 @@ fn build_floor_mc(lex: &Lexicon, base: &str) -> HashMap<(u32, char), f64> {
             }
         }
     }
-    out
+    Ok(out)
 }
 
-/// The multi-character rows of `base` with at least one character `keep` accepts, one per (reading, word) at its largest score, in first-occurrence
-/// order (the rows `Lexicon::parse_with` reads). The callers sum only over the characters they keep, so a row without one adds nothing; leaving it
-/// out keeps the load's transient memory to the few rows that count.
-fn multi_rows(base: &str, keep: impl Fn(char) -> bool) -> Vec<(&str, &str, f64)> {
-    let (mut at, mut rows): (HashMap<(&str, &str), usize>, Vec<(&str, &str, f64)>) = (HashMap::new(), Vec::new());
-    for l in base.lines() {
-        if l.starts_with(['#', '_']) {
-            continue;
+/// The lines of `r` (line ends `\n` or `\r\n` removed, like `str::lines`), one line buffer reused; a read error, text that is not UTF-8 included, ends it.
+pub(crate) fn for_each_line(mut r: impl BufRead, mut on_line: impl FnMut(&str)) -> std::io::Result<()> {
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if r.read_line(&mut line)? == 0 {
+            return Ok(());
         }
-        let mut it = l.split_whitespace();
-        let (Some(reading), Some(word), Some(score), None) = (it.next(), it.next(), it.next(), it.next()) else { continue };
-        let n = word.chars().count();
-        if n < 2 || n != reading.split('-').count() || !word.chars().any(&keep) {
-            continue;
-        }
-        let Ok(score) = score.parse::<f64>() else { continue };
-        match at.get(&(reading, word)) {
-            Some(&i) => rows[i].2 = rows[i].2.max(score),
-            None => {
-                at.insert((reading, word), rows.len());
-                rows.push((reading, word, score));
+        if line.ends_with('\n') {
+            line.pop();
+            if line.ends_with('\r') {
+                line.pop();
             }
         }
+        on_line(&line);
     }
-    rows
+}
+
+/// The multi-character rows of `base` (the text of `mcbpmf-data.txt`, read line by line) with at least one character `keep` accepts, one per
+/// (reading, word) at its largest score, in first-occurrence order (the rows `Lexicon::parse_with` reads). The callers sum only over the
+/// characters they keep, so a row without one adds nothing; leaving it out keeps the load's transient memory to the few rows that count.
+fn multi_rows_reader(base: impl BufRead, keep: impl Fn(char) -> bool) -> std::io::Result<Vec<(String, String, f64)>> {
+    let (mut at, mut rows): (HashMap<(String, String), usize>, Vec<(String, String, f64)>) = (HashMap::new(), Vec::new());
+    for_each_line(base, |l| {
+        if l.starts_with(['#', '_']) {
+            return;
+        }
+        let mut it = l.split_whitespace();
+        let (Some(reading), Some(word), Some(score), None) = (it.next(), it.next(), it.next(), it.next()) else { return };
+        let n = word.chars().count();
+        if n < 2 || n != reading.split('-').count() || !word.chars().any(&keep) {
+            return;
+        }
+        let Ok(score) = score.parse::<f64>() else { return };
+        let key = (reading.to_string(), word.to_string());
+        match at.get(&key) {
+            Some(&i) => rows[i].2 = rows[i].2.max(score),
+            None => {
+                rows.push((key.0.clone(), key.1.clone(), score));
+                at.insert(key, rows.len() - 1);
+            }
+        }
+    })?;
+    Ok(rows)
 }
 
 /// The pairs of an exemption list (`ReadingDecode::with_exempt`); `Err` names the first bad line. `Engine::new_shared` calls it alone when it
@@ -152,7 +174,13 @@ pub struct ReadingDecode {
 
 impl ReadingDecode {
     pub fn new(lex: &Lexicon, base_text: &str) -> ReadingDecode {
-        ReadingDecode { floor_mc: build_floor_mc(lex, base_text), exempt: HashSet::new(), exempt_sha8: String::new(), mass: HashMap::new(), mass_built: false, norm: HashMap::new(), norm_built: false, table: None }
+        Self::new_from_reader(lex, base_text.as_bytes()).expect("a byte slice is valid UTF-8 and reads without error")
+    }
+
+    /// `new` with the text of `mcbpmf-data.txt` read line by line (`engine::load_reading_decode`), so the 7.5 MB file is never held whole. The
+    /// same table, bit for bit; an error of the reader (the file is not UTF-8, an I/O error) is returned, also when no character needs the rows.
+    pub fn new_from_reader(lex: &Lexicon, base: impl BufRead) -> std::io::Result<ReadingDecode> {
+        Ok(ReadingDecode { floor_mc: build_floor_mc(lex, base)?, exempt: HashSet::new(), exempt_sha8: String::new(), mass: HashMap::new(), mass_built: false, norm: HashMap::new(), norm_built: false, table: None })
     }
 
     /// Evaluation only: replaces the built-in t by `text`, one `character TAB reading TAB t` row per line (the format of `dump_table`), t being the value
@@ -218,7 +246,12 @@ impl ReadingDecode {
     /// of `mcbpmf-data.txt`) of at least two characters that read the character r at some position, once per (reading, word) at its largest score, summed
     /// in the order the pairs first occur. Only a t <= `-MASS_MIN_DEDUCTION` is adopted; the other readings, a character no such row reads (all m 0),
     /// the exempt pairs and the `SANDHI` readings stay at 0. `logp` then answers the adopted t.
-    pub fn with_mass(mut self, lex: &Lexicon, base_text: &str) -> ReadingDecode {
+    pub fn with_mass(self, lex: &Lexicon, base_text: &str) -> ReadingDecode {
+        self.with_mass_from_reader(lex, base_text.as_bytes()).expect("a byte slice is valid UTF-8 and reads without error")
+    }
+
+    /// `with_mass` with the text read line by line, as `new_from_reader`; the same masses added in the same order, so the same table bit for bit.
+    pub fn with_mass_from_reader(mut self, lex: &Lexicon, base: impl BufRead) -> std::io::Result<ReadingDecode> {
         // The single-character readings per character (syllable ids, first occurrence first).
         let mut by_char: HashMap<char, Vec<u32>> = HashMap::new();
         for (r, rd) in lex.readings.iter().enumerate() {
@@ -244,7 +277,7 @@ impl ReadingDecode {
                 && v.iter().map(|&s| body(s)).collect::<HashSet<_>>().len() >= 2
         });
         let mut m: HashMap<(u32, char), f64> = HashMap::new();
-        for (reading, word, score) in multi_rows(base_text, |c| by_char.contains_key(&c)) {
+        for (reading, word, score) in multi_rows_reader(base, |c| by_char.contains_key(&c))? {
             for (c, syl) in word.chars().zip(reading.split('-')) {
                 if let (true, Some(&id)) = (by_char.contains_key(&c), lex.syl_ids.get(syl)) {
                     if by_char[&c].contains(&id) {
@@ -268,7 +301,7 @@ impl ReadingDecode {
             }
         }
         self.mass_built = true;
-        self
+        Ok(self)
     }
 
     /// The syllable normalisation (docs/spec/decoder.md §5); runs last, after `with_exempt` and `with_mass`, whose t it reads. The term ranks the single

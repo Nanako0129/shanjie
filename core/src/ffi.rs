@@ -2302,7 +2302,7 @@ mod tests {
         std::fs::write(&classes_path, crate::lm::test_classes(&tiny, 0, 0.8, &cls, &emit, &[0.1; 9])).unwrap();
         // An engine without data_dir is not reachable through the ABI (only `new` creates engines);
         // the closest cases are overlay-add.tsv, names-add.tsv or demote.tsv vanishing from data_dir after `new`:
-        // load_lm reads them again (capping_overlay, demote.tsv and std-exempt.tsv), so any one fails with code 3.
+        // load_lm reads them again (`stream_capping_word_bits` for the first two, demote.tsv and std-exempt.tsv), so any one fails with code 3.
         std::fs::rename(dir.join("overlay-add.tsv"), dir.join("overlay-add.bak")).unwrap();
         assert!(unsafe { shanjie_engine_load_lm(e, lm_c.as_ptr()) } == 3, "load without overlay-add.tsv");
         std::fs::rename(dir.join("overlay-add.bak"), dir.join("overlay-add.tsv")).unwrap();

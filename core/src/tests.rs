@@ -614,12 +614,12 @@ fn overlay_only_follows_the_layers() {
     let names = "a\t名\t-1.0\t0\nd\t疊名\t-1.0\t0\n";
     let pack = "a\t包\t-1.0\tacg\n";
     let extra = "a\t外\t-1.0\t0\n";
-    let l = layered(base, &[(ovl, OverlayLayer::Overlay), (sandhi, OverlayLayer::Sandhi), (names, OverlayLayer::Names), (pack, OverlayLayer::Pack), (extra, OverlayLayer::Extra)]).unwrap();
+    let l = layered(base, &[(ovl, OverlayLayer::Overlay), (sandhi, OverlayLayer::Sandhi), (names, OverlayLayer::Names), (pack, OverlayLayer::PackOther), (extra, OverlayLayer::Extra)]).unwrap();
     for (w, want) in [("基", false), ("共", false), ("疊", true), ("異讀", true), ("三", false), ("名", false), ("疊名", false), ("包", true), ("外", false), ("無", false)] {
         assert_eq!(l.is_overlay_only(w), want, "{w}");
     }
     // a word under another reading in the base is not overlay-only, and a later layer's row does not change that
-    let l = layered("a 詞 -1.0\n", &[("b\t詞\t-1.0\t0\n", OverlayLayer::Overlay), ("c\t詞\t-1.0\t0\n", OverlayLayer::Pack)]).unwrap();
+    let l = layered("a 詞 -1.0\n", &[("b\t詞\t-1.0\t0\n", OverlayLayer::Overlay), ("c\t詞\t-1.0\t0\n", OverlayLayer::PackOther)]).unwrap();
     assert!(!l.is_overlay_only("詞"));
     // the same word in the overlay and in the names: still counted (the overlay row is one of its rows)
     let l = layered("", &[("a\t詞\t-1.0\t0\n", OverlayLayer::Overlay), ("b\t詞\t-1.0\t0\n", OverlayLayer::Names)]).unwrap();
@@ -641,7 +641,7 @@ fn overlay_only_of_colloquial_rows() {
     assert!(l.word_info("孤立").is_none());
     assert_eq!(l.overlay_extra.len(), 1);
     // a pack row does the same
-    let l = layered(base, &[(&format!("a\t只包\t-1.0\t{colloq}\n"), OverlayLayer::Pack)]).unwrap();
+    let l = layered(base, &[(&format!("a\t只包\t-1.0\t{colloq}\n"), OverlayLayer::PackOther)]).unwrap();
     assert!(l.is_overlay_only("只包"));
 }
 
@@ -652,7 +652,7 @@ fn layered_build_equals_the_joined_text() {
         ("a\t疊\t-1.0\tmanual\nd\t共\t-1.5\t0\nc\t異\t-1.0\tcolloq\n", OverlayLayer::Overlay),
         ("a\t三\t-1.0\t0", OverlayLayer::Sandhi),
         ("a\t名\t-1.0\t0\n", OverlayLayer::Names),
-        ("c\t包\t-3.0\tacg\n", OverlayLayer::Pack),
+        ("c\t包\t-3.0\tacg\n", OverlayLayer::PackOther),
         ("a\t外\t-1.0\t0\n", OverlayLayer::Extra),
     ];
     let joined: String = layers.iter().map(|(t, _)| if t.ends_with('\n') { t.to_string() } else { format!("{t}\n") }).collect();
@@ -673,7 +673,7 @@ fn layered_error_order() {
     let dup = "a\t基\t-1.0\t0\n";
     let r = layered("a 基 -1.0\n", &[(dup, OverlayLayer::Overlay), (bad, OverlayLayer::Names)]);
     assert_eq!(r.err(), Some(Error::OverlayDuplicate { word_len: 1 }));
-    let r = layered("a 基 -1.0\n", &[(bad, OverlayLayer::Overlay), (dup, OverlayLayer::Pack)]);
+    let r = layered("a 基 -1.0\n", &[(bad, OverlayLayer::Overlay), (dup, OverlayLayer::PackOther)]);
     assert_eq!(r.err(), Some(Error::BadOverlayRow { line_len: 12 }));
     let r = layered("a 基 x\n", &[(bad, OverlayLayer::Overlay)]);
     assert_eq!(r.err(), Some(Error::BadScore { token_len: 1 }));
@@ -755,7 +755,7 @@ impl OracleBuilder {
         if self.bad_base.is_some() || self.bad_row.is_some() {
             return;
         }
-        let counts = matches!(layer, OverlayLayer::Overlay | OverlayLayer::Pack);
+        let counts = matches!(layer, OverlayLayer::Overlay | OverlayLayer::PackOov | OverlayLayer::PackOther);
         // The rows carry `tone3::DELTA_NEUTRAL`; the evaluation CLI's `--neutral-delta` moves them with the constant (0.0 otherwise).
         let shift = tone3::DELTA_NEUTRAL - tone3::neutral_delta();
         for line in text.lines() {
@@ -919,7 +919,7 @@ impl OracleBuilder {
             ents.push(*ent);
         }
         drop(rows);
-        let mut lex = Lexicon { max_len, syl_ids, syl_names, key_pool: fkeys, readings, ents, words, by_word, manual: Arc::new(manual), variants: Vec::new(), tol: OnceLock::new(), colloq, colloq_syls, main_ents, overlay_bits, overlay_extra: overlay_extra.into_boxed_slice() };
+        let mut lex = Lexicon { max_len, syl_ids, syl_names, key_pool: fkeys, readings, ents, words, by_word, manual: Arc::new(manual), variants: Vec::new(), tol: OnceLock::new(), colloq, colloq_syls, main_ents, overlay_bits, overlay_extra: overlay_extra.into_boxed_slice(), pack: Default::default() };
         let found: Vec<(usize, VariantRow)> = variants.map_or(&[][..], |v| &v.rows[..]).iter().filter_map(|(_, v)| Some((lex.find(&lex.ids(&v.reading))?, v.clone()))).collect();
         lex.variants = found;
         lex.words.shrink_to_fit();
@@ -1059,7 +1059,7 @@ fn builder_finish_equals_the_c837ac4f_oracle() {
     for mask in [0, engine::PACK_ALL] {
         let pack_text = engine::read_packs_detailed(&packs, mask).unwrap();
         let (base, overlay, sandhi, names) = (read("mcbpmf-data.txt"), read("overlay-add.tsv"), read("sandhi-add.tsv"), read("names-add.tsv"));
-        let layers = [(&overlay[..], OverlayLayer::Overlay), (&sandhi[..], OverlayLayer::Sandhi), (&names[..], OverlayLayer::Names), (&pack_text[..], OverlayLayer::Pack)];
+        let layers = [(&overlay[..], OverlayLayer::Overlay), (&sandhi[..], OverlayLayer::Sandhi), (&names[..], OverlayLayer::Names), (&pack_text[..], OverlayLayer::PackOther)];
         let mut o = OracleBuilder::default();
         o.feed_base(&base);
         for (t, l) in layers {
@@ -1096,16 +1096,131 @@ fn builder_finish_equals_the_c837ac4f_oracle() {
 
     // the layers' flags and the colloquial rows go through the same code: a mixed input with both
     let ovl = format!("a\t疊\t-1.0\tmanual\nd\t共\t-1.5\t0\nc\t異\t-1.0\t{c}\nz\t只在補位\t-1.0\t{c}\n", c = tone3::COLLOQ_TAG);
-    let l = assert_oracle_agrees("a 基 -1.0\nb 共 -1.0\na-b 共同 -2.0\n", &[(&ovl, OverlayLayer::Overlay), ("a\t三\t-1.0\t0", OverlayLayer::Sandhi), ("a\t名\t-1.0\t0\n", OverlayLayer::Names), ("c\t包\t-3.0\tacg\n", OverlayLayer::Pack), ("a\t外\t-1.0\t0\n", OverlayLayer::Extra)], None, "mixed").unwrap();
+    let l = assert_oracle_agrees("a 基 -1.0\nb 共 -1.0\na-b 共同 -2.0\n", &[(&ovl, OverlayLayer::Overlay), ("a\t三\t-1.0\t0", OverlayLayer::Sandhi), ("a\t名\t-1.0\t0\n", OverlayLayer::Names), ("c\t包\t-3.0\tacg\n", OverlayLayer::PackOther), ("a\t外\t-1.0\t0\n", OverlayLayer::Extra)], None, "mixed").unwrap();
     assert_allocated_exactly(&l, "mixed");
 
     // the error paths (`Result`s equal)
     let bad = "no tabs here\n";
     let dup = "a\t基\t-1.0\t0\n";
     assert_eq!(assert_oracle_agrees("a 基 -1.0\n", &[(dup, OverlayLayer::Overlay), (bad, OverlayLayer::Names)], None, "dup then bad").err(), Some(Error::OverlayDuplicate { word_len: 1 }));
-    assert_eq!(assert_oracle_agrees("a 基 -1.0\n", &[(bad, OverlayLayer::Overlay), (dup, OverlayLayer::Pack)], None, "bad then dup").err(), Some(Error::BadOverlayRow { line_len: 12 }));
+    assert_eq!(assert_oracle_agrees("a 基 -1.0\n", &[(bad, OverlayLayer::Overlay), (dup, OverlayLayer::PackOther)], None, "bad then dup").err(), Some(Error::BadOverlayRow { line_len: 12 }));
     assert_eq!(assert_oracle_agrees("a 基 x\n", &[(bad, OverlayLayer::Overlay)], None, "bad base").err(), Some(Error::BadScore { token_len: 1 }));
     assert_eq!(assert_oracle_agrees("# nothing\n", &[], None, "empty").err(), Some(Error::EmptyLexicon));
     let vt = VariantOrder::parse("a\t乙\t不在\tt\n").unwrap();
     assert_eq!(assert_oracle_agrees("a 甲 -1\na 乙 -2\n", &[], Some(&vt), "variant").err(), Some(Error::BadVariantOrder { line: 1 }));
+}
+
+// ---- ITEM-F4: the streamed reading table, and the order and repetition of the loads ----
+
+/// `mcbpmf-data.txt` read line by line gives the reading table the whole text gives, on the shipped data with no pack and with all five: the dump of the
+/// table (every single-character pair of a character with two readings, `{:?}` of the t) and the summary tag.
+#[test]
+fn reading_table_streamed_equals_the_whole_text() {
+    let (dir, packs) = (data_root().join("data/lexicon"), data_root().join("data/packs"));
+    let (base, exempt) = (std::fs::read_to_string(dir.join("mcbpmf-data.txt")).unwrap(), std::fs::read_to_string(dir.join(engine::READING_EXEMPT_FILE)).unwrap());
+    for mask in [0, engine::PACK_ALL] {
+        let (lex, _) = engine::load_lexicon_packs(&dir, Some((&packs, mask))).unwrap();
+        let whole = reading::ReadingDecode::new(&lex, &base).with_exempt(&exempt).unwrap().with_mass(&lex, &base).with_syllable_norm(&lex);
+        let streamed = engine::load_reading_decode(&lex, &dir).unwrap();
+        let (a, b) = (whole.dump_table(&lex), streamed.dump_table(&lex));
+        assert!(a.lines().count() > 100 && a == b, "mask {mask}: the dump of the table");
+        assert_eq!(whole.tag(), streamed.tag(), "mask {mask}: the tag");
+        // and through a file that holds the text with `\r\n` line ends: the same table
+        let crlf = std::env::temp_dir().join(format!("shanjie-readingcrlf-{}-{mask}", std::process::id()));
+        std::fs::create_dir_all(&crlf).unwrap();
+        std::fs::write(crlf.join("mcbpmf-data.txt"), base.replace('\n', "\r\n")).unwrap();
+        std::fs::write(crlf.join(engine::READING_EXEMPT_FILE), &exempt).unwrap();
+        let from_crlf = engine::load_reading_decode(&lex, &crlf).map(|rd| rd.dump_table(&lex));
+        let _ = std::fs::remove_dir_all(&crlf);
+        assert!(from_crlf.unwrap() == a, "mask {mask}: crlf");
+    }
+}
+
+/// A `mcbpmf-data.txt` that is not UTF-8 fails the load although the lexicon has no character the table counts (no floor pair, so the table is built
+/// without reading a row): the file is still read to its end, as the whole-file read did (`LoadError::Read`, so `shanjie_engine_load_lm` code 3).
+#[test]
+fn reading_table_load_reads_a_file_that_nothing_counts_to_its_end() {
+    let dir = std::env::temp_dir().join(format!("shanjie-readingbad-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let lex = lex("a 甲 -1.0\nb 乙 -1.0\n");
+    std::fs::write(dir.join(engine::READING_EXEMPT_FILE), "# nothing\n").unwrap();
+    std::fs::write(dir.join("mcbpmf-data.txt"), "a 甲 -1.0\nb 乙 -1.0\n").unwrap();
+    let ok = engine::load_reading_decode(&lex, &dir).map(|_| ());
+    // the bad bytes come late in the file, after rows that parse
+    std::fs::write(dir.join("mcbpmf-data.txt"), b"a \xe7\x94\xb2 -1.0\nb \xe4\xb9\x99 -1.0\n# \xff\xfe\n").unwrap();
+    let bad = engine::load_reading_decode(&lex, &dir);
+    std::fs::remove_file(dir.join("mcbpmf-data.txt")).unwrap();
+    let missing = engine::load_reading_decode(&lex, &dir);
+    let _ = std::fs::remove_dir_all(&dir);
+    ok.unwrap();
+    assert!(matches!(bad, Err(engine::LoadError::Read { kind: std::io::ErrorKind::InvalidData, .. })), "not UTF-8: {:?}", bad.err());
+    assert!(matches!(missing, Err(engine::LoadError::Read { kind: std::io::ErrorKind::NotFound, .. })), "missing");
+}
+
+/// The output of typing `rows` (readings, syllable by syllable, then the candidate window), every key's whole `Output`, on an engine whose models are loaded.
+fn typed(e: &mut engine::Engine, rows: &[Vec<String>]) -> Vec<engine::Output> {
+    use engine::{Key, KeyKind};
+    let l = engine::Layout::Standard;
+    let mut outs = Vec::new();
+    for syls in rows {
+        e.reset(engine::ResetMode::Discard);
+        for syl in syls {
+            for c in syl.chars() {
+                let key = match l.key_of_tone(c) {
+                    Some(tk) if "ˊˇˋ˙".contains(c) => Key::ch(tk, 0),
+                    _ => Key::ch(l.key_of_symbol(c).expect("symbol has a key"), 0),
+                };
+                outs.push(e.key(key).unwrap());
+            }
+            if !syl.chars().any(|c| "ˊˇˋ˙".contains(c)) {
+                outs.push(e.key(Key::new(KeyKind::Space)).unwrap());
+            }
+        }
+        for _ in 0..3 {
+            outs.push(e.key(Key::new(KeyKind::Down)).unwrap());
+        }
+    }
+    e.reset(engine::ResetMode::Discard);
+    outs
+}
+
+/// `load_lm` and `load_colloquial` in either order, twice over, and after a failed `load_lm` give the engine that `load_lm` then `load_colloquial` give:
+/// the pack words live in the lexicon (not in a text the engine kept), so nothing a load reads depends on the load before it. All five packs on; the rows
+/// are words of each pack, typed as their reading, and a few ordinary phrases.
+#[test]
+fn loads_in_any_order_repeated_or_retried_give_the_same_engine() {
+    let (dir, packs, lmd) = (data_root().join("data/lexicon"), data_root().join("data/packs"), data_root().join("data/lm"));
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    for (_, f) in engine::PACK_FILES {
+        let text = std::fs::read_to_string(packs.join(f)).unwrap();
+        let ls: Vec<&str> = text.lines().collect();
+        rows.extend(ls.iter().step_by(ls.len() / 2).take(2).map(|l| l.split('\t').next().unwrap().split('-').map(String::from).collect()));
+    }
+    rows.push(["ㄋㄧˇ", "ㄏㄠˇ"].map(String::from).to_vec());
+    rows.push(["ㄐㄧㄣ", "ㄊㄧㄢ", "ㄊㄧㄢ", "ㄑㄧˋ", "ㄏㄠˇ"].map(String::from).to_vec());
+    let (bigram, colloq) = (lmd.join("bigram.sjlm"), lmd.join("colloquial.sjlm"));
+    let fresh = || engine::Engine::new_with_packs(&dir, engine::Layout::Standard, Some((&packs, engine::PACK_ALL))).unwrap();
+
+    let mut reference = fresh();
+    reference.load_lm(&bigram).unwrap();
+    reference.load_colloquial(&colloq).unwrap();
+    let want = typed(&mut reference, &rows);
+    assert!(want.len() > 100);
+
+    let mut reversed = fresh();
+    reversed.load_colloquial(&colloq).unwrap();
+    reversed.load_lm(&bigram).unwrap();
+    assert!(typed(&mut reversed, &rows) == want, "load_colloquial, then load_lm");
+
+    reference.load_lm(&bigram).unwrap();
+    reference.load_colloquial(&colloq).unwrap();
+    reference.load_lm(&bigram).unwrap();
+    assert!(typed(&mut reference, &rows) == want, "every load twice, load_lm last");
+
+    let mut retried = fresh();
+    assert!(retried.load_lm(&lmd.join("no-such-model.sjlm")).is_err(), "a failed load_lm");
+    retried.load_colloquial(&colloq).unwrap();
+    assert!(retried.load_lm(&lmd.join("no-such-model.sjlm")).is_err());
+    retried.load_lm(&bigram).unwrap();
+    assert!(typed(&mut retried, &rows) == want, "after failed loads");
 }
