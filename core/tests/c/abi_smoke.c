@@ -602,6 +602,26 @@ static int run_rerank(const char *dir, const char *lm, const char *missing) {
   CHECK(917, shanjie_engine_rerank_apply(e, 0, &o) == 1 && o == 0);
   CHECK(918, shanjie_engine_rerank_apply(e, job_dummy, 0) == 1 && SHANJIE_NO_CHANGE == 5);
   shanjie_rerank_free(0);
+  /* The prediction row's job (docs/spec/prediction.md §12, docs/spec/c-abi.md §5.5): the same codes as the rerank group, and the setting and the two queries. */
+  {
+    ShanjiePredJob *pj = (ShanjiePredJob *)&dummy; /* non-NULL sentinel, never dereferenced */
+    uint32_t pending = 7;
+    uint64_t catch_ups = 7;
+    CHECK(919, shanjie_engine_pred_take(e, &pj) == 0 && pj == 0);    /* nothing planned: no job */
+    pj = (ShanjiePredJob *)&dummy;
+    CHECK(920, shanjie_engine_pred_take(0, &pj) == 1 && pj == 0);
+    CHECK(921, shanjie_engine_pred_take(e, 0) == 1);
+    CHECK(922, shanjie_pred_run(0) == 1);
+    o = &dummy;
+    CHECK(923, shanjie_engine_pred_apply(0, (ShanjiePredJob *)&dummy, &o) == 1 && o == 0);
+    o = &dummy;
+    CHECK(924, shanjie_engine_pred_apply(e, 0, &o) == 1 && o == 0);
+    CHECK(925, shanjie_engine_pred_apply(e, (ShanjiePredJob *)&dummy, 0) == 1);
+    CHECK(926, shanjie_engine_set_pred_async(0, 1) == 1 && shanjie_engine_set_pred_async(e, 2) == 2 && shanjie_engine_set_pred_async(e, 0) == 0);
+    CHECK(927, shanjie_engine_pred_pending(e, &pending) == 0 && pending == 0 && shanjie_engine_pred_pending(0, &pending) == 1 && shanjie_engine_pred_pending(e, 0) == 1);
+    CHECK(928, shanjie_engine_pred_catch_ups(e, &catch_ups) == 0 && catch_ups == 0 && shanjie_engine_pred_catch_ups(0, &catch_ups) == 1 && shanjie_engine_pred_catch_ups(e, 0) == 1);
+    shanjie_pred_free(0);
+  }
   shanjie_engine_free(e);
   return 0;
 }

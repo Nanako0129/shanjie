@@ -5,7 +5,7 @@
 #[cfg(panic = "abort")]
 compile_error!("C ABI requires panic=unwind");
 
-use crate::engine::{Engine, EngineError, Key, KeyKind, Layout, Output, RerankJob, RerankResult, ResetMode, Shared, PACK_ALL};
+use crate::engine::{Engine, EngineError, Key, KeyKind, Layout, Output, PredJob, PredResult, RerankJob, RerankResult, ResetMode, Shared, PACK_ALL};
 use crate::lm::Profile;
 use crate::tinylm::RerankLevel;
 use std::ffi::{c_char, CStr, CString};
@@ -19,7 +19,8 @@ pub const SHANJIE_ERR_NULL: i32 = 1;
 pub const SHANJIE_ERR_INVALID: i32 = 2;
 pub const SHANJIE_ERR_LOAD: i32 = 3;
 pub const SHANJIE_ERR_INTERNAL: i32 = 4;
-/// docs/spec/semantic-rerank.md §7: `shanjie_engine_rerank_apply` changed nothing (stale, not run, already applied, every stretch kept its first).
+/// docs/spec/semantic-rerank.md §7: `shanjie_engine_rerank_apply` changed nothing (stale, not run, already applied, every stretch kept its first);
+/// docs/spec/prediction.md §12.3: so does `shanjie_engine_pred_apply` (stale, not run, already applied, the row not owed any more).
 pub const SHANJIE_NO_CHANGE: i32 = 5;
 
 /// Holds a typed character, so no `Debug` (R2).
@@ -68,8 +69,16 @@ const _: () = {
     #[allow(dead_code)]
     fn assertion() {
         send_sync::<ShanjieRerankJob>();
+        send_sync::<ShanjiePredJob>();
     }
 };
+
+/// Opaque to C (docs/spec/prediction.md §12.6): a prediction row's job and the result `shanjie_pred_run` leaves in it, taken by the first apply. Owned data
+/// only, like `ShanjieRerankJob`, so the job outlives the engine; holds typed text: no `Debug`.
+pub struct ShanjiePredJob {
+    job: PredJob,
+    result: Mutex<Option<PredResult>>,
+}
 
 /// Opaque to C (docs/spec/c-abi.md §5.4): the parts of an engine a new engine can reuse (`shanjie_engine_share`, `shanjie_engine_new_shared`).
 /// Owned data only (no engine borrow, no user input), never changed after it is made, so it outlives the engine and several `new_shared`
@@ -1446,6 +1455,164 @@ pub unsafe extern "C" fn shanjie_rerank_free(job: *mut ShanjieRerankJob) {
     });
 }
 
+// docs/spec/prediction.md §12.6: the prediction row off the key path, in the shape of the rerank group above (take, run on any thread, apply, free).
+
+/// docs/spec/prediction.md §12.2: with `on` 1 `shanjie_engine_key`, `shanjie_engine_pick` and `shanjie_engine_rerank_apply` leave the row to a job (the output
+/// carries an empty row until it is applied); 0 (the default) computes it inside the call. 2 for any other value, state unchanged. Changes nothing the row
+/// has now, so there is no output.
+///
+/// # Safety
+/// `engine` is NULL or a live handle.
+#[no_mangle]
+pub unsafe extern "C" fn shanjie_engine_set_pred_async(engine: *mut ShanjieEngine, on: u32) -> i32 {
+    let rc = guard(|| {
+        if engine.is_null() {
+            return SHANJIE_ERR_NULL;
+        }
+        if on > 1 {
+            return SHANJIE_ERR_INVALID;
+        }
+        // SAFETY: live handle, single-threaded use (docs/spec/c-abi.md §1).
+        unsafe { &mut (*engine).0 }.set_pred_async(on == 1);
+        SHANJIE_OK
+    });
+    if rc == SHANJIE_ERR_INTERNAL {
+        // SAFETY: forwarded caller contract.
+        unsafe { discard(engine) };
+    }
+    rc
+}
+
+/// # Safety
+/// `engine` is NULL or a live handle; `job` is NULL or valid for one pointer write.
+#[no_mangle]
+pub unsafe extern "C" fn shanjie_engine_pred_take(engine: *mut ShanjieEngine, job: *mut *mut ShanjiePredJob) -> i32 {
+    let rc = guard(|| {
+        // SAFETY: forwarded caller contract.
+        if !unsafe { clear_out(job) } || engine.is_null() {
+            return SHANJIE_ERR_NULL;
+        }
+        // SAFETY: live handle, single-threaded use (docs/spec/c-abi.md §1).
+        if let Some(j) = unsafe { &mut (*engine).0 }.take_pred_job() {
+            // SAFETY: `job` checked non-NULL above.
+            unsafe { *job = Box::into_raw(Box::new(ShanjiePredJob { job: j, result: Mutex::new(None) })) };
+        }
+        SHANJIE_OK
+    });
+    if rc == SHANJIE_ERR_INTERNAL {
+        // SAFETY: forwarded caller contract.
+        unsafe { discard(engine) };
+    }
+    rc
+}
+
+/// No engine is touched: a 4 here resets nothing and leaves no result (an earlier run's result is cleared first).
+///
+/// # Safety
+/// `job` is NULL or a job from `shanjie_engine_pred_take` not yet freed, not in use by another call.
+#[no_mangle]
+pub unsafe extern "C" fn shanjie_pred_run(job: *mut ShanjiePredJob) -> i32 {
+    guard(|| {
+        if job.is_null() {
+            return SHANJIE_ERR_NULL;
+        }
+        // SAFETY: live job per the caller contract; shared reference only.
+        let j = unsafe { &*job };
+        // A run that panics leaves no result, not even one of an earlier run of this job.
+        *j.result.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        #[cfg(test)]
+        tests::inject_pred_run(&j.job);
+        let r = j.job.run();
+        *j.result.lock().unwrap_or_else(PoisonError::into_inner) = Some(r);
+        SHANJIE_OK
+    })
+}
+
+/// # Safety
+/// `engine` is NULL or a live handle; `job` is NULL or a job from `shanjie_engine_pred_take` not yet freed, not in use by
+/// another call; `out` is NULL or valid for one pointer write.
+#[no_mangle]
+pub unsafe extern "C" fn shanjie_engine_pred_apply(
+    engine: *mut ShanjieEngine,
+    job: *mut ShanjiePredJob,
+    out: *mut *mut ShanjieOutput,
+) -> i32 {
+    let rc = guard(|| {
+        // SAFETY: forwarded caller contract.
+        if !unsafe { clear_out(out) } || engine.is_null() || job.is_null() {
+            return SHANJIE_ERR_NULL;
+        }
+        // SAFETY: live job per the caller contract; shared reference only. Taking the result makes a second apply a no-op.
+        let Some(r) = unsafe { &*job }.result.lock().unwrap_or_else(PoisonError::into_inner).take() else {
+            return SHANJIE_NO_CHANGE;
+        };
+        // SAFETY: live handle, single-threaded use (docs/spec/c-abi.md §1).
+        let e = unsafe { &mut (*engine).0 };
+        match e.apply_pred_job(r) {
+            Ok(Some(o)) => {
+                #[cfg(test)]
+                tests::inject(&o);
+                // SAFETY: `out` checked non-NULL above.
+                unsafe { emit(o, out) }
+            }
+            Ok(None) => SHANJIE_NO_CHANGE,
+            Err(_) => SHANJIE_ERR_INTERNAL,
+        }
+    });
+    if rc == SHANJIE_ERR_INTERNAL {
+        // SAFETY: forwarded caller contract.
+        unsafe { discard(engine) };
+    }
+    rc
+}
+
+/// # Safety
+/// `job` is NULL or a job from `shanjie_engine_pred_take` not yet freed, not in use by another call.
+#[no_mangle]
+pub unsafe extern "C" fn shanjie_pred_free(job: *mut ShanjiePredJob) {
+    guard(|| {
+        if !job.is_null() {
+            // SAFETY: allocated by `Box::into_raw` in `shanjie_engine_pred_take`, freed once (header).
+            drop(unsafe { Box::from_raw(job) });
+        }
+        SHANJIE_OK
+    });
+}
+
+/// docs/spec/prediction.md §12.3: `*pending` is 1 while the prediction row is owed (planned, not applied, not computed by a key or setting that needed
+/// it, not cleared), else 0. Like `learning_status` it changes nothing, so a 4 resets nothing.
+///
+/// # Safety
+/// `engine` is NULL or a live handle; `pending` is NULL or writable.
+#[no_mangle]
+pub unsafe extern "C" fn shanjie_engine_pred_pending(engine: *mut ShanjieEngine, pending: *mut u32) -> i32 {
+    guard(|| {
+        if engine.is_null() || pending.is_null() {
+            return SHANJIE_ERR_NULL;
+        }
+        // SAFETY: live handle; `pending` non-NULL and writable per the caller contract.
+        unsafe { *pending = u32::from((*engine).0.pred_pending()) };
+        SHANJIE_OK
+    })
+}
+
+/// docs/spec/prediction.md §12.4 (diagnostics): `*count` is how many times a key, a pick or a setting computed an owed row itself since the engine
+/// was made. Changes nothing, so a 4 resets nothing.
+///
+/// # Safety
+/// `engine` is NULL or a live handle; `count` is NULL or writable.
+#[no_mangle]
+pub unsafe extern "C" fn shanjie_engine_pred_catch_ups(engine: *mut ShanjieEngine, count: *mut u64) -> i32 {
+    guard(|| {
+        if engine.is_null() || count.is_null() {
+            return SHANJIE_ERR_NULL;
+        }
+        // SAFETY: live handle; `count` non-NULL and writable per the caller contract.
+        unsafe { *count = (*engine).0.pred_catch_ups() };
+        SHANJIE_OK
+    })
+}
+
 /// # Safety
 /// `output` is NULL or an output from this library not yet freed.
 #[no_mangle]
@@ -1494,6 +1661,15 @@ mod tests {
 
     /// Injection point in `shanjie_rerank_run`: when armed, panic once with the job's candidate text in the payload.
     pub(super) fn inject_run(j: &RerankJob) {
+        if ARMED.with(|a| a.replace(false)) {
+            let msg = format!("injected panic: {}", j.texts());
+            PAYLOAD.with(|p| *p.borrow_mut() = msg.clone());
+            std::panic::panic_any(msg);
+        }
+    }
+
+    /// Injection point in `shanjie_pred_run`: when armed, panic once with the job's typed text in the payload.
+    pub(super) fn inject_pred_run(j: &PredJob) {
         if ARMED.with(|a| a.replace(false)) {
             let msg = format!("injected panic: {}", j.texts());
             PAYLOAD.with(|p| *p.borrow_mut() = msg.clone());
@@ -3096,6 +3272,181 @@ mod tests {
     fn rerank_codes_through_the_c_abi() {
         let (ok, out, err) = run_child("child_rerank", false);
         assert!(ok, "rerank child failed");
+        assert!(out.contains("1 passed"), "child test actually ran");
+        assert!(!out.contains("shanjie-ffi-") && !err.contains("shanjie-ffi-"), "a path leaked");
+    }
+
+    // ---- docs/spec/prediction.md §12: the prediction row off the key path (set_pred_async, pred_take, pred_run, pred_apply, pred_free, pred_pending) ----
+
+    const TAB: u32 = 13;
+
+    /// The real lexicon and n-gram model, the prediction row on (the default).
+    fn pred_engine() -> *mut ShanjieEngine {
+        let e = new_engine(&root().join("data/lexicon"), 0);
+        let lm = CString::new(root().join("data/lm/bigram.sjlm").to_str().unwrap()).unwrap();
+        assert!(unsafe { shanjie_engine_load_lm(e, lm.as_ptr()) } == 0, "load_lm");
+        e
+    }
+
+    /// ㄋㄧˇ ㄏㄠˇ: two syllables, the cursor at the end, so the row has items.
+    fn pred_keys() -> Vec<ShanjieKey> {
+        ["ㄋㄧˇ", "ㄏㄠˇ"].iter().flat_map(|s| keys_of(Layout::Standard, s)).collect()
+    }
+
+    fn pred_take(e: *mut ShanjieEngine) -> (i32, *mut ShanjiePredJob) {
+        let mut j: *mut ShanjiePredJob = sentinel();
+        let rc = unsafe { shanjie_engine_pred_take(e, &mut j) };
+        (rc, j)
+    }
+
+    /// apply; (code, the row the output carries when 0). `*out` is NULL on every non-zero code.
+    fn pred_apply(e: *mut ShanjieEngine, j: *mut ShanjiePredJob) -> (i32, Vec<String>) {
+        let mut o: *mut ShanjieOutput = sentinel();
+        let rc = unsafe { shanjie_engine_pred_apply(e, j, &mut o) };
+        if rc != 0 {
+            assert!(o.is_null(), "*out NULL on a non-zero code");
+            return (rc, Vec::new());
+        }
+        let row = read_out(o).0;
+        unsafe { shanjie_output_free(o) };
+        (rc, row)
+    }
+
+    fn pred_pending(e: *mut ShanjieEngine) -> u32 {
+        let mut p = 7u32;
+        assert!(unsafe { shanjie_engine_pred_pending(e, &mut p) } == 0, "pending");
+        p
+    }
+
+    fn pred_catch_ups(e: *mut ShanjieEngine) -> u64 {
+        let mut n = 7u64;
+        assert!(unsafe { shanjie_engine_pred_catch_ups(e, &mut n) } == 0, "catch_ups");
+        n
+    }
+
+    fn set_pred_async(e: *mut ShanjieEngine, on: u32) -> i32 {
+        unsafe { shanjie_engine_set_pred_async(e, on) }
+    }
+
+    #[test]
+    fn child_pred() {
+        if !is_child("child_pred") {
+            return;
+        }
+        let e = pred_engine();
+        let keys = pred_keys();
+        unsafe { shanjie_pred_free(ptr::null_mut()) };
+
+        // NULL and range codes.
+        let mut j: *mut ShanjiePredJob = sentinel();
+        assert!(unsafe { shanjie_engine_pred_take(ptr::null_mut(), &mut j) } == 1 && j.is_null(), "take engine NULL");
+        assert!(unsafe { shanjie_engine_pred_take(e, ptr::null_mut()) } == 1, "take job NULL");
+        assert!(unsafe { shanjie_pred_run(ptr::null_mut()) } == 1, "run NULL");
+        assert!(pred_apply(ptr::null_mut(), sentinel()).0 == 1, "apply engine NULL");
+        assert!(pred_apply(e, ptr::null_mut()).0 == 1, "apply job NULL");
+        assert!(unsafe { shanjie_engine_pred_apply(e, sentinel(), ptr::null_mut()) } == 1, "apply out NULL");
+        let (mut p, mut n) = (0u32, 0u64);
+        assert!(unsafe { shanjie_engine_pred_pending(ptr::null_mut(), &mut p) } == 1 && unsafe { shanjie_engine_pred_pending(e, ptr::null_mut()) } == 1, "pending NULL");
+        assert!(unsafe { shanjie_engine_pred_catch_ups(ptr::null_mut(), &mut n) } == 1 && unsafe { shanjie_engine_pred_catch_ups(e, ptr::null_mut()) } == 1, "catch_ups NULL");
+        assert!(set_pred_async(ptr::null_mut(), 1) == 1, "set_pred_async engine NULL");
+        for v in [2, u32::MAX] {
+            assert!(set_pred_async(e, v) == 2, "set_pred_async out of range");
+        }
+
+        // Default off: the row comes with the key, no job, never pending.
+        let mut sync_row = Vec::new();
+        for &k in &keys {
+            sync_row = vkey(e, k).2;
+            let (rc, j) = pred_take(e);
+            assert!(rc == 0 && j.is_null() && pred_pending(e) == 0, "off: no job, nothing owed");
+        }
+        assert!(!sync_row.is_empty(), "premise: two syllables give a row");
+        assert!(send(e, key(ESC, '\0')).0 == 0);
+
+        // On: the key's output carries no row, a job is taken once, run, applied once, and its output is the row the synchronous mode shows.
+        assert!(set_pred_async(e, 1) == 0, "on");
+        let mut out_row = Vec::new();
+        for &k in &keys {
+            out_row = vkey(e, k).2;
+        }
+        assert!(out_row.is_empty() && pred_pending(e) == 1, "on: the output has no row and the row is owed");
+        let (rc, j) = pred_take(e);
+        assert!(rc == 0 && !j.is_null(), "a job");
+        assert!(pred_take(e).1.is_null(), "taken once");
+        assert!(pred_apply(e, j).0 == SHANJIE_NO_CHANGE, "apply before run");
+        assert!(unsafe { shanjie_pred_run(j) } == 0, "run");
+        let (rc, row) = pred_apply(e, j);
+        assert!(rc == 0 && row == sync_row && pred_pending(e) == 0, "applied: the synchronous row");
+        assert!(pred_apply(e, j).0 == SHANJIE_NO_CHANGE, "second apply");
+        assert!(unsafe { shanjie_pred_run(j) } == 0 && pred_apply(e, j).0 == SHANJIE_NO_CHANGE, "run again after the apply: not owed");
+        unsafe { shanjie_pred_free(j) };
+
+        // A key that needs the row computes it first (Tab enters the row), and the job in hand goes stale.
+        assert!(send(e, key(ESC, '\0')).0 == 0);
+        for &k in &keys {
+            send(e, k);
+        }
+        let (_, j) = pred_take(e);
+        assert!(unsafe { shanjie_pred_run(j) } == 0);
+        let before = pred_catch_ups(e);
+        let tab = vkey(e, key(TAB, '\0'));
+        assert!(tab.0 == 0 && tab.2 == sync_row && tab.3 == 0, "Tab entered the caught-up row");
+        assert!(pred_catch_ups(e) == before + 1 && pred_pending(e) == 0, "one catch-up");
+        assert!(pred_apply(e, j).0 == SHANJIE_NO_CHANGE, "stale after the catch-up");
+        unsafe { shanjie_pred_free(j) };
+
+        // A key that changes what the row reads makes the job stale too (Backspace re-plans: the old job is not the new row).
+        assert!(send(e, key(ESC, '\0')).0 == 0);
+        for &k in &keys {
+            send(e, k);
+        }
+        let (_, old) = pred_take(e);
+        assert!(unsafe { shanjie_pred_run(old) } == 0);
+        send(e, key(BACKSPACE, '\0'));
+        assert!(pred_apply(e, old).0 == SHANJIE_NO_CHANGE, "stale after another plan");
+        unsafe { shanjie_pred_free(old) };
+        assert!(send(e, key(ESC, '\0')).0 == 0);
+
+        // run code 4 (injected panic): no result, no engine touched; the next run is fine.
+        for &k in &keys {
+            send(e, k);
+        }
+        let (_, j) = pred_take(e);
+        ARMED.with(|a| a.set(true));
+        assert!(unsafe { shanjie_pred_run(j) } == 4, "run panic maps to 4");
+        assert!(PAYLOAD.with(|p| !p.borrow().is_empty()), "the payload carries the typed text");
+        assert!(pred_apply(e, j).0 == SHANJIE_NO_CHANGE, "no result after the panic");
+        assert!(unsafe { shanjie_pred_run(j) } == 0 && pred_apply(e, j).0 == 0, "the next run is fine");
+        unsafe { shanjie_pred_free(j) };
+        assert!(send(e, key(ESC, '\0')).0 == 0);
+
+        // apply code 4 (injected panic after the change): NULL out, composition discarded.
+        for &k in &keys {
+            send(e, k);
+        }
+        let (_, j) = pred_take(e);
+        assert!(unsafe { shanjie_pred_run(j) } == 0);
+        ARMED.with(|a| a.set(true));
+        assert!(pred_apply(e, j).0 == 4, "apply panic maps to 4");
+        let (rc, preedit, _) = send(e, key(LEFT, '\0'));
+        assert!(rc == 0 && preedit.is_empty(), "discarded after apply's 4");
+        unsafe { shanjie_pred_free(j) };
+
+        // A job outlives its engine: run and free after engine_free.
+        for &k in &keys {
+            send(e, k);
+        }
+        let (_, j) = pred_take(e);
+        assert!(!j.is_null());
+        unsafe { shanjie_engine_free(e) };
+        assert!(unsafe { shanjie_pred_run(j) } == 0, "run after engine_free");
+        unsafe { shanjie_pred_free(j) };
+    }
+
+    #[test]
+    fn pred_codes_through_the_c_abi() {
+        let (ok, out, err) = run_child("child_pred", false);
+        assert!(ok, "pred child failed: {out}{err}");
         assert!(out.contains("1 passed"), "child test actually ran");
         assert!(!out.contains("shanjie-ffi-") && !err.contains("shanjie-ffi-"), "a path leaked");
     }
