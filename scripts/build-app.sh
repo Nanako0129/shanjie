@@ -359,6 +359,15 @@ names-add.tsv: common proper nouns (brands, shops, companies, transit stations,
         * 新北市政府地政局：〈新北市公辦市地重劃成果〉（資料集 125432）、〈新北市自辦市地重劃成果〉（資料集 123714）
       上述開放資料依政府資料開放授權條款第 1 版 (Open Government Data License) 進行公眾釋出，
       使用者於遵守本條款各項規定之前提下，得利用之（https://data.gov.tw/license ）。
+  Courtesy note on the school names (rows of names-add.tsv tagged school-list): the candidate school names and
+  abbreviations were drawn with reference to the school-name list of VanguardLexicon
+  (https://github.com/vChewing/vChewing-VanguardLexicon , phrases-custom-schoolnames-cht.txt, commit
+  d2b587032607cbfb483e807c68ac551d298a521c). Only the names themselves were taken, not its frequencies, readings or
+  arrangement, and each name was checked against the official school directories listed above. Its copyright notice,
+  as in its LICENSE files:
+      © 2021-2022 vChewing Project, Maintained by Shiki Suen.
+      © 2021-2022 vChewing Project (唯音專案). 先鋒語料庫維護：孫志貴 (Shiki Suen)。
+  Its license is 木蘭寬鬆許可證第 2 版 (Mulan Permissive Software License, Version 2, http://license.coscl.org.cn/MulanPSL2 ).
 demote.tsv: written for this project; no third-party data.
 variant-order.tsv: written for this project and dedicated to the public domain (CC0 1.0); no third-party data. It is not part of the CC BY-SA list above.
 rerank-protect.tsv: written for this project and dedicated to the public domain (CC0 1.0); no third-party data. The words the semantic rerank may not

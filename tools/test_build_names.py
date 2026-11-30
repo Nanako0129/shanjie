@@ -331,6 +331,7 @@ class Build(unittest.TestCase):
         before = [get(p) for p in inputs]
         kw.setdefault("creators_tsv", None)
         kw.setdefault("stores_tsv", None)
+        kw.setdefault("schools_tsv", None)
         kw.setdefault("kept_c_tsv", None)
         files, manifest, col, unread, ldrop, check = B.build(
             api or FakeApi(), COMMIT, manual_tsv=inputs[0], readings_tsv=inputs[1], collisions_tsv=inputs[2],
@@ -609,18 +610,19 @@ class AppendCreators(unittest.TestCase):
         put(os.path.join(self.d, "names.json"), json.dumps(self.manifest, ensure_ascii=False, indent=1, sort_keys=True) + "\n")
         self.creators = os.path.join(self.d, "names-creators.tsv")
         self.stores = os.path.join(self.d, "names-stores.tsv")
+        self.schools = os.path.join(self.d, "names-schools.tsv")
         self.meme = os.path.join(self.d, "meme.tsv")
 
-    def run_append(self, text, stores=None):
-        """text／stores 是 None 就沒有那個來源檔（刪掉舊的）。"""
-        for path, t in ((self.creators, text), (self.stores, stores)):
+    def run_append(self, text, stores=None, schools=None):
+        """text／stores／schools 是 None 就沒有那個來源檔（刪掉舊的）。"""
+        for path, t in ((self.creators, text), (self.stores, stores), (self.schools, schools)):
             if t is None:
                 if os.path.exists(path):
                     os.remove(path)
             else:
                 put(path, t)
         with contextlib.redirect_stderr(io.StringIO()) as err:
-            n = B.append_creators(self.d, self.creators, os.path.join(self.d, "acg.tsv"), os.path.join(self.d, "it.tsv"), scores=self.SCORES, stores=self.stores, meme_add=self.meme)
+            n = B.append_creators(self.d, self.creators, os.path.join(self.d, "acg.tsv"), os.path.join(self.d, "it.tsv"), scores=self.SCORES, stores=self.stores, schools=self.schools, meme_add=self.meme)
         self.err = err.getvalue()
         return n
 
@@ -740,6 +742,71 @@ class AppendCreators(unittest.TestCase):
         # the rival of the blocked store is the creator that holds the reading (詭詭, the first row)
         self.assertEqual([r[1] for r in self.rows()[:2]], ["酷澎", "爸爸"])
 
+    CREATORS_TXT = "鬼鬼\tㄍㄨㄟˇ ㄍㄨㄟˇ\t論壇 A 5\n"
+    STORES_TXT = "動國\tㄉㄨㄥˋ ㄍㄨㄛˊ\t論壇 A 9\n"
+    SCHOOLS_TXT = "# h\n神國\tㄕㄣˊ ㄍㄨㄛˊ\t論壇 A 7\n"
+
+    def three_files(self):
+        return {n: get(os.path.join(self.d, n)) for n in ("names-add.tsv", "names-sources.tsv", "names.json")}
+
+    def test_school_list_rows_come_last_and_without_them_the_three_outputs_are_the_same(self):
+        self.run_append(self.CREATORS_TXT, self.STORES_TXT)
+        without = self.three_files()
+        n = self.run_append(self.CREATORS_TXT, self.STORES_TXT, self.SCHOOLS_TXT)
+        self.assertEqual(n, 3)
+        with_rows = self.three_files()
+        self.assertEqual(B.TAGS, ("names", "creator", "store", "school-list"))
+        self.assertEqual([r[3] for r in self.rows()], ["names", "names", "creator", "store", "school-list"])
+        self.assertEqual(with_rows["names-add.tsv"].decode()[len(without["names-add.tsv"].decode()):], "ㄕㄣˊ-ㄍㄨㄛˊ\t神國\t-5.0\tschool-list\n")
+        self.assertEqual(with_rows["names-sources.tsv"].decode()[len(without["names-sources.tsv"].decode()):], "神國\tschool-list\t論壇 A 7\t\t\n")
+        strip = lambda raw, col: "".join(l for l in B._lines(raw.decode()) if l.split("\t")[col].rstrip("\n") != "school-list")
+        self.assertEqual((strip(with_rows["names-add.tsv"], 3), strip(with_rows["names-sources.tsv"], 1)), (without["names-add.tsv"].decode(), without["names-sources.tsv"].decode()), "byte for byte")
+        m, m0 = json.loads(with_rows["names.json"]), json.loads(without["names.json"])
+        self.assertEqual((m["sources"].pop("school-list"), m["words"], m["rows"]), (1, m0["words"] + 1, m0["rows"] + 1))
+        self.assertEqual(m["sources"], m0["sources"], "the sources of names.json without the school-list key")
+        self.run_append(self.CREATORS_TXT, self.STORES_TXT)     # the file gone again: the school-list rows go, the outputs are the earlier ones
+        self.assertEqual(self.three_files(), without)
+
+    def test_school_list_is_not_an_existing_source_kind(self):
+        kinds = {"nsi", "nsi-wikipedia", "category", "school", "school-abbr", "opendata", "hospital-abbr", "manual"}
+        self.assertNotIn(B.SCHOOL, kinds | set(B.TAGS[:3]))
+        self.assertEqual(len(set(B.TAGS)), len(B.TAGS))
+        with open(os.path.join(B.LEX, "names-sources.tsv"), encoding="utf-8") as f:
+            seen = {l.split("\t")[1] for l in f.read().splitlines()[1:]}
+        self.assertIn("school", seen, "the kind the new tag must not collide with is really in use")
+
+    def test_only_a_school_list_file(self):
+        self.assertEqual(self.run_append(None, None, self.SCHOOLS_TXT), 1)
+        self.assertEqual([r[3] for r in self.rows()], ["names", "names", "school-list"])
+        self.assertEqual(json.loads(get(os.path.join(self.d, "names.json")))["sources"], {"category": 1, "manual": 1, "school-list": 1})
+
+    def test_a_school_list_row_with_the_reading_of_a_store_creator_or_names_row_is_not_admitted(self):
+        n = self.run_append(self.CREATORS_TXT, self.STORES_TXT, "洞國\tㄉㄨㄥˋ ㄍㄨㄛˊ\ta\n詭詭\tㄍㄨㄟˇ ㄍㄨㄟˇ\tb\n巴巴\tㄅㄚ ㄅㄚ\tc\n神國\tㄕㄣˊ ㄍㄨㄛˊ\td\n")
+        self.assertEqual((n, [r[1] for r in self.rows()]), (3, ["酷澎", "爸爸", "鬼鬼", "動國", "神國"]))
+        for w, rival, why in (("洞國", "動國", "store"), ("詭詭", "鬼鬼", "creator"), ("巴巴", "爸爸", "names-layer")):
+            self.assertRegex(self.err, rf"{w}\t[^\t]+\t{rival}\tsame reading as a {why}")
+        self.assertEqual(self.err.count("blocked"), 3)
+        # the store's own row is not touched by the school-list row that lost to it
+        self.assertEqual([(r[1], r[2], r[3]) for r in self.rows()][3], ("動國", "-5.0", "store"))
+
+    def test_school_list_rows_of_one_reading_are_demoted_like_the_other_tags_and_a_word_does_not_cross_tags(self):
+        self.run_append("", None, "動國\tㄉㄨㄥˋ ㄍㄨㄛˊ\ta\n洞國\tㄉㄨㄥˋ ㄍㄨㄛˊ\tb\n")
+        self.assertEqual([(r[1], float(r[2])) for r in self.rows()[2:]], [("動國", -5.0), ("洞國", -5.0 - B.SLANG_BEHIND)])
+        with self.assertRaises(SystemExit) as cm:      # a store word again under another reading (the neutral tone), and a creator word
+            self.run_append("國動\tㄍㄨㄛˊ ㄉㄨㄥˋ\ta\n", "動國\tㄉㄨㄥˋ ㄍㄨㄛˊ\ta\n", "動國\tㄉㄨㄥ˙ ㄍㄨㄛˊ\tb\n")
+        self.assertRegex(str(cm.exception), r"names-schools\.tsv:1: bad school-list row")
+        with self.assertRaises(SystemExit):
+            self.run_append("國動\tㄍㄨㄛˊ ㄉㄨㄥˋ\ta\n", None, "國動\tㄍㄨㄛˊ ㄉㄨㄥ˙\tb\n")
+
+    def test_school_list_rows_share_no_string_with_any_layer(self):
+        put(self.meme, "ㄕㄣˊ-ㄍㄨㄛˊ\t神國\t-5.0\tmeme\n")
+        for text, why in (("酷澎\tㄎㄨˋ ㄆㄥˊ\ta\n", "names-add.tsv"), ("八八\tㄅㄚ ㄅㄚ\ta\n", "overlay-add.tsv"), ("神鬼\tㄕㄣˊ ㄍㄨㄟˇ\ta\n", "acg pack"), ("統神神\tㄊㄨㄥˇ ㄕㄣˊ ㄕㄣˊ\ta\n", "it pack")):
+            with self.subTest(why), self.assertRaises(SystemExit):
+                self.run_append("", None, text)
+        n = self.run_append("", None, "神國\tㄕㄣˊ ㄍㄨㄛˊ\ta\n洞國\tㄉㄨㄥˋ ㄍㄨㄛˊ\tb\n")      # 神國 is in the meme pack: printed, not fatal
+        self.assertEqual((n, [r[1] for r in self.rows()[2:]]), (1, ["洞國"]))
+        self.assertIn("神國\tㄕㄣˊ ㄍㄨㄛˊ\tmeme-add.tsv\talready in the meme pack", self.err)
+
     def test_a_string_in_the_meme_pack_is_not_taken_and_the_rest_still_is(self):
         put(self.meme, "ㄍㄨㄟˇ-ㄕㄣˊ\t鬼神\t-5.0\tmeme\n")
         n = self.run_append("鬼鬼\tㄍㄨㄟˇ ㄍㄨㄟˇ\t論壇 A 5\n", "鬼神\tㄍㄨㄟˇ ㄕㄣˊ\t論壇 A 5\n動國\tㄉㄨㄥˋ ㄍㄨㄛˊ\t論壇 A 9\n")
@@ -793,7 +860,7 @@ class AppendCreators(unittest.TestCase):
             self.assertEqual(self.run_append(text), 0)
             self.assertEqual(before, {n: get(os.path.join(self.d, n)) for n in before})
         B.append_creators(self.d, os.path.join(self.d, "absent.tsv"), os.path.join(self.d, "acg.tsv"), os.path.join(self.d, "it.tsv"), scores=self.SCORES,
-                          stores=os.path.join(self.d, "absent-stores.tsv"))        # not the repository's names-stores.tsv
+                          stores=os.path.join(self.d, "absent-stores.tsv"), schools=os.path.join(self.d, "absent-schools.tsv"))        # not the repository's names-stores.tsv
         self.assertEqual(before, {n: get(os.path.join(self.d, n)) for n in before})
 
     def test_on_copies_of_the_committed_files_an_absent_or_empty_creators_file_changes_nothing(self):
@@ -806,12 +873,12 @@ class AppendCreators(unittest.TestCase):
         self.assertEqual(before, {n: get(os.path.join(B.LEX, n)) for n in names})
         for creators in (os.path.join(d, "absent.tsv"), os.path.join(d, "empty.tsv")):
             put(os.path.join(d, "empty.tsv"), "")
-            B.append_creators(d, creators, B.ACG_ADD, stores=os.path.join(d, "absent-stores.tsv"))   # both sources absent or empty
+            B.append_creators(d, creators, B.ACG_ADD, stores=os.path.join(d, "absent-stores.tsv"), schools=os.path.join(d, "absent-schools.tsv"))   # all sources absent or empty
             self.assertEqual(before, {n: get(os.path.join(d, n)) for n in names}, creators)
         self.assertEqual(hashlib.sha256(before["names-add.tsv"]).hexdigest(), json.loads(before["names.json"])["files"]["names-add.tsv"]["sha256"])
         with open(os.path.join(B.LEX, "names-add.tsv"), encoding="utf-8", newline="") as f:
-            kept = "".join(l for l in B._lines(f.read()) if l.split("\t")[3].rstrip("\n") not in ("creator", "store"))
-        self.assertEqual(hashlib.sha256(kept.encode()).hexdigest(), PRE_APPEND_NAMES_ADD_SHA256, "the rows other than creator and store are the pre-append file, byte for byte")
+            kept = "".join(l for l in B._lines(f.read()) if l.split("\t")[3].rstrip("\n") not in B.TAGS[1:])
+        self.assertEqual(hashlib.sha256(kept.encode()).hexdigest(), PRE_APPEND_NAMES_ADD_SHA256, "the rows other than creator, store and school-list are the pre-append file, byte for byte")
         if os.path.exists(B.CREATORS):      # once the real file exists, the committed names-add.tsv must carry exactly its words, creator rows last
             tags = [l.split("\t")[3].rstrip("\n") for l in get(os.path.join(B.LEX, "names-add.tsv")).decode().splitlines()]
             self.assertEqual(tags, sorted(tags, key=B.TAGS.index))
@@ -820,7 +887,7 @@ class AppendCreators(unittest.TestCase):
 class MainRebuild(unittest.TestCase):
     """A full rebuild is rebuild + append: the creator rows must not vanish."""
 
-    def run_main(self, creators_text, out_is_lex=True, stores_text=None):
+    def run_main(self, creators_text, out_is_lex=True, stores_text=None, schools_text=None):
         d = tempfile.mkdtemp()
         self.addCleanup(__import__("shutil").rmtree, d, True)
         creators = os.path.join(d, "names-creators.tsv")
@@ -829,8 +896,11 @@ class MainRebuild(unittest.TestCase):
         stores = os.path.join(d, "names-stores.tsv")
         if stores_text is not None:
             put(stores, stores_text)
+        schools = os.path.join(d, "names-schools.tsv")
+        if schools_text is not None:
+            put(schools, schools_text)
         argv = ["build_names.py", "--nsi-commit", "a" * 40, "--out", d, "--report", d]
-        with mock.patch.object(B, "LEX", d if out_is_lex else os.path.join(d, "lexicon")), mock.patch.object(B, "CREATORS", creators), mock.patch.object(B, "STORES", stores), mock.patch.object(B, "NamesApi"), mock.patch.object(B.urllib.request, "install_opener"), \
+        with mock.patch.object(B, "LEX", d if out_is_lex else os.path.join(d, "lexicon")), mock.patch.object(B, "CREATORS", creators), mock.patch.object(B, "STORES", stores), mock.patch.object(B, "SCHOOLS", schools), mock.patch.object(B, "NamesApi"), mock.patch.object(B.urllib.request, "install_opener"), \
                 mock.patch.object(B, "build", return_value=({}, {}, [], [], [], [])), mock.patch.object(B, "write_all"), \
                 mock.patch.object(B, "append_creators", return_value=0) as app, mock.patch.object(sys, "argv", argv), contextlib.redirect_stdout(io.StringIO()):
             B.main()
@@ -842,6 +912,7 @@ class MainRebuild(unittest.TestCase):
         for text in (None, "", "# only a header\n"):
             self.run_main(text).assert_not_called()
         self.run_main(None, stores_text="動國\tㄉㄨㄥˋ ㄍㄨㄛˊ\ta\n").assert_called_once()     # a store file alone is enough
+        self.run_main(None, schools_text="動國\tㄉㄨㄥˋ ㄍㄨㄛˊ\ta\n").assert_called_once()    # so is a school-list file
 
 
 class TwTitle(unittest.TestCase):
@@ -921,7 +992,7 @@ class OpenData(unittest.TestCase):
                     FakeApi(), COMMIT, manual_tsv=manual, readings_tsv=readings, collisions_tsv=collisions,
                     have=set(), decode=identity_decode(), decode_acg=identity_decode(), acg_add=acg,
                     readings=fake_readings(), nsi_categories=[], wiki_categories=[], moe_files={},
-                    open_data_specs=specs, open_data_dir=self.OD_DIR, creators_tsv=None, stores_tsv=None,
+                    open_data_specs=specs, open_data_dir=self.OD_DIR, creators_tsv=None, stores_tsv=None, schools_tsv=None,
                     kept_c_tsv=None, hospital_redirects=True,
                 )
         finally:
@@ -1036,12 +1107,12 @@ class OpenData(unittest.TestCase):
             f1, m1, *_ = B.build(FakeApi(), COMMIT, manual_tsv=manual, readings_tsv=readings, collisions_tsv=collisions,
                                  have=set(), decode=identity_decode(), decode_acg=identity_decode(), acg_add=acg,
                                  readings=fake_readings(), nsi_categories=[], wiki_categories=[], moe_files={},
-                                 open_data_specs=specs, open_data_dir=self.OD_DIR, creators_tsv=None, stores_tsv=None,
+                                 open_data_specs=specs, open_data_dir=self.OD_DIR, creators_tsv=None, stores_tsv=None, schools_tsv=None,
                                  hospital_redirects=False)
             f2, m2, *_ = B.build(FakeApi(), COMMIT, manual_tsv=manual, readings_tsv=readings, collisions_tsv=collisions,
                                  have=set(), decode=identity_decode(), decode_acg=identity_decode(), acg_add=acg,
                                  readings=fake_readings(), nsi_categories=[], wiki_categories=[], moe_files={},
-                                 open_data_specs=specs, open_data_dir=self.OD_DIR, creators_tsv=None, stores_tsv=None,
+                                 open_data_specs=specs, open_data_dir=self.OD_DIR, creators_tsv=None, stores_tsv=None, schools_tsv=None,
                                  hospital_redirects=False)
         self.assertEqual(f1, f2)
         self.assertEqual(m1, m2)
@@ -1081,7 +1152,7 @@ class WikiDepthAndBioFilter(unittest.TestCase):
                     have=set(), decode=identity_decode(), decode_acg=identity_decode(), acg_add=acg,
                     readings=fake_readings(), nsi_categories=[],
                     wiki_categories=[("Category:測試醫院母類", 1), ("Category:測試直屬類", 0)],
-                    moe_files={}, creators_tsv=None, stores_tsv=None,
+                    moe_files={}, creators_tsv=None, stores_tsv=None, schools_tsv=None,
                 )
         finally:
             CATEGORY.clear()
@@ -1119,6 +1190,25 @@ class CreatorStoreReservation(unittest.TestCase):
         words = {l.split("\t")[1] for l in files["names-add.tsv"].splitlines()}
         self.assertEqual(words, {"保留"})
         self.assertEqual(manifest["dropped"]["reserved_for_creator_store"], 3)
+
+
+    def test_existing_school_list_words_and_readings_are_protected_and_counted(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, tmp, True)
+        paths = {n: os.path.join(tmp, n) for n in ("manual", "readings", "collisions", "acg", "creators", "stores", "schools")}
+        put(paths["manual"], "凱渥\t備註\tㄎㄞˇ ㄨㄛˋ\n凱臥\t備註\tㄎㄞˇ ㄨㄛˋ\n北藝大\t備註\tㄅㄟˇ ㄧˋ ㄉㄚˋ\n保留\t備註\tㄅㄠˇ ㄌㄧㄡˊ\n")
+        put(paths["schools"], "北藝大\tㄅㄟˇ ㄧˋ ㄉㄚˋ\tnote\n凱渥\tㄎㄞˇ ㄨㄛˋ\tnote\n")
+        for n in ("readings", "collisions", "acg", "creators", "stores"):
+            put(paths[n], "")
+        with tiny_simplified():
+            files, manifest, *_ = B.build(
+                FakeApi(), COMMIT, manual_tsv=paths["manual"], readings_tsv=paths["readings"], collisions_tsv=paths["collisions"],
+                have=set(), decode=identity_decode(), decode_acg=identity_decode(), acg_add=paths["acg"],
+                readings=fake_readings(), nsi_categories=[], wiki_categories=[], moe_files={},
+                creators_tsv=paths["creators"], stores_tsv=paths["stores"], schools_tsv=paths["schools"],
+            )
+        self.assertEqual({l.split("\t")[1] for l in files["names-add.tsv"].splitlines()}, {"保留"})
+        self.assertEqual(manifest["dropped"]["reserved_for_creator_store"], 3, "北藝大 and 凱渥 by string, 凱臥 by the reading of 凱渥")
 
 
 class NineFileDisjointness(unittest.TestCase):
@@ -1330,7 +1420,7 @@ class KeptC(unittest.TestCase):
                 FakeApi(), COMMIT, manual_tsv=manual, readings_tsv=readings, collisions_tsv=collisions,
                 have={"供茶", "凱臥"}, decode=dec, decode_acg=dec, acg_add=acg,
                 readings=fake_readings(), nsi_categories=[], wiki_categories=[], moe_files={},
-                creators_tsv=None, stores_tsv=None, kept_c_tsv=kept_c,
+                creators_tsv=None, stores_tsv=None, schools_tsv=None, kept_c_tsv=kept_c,
             )
         words = {l.split("\t")[1] for l in files["names-add.tsv"].splitlines()}
         self.assertIn("甲甲", words, "exempted by kept-c")

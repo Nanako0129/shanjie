@@ -127,6 +127,10 @@ cmp -s "$R/std-exempt.tsv" "$ROOT/data/lexicon/std-exempt.tsv" || fail "Resource
 grep -q 'std-exempt.tsv' "$R/LICENSES/CC-BY-SA-4.0-attribution.txt" || fail "the attribution file does not list std-exempt.tsv"
 # The rerank-protect words (docs/spec/lexicon-and-packs.md §2.12): the core refuses to load without them, and the bundled file is the committed one.
 cmp -s "$R/rerank-protect.tsv" "$ROOT/data/lexicon/rerank-protect.tsv" || fail "Resources/rerank-protect.tsv differs from data/lexicon/rerank-protect.tsv"
+# The courtesy note for the school names (the VanguardLexicon school-name list as a candidate source): its commit and license name.
+for s in 'd2b587032607cbfb483e807c68ac551d298a521c' '木蘭寬鬆許可證第 2 版'; do
+  grep -qF "$s" "$R/LICENSES/CC-BY-SA-4.0-attribution.txt" || fail "the attribution file does not have the school-name list note: $s"
+done
 for s in 'names-add.tsv' 'name-suggestion-index' '32 categories under' 'ac22bfd445b729b567070c1b0900be6d0c6ef924' 'Wikipedia contributors' '政府資料開放授權條款' 'Redistribution and use in source and binary forms' \
          '教育部統計處' '6091' '6089' \
          '國營臺灣鐵路股份有限公司' '33425' \

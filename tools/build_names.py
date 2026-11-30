@@ -7,8 +7,8 @@ Wikidata、中文維基、教育部學校名錄與本地預解之政府開放資
       python3 tools/build_names.py --nsi-commit SHA --offline   只用快取，缺了就中止
       --cache DIR  --open-data-dir DIR  --out DIR  --report DIR   快取資料夾（預設 ~/.cache/shanjie，環境變數 SHANJIE_CACHE）下的 sources/names、預解開放資料（預設 names-src）、輸出、報告（預設 build/names）
       python3 tools/build_names.py --check    只檢查已提交的 names-add.tsv 和其餘 8 份詞庫／詞包詞檔沒有交集（make test 也跑）
-      python3 tools/build_names.py --append-creators   讀 names-creators.tsv（標籤 creator）與 names-stores.tsv（標籤 store），在 names-add.tsv／names-sources.tsv
-                                                       檔尾追加（或換掉）這兩種標籤的列（順序：names → creator → store）、更新 names.json
+      python3 tools/build_names.py --append-creators   讀 names-creators.tsv（標籤 creator）與 names-stores.tsv（標籤 store）與 names-schools.tsv（標籤 school-list），在 names-add.tsv／names-sources.tsv
+                                                       檔尾追加（或換掉）這三種標籤的列（順序：names → creator → store → school-list）、更新 names.json
                                                        （docs/spec/lexicon-and-packs.md §3.5；不連網、不讀快取、不動既有列）
       來源檔欄位：詞、讀音（音節以空白分隔）、備註，可選的第四欄是加分（有限、≥ 0，只能放在同讀音的第一列；docs/spec/lexicon-and-packs.md §3.5）。同讀音的先後就是檔案裡的先後：建置資料的人照 論壇 A 文章數由多到少排好（要人工調整就改檔案順序，例如 峰哥 排在 風哥 前面）。
 
@@ -588,8 +588,9 @@ def below_pack(rows, rank, inpack, pack):
 
 CREATORS = os.path.join(LEX, "names-creators.tsv")
 STORES = os.path.join(LEX, "names-stores.tsv")
-CREATOR, STORE = "creator", "store"
-TAGS = (TAG, CREATOR, STORE)            # 檔尾順序：既有列 → creator → store
+SCHOOLS = os.path.join(LEX, "names-schools.tsv")
+CREATOR, STORE, SCHOOL = "creator", "store", "school-list"      # school-list：名單層的來源種類已有 school（教育部名錄），所以新標籤不叫 school
+TAGS = (TAG, CREATOR, STORE, SCHOOL)    # 檔尾順序：既有列 → creator → store → school-list
 # 同一個讀音有好幾個新名字時，論壇 A 文章數多的留第一，後面的扣 k × SLANG_BEHIND 只當候選；和網路用語同一個值（匯入，不重複定義）。
 SLANG_BEHIND = bo.SLANG_BEHIND
 
@@ -600,7 +601,7 @@ def _lines(text):
 
 
 def creator_lines(path):
-    """來源檔（names-creators.tsv／names-stores.tsv）的資料行（略過 # 開頭與空行；CRLF 的行尾 \r 去掉）→ [(行號, 行)]；檔案不存在時是空的。"""
+    """來源檔（names-creators.tsv／names-stores.tsv／names-schools.tsv）的資料行（略過 # 開頭與空行；CRLF 的行尾 \r 去掉）→ [(行號, 行)]；檔案不存在時是空的。"""
     if not os.path.exists(path):
         return []
     with open(path, encoding="utf-8-sig") as f:
@@ -618,20 +619,20 @@ def _toneless(syl):
 
 
 def creator_rows(sources, taken, scores, chars, names_readings=frozenset(), skip=frozenset()):
-    """sources：[(來源檔路徑, 標籤)]，依序 creator、store。每個檔：詞、讀音（音節以空白分隔）、備註，可選第四欄「加分」（一個數字，加到這一列的分數；
+    """sources：[(來源檔路徑, 標籤)]，依序 creator、store、school-list。每個檔：詞、讀音（音節以空白分隔）、備註，可選第四欄「加分」（一個數字，加到這一列的分數；
     店名輸給沒人這樣講的組合時提高名單加分，見 docs/spec/lexicon-and-packs.md §3.5）；# 開頭與空行略過 → (names-add.tsv 的列, names-sources.tsv 的列, 被擋的列)，
-    列的順序是檔案順序（先 creator 檔再 store 檔）。每列：三欄；詞是 2–10 個漢字、字數在 scores 裡、不在 taken（基底、疊加層、名單其他列、詞包、前面的列）；
+    列的順序是檔案順序（creator 檔、store 檔、school-list 檔）。每列：三欄；詞是 2–10 個漢字、字數在 scores 裡、不在 taken（基底、疊加層、名單其他列、詞包、前面的列）；
     讀音的音節數等於字數、每個音節都是基底裡那個字（chars）的讀音。不符就中止並指出行號；(詞, 讀音) 重複也中止；同一個詞可以有不同讀音的好幾列。
-    被擋（印出、不中止）：詞在 skip（迷因詞包）；讀音等於名字層既有列（names_readings，讀音以 - 連接）的讀音；store 的讀音等於 creator 列的讀音（creator 已出貨）。
+    被擋（印出、不中止）：詞在 skip（迷因詞包）；讀音等於名字層既有列（names_readings，讀音以 - 連接）的讀音；store 的讀音等於 creator 列的讀音（creator 已出貨）；school-list 的讀音等於 creator 或 store 列的讀音。
     同標籤內、同讀音的名字照檔案順序排（檔案已照 論壇 A 文章數排好；names-creators.tsv 的峰哥／風哥是人工調過的，不能改成依數字重排），分數＝scores[字數]，第 k 個（k 從 0 起）再扣 k × SLANG_BEHIND。
     被擋列是 (字串, 讀音, 對手, 原因)。"""
     rows, taken, pairs = [], set(taken), set()
     toneless = {(c, _toneless(s)) for c, s in chars}
     blocked = []
-    creator_readings = {}                                   # 讀音鍵 → 第一個留下的 creator 詞
+    held = {}                                               # 讀音鍵 → (第一個留下的詞, 標籤)：creator 與 store 的第一列
     words_by_tag = {}
-    other_tag = {STORE: words_by_tag.setdefault(CREATOR, set()), CREATOR: words_by_tag.setdefault(STORE, set())}   # 同一個詞不跨標籤（只有同標籤可換讀音）
     for path, tag in sources:
+        other_tag = set().union(*(ws for t, ws in words_by_tag.items() if t != tag))   # 同一個詞不跨標籤（只有同標籤可換讀音）
         cand = []
         for n, line in creator_lines(path):
             fields = line.split("\t")
@@ -646,7 +647,7 @@ def creator_rows(sources, taken, scores, chars, names_readings=frozenset(), skip
             if ok:
                 w, reading, note = fields[:3]
                 syls = reading.split(" ")
-                ok = bool(bap.HAN.fullmatch(w)) and len(w) in scores and len(syls) == len(w) and (w, reading) not in pairs and (w not in taken or any(p[0] == w for p in pairs) and w not in other_tag.get(tag, ())) \
+                ok = bool(bap.HAN.fullmatch(w)) and len(w) in scores and len(syls) == len(w) and (w, reading) not in pairs and (w not in taken or any(p[0] == w for p in pairs) and w not in other_tag) \
                     and all((c, s) in chars or (s.endswith("˙") and (c, _toneless(s)) in toneless) for c, s in zip(w, syls))     # 輕聲：基底有這個字的同音節（任何聲調）就算
             if not ok:
                 raise SystemExit(f"{path}:{n}: bad {tag} row (need word, reading, note[, finite boost >= 0]; Han word not already in a lexicon layer, same word only with a different reading; one syllable that is a reading of its character): {line!r}")
@@ -657,8 +658,8 @@ def creator_rows(sources, taken, scores, chars, names_readings=frozenset(), skip
                 blocked.append((w, reading, "meme-add.tsv", "already in the meme pack"))
             elif key in names_readings:
                 blocked.append((w, reading, names_readings[key], "same reading as a names-layer row"))
-            elif tag == STORE and key in creator_readings:
-                blocked.append((w, reading, creator_readings[key], "same reading as a creator row"))
+            elif key in held and (tag == SCHOOL or tag == STORE and held[key][1] == CREATOR):
+                blocked.append((w, reading, held[key][0], f"same reading as a {held[key][1]} row"))
             else:
                 cand.append((w, key, syls, note, boost))
         count = {}
@@ -666,8 +667,8 @@ def creator_rows(sources, taken, scores, chars, names_readings=frozenset(), skip
             rank = count[key] = count.get(key, -1) + 1
             if boost and rank:
                 raise SystemExit(f"{path}: {w!r} has a boost but is behind another row of the same reading (rank {rank}); a boost only goes on the first")
-            if tag == CREATOR and rank == 0:
-                creator_readings[key] = w
+            if tag in (CREATOR, STORE) and rank == 0:
+                held.setdefault(key, (w, tag))
             rows.append((tag, w, syls, note, round(scores[len(w)] + boost - rank * SLANG_BEHIND, 8), w not in taken))
             taken.add(w)
     add, srcs = [], []
@@ -678,18 +679,18 @@ def creator_rows(sources, taken, scores, chars, names_readings=frozenset(), skip
     return add, srcs, blocked
 
 
-def append_creators(lex_dir=LEX, creators=CREATORS, acg_add=ACG_ADD, it_add=bo.IT_PACK, base=None, scores=None, stores=STORES, meme_add=MEME_ADD, beauty_add=None, quotes_add=None):
-    """docs/spec/lexicon-and-packs.md §3.5 的追加模式：lex_dir 裡的 names-add.tsv／names-sources.tsv 去掉 creator 與 store 列後逐位元組保留，檔尾接 creators（標籤 creator）再接 stores（標籤 store）的列，
-    names.json 跟著改（sources 分別計兩種標籤）；重跑是換掉舊的這兩種列。某一個來源檔不存在或沒有列，就不產生那種標籤的列；兩個都沒有時什麼都不碰（舊的列也留著）。
+def append_creators(lex_dir=LEX, creators=CREATORS, acg_add=ACG_ADD, it_add=bo.IT_PACK, base=None, scores=None, stores=STORES, meme_add=MEME_ADD, beauty_add=None, quotes_add=None, schools=SCHOOLS):
+    """docs/spec/lexicon-and-packs.md §3.5 的追加模式：lex_dir 裡的 names-add.tsv／names-sources.tsv 去掉 creator、store 與 school-list 列後逐位元組保留，檔尾依序接 creators（標籤 creator）、
+    stores（標籤 store）、schools（標籤 school-list）的列，names.json 跟著改（sources 分別計三種標籤）；重跑是換掉舊的這三種列。某一個來源檔不存在或沒有列，就不產生那種標籤的列；三個都沒有時什麼都不碰（舊的列也留著）。
     被擋的列（見 creator_rows）印到 stderr。"""
-    if not (creator_lines(creators) or creator_lines(stores)):
+    if not (creator_lines(creators) or creator_lines(stores) or creator_lines(schools)):
         return 0
     path = lambda n: os.path.join(lex_dir, n)
 
     def read(n):
         with open(path(n), encoding="utf-8", newline="") as f:
             return f.read()
-    mine = (CREATOR, STORE)
+    mine = TAGS[1:]
     add, srcs = _lines(read("names-add.tsv")), _lines(read("names-sources.tsv"))
     add = [l for l in add if l.split("\t")[3].rstrip("\n") not in mine]
     srcs = [l for l in srcs if l.split("\t")[1] not in mine]
@@ -701,7 +702,7 @@ def append_creators(lex_dir=LEX, creators=CREATORS, acg_add=ACG_ADD, it_add=bo.I
     names_readings = {}
     for l in add:
         names_readings.setdefault(l.split("\t")[0], l.split("\t")[1])
-    new_add, new_srcs, blocked = creator_rows([(creators, CREATOR), (stores, STORE)], taken, scores, base_char_readings(base), names_readings, meme)
+    new_add, new_srcs, blocked = creator_rows([(creators, CREATOR), (stores, STORE), (schools, SCHOOL)], taken, scores, base_char_readings(base), names_readings, meme)
     for b in blocked:
         print("blocked (string, reading, rival, reason): " + "\t".join(b), file=sys.stderr)
     out = {"names-add.tsv": "".join(add + new_add), "names-sources.tsv": "".join(srcs + new_srcs)}
@@ -1241,7 +1242,7 @@ def load_open_data(open_data_dir, specs=OPEN_DATA_SPECS):
 
 def build(api, nsi_commit, manual_tsv=MANUAL, readings_tsv=READINGS_TSV, collisions_tsv=COLLISIONS_TSV, have=None, decode=decode, decode_acg=decode_acg, acg_add=ACG_ADD, readings=bap.make_readings,
           base=None, wiki_categories=WIKI_CATEGORIES, nsi_categories=NSI_CATEGORIES, moe_files=MOE_FILES,
-          open_data_specs=OPEN_DATA_SPECS, open_data_dir=None, creators_tsv=CREATORS, stores_tsv=STORES,
+          open_data_specs=OPEN_DATA_SPECS, open_data_dir=None, creators_tsv=CREATORS, stores_tsv=STORES, schools_tsv=SCHOOLS,
           it_add=IT_ADD, beauty_add=BEAUTY_ADD, quotes_add=QUOTES_ADD, meme_add=MEME_ADD, hospital_redirects=True,
           kept_c_tsv=KEPT_C_TSV):
     log = lambda *a: print(*a, file=sys.stderr)
@@ -1399,9 +1400,9 @@ def build(api, nsi_commit, manual_tsv=MANUAL, readings_tsv=READINGS_TSV, collisi
         if rest and rest[0].strip():
             manual_reading[w] = rest[0].split()
 
-    # 保護既有 creator / store 詞串與讀音，避免被 names 段搶走或造成 append_creators 失敗
+    # 保護既有 creator / store / school-list 詞串與讀音，避免被 names 段搶走或造成 append_creators 失敗（計數沿用 reserved_for_creator_store 這個鍵，names.json 的 dropped 不改名）
     reserved_words, reserved_readings = set(), set()
-    for path in (creators_tsv, stores_tsv):
+    for path in (creators_tsv, stores_tsv, schools_tsv):
         if path:
             for _, line in creator_lines(path):
                 fields = line.split("\t")
@@ -1409,7 +1410,7 @@ def build(api, nsi_commit, manual_tsv=MANUAL, readings_tsv=READINGS_TSV, collisi
                     reserved_words.add(fields[0])
                     reserved_readings.add("-".join(fields[1].split()))
 
-    # 去重：字串在既有 8 份檔的任何讀音下就不收；既有 creator/store 字串也讓位
+    # 去重：字串在既有 8 份檔的任何讀音下就不收；既有 creator/store/school-list 字串也讓位
     in_lexicon = set(cands) & have
     dropped["in_lexicon"] = len(in_lexicon)
     excluded, decided = bap.read_collisions(collisions_tsv)
@@ -1541,7 +1542,7 @@ def main():
     ap.add_argument("--append-creators", action="store_true")
     a = ap.parse_args()
     if a.append_creators:
-        print(f"{append_creators()} creator and store words in names-add.tsv")
+        print(f"{append_creators()} creator, store and school-list words in names-add.tsv")
         return
     if a.check:
         check_committed()
@@ -1552,11 +1553,11 @@ def main():
     urllib.request.install_opener(urllib.request.build_opener(_Redirect(a.nsi_commit)))
     files, manifest, col, unread, ldrop, check = build(NamesApi(a.cache, a.offline, a.nsi_commit), a.nsi_commit, open_data_dir=a.open_data_dir)
     write_all(files, manifest, a.out)
-    if creator_lines(CREATORS) or creator_lines(STORES):         # 重建 = 重建 + 追加：不讓 creator、store 列在重建時消失
+    if creator_lines(CREATORS) or creator_lines(STORES) or creator_lines(SCHOOLS):         # 重建 = 重建 + 追加：不讓 creator、store、school-list 列在重建時消失
         if os.path.abspath(a.out) == os.path.abspath(LEX):
-            print(f"{append_creators(a.out)} creator and store words appended")
+            print(f"{append_creators(a.out)} creator, store and school-list words appended")
         else:                           # append_creators reads the base and layers from its lex_dir: another --out has none of them
-            print(f"NOTE: --out {a.out} is not {LEX}: creator and store rows NOT appended; run --append-creators on the real lexicon directory")
+            print(f"NOTE: --out {a.out} is not {LEX}: creator, store and school-list rows NOT appended; run --append-creators on the real lexicon directory")
     os.makedirs(a.report, exist_ok=True)
     for name, text in (("collisions.txt", collisions_text(col, ldrop)), ("unreadable.txt", "".join(w + "\n" for w in unread)), ("check-readings.txt", "".join(check))):
         with open(os.path.join(a.report, name), "w", encoding="utf-8") as f:
