@@ -435,6 +435,20 @@ final class PackSwitchTests: XCTestCase {
         XCTAssertEqual(where_.all, ["queue"])
     }
 
+    /// The queue frees the handle itself, whatever thread drops the last reference to the box: here the main thread still holds one after the queue's work
+    /// ran, which with a free left to the box's deinit freed the engine on the main thread (the intermittent failure of the test above).
+    func testQueueBuilderFreesOnItsQueueWhileTheMainThreadStillHoldsTheBox() throws {
+        let where_ = OrderLog()
+        let builder = QueuePackBuilder()
+        let fake = try XCTUnwrap(OpaquePointer(bitPattern: 0x10))   // never called: the free below only records the thread
+        let box = BuiltEngine(fake, free: { _ in where_.add(Thread.isMainThread ? "main" : "queue") })
+        let held = box
+        builder.dispose(box)
+        XCTAssertTrue(spin(timeout: 5) { where_.all.count == 1 }, "freed while the main thread still holds the box")
+        withExtendedLifetime(held) {}
+        XCTAssertEqual(where_.all, ["queue"])
+    }
+
     func testAShellFreedDuringABuildStillFreesBothHandlesOnce() throws {
         let engines = HandleFrees(), shared = HandleFrees()
         defer {

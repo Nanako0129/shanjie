@@ -11,7 +11,8 @@ public protocol PackBuilder: AnyObject {
     func run(_ work: @escaping @Sendable () -> PackBuildResult, done: @escaping @MainActor @Sendable (PackBuildResult) -> Void)
 
     /// Takes over an engine the shell does not want (a stale result, a waiting one a switch replaced) and frees it off the main thread (`shanjie_engine_free` is
-    /// a few to some twenty milliseconds, which a switch call must not pay). The caller gives up its only reference; the engine is freed exactly once.
+    /// a few to some twenty milliseconds, which a switch call must not pay). The caller gives the box up and touches it no more; the engine is freed exactly
+    /// once.
     func dispose(_ engine: consuming BuiltEngine)
 }
 
@@ -30,8 +31,10 @@ public final class QueuePackBuilder: PackBuilder {
     }
 
     public func dispose(_ engine: consuming BuiltEngine) {
+        // The queue frees the handle itself: leaving it to the box's deinit freed it on whichever thread dropped the last reference, the main thread
+        // whenever the queue's block finished before the caller's own reference went away.
         let e = engine
-        queue.async { withExtendedLifetime(e) {} }
+        queue.async { e.release() }
     }
 }
 

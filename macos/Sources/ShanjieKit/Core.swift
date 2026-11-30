@@ -33,8 +33,10 @@ enum CoreResult {
 
 /// An engine a background build made, on its way to the main thread (docs/spec/macos-shell.md §2.1, docs/spec/c-abi.md §5.2: an engine may be
 /// created on another thread and then handed to the one that uses it). Nothing calls the handle while it is in here. It frees the handle exactly once: when
-/// `CoreEngine.adopt` takes it, the engine's own deinit does; when the box is dropped first (a stale result, a `Shell` that is gone), this deinit does.
-/// `@unchecked Sendable` rests on that one hand-over: the box is filled on the build's thread, then only read on the main thread, never both at once.
+/// `CoreEngine.adopt` takes it, the engine's own deinit does; when the builder disposes of it, `release` on the builder's queue does; when the box is dropped
+/// first (a stale result, a `Shell` that is gone), this deinit does.
+/// `@unchecked Sendable` rests on that one hand-over: the box is filled on the build's thread, then only read on the main thread (or, once disposed, only
+/// on the builder's queue), never on two threads at once.
 public final class BuiltEngine: @unchecked Sendable {
     fileprivate var handle: OpaquePointer?
     fileprivate let free: @Sendable (OpaquePointer) -> Void
@@ -44,7 +46,15 @@ public final class BuiltEngine: @unchecked Sendable {
         self.free = free
     }
 
-    deinit { if let handle { free(handle) } }
+    /// Frees the handle now, on the calling thread (once; later calls and the deinit do nothing). `PackBuilder.dispose` calls it on its queue, so the free
+    /// does not depend on which thread drops the last reference to the box.
+    func release() {
+        guard let h = handle else { return }
+        handle = nil
+        free(h)
+    }
+
+    deinit { release() }
 }
 
 /// The parts an engine shares with the engine the next pack switch builds (`shanjie_engine_share`, docs/spec/c-abi.md §5.4): data only, no
