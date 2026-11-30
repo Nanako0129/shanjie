@@ -49,6 +49,9 @@ pub struct ShanjieOutput {
     /// Appended last (docs/spec/english-mixed.md §4.6): the open English run in `preedit`, UTF-16 start and length; both 0 without a run.
     pub english_run_utf16_start: u32,
     pub english_run_utf16_len: u32,
+    /// Appended last (docs/spec/windows-tip.md §3.10, §4.4): the active word/span in `preedit`, UTF-16 start and length; both 0 when empty.
+    pub active_span_utf16_start: u32,
+    pub active_span_utf16_len: u32,
 }
 
 /// Opaque to C.
@@ -168,6 +171,8 @@ fn to_c(o: Output) -> Option<*mut ShanjieOutput> {
         candidate_vertical: o.vertical,
         english_run_utf16_start: o.english_run_utf16_start,
         english_run_utf16_len: o.english_run_utf16_len,
+        active_span_utf16_start: o.active_span_utf16_start,
+        active_span_utf16_len: o.active_span_utf16_len,
     };
     Some(Box::into_raw(Box::new(OwnedOutput { out, _strings: strings, _ptrs: ptrs })).cast())
 }
@@ -738,6 +743,73 @@ pub unsafe extern "C" fn shanjie_engine_set_key_scheme(
         // SAFETY: live handle, single-threaded use (docs/spec/c-abi.md §1).
         let e = unsafe { &mut (*engine).0 };
         match e.set_key_scheme(scheme) {
+            // SAFETY: `out` checked non-NULL above.
+            Ok(Some(o)) => unsafe { emit(o, out) },
+            Ok(None) => SHANJIE_ERR_INVALID,
+            Err(_) => SHANJIE_ERR_INTERNAL,
+        }
+    });
+    if rc == SHANJIE_ERR_INTERNAL {
+        // SAFETY: forwarded caller contract.
+        unsafe { discard(engine) };
+    }
+    rc
+}
+
+/// docs/spec/c-abi.md, docs/spec/keys-and-composition.md §4.1.1. `on` 0 (default) or 1: whether a vertical candidate window opened under
+/// `key_scheme == 1` expands into 3×9 columns on `Tab` / `Shift+Tab` / `Right` when `total > 9`. Latched at window open (`Cands::win_expand`);
+/// any other value changes nothing and returns 2.
+///
+/// # Safety
+/// `engine` is NULL or a live handle; `out` is NULL or valid for one pointer write.
+#[no_mangle]
+pub unsafe extern "C" fn shanjie_engine_set_vertical_expand(
+    engine: *mut ShanjieEngine,
+    on: i32,
+    out: *mut *mut ShanjieOutput,
+) -> i32 {
+    let rc = guard(|| {
+        // SAFETY: forwarded caller contract.
+        if !unsafe { clear_out(out) } || engine.is_null() {
+            return SHANJIE_ERR_NULL;
+        }
+        if on != 0 && on != 1 {
+            return SHANJIE_ERR_INVALID;
+        }
+        // SAFETY: live handle, single-threaded use (docs/spec/c-abi.md §1).
+        let e = unsafe { &mut (*engine).0 };
+        match e.set_vertical_expand(on == 1) {
+            // SAFETY: `out` checked non-NULL above.
+            Ok(o) => unsafe { emit(o, out) },
+            Err(_) => SHANJIE_ERR_INTERNAL,
+        }
+    });
+    if rc == SHANJIE_ERR_INTERNAL {
+        // SAFETY: forwarded caller contract.
+        unsafe { discard(engine) };
+    }
+    rc
+}
+
+/// docs/spec/c-abi.md, docs/spec/keys-and-composition.md §4.3. Cross-orientation page turn for an open candidate window (`delta` is `-1` for
+/// previous page or `1` for next page; any other value returns 2). When no candidate window is open, state is unchanged and `handled` is `0`.
+///
+/// # Safety
+/// `engine` is NULL or a live handle; `out` is NULL or valid for one pointer write.
+#[no_mangle]
+pub unsafe extern "C" fn shanjie_engine_page(
+    engine: *mut ShanjieEngine,
+    delta: i32,
+    out: *mut *mut ShanjieOutput,
+) -> i32 {
+    let rc = guard(|| {
+        // SAFETY: forwarded caller contract.
+        if !unsafe { clear_out(out) } || engine.is_null() {
+            return SHANJIE_ERR_NULL;
+        }
+        // SAFETY: live handle, single-threaded use (docs/spec/c-abi.md §1).
+        let e = unsafe { &mut (*engine).0 };
+        match e.page(delta) {
             // SAFETY: `out` checked non-NULL above.
             Ok(Some(o)) => unsafe { emit(o, out) },
             Ok(None) => SHANJIE_ERR_INVALID,

@@ -455,6 +455,9 @@ pub const MAX_SYLLABLES: usize = 128;
 pub const PAGE_SIZE: usize = 9;
 /// Rows visible in the expanded grid (a-4: five, with a scroll bar).
 pub const GRID_ROWS: usize = 5;
+/// Columns and page size in the vertical 3-column expanded candidate window (Windows W8, `set_vertical_expand`).
+pub const WIN_EXPAND_COLS: usize = 3;
+pub const WIN_EXPAND_PAGE: usize = WIN_EXPAND_COLS * PAGE_SIZE;
 /// docs/spec/prediction.md §3.1: at most this many items from the long starts (the decoded word starts)
 /// go ahead of the cursor start's items; the rest of them follow. Chosen from a measured trade-off:
 /// the first key keeps its own candidates, the second syllable still finds the long word.
@@ -766,6 +769,9 @@ pub struct Output {
     /// is open.
     pub english_run_utf16_start: u32,
     pub english_run_utf16_len: u32,
+    /// docs/spec/windows-tip.md §3.10, §4.4: the active word/span in `preedit`, start and length in UTF-16 code units; both 0 when composition is empty.
+    pub active_span_utf16_start: u32,
+    pub active_span_utf16_len: u32,
 }
 
 /// What `Engine::en_cache` builds: the best entry of every word of the English table, for one (lexicon, model, table).
@@ -917,8 +923,10 @@ struct Cands {
     vertical: bool,
     first: usize,
     /// docs/spec/keys-and-composition.md §4.3: the window opened under key scheme 1 (`set_key_scheme`), fixed when it opened like `vertical`. A vertical one then
-    /// moves by whole pages (`candidate_key_ms`), so `first` is always a multiple of `PAGE_SIZE`.
+    /// moves by whole pages (`candidate_key_ms`), so `first` is always a multiple of `PAGE_SIZE` (or `WIN_EXPAND_PAGE` when 3-column expanded).
     ms: bool,
+    /// Whether vertical 3-column expand (`set_vertical_expand`) was enabled when the window opened.
+    win_expand: bool,
     /// docs/spec/english-mixed.md §6: the last two items are the lower and upper case of a short word (`ENGLISH_SHORT`) the syllable at
     /// this position was typed as; choosing one swaps that one syllable for an English token. Judged by the item's index, never by
     /// a length field.
@@ -944,8 +952,8 @@ struct Cands {
 }
 
 impl Cands {
-    fn new(list: Vec<(String, usize)>, vertical: bool, ms: bool) -> Cands {
-        Cands { list, sel: 0, expanded: false, top: 0, vertical, first: 0, ms, short: None, alt: HashMap::new(), zh: None, mixed: None, rows: Vec::new(), dalt: None }
+    fn new(list: Vec<(String, usize)>, vertical: bool, ms: bool, win_expand: bool) -> Cands {
+        Cands { list, sel: 0, expanded: false, top: 0, vertical, first: 0, ms, win_expand, short: None, alt: HashMap::new(), zh: None, mixed: None, rows: Vec::new(), dalt: None }
     }
 
     fn scroll(&mut self) {
@@ -960,15 +968,20 @@ impl Cands {
     /// After the list changed under an open window (a ⌘⌫ that removed or reordered items), with `sel` already set
     /// inside the new list: keep `first` within what ↑, ↓ and Page Down reach (the last row shows the last item).
     fn reclamped(mut self) -> Self {
-        self.first = self.first.min(self.sel).min(self.list.len().saturating_sub(PAGE_SIZE));
-        if self.sel >= self.first + PAGE_SIZE {
-            self.first = self.sel + 1 - PAGE_SIZE;
+        if self.vertical && self.expanded && self.list.len() <= PAGE_SIZE {
+            self.expanded = false;
+            self.first = 0;
+        }
+        let page = if self.vertical && self.expanded { WIN_EXPAND_PAGE } else { PAGE_SIZE };
+        self.first = self.first.min(self.sel).min(self.list.len().saturating_sub(page));
+        if self.sel >= self.first + page {
+            self.first = self.sel + 1 - page;
         }
         if self.ms && self.vertical {
-            self.first = self.sel / PAGE_SIZE * PAGE_SIZE; // whole pages (§4.3)
+            self.first = self.sel / page * page; // whole pages (§4.3)
         }
-        self.top = self.top.min((self.list.len() - 1) / PAGE_SIZE);
-        if self.expanded {
+        self.top = self.top.min(self.list.len().saturating_sub(1) / PAGE_SIZE);
+        if !self.vertical && self.expanded {
             self.scroll();
         }
         self
@@ -978,7 +991,8 @@ impl Cands {
     fn window(&self) -> (usize, usize) {
         let len = self.list.len();
         if self.vertical {
-            (self.first, (len - self.first).min(PAGE_SIZE))
+            let page = if self.expanded { WIN_EXPAND_PAGE } else { PAGE_SIZE };
+            (self.first, (len - self.first).min(page))
         } else if self.expanded {
             let first = self.top * PAGE_SIZE;
             (first, (len - first).min(GRID_ROWS * PAGE_SIZE))
@@ -1060,6 +1074,9 @@ pub struct Engine {
     /// Words of the current best path with the lp each was scored with, whether the word is a
     /// punctuation token, and its demotion delta (LM mode only).
     path: Vec<PathWord>,
+    /// Syllable spans `(start, end)` of decoded words and fixed tokens when no LM is loaded (`self.lm.is_none()`); kept separate
+    /// from `path` so `new_word_spans`, `path_new_words`, `merged` and `freeze_outside` stay untouched.
+    unigram_spans: Vec<(usize, usize)>,
     /// s3e: punctuation mark -> its alternatives (built-in default until `set_punctuation`).
     punct: HashMap<char, Vec<String>>,
     layout: Layout,
@@ -1081,6 +1098,8 @@ pub struct Engine {
     cand_vertical: bool,
     /// Key scheme (`set_key_scheme`): 0 the rules of docs/spec/keys-and-composition.md §4.1 (default), 1 the `m` rows. A candidate window keeps the one it opened with (`Cands::ms`).
     key_scheme: u8,
+    /// Vertical 3-column expand (`set_vertical_expand`, default false): latched at window open (`Cands::win_expand`).
+    vertical_expand: bool,
     /// Punctuation layout (`set_punct_layout`): 0 Apple Zhuyin's (default), 1 McBopomofo's.
     punct_layout: u8,
     /// Partial half-width punctuation mask (`set_half_punct`): bits 0..=26 (`HALF_PUNCT_ALL_MASK`), default 0 (off).
@@ -1736,6 +1755,7 @@ impl Engine {
             profile: Profile::Chat,
             demote: true,
             path: Vec::new(),
+            unigram_spans: Vec::new(),
             punct: default_punct(),
             layout,
             syls: Vec::new(),
@@ -1750,6 +1770,7 @@ impl Engine {
             predict_on: true,
             cand_vertical: false,
             key_scheme: 0,
+            vertical_expand: false,
             punct_layout: 0,
             half_punct_mask: 0,
             up_run: None,
@@ -2717,6 +2738,78 @@ impl Engine {
         self.setting_changed();
         self.key_scheme = scheme as u8;
         self.handled().map(Some)
+    }
+
+    /// Whether a vertical candidate window opened under `key_scheme == 1` expands into 3×9 columns on Tab / Shift+Tab / Right (default false).
+    /// Latched on window open (`Cands::win_expand`); an open window keeps the setting it opened with.
+    pub fn set_vertical_expand(&mut self, on: bool) -> Result<Output, EngineError> {
+        self.setting_changed();
+        self.vertical_expand = on;
+        self.handled()
+    }
+
+    /// Cross-orientation page turn for an open candidate window (`delta` is -1 for previous page or 1 for next page; any other value returns `Ok(None)`).
+    /// When no candidate window is open (including passive/entered prediction row), state is unchanged and `handled` is `false`.
+    pub fn page(&mut self, delta: i32) -> Result<Option<Output>, EngineError> {
+        if delta != -1 && delta != 1 {
+            return Ok(None);
+        }
+        let Some(c) = &mut self.cands else {
+            return Ok(Some(self.view(false, String::new())));
+        };
+        let total = c.list.len();
+        if total > 0 {
+            if c.vertical && c.expanded {
+                let last_first = (total - 1) / WIN_EXPAND_PAGE * WIN_EXPAND_PAGE;
+                c.first = if delta == 1 {
+                    if c.first + WIN_EXPAND_PAGE < total { c.first + WIN_EXPAND_PAGE } else { 0 }
+                } else if c.first >= WIN_EXPAND_PAGE {
+                    c.first - WIN_EXPAND_PAGE
+                } else {
+                    last_first
+                };
+                c.sel = c.first;
+            } else if c.vertical {
+                if c.ms {
+                    let last_first = (total - 1) / PAGE_SIZE * PAGE_SIZE;
+                    c.first = if delta == 1 {
+                        if c.first + PAGE_SIZE < total { c.first + PAGE_SIZE } else { 0 }
+                    } else if c.first >= PAGE_SIZE {
+                        c.first - PAGE_SIZE
+                    } else {
+                        last_first
+                    };
+                    c.sel = c.first;
+                } else {
+                    let last_first = total.saturating_sub(PAGE_SIZE);
+                    if delta == 1 && c.first < last_first {
+                        c.first = (c.first + PAGE_SIZE).min(last_first);
+                        c.sel = c.sel.max(c.first);
+                    } else if delta == -1 && c.first > 0 {
+                        c.first = c.first.saturating_sub(PAGE_SIZE);
+                        c.sel = c.first;
+                    }
+                }
+            } else if c.expanded {
+                if delta == 1 {
+                    if (c.top + GRID_ROWS) * PAGE_SIZE < total {
+                        c.top += GRID_ROWS;
+                        c.sel = c.top * PAGE_SIZE;
+                    }
+                } else {
+                    c.top = c.top.saturating_sub(GRID_ROWS);
+                    c.sel = c.top * PAGE_SIZE;
+                }
+            } else {
+                let cur_first = c.sel / PAGE_SIZE * PAGE_SIZE;
+                c.sel = if delta == 1 {
+                    if cur_first + PAGE_SIZE < total { cur_first + PAGE_SIZE } else { cur_first }
+                } else {
+                    cur_first.saturating_sub(PAGE_SIZE)
+                };
+            }
+        }
+        Ok(Some(self.view(true, String::new())))
     }
 
     /// The punctuation layout (docs/spec/keys-and-composition.md §8.1; default 0): 0 Apple Zhuyin's keys, 1 McBopomofo's (ten cells differ, `SHIFT_PUNCT_1` and
@@ -4460,6 +4553,7 @@ impl Engine {
         self.fixed.clear();
         self.display.clear();
         self.path.clear();
+        self.unigram_spans.clear();
         self.cands = None;
         self.run.clear();
         self.run_ascii = false;
@@ -4520,13 +4614,131 @@ impl Engine {
         (text, cursor_utf16, run)
     }
 
+    /// docs/spec/windows-tip.md §3.10, §4.4: active word/span in `preedit` as `(start_utf16, len_utf16)`.
+    fn active_span(&self, preedit: &str, cursor_utf16: u32, english_run: (u32, u32)) -> (u32, u32) {
+        if preedit.is_empty() {
+            return (0, 0);
+        }
+        let chars: Vec<char> = self.display.chars().collect();
+        let total_utf16 = preedit.encode_utf16().count() as u32;
+        let utf16_of = |cs: &[char]| -> u32 { cs.iter().map(|c| c.len_utf16() as u32).sum() };
+        let token_off = |idx: usize| -> usize {
+            (0..idx.min(self.syls.len())).map(|i| self.token_width(i)).sum::<usize>().min(chars.len())
+        };
+        let at = token_off(self.cursor);
+        let before_cursor_utf16 = utf16_of(&chars[..at]);
+        let insert_utf16 = cursor_utf16.saturating_sub(before_cursor_utf16);
+        let span_utf16 = |s: usize, e: usize| -> (u32, u32) {
+            let s = s.min(self.syls.len());
+            let e = e.min(self.syls.len());
+            if s >= e {
+                return (0, 0);
+            }
+            let off_s = token_off(s);
+            let off_e = token_off(e);
+            if off_s >= off_e {
+                return (0, 0);
+            }
+            let shift = if s >= self.cursor { insert_utf16 } else { 0 };
+            let start = utf16_of(&chars[..off_s]) + shift;
+            let len = utf16_of(&chars[off_s..off_e]);
+            (start, len)
+        };
+        let res = if let Some(c) = &self.cands {
+            // 2a. Prediction row item
+            if c.sel < c.rows.len() {
+                let p = &c.rows[c.sel];
+                let pend_str = self.pending();
+                let pend_utf16 = pend_str.encode_utf16().count() as u32;
+                let s = p.start.min(self.cursor).min(self.syls.len());
+                let e = self.cursor.min(self.syls.len());
+                let off_s = token_off(s);
+                let off_e = token_off(e);
+                let disp_len = utf16_of(&chars[off_s..off_e]);
+                if disp_len == 0 && pend_utf16 == 0 {
+                    (0, 0)
+                } else {
+                    let start = if disp_len == 0 {
+                        let drun_utf16 = self.drun.as_ref().map_or(0, |r| {
+                            r.buf[..r.m].iter().map(|ch| ch.len_utf16() as u32).sum()
+                        });
+                        before_cursor_utf16 + drun_utf16
+                    } else {
+                        utf16_of(&chars[..off_s])
+                    };
+                    (start, disp_len + pend_utf16)
+                }
+            } else if let Some(alt) = c.dalt.as_ref().filter(|_| c.sel + 1 == c.list.len() && c.sel >= c.rows.len()) {
+                // 2b. Digit alternative item
+                let s = match alt {
+                    DigitAlt::Syllable { n, .. } => self.cursor.saturating_sub(*n),
+                    DigitAlt::Digits(_) => self.cursor.saturating_sub(1),
+                };
+                span_utf16(s, self.cursor)
+            } else if let Some(&(_, l)) = c.list.get(c.sel) {
+                // 2c. Remaining candidate items
+                let (s, e) = if self.cursor == 0 {
+                    (0, l.min(self.syls.len()))
+                } else {
+                    (self.cursor.saturating_sub(l), self.cursor)
+                };
+                span_utf16(s, e)
+            } else {
+                (0, 0)
+            }
+        } else if english_run.1 > 0 {
+            // 3. Open English run
+            english_run
+        } else {
+            let pend_str = self.pending();
+            if !pend_str.is_empty() {
+                // 4. Unfinished Zhuyin syllable(s)
+                let pend_utf16 = pend_str.encode_utf16().count() as u32;
+                (cursor_utf16.saturating_sub(pend_utf16), pend_utf16)
+            } else if let Some(r) = self.drun.as_ref().filter(|r| r.m > 0) {
+                // 5. Open digit run (`drun.buf[..r.m]`)
+                let drun_utf16: u32 = r.buf[..r.m].iter().map(|ch| ch.len_utf16() as u32).sum();
+                (cursor_utf16.saturating_sub(drun_utf16), drun_utf16)
+            } else if !self.syls.is_empty() {
+                // 6. Decoded segment from `path` (LM) or `unigram_spans` (no LM)
+                let target = if self.cursor == 0 { 0 } else { (self.cursor - 1).min(self.syls.len() - 1) };
+                let found = if self.lm.is_some() {
+                    let mut pos = 0;
+                    let mut hit = None;
+                    for pw in &self.path {
+                        let end = pos + pw.syllables;
+                        if pos <= target && target < end {
+                            hit = Some((pos, end));
+                            break;
+                        }
+                        pos = end;
+                    }
+                    hit
+                } else {
+                    self.unigram_spans.iter().copied().find(|&(s, e)| s <= target && target < e)
+                };
+                found.map_or((0, 0), |(s, e)| span_utf16(s, e))
+            } else {
+                (0, 0)
+            }
+        };
+        debug_assert!(res.0 + res.1 <= total_utf16);
+        res
+    }
+
     fn view(&self, handled: bool, commit: String) -> Output {
         let (preedit, cursor_utf16, (english_run_utf16_start, english_run_utf16_len)) = self.shown();
+        let (active_span_utf16_start, active_span_utf16_len) =
+            self.active_span(&preedit, cursor_utf16, (english_run_utf16_start, english_run_utf16_len));
         let (candidates, selected, columns, first, total) = match &self.cands {
             Some(c) => {
                 let (first, n) = c.window();
                 let list = c.list[first..first + n].iter().map(|(w, _)| w.clone()).collect();
-                let columns = if c.expanded { PAGE_SIZE as u32 } else { 0 };
+                let columns = if c.expanded {
+                    if c.vertical { WIN_EXPAND_COLS as u32 } else { PAGE_SIZE as u32 }
+                } else {
+                    0
+                };
                 (list, Some(c.sel - first), columns, first as u32, c.list.len() as u32)
             }
             None => {
@@ -4538,7 +4750,7 @@ impl Engine {
             Some(c) => c.vertical as u32,
             None => self.pred_vertical(),
         };
-        Output { handled, commit, preedit, cursor_utf16, candidates, selected, columns, first, total, vertical, english_run_utf16_start, english_run_utf16_len }
+        Output { handled, commit, preedit, cursor_utf16, candidates, selected, columns, first, total, vertical, english_run_utf16_start, english_run_utf16_len, active_span_utf16_start, active_span_utf16_len }
     }
 
     /// docs/spec/english-mixed.md §4.7: where the open English run sits among the units (the cursor), if one is open. The decode treats
@@ -4553,30 +4765,41 @@ impl Engine {
         // docs/spec/semantic-rerank.md §6.2: every decode is a new generation; its job (if any) is made at the end of `refresh_lm`.
         self.invalidate();
         if let Some(st) = self.lm.clone() {
+            self.unigram_spans.clear();
             return self.refresh_lm(&st);
         }
         let mut out = String::new();
+        let mut spans = Vec::new();
         let mut pos = 0;
         let cut = self.run_cut();
-        let seg =|from: usize, to: usize, out: &mut String| -> Result<(), EngineError> {
+        let seg = |from: usize, to: usize, out: &mut String, spans: &mut Vec<(usize, usize)>| -> Result<(), EngineError> {
             // docs/spec/english-mixed.md §4.7: an open run splits a stretch, as a token does.
             let mid = cut.filter(|&c| from < c && c < to).unwrap_or(to);
             for (a, b) in [(from, mid), (mid, to)] {
                 if a < b {
                     let best = decode_beam(&self.lex, &self.syls[a..b], &mut NoLearning, BEAM_S1)
                         .map_err(|_| EngineError::Internal)?;
-                    out.push_str(&best.first().ok_or(EngineError::Internal)?.1.concat());
+                    let words = &best.first().ok_or(EngineError::Internal)?.1;
+                    let mut p = a;
+                    for w in words {
+                        out.push_str(w);
+                        let len = w.chars().count();
+                        spans.push((p, p + len));
+                        p += len;
+                    }
                 }
             }
             Ok(())
         };
         for f in &self.fixed {
-            seg(pos, f.start, &mut out)?;
+            seg(pos, f.start, &mut out, &mut spans)?;
             out.push_str(&f.word);
+            spans.push((f.start, f.end));
             pos = f.end;
         }
-        seg(pos, self.syls.len(), &mut out)?;
+        seg(pos, self.syls.len(), &mut out, &mut spans)?;
         self.display = out;
+        self.unigram_spans = spans;
         Ok(())
     }
 
@@ -5403,9 +5626,79 @@ impl Engine {
     fn candidate_key_ms(&mut self, k: Key) -> Result<bool, EngineError> {
         let Some(c) = &mut self.cands else { return Ok(false) };
         let (len, sel, first) = (c.list.len(), c.sel, c.first);
-        let last_first = len.saturating_sub(1) / PAGE_SIZE * PAGE_SIZE;
         let digit = (k.kind == KeyKind::Char && k.modifiers == 0 && ('1'..='9').contains(&k.ch)).then(|| k.ch as usize - '1' as usize);
+        if c.expanded {
+            let total = len;
+            let n = (total - first).min(WIN_EXPAND_PAGE);
+            let rel = sel - first;
+            let last_first = total.saturating_sub(1) / WIN_EXPAND_PAGE * WIN_EXPAND_PAGE;
+            match (k.kind, digit) {
+                (KeyKind::Char, Some(d)) => {
+                    let col = rel / PAGE_SIZE;
+                    let idx = first + col * PAGE_SIZE + d;
+                    if idx < first + n {
+                        self.choose(idx)?;
+                    }
+                }
+                (KeyKind::Down, _) => {
+                    c.sel = (sel + 1) % total;
+                    c.first = (c.sel / WIN_EXPAND_PAGE) * WIN_EXPAND_PAGE;
+                }
+                (KeyKind::Up, _) => {
+                    c.sel = if sel == 0 { total - 1 } else { sel - 1 };
+                    c.first = (c.sel / WIN_EXPAND_PAGE) * WIN_EXPAND_PAGE;
+                }
+                (KeyKind::Right, _) => {
+                    let row = rel % PAGE_SIZE;
+                    if sel + PAGE_SIZE < first + n {
+                        c.sel = sel + PAGE_SIZE;
+                    } else {
+                        let next_first = if first + WIN_EXPAND_PAGE < total { first + WIN_EXPAND_PAGE } else { 0 };
+                        let next_n = (total - next_first).min(WIN_EXPAND_PAGE);
+                        c.sel = next_first + row.min(next_n - 1);
+                        c.first = next_first;
+                    }
+                }
+                (KeyKind::Left, _) => {
+                    let row = rel % PAGE_SIZE;
+                    let col = rel / PAGE_SIZE;
+                    if col > 0 {
+                        c.sel = sel - PAGE_SIZE;
+                    } else {
+                        let prev_first = if first >= WIN_EXPAND_PAGE { first - WIN_EXPAND_PAGE } else { last_first };
+                        let prev_n = (total - prev_first).min(WIN_EXPAND_PAGE);
+                        let last_col = (prev_n - 1) / PAGE_SIZE;
+                        c.sel = prev_first + (last_col * PAGE_SIZE + row).min(prev_n - 1);
+                        c.first = prev_first;
+                    }
+                }
+                (KeyKind::Space | KeyKind::PageDown, _) => {
+                    c.first = if first + WIN_EXPAND_PAGE < total { first + WIN_EXPAND_PAGE } else { 0 };
+                    c.sel = c.first;
+                }
+                (KeyKind::PageUp, _) => {
+                    c.first = if first >= WIN_EXPAND_PAGE { first - WIN_EXPAND_PAGE } else { last_first };
+                    c.sel = c.first;
+                }
+                (KeyKind::End, _) => {
+                    c.first = last_first;
+                    c.sel = total - 1;
+                }
+                (KeyKind::Enter, _) if k.modifiers & MOD_SHIFT != 0 => self.cands = None,
+                (KeyKind::Enter, _) => self.choose(sel)?,
+                (KeyKind::Esc, _) => self.cands = None,
+                _ => {}
+            }
+            return Ok(true);
+        }
+        let last_first = len.saturating_sub(1) / PAGE_SIZE * PAGE_SIZE;
         match (k.kind, digit) {
+            (KeyKind::Tab | KeyKind::Right, _) if c.win_expand => {
+                if len > PAGE_SIZE {
+                    c.expanded = true;
+                    c.first = (c.sel / WIN_EXPAND_PAGE) * WIN_EXPAND_PAGE;
+                }
+            }
             (KeyKind::Char, Some(d)) => {
                 if first + d < len {
                     self.choose(first + d)?;
@@ -5824,7 +6117,7 @@ impl Engine {
                 let mut list: Vec<(String, usize)> = Self::english_writings(f.map_or(word, |f| f.word.as_str())).into_iter().map(|w| (w, 1)).collect();
                 let zh = f.and_then(|f| f.zh.clone());
                 let zh = zh.and_then(|syl| self.lex.entries(std::slice::from_ref(&syl)).first().map(|(w, _)| (w.to_string(), syl)));
-                let mut c = Cands::new(Vec::new(), self.cand_vertical, self.key_scheme == 1);
+                let mut c = Cands::new(Vec::new(), self.cand_vertical, self.key_scheme == 1, self.vertical_expand);
                 if let Some((word, syl)) = zh {
                     list.push((word, 1));
                     c.zh = Some(syl);
@@ -5839,7 +6132,7 @@ impl Engine {
                 let mut list: Vec<(String, usize)> = rows.iter().map(|p| (p.word.clone(), p.reading.len())).collect();
                 list.push((d.to_string(), 1));
                 list.push((digit_layer::full_width(d).to_string(), 1));
-                let mut c = Cands::new(Vec::new(), self.cand_vertical, self.key_scheme == 1);
+                let mut c = Cands::new(Vec::new(), self.cand_vertical, self.key_scheme == 1, self.vertical_expand);
                 if let Some((n, syl, word)) = self.digit_syllable_alt(touching + 1) {
                     list.push((word, 1));
                     c.dalt = Some(DigitAlt::Syllable { n, syl });
@@ -5868,7 +6161,7 @@ impl Engine {
                     list.push((w, 1));
                 }
             }
-            self.cands = Some(Cands::new(list, self.cand_vertical, self.key_scheme == 1));
+            self.cands = Some(Cands::new(list, self.cand_vertical, self.key_scheme == 1, self.vertical_expand));
             return;
         }
         self.open_with_rows(rows);
@@ -6024,7 +6317,7 @@ impl Engine {
             list.push((word.to_ascii_uppercase(), 1));
         }
         if !list.is_empty() {
-            let mut c = Cands::new(list, self.cand_vertical, self.key_scheme == 1);
+            let mut c = Cands::new(list, self.cand_vertical, self.key_scheme == 1, self.vertical_expand);
             c.alt = alt;
             c.rows = rows;
             c.mixed = mixed;
@@ -6098,7 +6391,7 @@ impl Engine {
             return self.handled();
         }
         let i = run.steps.remove(0);
-        self.cands = Some(Cands::new(vec![(run.base[i].clone(), 1)], self.cand_vertical, true));
+        self.cands = Some(Cands::new(vec![(run.base[i].clone(), 1)], self.cand_vertical, true, false));
         self.choose(0)?;
         run.syls.clone_from(&self.syls);
         run.cursor = self.cursor;

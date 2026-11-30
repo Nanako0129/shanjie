@@ -729,6 +729,120 @@ static int run_half_punct(const char *dir) {
   return 0;
 }
 
+/* WIN-W8-CORE: active_span_utf16_start/len, shanjie_engine_set_vertical_expand (3-column expand), shanjie_engine_page. */
+static int run_w8_core(const char *dir) {
+  static ShanjieOutput dummy;
+  ShanjieEngine *e = 0;
+  ShanjieOutput *o = 0;
+  uint32_t total = 0;
+  CHECK(1301, shanjie_engine_new(dir, 0, &e) == 0 && e != 0);
+  CHECK(1302, shanjie_engine_reset(e, 1, &o) == 0 && o != 0 && o->active_span_utf16_start == 0u && o->active_span_utf16_len == 0u);
+  shanjie_output_free(o);
+  o = &dummy;
+  CHECK(1303, shanjie_engine_set_vertical_expand(0, 1, &o) == 1 && o == 0);
+  CHECK(1304, shanjie_engine_set_vertical_expand(e, 1, 0) == 1);
+  o = &dummy;
+  CHECK(1305, shanjie_engine_set_vertical_expand(e, -1, &o) == 2 && o == 0);
+  o = &dummy;
+  CHECK(1306, shanjie_engine_set_vertical_expand(e, 2, &o) == 2 && o == 0);
+  o = &dummy;
+  CHECK(1307, shanjie_engine_page(0, 1, &o) == 1 && o == 0);
+  CHECK(1308, shanjie_engine_page(e, 1, 0) == 1);
+  o = &dummy;
+  CHECK(1309, shanjie_engine_page(e, 0, &o) == 2 && o == 0);
+  o = &dummy;
+  CHECK(1310, shanjie_engine_page(e, 2, &o) == 2 && o == 0);
+  o = &dummy;
+  CHECK(1311, shanjie_engine_page(e, -2, &o) == 2 && o == 0);
+  o = 0;
+  CHECK(1312, shanjie_engine_page(e, 1, &o) == 0 && o != 0 && o->handled == 0);
+  shanjie_output_free(o);
+  o = 0;
+  /* active_span: unigram multi-char word, then pending syllable at cursor */
+  o = type_last(e, "su3cl3");
+  CHECK(1313, o != 0 && o->active_span_utf16_start == 0u && o->active_span_utf16_len == 2u);
+  shanjie_output_free(o);
+  o = 0;
+  CHECK(1314, shanjie_engine_key(e, ch_key('c'), &o) == 0 && o != 0 && o->active_span_utf16_start == 2u && o->active_span_utf16_len == 1u);
+  shanjie_output_free(o);
+  o = 0;
+  CHECK(1315, shanjie_engine_key(e, kind_key(6u), &o) == 0 && o != 0 && o->active_span_utf16_start == 0u && o->active_span_utf16_len == 2u); /* ESC */
+  shanjie_output_free(o);
+  o = 0;
+  CHECK(1316, shanjie_engine_reset(e, 1, &o) == 0 && o != 0);
+  shanjie_output_free(o);
+  o = 0;
+  /* Horizontal collapsed & 5x9 grid page() */
+  CHECK(1317, type(e, "g4"));
+  CHECK(1318, shanjie_engine_key(e, kind_key(2u), &o) == 0 && o != 0); /* SPACE */
+  total = o->candidate_total;
+  CHECK(1319, total > 27u && o->candidate_columns == 0u && o->candidate_first == 0u && o->active_span_utf16_start == 0u && o->active_span_utf16_len == 1u);
+  shanjie_output_free(o);
+  o = 0;
+  CHECK(1320, shanjie_engine_page(e, 1, &o) == 0 && o != 0 && o->handled == 1 && o->candidate_first == 9u && o->candidate_selected == 0);
+  shanjie_output_free(o);
+  o = 0;
+  CHECK(1321, shanjie_engine_page(e, -1, &o) == 0 && o != 0 && o->handled == 1 && o->candidate_first == 0u && o->candidate_selected == 0);
+  shanjie_output_free(o);
+  o = 0;
+  CHECK(1322, shanjie_engine_key(e, kind_key(10u), &o) == 0 && o != 0 && o->candidate_columns == 9u); /* DOWN -> 5x9 grid */
+  shanjie_output_free(o);
+  o = 0;
+  CHECK(1323, shanjie_engine_page(e, 1, &o) == 0 && o != 0 && o->handled == 1 && o->candidate_first == (total > 45u ? 45u : 0u) && o->candidate_selected == 0);
+  shanjie_output_free(o);
+  o = 0;
+  CHECK(1324, shanjie_engine_page(e, -1, &o) == 0 && o != 0 && o->handled == 1 && o->candidate_first == 0u && o->candidate_selected == 0);
+  shanjie_output_free(o);
+  o = 0;
+  CHECK(1325, shanjie_engine_reset(e, 1, &o) == 0 && o != 0);
+  shanjie_output_free(o);
+  o = 0;
+  /* Vertical 3-column expand & page & pick */
+  CHECK(1326, shanjie_engine_set_candidate_vertical(e, 1u, &o) == 0 && o != 0);
+  shanjie_output_free(o);
+  o = 0;
+  CHECK(1327, shanjie_engine_set_key_scheme(e, 1u, &o) == 0 && o != 0);
+  shanjie_output_free(o);
+  o = 0;
+  CHECK(1328, shanjie_engine_set_vertical_expand(e, 1, &o) == 0 && o != 0 && o->handled == 1);
+  shanjie_output_free(o);
+  o = 0;
+  CHECK(1329, type(e, "g4"));
+  CHECK(1330, shanjie_engine_key(e, kind_key(10u), &o) == 0 && o != 0); /* DOWN opens vertical */
+  CHECK(1331, o->candidate_vertical == 1u && o->candidate_columns == 0u && o->candidate_first == 0u && o->candidate_count == 9u);
+  shanjie_output_free(o);
+  o = 0;
+  CHECK(1332, shanjie_engine_key(e, kind_key(13u), &o) == 0 && o != 0); /* TAB expands to 3x9 */
+  CHECK(1333, o->candidate_vertical == 1u && o->candidate_columns == 3u && o->candidate_first == 0u && o->candidate_count == 27u);
+  shanjie_output_free(o);
+  o = 0;
+  CHECK(1334, shanjie_engine_page(e, 1, &o) == 0 && o != 0 && o->handled == 1 && o->candidate_columns == 3u && o->candidate_first == 27u && o->candidate_selected == 0);
+  shanjie_output_free(o);
+  o = 0;
+  CHECK(1335, shanjie_engine_page(e, -1, &o) == 0 && o != 0 && o->handled == 1 && o->candidate_columns == 3u && o->candidate_first == 0u && o->candidate_selected == 0);
+  shanjie_output_free(o);
+  o = 0;
+  CHECK(1336, shanjie_engine_pick(e, 20u, &o) == 0 && o != 0 && o->handled == 1 && o->candidate_count == 0u && o->candidate_columns == 0u);
+  shanjie_output_free(o);
+  o = 0;
+  CHECK(1337, shanjie_engine_reset(e, 1, &o) == 0 && o != 0);
+  shanjie_output_free(o);
+  o = 0;
+  /* Turning off vertical_expand restores collapsed Tab behavior */
+  CHECK(1338, shanjie_engine_set_vertical_expand(e, 0, &o) == 0 && o != 0);
+  shanjie_output_free(o);
+  o = 0;
+  CHECK(1339, type(e, "g4"));
+  CHECK(1340, shanjie_engine_key(e, kind_key(10u), &o) == 0 && o != 0);
+  shanjie_output_free(o);
+  o = 0;
+  CHECK(1341, shanjie_engine_key(e, kind_key(13u), &o) == 0 && o != 0); /* TAB eaten when expand=0 */
+  CHECK(1342, o->candidate_vertical == 1u && o->candidate_columns == 0u && o->candidate_count == 9u);
+  shanjie_output_free(o);
+  shanjie_engine_free(e);
+  return 0;
+}
+
 int main(int argc, char **argv) {
   int rc;
   if (argc != 3 && argc != 4) return 2;
@@ -747,6 +861,7 @@ int main(int argc, char **argv) {
   if (rc == 0) rc = run_tone3(argv[1]);
   if (rc == 0) rc = run_share(argv[1], argv[2]);
   if (rc == 0) rc = run_half_punct(argv[1]);
+  if (rc == 0) rc = run_w8_core(argv[1]);
   shanjie_engine_free(0);
   shanjie_output_free(0);
   if (rc != 0) {
