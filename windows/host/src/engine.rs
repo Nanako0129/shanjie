@@ -19,8 +19,24 @@ use crate::rerank::Slots;
 use crate::startup::{exit, EXIT_POISONED, EXIT_RERANK};
 use crate::timing;
 use shanjie_core::ffi::{self as core_ffi, ShanjieEngine, ShanjieKey, ShanjieOutput, ShanjieRerankJob, ShanjieShared};
-use shanjie_win_proto::settings::Settings;
+use shanjie_win_proto::settings::{self, Settings};
 use shanjie_win_proto::{ClientConfig, Key, Out, PollResult, Polled, LEARNING_STATUS_UNAVAILABLE};
+
+/// Full 5-pack mask enabled in W6 (`SHANJIE_PACK_ACG | SHANJIE_PACK_QUOTES | SHANJIE_PACK_IT | SHANJIE_PACK_MEME | SHANJIE_PACK_BEAUTY`).
+pub const PACK_ALL: u32 = 0x1F;
+const _: () = assert!(
+    PACK_ALL
+        == settings::PACK_ACG
+            | settings::PACK_QUOTES
+            | settings::PACK_IT
+            | settings::PACK_MEME
+            | settings::PACK_BEAUTY
+);
+
+/// Effective 5-pack mask from `Settings` (`0..=0x1F`, default `29` = ACG + IT + Meme + Beauty).
+pub fn active_packs_mask(settings: &Settings) -> u32 {
+    settings.packs_mask() & PACK_ALL
+}
 use std::ffi::{CStr, CString};
 use std::path::{Path, PathBuf};
 use std::ptr;
@@ -367,12 +383,12 @@ pub fn apply_settings_in_place(new: &Settings) -> u64 {
     g.config_gen
 }
 
-/// Builds a replacement engine from `shared` OUTSIDE the `SHARED` lock (WIN-W1 §1.3, W1-04).
-/// Uses W1's fixed layout (`0`) and masked W1 packs (`s.w1_packs_mask() & 0x5`), then applies all W1 settings.
+/// Builds a replacement engine from `shared` OUTSIDE the `SHARED` lock (WIN-W1 §1.3, W1-04; WIN-W6).
+/// Uses fixed layout (`0`) and full 5-pack mask (`active_packs_mask(settings) & 0x1F`), then applies all active settings.
 /// Returns `None` on any failure without affecting the live engine.
 pub fn rebuild_from_shared(shared: &SharedHandle, dir: &Path, settings: &Settings) -> Option<EngineBox> {
     let packs_dir = CString::new(dir.join("data").join("packs").to_str()?).ok()?;
-    let packs = settings.w1_packs_mask();
+    let packs = active_packs_mask(settings);
     let mut e: *mut ShanjieEngine = ptr::null_mut();
     // SAFETY: `shared.0` is a valid `ShanjieShared` used on one thread at a time; `packs_dir` is NUL-terminated.
     let rc = unsafe { core_ffi::shanjie_engine_new_shared(shared.0, 0, packs_dir.as_ptr(), packs, &mut e) };
@@ -515,7 +531,7 @@ unsafe fn snap(f: impl FnOnce(*mut *mut ShanjieOutput) -> i32) -> bool {
     rc == 0
 }
 
-/// Loads the engine of `dir/data` using W1's active settings (`KeyScheme`, `DemoteSensitive`, `Rerank`, `RerankLevel`, `Packs & 0x5`)
+/// Loads the engine of `dir/data` using active settings (`KeyScheme`, `DemoteSensitive`, `Rerank`, `RerankLevel`, `Packs & 0x1F`)
 /// while holding W2–W8 settings fixed (`Layout = 0`, `Prediction = 0`, `Abbreviation = 0`, `English = 0`, `CandidateVertical = 1`, `Learning = 0`).
 pub fn load_with_settings(dir: &Path, settings: &Settings) -> Option<*mut ShanjieEngine> {
     fn c(p: PathBuf) -> Option<CString> {
@@ -524,7 +540,7 @@ pub fn load_with_settings(dir: &Path, settings: &Settings) -> Option<*mut Shanji
     let data = dir.join("data");
     let (lexicon, packs_dir) = (c(data.join("lexicon"))?, c(data.join("packs"))?);
     let (lm, tiny, colloquial) = (c(data.join("lm").join("bigram.sjlm"))?, c(data.join("lm").join("tinylm.sjtl"))?, c(data.join("lm").join("colloquial.sjlm"))?);
-    let packs = settings.w1_packs_mask();
+    let packs = active_packs_mask(settings);
     let mut e: *mut ShanjieEngine = ptr::null_mut();
     // SAFETY: valid NUL-terminated strings and a live handle; freed on the first failing call.
     unsafe {
@@ -548,7 +564,7 @@ pub fn load_with_settings(dir: &Path, settings: &Settings) -> Option<*mut Shanji
     Some(e)
 }
 
-/// Compatibility wrapper used by existing tests (`scheme`, `rerank`, default W1 packs `ACG | IT`).
+/// Compatibility wrapper used by existing tests (`scheme`, `rerank`, default W6 packs `ACG | IT | MEME | BEAUTY = 29`).
 pub fn load(dir: &Path, scheme: u32, rerank: bool) -> Option<*mut ShanjieEngine> {
     let s = Settings { key_scheme: (scheme as u8).min(1), rerank, ..Settings::default() };
     load_with_settings(dir, &s)

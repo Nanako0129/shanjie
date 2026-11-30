@@ -229,9 +229,10 @@ impl ReloadDriver {
         Self { dir, shared, current: initial, last_rebuild: None }
     }
 
-    /// Processes a freshly read `Settings` snapshot. Returns `true` if any W1-relevant state changed.
+    /// Processes a freshly read `Settings` snapshot. Returns `true` if any active state changed.
     pub fn apply(&mut self, next: Settings) -> bool {
-        if !self.current.affects_w1_anything(&next) {
+        let packs_changed = engine::active_packs_mask(&self.current) != engine::active_packs_mask(&next);
+        if !self.current.affects_w1_anything(&next) && !packs_changed {
             // Unrelated change (e.g. `Update\*` subkey or unchanged values): do not touch engine or bump config_gen.
             self.current = next;
             return false;
@@ -239,7 +240,6 @@ impl ReloadDriver {
         if self.current.diag_log != next.diag_log {
             diag::set_enabled(next.diag_log);
         }
-        let packs_changed = self.current.affects_w1_packs(&next);
         if packs_changed {
             if let Some(prev) = self.last_rebuild {
                 let elapsed = prev.elapsed();
@@ -251,22 +251,25 @@ impl ReloadDriver {
             let rebuilt = self.shared.as_ref().and_then(|s| engine::rebuild_from_shared(s, &self.dir, &next));
             if let Some(new_eng) = rebuilt {
                 let gen = engine::install_rebuilt(new_eng, &next);
-                diag::record_settings_reload(gen, next.key_scheme, next.rerank, next.w1_packs_mask(), true);
+                diag::record_settings_reload(gen, next.key_scheme, next.rerank, engine::active_packs_mask(&next), true);
                 self.current = next;
                 return true;
             }
-            // Rebuild failed: preserve existing live engine (never exit the host), keep old pack bits,
+            // Rebuild failed: preserve existing live engine (never exit the host), keep all 5 old pack bits,
             // and still apply non-pack settings / ClientConfig updates.
             let mut kept = next;
             kept.pack_acg = self.current.pack_acg;
+            kept.pack_quotes = self.current.pack_quotes;
             kept.pack_it = self.current.pack_it;
+            kept.pack_meme = self.current.pack_meme;
+            kept.pack_beauty = self.current.pack_beauty;
             let gen = engine::apply_settings_in_place(&kept);
-            diag::record_settings_reload(gen, kept.key_scheme, kept.rerank, kept.w1_packs_mask(), false);
+            diag::record_settings_reload(gen, kept.key_scheme, kept.rerank, engine::active_packs_mask(&kept), false);
             self.current = kept;
             return true;
         }
         let gen = engine::apply_settings_in_place(&next);
-        diag::record_settings_reload(gen, next.key_scheme, next.rerank, next.w1_packs_mask(), true);
+        diag::record_settings_reload(gen, next.key_scheme, next.rerank, engine::active_packs_mask(&next), true);
         self.current = next;
         true
     }
@@ -454,14 +457,17 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
 
-        // Write 5 distinct DWORD values in a rapid burst (< 50 ms total).
+        // Write 8 distinct DWORD values in a rapid burst (< 50 ms total), covering all 5 pack keys.
         let burst_start = Instant::now();
-        let writes: [(&str, u32); 5] = [
+        let writes: [(&str, u32); 8] = [
             (settings::VAL_KEY_SCHEME, 0),
             (settings::VAL_RERANK_LEVEL, 2),
             (settings::VAL_DEMOTE_SENSITIVE, 0),
             (settings::VAL_PACK_ACG, 0),
+            (settings::VAL_PACK_QUOTES, 1),
             (settings::VAL_PACK_IT, 0),
+            (settings::VAL_PACK_MEME, 0),
+            (settings::VAL_PACK_BEAUTY, 0),
         ];
         for (name, val) in writes {
             let nw = wide_nul(name);
@@ -491,11 +497,35 @@ mod tests {
         }
 
         let got = applies.lock().unwrap();
-        assert_eq!(got.len(), 1, "5 burst writes within <50 ms must coalesce into exactly 1 reload after 200 ms debounce");
+        assert_eq!(got.len(), 1, "8 burst writes within <50 ms must coalesce into exactly 1 reload after 200 ms debounce");
         let last = &got[0];
         assert_eq!(last.key_scheme, 0);
         assert_eq!(last.rerank_level, 2);
         assert!(!last.demote_sensitive);
-        assert!(!last.pack_acg && !last.pack_it);
+        assert!(!last.pack_acg && last.pack_quotes && !last.pack_it && !last.pack_meme && !last.pack_beauty);
+        assert_eq!(engine::active_packs_mask(last), settings::PACK_QUOTES);
+    }
+
+    /// WIN-W6: `ReloadDriver` detects changes to `pack_meme`, `pack_beauty`, `pack_quotes` and preserves all 5 old pack bits on rebuild failure.
+    #[test]
+    fn reload_driver_tracks_and_preserves_all_five_packs_on_failure() {
+        let _one = crate::testkit::ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::testkit::installed();
+        crate::testkit::quiet();
+        crate::testkit::restore_test_baseline();
+
+        let initial = Settings::default();
+        let mut driver = ReloadDriver::new(crate::testkit::repo_root().to_path_buf(), None, initial.clone());
+        // Toggle meme, beauty, quotes with shared=None (simulates rebuild failure):
+        // ReloadDriver must detect pack change (`apply` returns true) and keep all 5 old pack bits.
+        let mut next = initial.clone();
+        next.pack_meme = false;
+        next.pack_beauty = false;
+        next.pack_quotes = true;
+        next.key_scheme = 0;
+        assert!(driver.apply(next), "toggling meme/beauty/quotes must trigger ReloadDriver");
+        assert_eq!(engine::active_packs_mask(&driver.current), 29, "failed rebuild must preserve all 5 old pack bits");
+
+        crate::testkit::restore_test_baseline();
     }
 }

@@ -22,16 +22,19 @@ use shanjie_win_proto::settings::{self, Settings, HALF_PUNCT_DEFAULT_MASK, HALF_
 use shanjie_win_proto::{ClientConfig, LEARNING_STATUS_CANNOT_SAVE, LEARNING_STATUS_UNAVAILABLE};
 use std::cell::RefCell;
 use std::ffi::c_void;
+use std::io::Read;
+use std::os::windows::ffi::OsStringExt;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Once;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows::Win32::Graphics::Gdi::{
-    CreateFontIndirectW, DeleteObject, GetSysColor, GetSysColorBrush, InvalidateRect, SetBkMode, SetTextColor, COLOR_3DFACE, COLOR_WINDOW, COLOR_WINDOWTEXT, HDC, HFONT, HGDIOBJ,
-    TRANSPARENT,
+    CreateFontIndirectW, DeleteObject, GetSysColor, GetSysColorBrush, InvalidateRect, SetBkMode, SetTextColor, COLOR_3DFACE, COLOR_GRAYTEXT, COLOR_WINDOW, COLOR_WINDOWTEXT, HDC, HFONT,
+    HGDIOBJ, TRANSPARENT,
 };
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
 use windows::Win32::UI::Controls::{
     InitCommonControlsEx, SetScrollInfo, TaskDialog, BST_CHECKED, ICC_LINK_CLASS, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX, TDCBF_NO_BUTTON, TDCBF_YES_BUTTON,
 };
@@ -39,8 +42,8 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW, GetScrollInfo, IsWindow, LoadCursorW, MoveWindow, PostQuitMessage, RegisterClassExW,
-    ScrollWindowEx, SendMessageW, SetWindowTextW, ShowWindow, SystemParametersInfoW, TranslateMessage, BM_GETCHECK, BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX, BS_PUSHBUTTON,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetDlgCtrlID, GetMessageW, GetScrollInfo, IsWindow, LoadCursorW, MoveWindow, PostQuitMessage,
+    RegisterClassExW, ScrollWindowEx, SendMessageW, SetWindowTextW, ShowWindow, SystemParametersInfoW, TranslateMessage, BM_GETCHECK, BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX, BS_PUSHBUTTON,
     CBN_SELCHANGE, CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CS_HREDRAW, CS_VREDRAW, HMENU, IDC_ARROW, IDYES, LBN_SELCHANGE, LBS_NOTIFY, LB_ADDSTRING, LB_GETCURSEL,
     LB_GETTEXT, LB_GETTEXTLEN, LB_RESETCONTENT, LB_SETCURSEL, MSG, NONCLIENTMETRICSW, SB_LINEDOWN, SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP, SB_THUMBTRACK, SB_VERT, SCROLLBAR_COMMAND,
     SCROLLINFO, SIF_ALL, SIF_POS, SPI_GETNONCLIENTMETRICS, SW_INVALIDATE, SW_SCROLLCHILDREN, SW_SHOW, SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WINDOW_STYLE, WM_ACTIVATE,
@@ -104,6 +107,7 @@ const ID_PACK_QUOTES: usize = 315;
 const ID_PACK_IT: usize = 316;
 const ID_PACK_MEME: usize = 317;
 const ID_PACK_BEAUTY: usize = 318;
+const ID_PACK_ACG_DATE: usize = 319;
 const ID_FUZZY_BASE: usize = 320; // 320..=325 (6 bits)
 const ID_TONE3_SANDHI: usize = 326;
 
@@ -129,6 +133,7 @@ struct AppState {
     settings: Settings,
     host_cfg: Option<ClientConfig>,
     diag_empty: bool,
+    acg_data_date: Option<String>,
     pane_children: Vec<(usize, HWND)>,
     scroll_y: i32,
     content_h: i32,
@@ -214,6 +219,358 @@ fn memory_status_text(host_cfg: Option<ClientConfig>) -> &'static str {
         Some(_) => "選字記憶狀態：運作正常。",
         None => "選字記憶狀態：尚未連線到善解輸入法常駐程序。",
     }
+}
+
+// ---- ACG manifest (`<install_dir>\data\packs\acg.json`) bounded reader & ISO-8601 UTC parser ----
+
+const ACG_JSON_MAX_BYTES: usize = 64 * 1024;
+const JSON_MAX_DEPTH: usize = 32;
+
+fn exe_path() -> Option<PathBuf> {
+    let mut cap = 512usize;
+    loop {
+        let mut buf = vec![0u16; cap];
+        // SAFETY: `buf` holds `cap` UTF-16 code units.
+        let n = unsafe { GetModuleFileNameW(None, &mut buf) } as usize;
+        if n == 0 {
+            return None;
+        }
+        if n < cap {
+            return Some(PathBuf::from(std::ffi::OsString::from_wide(&buf[..n])));
+        }
+        if cap >= 65536 {
+            return None;
+        }
+        cap *= 2;
+    }
+}
+
+fn read_acg_data_date() -> Option<String> {
+    let exe = exe_path()?;
+    let install_dir = exe.parent()?;
+    read_acg_data_date_from_path(&install_dir.join("data").join("packs").join("acg.json"))
+}
+
+fn read_acg_data_date_from_path(path: &Path) -> Option<String> {
+    let file = std::fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > ACG_JSON_MAX_BYTES as u64 {
+        return None;
+    }
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(ACG_JSON_MAX_BYTES));
+    let mut limited = file.take((ACG_JSON_MAX_BYTES + 1) as u64);
+    limited.read_to_end(&mut buf).ok()?;
+    if buf.len() > ACG_JSON_MAX_BYTES {
+        return None;
+    }
+    let text = std::str::from_utf8(&buf).ok()?;
+    parse_acg_data_date_from_json(text)
+}
+
+/// Parses strict ISO-8601 UTC `YYYY-MM-DDTHH:MM:SSZ` and returns `YYYY-MM-DD`.
+fn parse_iso8601_utc_date(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    if b.len() != 20
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || b[10] != b'T'
+        || b[13] != b':'
+        || b[16] != b':'
+        || b[19] != b'Z'
+    {
+        return None;
+    }
+    let d2 = |i: usize| -> Option<u32> {
+        let a = b[i].checked_sub(b'0')?;
+        let c = b[i + 1].checked_sub(b'0')?;
+        (a < 10 && c < 10).then_some(u32::from(a) * 10 + u32::from(c))
+    };
+    let year = d2(0)? * 100 + d2(2)?;
+    let month = d2(5)?;
+    let day = d2(8)?;
+    let hour = d2(11)?;
+    let minute = d2(14)?;
+    let second = d2(17)?;
+
+    if !(1..=12).contains(&month) || hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => return None,
+    };
+    if day == 0 || day > max_day {
+        return None;
+    }
+    Some(s[..10].to_string())
+}
+
+struct JsonScan<'a> {
+    s: &'a str,
+    b: &'a [u8],
+    i: usize,
+}
+
+impl<'a> JsonScan<'a> {
+    fn new(s: &'a str) -> Self {
+        Self { s, b: s.as_bytes(), i: 0 }
+    }
+
+    fn skip_ws(&mut self) {
+        while matches!(self.b.get(self.i), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+            self.i += 1;
+        }
+    }
+
+    fn peek(&mut self) -> Option<u8> {
+        self.skip_ws();
+        self.b.get(self.i).copied()
+    }
+
+    fn expect(&mut self, ch: u8) -> Option<()> {
+        self.skip_ws();
+        if self.b.get(self.i).copied() == Some(ch) {
+            self.i += 1;
+            Some(())
+        } else {
+            None
+        }
+    }
+
+    fn hex4(&mut self) -> Option<u16> {
+        let slice = self.b.get(self.i..self.i + 4)?;
+        let mut val = 0u16;
+        for &c in slice {
+            let d = match c {
+                b'0'..=b'9' => u16::from(c - b'0'),
+                b'a'..=b'f' => u16::from(c - b'a' + 10),
+                b'A'..=b'F' => u16::from(c - b'A' + 10),
+                _ => return None,
+            };
+            val = (val << 4) | d;
+        }
+        self.i += 4;
+        Some(val)
+    }
+
+    fn parse_string_opt(&mut self, collect: bool) -> Option<String> {
+        self.expect(b'"')?;
+        let mut out = String::new();
+        loop {
+            let byte = *self.b.get(self.i)?;
+            if byte == b'"' {
+                self.i += 1;
+                return Some(out);
+            }
+            if byte < 0x20 {
+                return None;
+            }
+            if byte == b'\\' {
+                self.i += 1;
+                let esc = *self.b.get(self.i)?;
+                self.i += 1;
+                let ch = match esc {
+                    b'"' => '"',
+                    b'\\' => '\\',
+                    b'/' => '/',
+                    b'b' => '\u{0008}',
+                    b'f' => '\u{000C}',
+                    b'n' => '\n',
+                    b'r' => '\r',
+                    b't' => '\t',
+                    b'u' => {
+                        let u1 = self.hex4()?;
+                        if (0xD800..=0xDBFF).contains(&u1) {
+                            if self.b.get(self.i..self.i + 2) != Some(b"\\u") {
+                                return None;
+                            }
+                            self.i += 2;
+                            let u2 = self.hex4()?;
+                            if !(0xDC00..=0xDFFF).contains(&u2) {
+                                return None;
+                            }
+                            let cp = 0x10000 + ((u32::from(u1) - 0xD800) << 10) + (u32::from(u2) - 0xDC00);
+                            char::from_u32(cp)?
+                        } else if (0xDC00..=0xDFFF).contains(&u1) {
+                            return None;
+                        } else {
+                            char::from_u32(u32::from(u1))?
+                        }
+                    }
+                    _ => return None,
+                };
+                if collect {
+                    out.push(ch);
+                }
+            } else if byte < 0x80 {
+                self.i += 1;
+                if collect {
+                    out.push(char::from(byte));
+                }
+            } else {
+                let ch = self.s[self.i..].chars().next()?;
+                self.i += ch.len_utf8();
+                if collect {
+                    out.push(ch);
+                }
+            }
+        }
+    }
+
+    fn skip_number(&mut self) -> Option<()> {
+        if self.b.get(self.i).copied() == Some(b'-') {
+            self.i += 1;
+        }
+        match *self.b.get(self.i)? {
+            b'0' => {
+                self.i += 1;
+            }
+            b'1'..=b'9' => {
+                self.i += 1;
+                while matches!(self.b.get(self.i), Some(b'0'..=b'9')) {
+                    self.i += 1;
+                }
+            }
+            _ => return None,
+        }
+        if self.b.get(self.i).copied() == Some(b'.') {
+            self.i += 1;
+            if !matches!(self.b.get(self.i), Some(b'0'..=b'9')) {
+                return None;
+            }
+            while matches!(self.b.get(self.i), Some(b'0'..=b'9')) {
+                self.i += 1;
+            }
+        }
+        if matches!(self.b.get(self.i), Some(b'e' | b'E')) {
+            self.i += 1;
+            if matches!(self.b.get(self.i), Some(b'+' | b'-')) {
+                self.i += 1;
+            }
+            if !matches!(self.b.get(self.i), Some(b'0'..=b'9')) {
+                return None;
+            }
+            while matches!(self.b.get(self.i), Some(b'0'..=b'9')) {
+                self.i += 1;
+            }
+        }
+        Some(())
+    }
+
+    fn skip_value(&mut self, depth: usize) -> Option<()> {
+        if depth > JSON_MAX_DEPTH {
+            return None;
+        }
+        match self.peek()? {
+            b'"' => {
+                self.parse_string_opt(false)?;
+                Some(())
+            }
+            b'{' => {
+                self.i += 1;
+                if self.peek()? == b'}' {
+                    self.i += 1;
+                    return Some(());
+                }
+                loop {
+                    self.parse_string_opt(false)?;
+                    self.expect(b':')?;
+                    self.skip_value(depth + 1)?;
+                    match self.peek()? {
+                        b',' => self.i += 1,
+                        b'}' => {
+                            self.i += 1;
+                            return Some(());
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+            b'[' => {
+                self.i += 1;
+                if self.peek()? == b']' {
+                    self.i += 1;
+                    return Some(());
+                }
+                loop {
+                    self.skip_value(depth + 1)?;
+                    match self.peek()? {
+                        b',' => self.i += 1,
+                        b']' => {
+                            self.i += 1;
+                            return Some(());
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+            b't' if self.b[self.i..].starts_with(b"true") => {
+                self.i += 4;
+                Some(())
+            }
+            b'f' if self.b[self.i..].starts_with(b"false") => {
+                self.i += 5;
+                Some(())
+            }
+            b'n' if self.b[self.i..].starts_with(b"null") => {
+                self.i += 4;
+                Some(())
+            }
+            b'-' | b'0'..=b'9' => self.skip_number(),
+            _ => None,
+        }
+    }
+}
+
+fn parse_acg_data_date_from_json(text: &str) -> Option<String> {
+    if text.len() > ACG_JSON_MAX_BYTES {
+        return None;
+    }
+    let mut scan = JsonScan::new(text);
+    scan.expect(b'{')?;
+    let mut found: Option<Option<String>> = None;
+    if scan.peek()? == b'}' {
+        scan.i += 1;
+    } else {
+        loop {
+            let key = scan.parse_string_opt(true)?;
+            scan.expect(b':')?;
+            if key == "latest_source_revision" {
+                let date = if scan.peek()? == b'"' {
+                    let val = scan.parse_string_opt(true)?;
+                    parse_iso8601_utc_date(&val)
+                } else {
+                    scan.skip_value(1)?;
+                    None
+                };
+                found = Some(date);
+            } else {
+                scan.skip_value(1)?;
+            }
+            match scan.peek()? {
+                b',' => scan.i += 1,
+                b'}' => {
+                    scan.i += 1;
+                    break;
+                }
+                _ => return None,
+            }
+        }
+    }
+    scan.skip_ws();
+    if scan.i != scan.b.len() {
+        return None;
+    }
+    found.flatten()
 }
 
 // ---- Pure child-control builders (called with ZERO `APP` borrow held) ----
@@ -513,7 +870,7 @@ fn scroll_pane_to(new_pos: i32) {
 }
 
 fn rebuild_pane() {
-    let Some((hwnd, pane, hinst, font, page, s, host_cfg, old_children)) = APP.with(|cell| {
+    let Some((hwnd, pane, hinst, font, page, s, host_cfg, acg_data_date, old_children)) = APP.with(|cell| {
         let mut g = cell.borrow_mut();
         let st = g.as_mut()?;
         if st.hwnd.0.is_null() || st.pane.0.is_null() {
@@ -521,7 +878,7 @@ fn rebuild_pane() {
         }
         st.scroll_y = 0;
         let old = std::mem::take(&mut st.pane_children);
-        Some((st.hwnd, st.pane, st.hinst, st.font, st.page, st.settings.clone(), st.host_cfg, old))
+        Some((st.hwnd, st.pane, st.hinst, st.font, st.page, st.settings.clone(), st.host_cfg, st.acg_data_date.clone(), old))
     }) else {
         return;
     };
@@ -661,7 +1018,13 @@ fn rebuild_pane() {
             b.add_label("詞包", pad, y, full_w, chk_h, 0);
             y += row;
             b.add_checkbox("動漫與遊戲詞", pad, y, full_w, chk_h, ID_PACK_ACG, s.pack_acg);
-            y += row;
+            if let Some(date) = &acg_data_date {
+                y += chk_h;
+                b.add_label(&format!("資料更新至 {date}（維基百科）"), pad + scale(18, dpi), y, full_w - scale(18, dpi), scale(20, dpi), ID_PACK_ACG_DATE);
+                y += scale(22, dpi);
+            } else {
+                y += row;
+            }
             b.add_checkbox("經典台詞", pad, y, full_w, chk_h, ID_PACK_QUOTES, s.pack_quotes);
             y += row;
             b.add_checkbox("資訊與 AI 詞", pad, y, full_w, chk_h, ID_PACK_IT, s.pack_it);
@@ -1069,10 +1432,12 @@ unsafe extern "system" fn pane_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
         match msg {
             WM_CTLCOLORSTATIC => {
                 let hdc = HDC(wparam.0 as *mut c_void);
+                let ctl = HWND(lparam.0 as *mut c_void);
                 // SAFETY: standard static label background/text styling; zero `APP` borrow held.
                 unsafe {
+                    let color_idx = if GetDlgCtrlID(ctl) == ID_PACK_ACG_DATE as i32 { COLOR_GRAYTEXT } else { COLOR_WINDOWTEXT };
                     SetBkMode(hdc, TRANSPARENT);
-                    SetTextColor(hdc, COLORREF(GetSysColor(COLOR_WINDOWTEXT)));
+                    SetTextColor(hdc, COLORREF(GetSysColor(color_idx)));
                     LRESULT(GetSysColorBrush(COLOR_WINDOW).0 as isize)
                 }
             }
@@ -1303,6 +1668,8 @@ pub fn run(me: &Facts) {
             return;
         };
 
+        let acg_data_date = read_acg_data_date();
+
         APP.with(|cell| {
             *cell.borrow_mut() = Some(AppState {
                 me: rc_facts(me),
@@ -1316,6 +1683,7 @@ pub fn run(me: &Facts) {
                 settings: reg::read_settings(),
                 host_cfg: None,
                 diag_empty: true,
+                acg_data_date,
                 pane_children: Vec::new(),
                 scroll_y: 0,
                 content_h: 0,
@@ -1381,6 +1749,7 @@ mod tests {
                     settings: Settings::default(),
                     host_cfg: None,
                     diag_empty: true,
+                    acg_data_date: None,
                     pane_children: Vec::new(),
                     scroll_y: 0,
                     content_h: 0,
@@ -1403,6 +1772,22 @@ mod tests {
                 rebuild_pane();
             }
 
+            // When acg_data_date is None, ID_PACK_ACG_DATE is hidden on page 1.
+            assert!(find_ctrl(ID_PACK_ACG_DATE).is_none(), "ACG date label hidden when acg_data_date is None");
+
+            // When acg_data_date is Some AND pack_acg is unchecked, ID_PACK_ACG_DATE is still shown and GWLP_USERDATA stays 0.
+            APP.with(|cell| {
+                if let Some(st) = cell.borrow_mut().as_mut() {
+                    st.page = 1;
+                    st.settings.pack_acg = false;
+                    st.acg_data_date = Some("2026-10-22".to_string());
+                }
+            });
+            rebuild_pane();
+            assert!(find_ctrl(ID_PACK_ACG_DATE).is_some(), "ACG date label shown even when PackAcg is unchecked");
+            assert_eq!(GetWindowLongPtrW(hwnd, GWLP_USERDATA), 0);
+            assert_eq!(GetWindowLongPtrW(pane, GWLP_USERDATA), 0);
+
             // Exercise re-entrant teardown (`WM_CLOSE` -> `DestroyWindow` -> `WM_DESTROY` / `WM_NCDESTROY`).
             let _ = SendMessageW(hwnd, WM_CLOSE, Some(WPARAM(0)), Some(LPARAM(0)));
             // Drain the WM_QUIT posted by WM_DESTROY so other tests on this thread see a clean queue.
@@ -1419,6 +1804,89 @@ mod tests {
             if !font.0.is_null() {
                 let _ = DeleteObject(HGDIOBJ(font.0));
             }
+        }
+    }
+
+    #[test]
+    fn acg_manifest_parser_reads_real_file_and_rejects_invalid_inputs() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+        let real_acg = repo_root.join("data").join("packs").join("acg.json");
+        assert_eq!(read_acg_data_date_from_path(&real_acg).as_deref(), Some("2026-10-22"));
+
+        // Temp directory for bounded-read & missing-file checks.
+        let dir = std::env::temp_dir().join(format!("shanjie-settings-acg-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create test temp dir");
+
+        // 1. Missing file -> None.
+        assert_eq!(read_acg_data_date_from_path(&dir.join("missing.json")), None);
+
+        // 2. Directory instead of file -> None.
+        let subdir = dir.join("dir.json");
+        std::fs::create_dir_all(&subdir).expect("create subdir");
+        assert_eq!(read_acg_data_date_from_path(&subdir), None);
+
+        // 3. File strictly > 64 KiB -> None; exact 64 KiB valid JSON -> Some.
+        let prefix = r#"{"latest_source_revision":"2026-10-22T12:39:22Z","pad":""#;
+        let suffix = r#""}"#;
+        let over_path = dir.join("over64k.json");
+        let over_pad = "a".repeat(ACG_JSON_MAX_BYTES + 1 - prefix.len() - suffix.len());
+        std::fs::write(&over_path, format!("{prefix}{over_pad}{suffix}")).expect("write >64 KiB");
+        assert_eq!(read_acg_data_date_from_path(&over_path), None);
+
+        let exact_path = dir.join("exact64k.json");
+        let exact_pad = "a".repeat(ACG_JSON_MAX_BYTES - prefix.len() - suffix.len());
+        std::fs::write(&exact_path, format!("{prefix}{exact_pad}{suffix}")).expect("write 64 KiB");
+        assert_eq!(read_acg_data_date_from_path(&exact_path).as_deref(), Some("2026-10-22"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 4. Malformed JSON & nested/string-literal decoys -> None.
+        for bad_json in [
+            "",
+            "not json",
+            "[]",
+            r#"{"latest_source_revision": "2026-10-22T12:39:22Z""#,
+            r#"{"latest_source_revision": "2026-10-22T12:39:22Z",}"#,
+            r#"{"latest_source_revision": "2026-10-22T12:39:22Z"} trailing"#,
+            r#"{"nested": {"latest_source_revision": "2026-10-22T12:39:22Z"}}"#,
+            r#"{"note": "\"latest_source_revision\": \"2026-10-22T12:39:22Z\""}"#,
+            r#"{"latest_source_revision": 20261022}"#,
+            r#"{"latest_source_revision": null}"#,
+        ] {
+            assert_eq!(parse_acg_data_date_from_json(bad_json), None, "bad JSON must return None: {bad_json}");
+        }
+
+        // 5. Invalid calendar dates, non-UTC, and missing time -> None.
+        for bad_ts in [
+            "2026-02-30T00:00:00Z",
+            "2025-02-29T00:00:00Z",
+            "2100-02-29T00:00:00Z",
+            "2026-04-31T00:00:00Z",
+            "2026-13-01T00:00:00Z",
+            "2026-00-10T00:00:00Z",
+            "2026-01-00T00:00:00Z",
+            "2026-10-22T24:00:00Z",
+            "2026-10-22T00:60:00Z",
+            "2026-10-22T00:00:60Z",
+            "2026-10-22T12:39:22+08:00",
+            "2026-10-22T12:39:22-05:00",
+            "2026-10-22",
+            "2026-10-22 12:39:22Z",
+            "2026-10-22T12:39:22z",
+        ] {
+            let doc = format!(r#"{{"latest_source_revision":"{bad_ts}"}}"#);
+            assert_eq!(parse_acg_data_date_from_json(&doc), None, "invalid timestamp must return None: {bad_ts}");
+        }
+
+        // 6. Valid UTC boundaries including leap years (2024, 2000) and 23:59:59Z -> YYYY-MM-DD.
+        for (ts, want) in [
+            ("2024-02-29T23:59:59Z", "2024-02-29"),
+            ("2000-02-29T00:00:00Z", "2000-02-29"),
+            ("2026-10-06T23:59:59Z", "2026-10-06"),
+        ] {
+            let doc = format!(r#"{{"latest_source_revision":"{ts}"}}"#);
+            assert_eq!(parse_acg_data_date_from_json(&doc).as_deref(), Some(want));
         }
     }
 }

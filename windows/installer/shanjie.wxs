@@ -76,9 +76,17 @@
       <Component Id="CPackAcgAdd" Directory="PacksDir" Guid="*"><File Id="FPackAcgAdd" Source="$(var.Repo)\data\packs\acg-add.tsv" KeyPath="yes" /></Component>
       <Component Id="CPackAcgSources" Directory="PacksDir" Guid="*"><File Id="FPackAcgSources" Source="$(var.Repo)\data\packs\acg-sources.tsv" KeyPath="yes" /></Component>
       <Component Id="CPackAcgJson" Directory="PacksDir" Guid="*"><File Id="FPackAcgJson" Source="$(var.Repo)\data\packs\acg.json" KeyPath="yes" /></Component>
+      <Component Id="CPackQuotesAdd" Directory="PacksDir" Guid="*"><File Id="FPackQuotesAdd" Source="$(var.Repo)\data\packs\quotes-add.tsv" KeyPath="yes" /></Component>
+      <Component Id="CPackQuotesJson" Directory="PacksDir" Guid="*"><File Id="FPackQuotesJson" Source="$(var.Repo)\data\packs\quotes.json" KeyPath="yes" /></Component>
       <Component Id="CPackItAdd" Directory="PacksDir" Guid="*"><File Id="FPackItAdd" Source="$(var.Repo)\data\packs\it-add.tsv" KeyPath="yes" /></Component>
       <Component Id="CPackItSources" Directory="PacksDir" Guid="*"><File Id="FPackItSources" Source="$(var.Repo)\data\packs\it-sources.tsv" KeyPath="yes" /></Component>
       <Component Id="CPackItJson" Directory="PacksDir" Guid="*"><File Id="FPackItJson" Source="$(var.Repo)\data\packs\it.json" KeyPath="yes" /></Component>
+      <Component Id="CPackMemeAdd" Directory="PacksDir" Guid="*"><File Id="FPackMemeAdd" Source="$(var.Repo)\data\packs\meme-add.tsv" KeyPath="yes" /></Component>
+      <Component Id="CPackMemeSources" Directory="PacksDir" Guid="*"><File Id="FPackMemeSources" Source="$(var.Repo)\data\packs\meme-sources.tsv" KeyPath="yes" /></Component>
+      <Component Id="CPackMemeJson" Directory="PacksDir" Guid="*"><File Id="FPackMemeJson" Source="$(var.Repo)\data\packs\meme.json" KeyPath="yes" /></Component>
+      <Component Id="CPackBeautyAdd" Directory="PacksDir" Guid="*"><File Id="FPackBeautyAdd" Source="$(var.Repo)\data\packs\beauty-add.tsv" KeyPath="yes" /></Component>
+      <Component Id="CPackBeautySources" Directory="PacksDir" Guid="*"><File Id="FPackBeautySources" Source="$(var.Repo)\data\packs\beauty-sources.tsv" KeyPath="yes" /></Component>
+      <Component Id="CPackBeautyJson" Directory="PacksDir" Guid="*"><File Id="FPackBeautyJson" Source="$(var.Repo)\data\packs\beauty.json" KeyPath="yes" /></Component>
 
       <Component Id="CLmBigram" Directory="LmDir" Guid="*"><File Id="FLmBigram" Source="$(var.Repo)\data\lm\bigram.sjlm" KeyPath="yes" /></Component>
       <Component Id="CLmClasses" Directory="LmDir" Guid="*"><File Id="FLmClasses" Source="$(var.Repo)\data\lm\classes.sjc" KeyPath="yes" /></Component>
