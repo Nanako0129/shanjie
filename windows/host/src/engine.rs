@@ -1100,7 +1100,7 @@ pub fn poll(me: Owner, acked: u64) -> Polled {
         }
         Err(TryLockError::Poisoned(_)) => exit(EXIT_POISONED),
     };
-    let cfg_gen = g.config_gen;
+    let mut cfg_gen = g.config_gen;
     let Some(e) = g.eng.as_ref().map(EngineBox::as_ptr) else { return not_yours(cfg_gen) };
     if g.owner != Some(me) {
         return not_yours(cfg_gen);
@@ -1118,6 +1118,7 @@ pub fn poll(me: Owner, acked: u64) -> Polled {
         // SAFETY: `e` is the live `g.eng` under `SHARED`.
         let (applied, displaced) = unsafe { apply(&mut g, e, job) };
         old_eng = displaced;
+        cfg_gen = g.config_gen;
         if let Some(o) = applied {
             g.snaps += 1;
             let (id, out) = (g.snaps, wire(cfg_gen, false, Some(o), true));
