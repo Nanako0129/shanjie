@@ -282,11 +282,15 @@ pub(crate) fn container(b: &[u8]) -> R<[(usize, usize); NSEG]> {
     Ok(segs)
 }
 
-/// The length-prefixed strings of a section; anything that is not a whole number of them, or not UTF-8, is `err`.
-fn strings(b: &[u8], err: LexbinError) -> R<Vec<String>> {
+/// The length-prefixed strings of a section; anything that is not a whole number of them, not UTF-8, or more than `max` of them is `err`
+/// (the caps of invariants 25-27 hold before anything is allocated for the strings past them).
+fn strings(b: &[u8], err: LexbinError, max: usize) -> R<Vec<String>> {
     let mut out = Vec::new();
     let mut at = 0;
     while at < b.len() {
+        if out.len() >= max {
+            return Err(err);
+        }
         let len = b.get(at..at + 4).map(|_| le32(b, at) as usize).ok_or(err)?;
         let s = b.get(at + 4..).and_then(|r| r.get(..len)).ok_or(err)?;
         out.push(std::str::from_utf8(s).map_err(|_| err)?.to_string());
@@ -311,8 +315,8 @@ pub(crate) fn decode(bytes: CoreBytes) -> R<Core> {
     };
     let sec = |i: usize| &b[segs[i].0..segs[i].0 + segs[i].1];
     let tab = |i: usize| Tab { off: segs[i].0, n: segs[i].1 / ELEM[i] };
-    let syl_names = strings(sec(SEG_SYL_NAMES), LexbinError::SylNames)?;
-    let colloq_names = strings(sec(SEG_COLLOQ_NAMES), LexbinError::ColloqSyls)?;
+    let syl_names = strings(sec(SEG_SYL_NAMES), LexbinError::SylNames, usize::MAX)?;
+    let colloq_names = strings(sec(SEG_COLLOQ_NAMES), LexbinError::ColloqSyls, usize::MAX)?;
     let syl_ids: HashMap<String, u32> = syl_names.iter().enumerate().map(|(i, n)| (n.clone(), i as u32)).collect();
     let colloq_syls: HashMap<String, u32> = colloq_names.iter().enumerate().map(|(i, n)| (n.clone(), (syl_names.len() + i) as u32)).collect();
     // A repeated name would vanish from the map unseen (invariants 5, 6).
@@ -325,7 +329,7 @@ pub(crate) fn decode(bytes: CoreBytes) -> R<Core> {
     let key_pool: Box<[u32]> = sec(SEG_KEY_POOL).chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
     let readings = tab(SEG_READINGS);
     let max_len = (0..readings.n).map(|i| le32(b, readings.off + i * 12 + 4) as usize).max().unwrap_or(0);
-    let manual_strs = strings(sec(SEG_MANUAL), LexbinError::Manual)?;
+    let manual_strs = strings(sec(SEG_MANUAL), LexbinError::Manual, 2 * MAX_MANUAL)?;
     if manual_strs.len() % 2 != 0 {
         return Err(LexbinError::Manual);
     }
@@ -335,6 +339,9 @@ pub(crate) fn decode(bytes: CoreBytes) -> R<Core> {
     let mut at = 0;
     while at < vb.len() {
         let bad = LexbinError::Variants;
+        if variants.len() >= MAX_VARIANTS {
+            return Err(bad);
+        }
         let ri = vb.get(at..at + 4).map(|_| le32(vb, at) as usize).ok_or(bad)?;
         at += 4;
         let mut three = Vec::with_capacity(3);
@@ -350,7 +357,7 @@ pub(crate) fn decode(bytes: CoreBytes) -> R<Core> {
         variants.push((ri, VariantRow { reading: reading.split('-').map(String::from).collect(), less, more }));
     }
     let main_ents = usize::try_from(le64(sec(SEG_MAIN_ENTS), 0)).map_err(|_| LexbinError::Readings)?;
-    let overlay_extra: Box<[Box<str>]> = strings(sec(SEG_OVERLAY_EXTRA), LexbinError::OverlayExtra)?.into_iter().map(String::into_boxed_str).collect();
+    let overlay_extra: Box<[Box<str>]> = strings(sec(SEG_OVERLAY_EXTRA), LexbinError::OverlayExtra, MAX_OVERLAY_EXTRA)?.into_iter().map(String::into_boxed_str).collect();
     let meta = Meta {
         tool: std::str::from_utf8(&b[TOOL_AT..TOOL_AT + le32(b, 12) as usize]).map_err(|_| LexbinError::Header)?.to_string(),
         sources: std::array::from_fn(|i| {
