@@ -8,7 +8,7 @@
 //! `DRun::buf` and in the preedit until they are flushed to tokens.
 
 use super::*;
-use crate::digits::{is_alphabet, Decision, Legal, Scorer, MAX_BUF};
+use crate::digits::{is_alphabet, Decision, DigitSums, Legal, Scorer, MAX_BUF};
 use crate::predict::DigitWords;
 
 /// A run of digit-alphabet keys (docs/spec/english-mixed.md §7.1 "串").
@@ -52,6 +52,8 @@ pub(super) struct DigitCache {
     key: (usize, (u64, usize, usize)),
     pub legal: Legal,
     pub words: DigitWords,
+    /// What the digit-context `lp_z` reads of the table over this index (contract slowkey-1 §1.2).
+    pub sums: DigitSums,
 }
 
 /// The other reading of the digit keys that a window can end with (docs/spec/english-mixed.md §7.7).
@@ -94,7 +96,7 @@ pub(super) struct DigitEnv {
 
 impl DigitEnv {
     pub fn scorer(&self) -> Scorer<'_> {
-        Scorer { table: &self.table, lm: &self.st.lm, idx: self.st.capped.predict_index(&self.st.lm), legal: &self.cache.legal, cfg: self.st.lm.scoring(self.profile) }
+        Scorer { table: &self.table, lm: &self.st.lm, idx: self.st.capped.predict_index(&self.st.lm), legal: &self.cache.legal, sums: &self.cache.sums, cfg: self.st.lm.scoring(self.profile) }
     }
 }
 
@@ -209,7 +211,9 @@ impl Engine {
         crate::lap!("digit_legal");
         let words = idx.digit_words_shared(&table.all_words());
         crate::lap!("digit_words");
-        let cache = Arc::new(DigitCache { key, legal, words });
+        let sums = DigitSums::build(&table, idx, &words);
+        crate::lap!("digit_sums");
+        let cache = Arc::new(DigitCache { key, legal, words, sums });
         self.digit_cache = Some(cache.clone());
         Some(DigitEnv { st, table, cache, profile: self.profile, reorder })
     }

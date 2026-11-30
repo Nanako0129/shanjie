@@ -304,6 +304,54 @@ pub struct Ctx {
     idx: Option<usize>,
 }
 
+/// `Lm::plain_ctx`: a context row of the model, split the way `prob_c_kn` reads it with no Kneser-Ney term (`prob_back`):
+/// P(w) = (k - d) / tot + back * pb for a successor with count k != 0, else back * B(w), B(w) = `base`.
+pub(crate) struct PlainCtx<'a> {
+    lm: &'a Lm,
+    idx: Option<usize>,
+    /// The context's back-off weight (1 for a context without a row).
+    pub back: f64,
+    /// The row's total count (0 for a context without a row).
+    pub tot: f64,
+    /// The class of the context word when the model has classes and the word has one.
+    pub cv: Option<usize>,
+}
+
+impl PlainCtx<'_> {
+    /// The successors with a non-zero count, `(model id, count)`, ascending by id.
+    pub fn seen(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
+        let lm = self.lm;
+        let (lo, hi) = self.idx.map_or((0, 0), |i| (le_u32(&lm.raw, lm.off_off + 4 * i) as usize, le_u32(&lm.raw, lm.off_off + 4 * (i + 1)) as usize));
+        (lo..hi).map(|j| (lm.nxt(j), lm.cnt(j))).filter(|&(_, k)| k != 0)
+    }
+
+    /// The kept-bigram part (k - d) / tot of a successor with count `k`.
+    pub fn kept(&self, k: u32) -> f64 {
+        (k as f64 - self.lm.d) / self.tot
+    }
+
+    /// B(w): the back-off distribution for the word `w` with single-word term `pb` and no class mixing when either word has no class.
+    pub fn base(&self, w: Option<u32>, pb: f64) -> f64 {
+        if let (Some(c), Some(cv), Some(w)) = (&self.lm.classes, self.cv, w) {
+            let cw = c.cls(w as usize);
+            if cw != NO_CLASS {
+                return (1.0 - c.mu) * pb + c.mu * c.pc(cv, cw as usize) * c.emit(w as usize);
+            }
+        }
+        pb
+    }
+
+    /// `(1 - mu, mu)` of the class mixing.
+    pub fn mix(&self) -> (f64, f64) {
+        self.lm.classes.as_ref().map_or((1.0, 0.0), |c| (1.0 - c.mu, c.mu))
+    }
+
+    /// Pc[cv][cw] of the context's class against the class `cw`, `None` when the context has no class.
+    pub fn pc(&self, cw: usize) -> Option<f64> {
+        Some(self.lm.classes.as_ref()?.pc(self.cv?, cw))
+    }
+}
+
 struct Rd<'a>(&'a [u8]);
 
 impl<'a> Rd<'a> {
@@ -795,11 +843,47 @@ impl Lm {
     /// (docs/spec/english-mixed.md §7.2, §7.8: the digit scores sum probabilities over many words, in an order Python fixes).
     /// `cfg` picks the Kneser-Ney beta (`kn_beta`: formal `FORMAL_KN_BETA`; chat and a bare lambda the side file's), as in decoding.
     pub fn unigram_back(&self, cfg: impl Into<Scoring>, w: Option<u32>, lp: f64) -> f64 {
-        let pb = pow10(lp);
-        match (&self.kn, self.kn_beta_of(cfg.into()), w) {
+        self.kn_blend(self.kn_beta_of(cfg.into()), w, pow10(lp))
+    }
+
+    /// The Kneser-Ney substitution of `unigram_back` and `prob_c_kn` at `beta`, for the single-word term `pb` (`None`: skipped).
+    fn kn_blend(&self, beta: Option<f64>, w: Option<u32>, pb: f64) -> f64 {
+        match (&self.kn, beta, w) {
             (Some(kn), Some(beta), Some(w)) if w >= 2 => beta * kn.np1(w as usize) as f64 / kn.total as f64 + (1.0 - beta) * pb,
             _ => pb,
         }
+    }
+
+    /// `unigram_back` for the two betas a profile can take, `[chat or no profile, formal]`, with one `pow` (each value is the bit pattern
+    /// `unigram_back` gives for that scoring). What the per-prefix tables of `lp_z` are summed from (contract slowkey-1 §1.2).
+    pub(crate) fn unigram_back_both(&self, w: Option<u32>, lp: f64) -> [f64; 2] {
+        let pb = pow10(lp);
+        [Profile::Chat, Profile::Formal].map(|p| self.kn_blend(self.kn_beta_of(Scoring { lam: p.lambda(), profile: Some(p) }), w, pb))
+    }
+
+    /// The class term of `prob_c_kn` for the word `w`: its class and `emit`, `None` without a class table, without a model id or without a class.
+    pub(crate) fn class_emit(&self, w: Option<u32>) -> Option<(usize, f64)> {
+        let (c, w) = (self.classes.as_ref()?, w? as usize);
+        let cw = c.cls(w);
+        (cw != NO_CLASS).then(|| (cw as usize, c.emit(w)))
+    }
+
+    /// The number of word classes the class table has (0 without one): `class_emit` gives classes below it.
+    pub(crate) fn class_slots(&self) -> usize {
+        self.classes.as_ref().map_or(0, |c| c.k3)
+    }
+
+    /// What `prob_back` reads of a context, for a caller that adds its value over a word set in pieces (contract slowkey-1 §1.1).
+    pub(crate) fn plain_ctx(&self, ctx: Ctx) -> PlainCtx<'_> {
+        let (back, tot) = match ctx.idx {
+            None => (1.0, 0.0),
+            Some(i) => (self.ctx_back[i], le_u64(&self.raw, self.ctx_tot_off + 8 * i) as f64),
+        };
+        let cv = match (&self.classes, ctx.id) {
+            (Some(c), Some(v)) => Some(c.cls(v as usize)).filter(|&cv| cv != NO_CLASS).map(|cv| cv as usize),
+            _ => None,
+        };
+        PlainCtx { lm: self, idx: ctx.idx, back, tot, cv }
     }
 
     /// lm.py `prob`: P(w | context) for a `pb` that is already `unigram_back`'s value (the side file is not applied again, unlike `prob`).
@@ -903,6 +987,25 @@ impl Lm {
 
     pub fn context_of(&self, v: &str) -> Ctx {
         self.ctx_of(self.word_id(v))
+    }
+
+    /// Tests: up to `per` vocabulary words of each kind of context `prob_back` meets (ids from 2 up, so the same words every time): a word with
+    /// no row and no class, a word with no row and a class, a row and no class, a row and a class.
+    #[cfg(test)]
+    pub(crate) fn test_contexts_by_kind(&self, per: usize) -> [Vec<String>; 4] {
+        let mut out: [Vec<String>; 4] = Default::default();
+        for id in 2..self.v {
+            let pc = self.plain_ctx(self.ctx_of(Some(id as u32)));
+            let k = usize::from(pc.tot != 0.0) * 2 + usize::from(pc.cv.is_some());
+            if out[k].len() < per {
+                let raw: &[u8] = &self.raw;
+                out[k].push(String::from_utf8_lossy(&raw[self.voff[id] as usize + 2..self.voff[id + 1] as usize]).into_owned());
+            }
+            if out.iter().all(|v| v.len() == per) {
+                break;
+            }
+        }
+        out
     }
 }
 
