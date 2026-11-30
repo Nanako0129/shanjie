@@ -22,14 +22,17 @@
 //! bad header or an oversized file is renamed to `learning.tsv.corrupt` (0600, one copy). Nothing
 //! here logs: no path and no record ever leaves this module except as data.
 //!
-//! Windows (docs/spec/windows-tip.md §2.5): the type and its methods compile everywhere, but off Unix `open` fails with
-//! `Err(StoreError::Io)` before it touches the file system, so no store exists and the other methods cannot be reached. A Windows
-//! store needs its own ACL and reparse-point design and a security review (a later slice).
-#![cfg_attr(not(unix), allow(dead_code, unused_imports))]
+//! Windows (docs/spec/windows-tip.md §2.5): protected DACL (`TokenUser` + `SYSTEM`), Mandatory
+//! Integrity Label `S:(ML;;NRNW;;;ME)`, `FILE_ATTRIBUTE_NOT_CONTENT_INDEXED`, two-step zero-TOCTOU
+//! directory pinning (`dir_handle` without `FILE_SHARE_DELETE`) and file load/quarantine via
+//! `ReOpenFile` and `SetFileInformationByHandle` (`FileRenameInfoEx` / `FileDispositionInfoEx`).
+#![cfg_attr(not(any(unix, windows)), allow(dead_code, unused_imports))]
 
 use crate::learn::{context_key, is_han, is_single, single_key_ok, EN_PREFIX, FINE_SEP, Record, GLOBAL, NEWWORD, NEWWORD_MAX, NEWWORD_MIN, NEXT_PREFIX, SENTINEL};
 use std::fmt::Write as _;
+#[cfg(unix)]
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
+#[cfg(unix)]
 use std::io::{ErrorKind, Read, Write};
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
@@ -130,13 +133,19 @@ fn lines(records: &[Record], buf: &mut String) {
 
 pub struct LearnStore {
     dir: PathBuf,
+    #[cfg(windows)]
+    abs_dir: PathBuf,
+    #[cfg(windows)]
+    _dir_handle: win::OwnedHandle,
 }
 
+#[cfg(unix)]
 fn io<T>(r: std::io::Result<T>) -> Result<T, StoreError> {
     r.map_err(|_| StoreError::Io)
 }
 
 /// Removes `p`; a missing file is success.
+#[cfg(unix)]
 fn remove(p: &Path) -> Result<(), StoreError> {
     match fs::remove_file(p) {
         Err(e) if e.kind() != ErrorKind::NotFound => Err(StoreError::Io),
@@ -366,9 +375,882 @@ impl LearnStore {
     }
 }
 
-/// Not Unix (Windows): no learning file in this slice. `open` fails before it touches the file system, so there is no store to call
-/// the rest on; they fail the same way rather than pretend to work.
-#[cfg(not(unix))]
+#[cfg(windows)]
+mod win {
+    use super::{lines, parse, LearnStore, Opened, Record, StoreError, CORRUPT, FILE, HEADER, MAX_BYTES, TMP};
+    use std::ffi::c_void;
+    use std::mem::{offset_of, size_of, zeroed};
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::{Component, Path, PathBuf};
+    use std::ptr;
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, LocalFree, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER,
+        ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS,
+        GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SetSecurityInfo,
+        SDDL_REVISION_1, SE_FILE_OBJECT,
+    };
+    use windows_sys::Win32::Security::{
+        AclSizeInformation, EqualSid, GetAce, GetAclInformation, GetSecurityDescriptorControl, GetSecurityDescriptorDacl,
+        GetSecurityDescriptorSacl, GetTokenInformation, IsWellKnownSid, TokenOwner, TokenUser, WinLocalSystemSid,
+        ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION,
+        LABEL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+        PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, SE_DACL_PROTECTED, TOKEN_OWNER, TOKEN_QUERY, TOKEN_USER,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateDirectoryW, CreateFileW, FileBasicInfo, FileDispositionInfo, FileDispositionInfoEx, FileRenameInfo,
+        FileRenameInfoEx, FlushFileBuffers, GetFileInformationByHandle, GetFileType, ReOpenFile, ReadFile,
+        SetFileInformationByHandle, WriteFile, BY_HANDLE_FILE_INFORMATION, CREATE_NEW, DELETE, FILE_APPEND_DATA,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_NOT_CONTENT_INDEXED,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO, FILE_DISPOSITION_FLAG_DELETE,
+        FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
+        FILE_READ_DATA, FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK,
+        FILE_WRITE_ATTRIBUTES, OPEN_EXISTING, READ_CONTROL, SYNCHRONIZE, WRITE_DAC, WRITE_OWNER,
+    };
+    use windows_sys::Win32::System::SystemServices::ACCESS_ALLOWED_ACE_TYPE;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    use windows_sys::Win32::System::WindowsProgramming::{
+        FILE_RENAME_FLAG_POSIX_SEMANTICS, FILE_RENAME_FLAG_REPLACE_IF_EXISTS,
+    };
+
+    pub(super) struct OwnedHandle(HANDLE);
+
+    // SAFETY: A Win32 file/directory/token HANDLE is process-wide kernel state, not thread-affine;
+    // transferring exclusive ownership to another thread is sound (`CloseHandle` may run on any thread).
+    unsafe impl Send for OwnedHandle {}
+
+    impl OwnedHandle {
+        fn new(h: HANDLE) -> Result<Self, StoreError> {
+            if h.is_null() || h == INVALID_HANDLE_VALUE {
+                Err(StoreError::Io)
+            } else {
+                Ok(Self(h))
+            }
+        }
+
+        fn raw(&self) -> HANDLE {
+            self.0
+        }
+    }
+
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+                // SAFETY: `self.0` is an exclusively owned valid Win32 handle.
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    struct LocalMem(*mut c_void);
+
+    impl Drop for LocalMem {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` was allocated by a Win32 API returning a `LocalAlloc` block.
+                unsafe {
+                    LocalFree(self.0);
+                }
+            }
+        }
+    }
+
+    fn path_to_wide(p: &Path) -> Result<Vec<u16>, StoreError> {
+        let mut wide: Vec<u16> = Vec::new();
+        for w in p.as_os_str().encode_wide() {
+            if w == 0 {
+                return Err(StoreError::Io);
+            }
+            wide.push(w);
+        }
+        if wide.is_empty() {
+            return Err(StoreError::Io);
+        }
+        wide.push(0);
+        Ok(wide)
+    }
+
+    fn str_to_wide(s: &str) -> Result<Vec<u16>, StoreError> {
+        let mut wide: Vec<u16> = Vec::with_capacity(s.len() + 1);
+        for w in s.encode_utf16() {
+            if w == 0 {
+                return Err(StoreError::Io);
+            }
+            wide.push(w);
+        }
+        wide.push(0);
+        Ok(wide)
+    }
+
+    fn absolute_path(p: &Path) -> Result<PathBuf, StoreError> {
+        if p.is_absolute() {
+            Ok(p.to_path_buf())
+        } else {
+            std::env::current_dir().map(|cwd| cwd.join(p)).map_err(|_| StoreError::Io)
+        }
+    }
+
+    struct TokenIdentity {
+        // `Vec<u64>` guarantees 8-byte alignment for `TOKEN_USER` / `TOKEN_OWNER` on both 32-bit and 64-bit targets.
+        user_buf: Vec<u64>,
+        owner_buf: Vec<u64>,
+    }
+
+    impl TokenIdentity {
+        fn current() -> Result<Self, StoreError> {
+            let mut raw_tok: HANDLE = ptr::null_mut();
+            // SAFETY: `GetCurrentProcess()` returns a pseudo-handle valid for `OpenProcessToken`.
+            let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_tok) };
+            if ok == 0 {
+                return Err(StoreError::Io);
+            }
+            let tok = OwnedHandle::new(raw_tok)?;
+            let user_buf = query_token_info(tok.raw(), TokenUser, size_of::<TOKEN_USER>())?;
+            let owner_buf = query_token_info(tok.raw(), TokenOwner, size_of::<TOKEN_OWNER>())?;
+            let id = Self { user_buf, owner_buf };
+            if id.user_sid().is_null() || id.owner_sid().is_null() {
+                return Err(StoreError::Io);
+            }
+            Ok(id)
+        }
+
+        fn user_sid(&self) -> PSID {
+            // SAFETY: `user_buf` is 8-byte aligned and holds a kernel-populated `TOKEN_USER`.
+            unsafe { (*(self.user_buf.as_ptr() as *const TOKEN_USER)).User.Sid }
+        }
+
+        fn owner_sid(&self) -> PSID {
+            // SAFETY: `owner_buf` is 8-byte aligned and holds a kernel-populated `TOKEN_OWNER`.
+            unsafe { (*(self.owner_buf.as_ptr() as *const TOKEN_OWNER)).Owner }
+        }
+
+        fn is_owned_by_us(&self, sid: PSID) -> bool {
+            if sid.is_null() {
+                return false;
+            }
+            // SAFETY: `sid`, `user_sid()`, and `owner_sid()` are non-null valid SIDs.
+            unsafe { EqualSid(sid, self.user_sid()) != 0 || EqualSid(sid, self.owner_sid()) != 0 }
+        }
+
+        fn is_allowed_ace_sid(&self, sid: PSID) -> bool {
+            if sid.is_null() {
+                return false;
+            }
+            // SAFETY: `sid` and `user_sid()` are non-null valid SIDs.
+            unsafe { EqualSid(sid, self.user_sid()) != 0 || IsWellKnownSid(sid, WinLocalSystemSid) != 0 }
+        }
+
+        fn user_sid_string(&self) -> Result<String, StoreError> {
+            let mut raw_str: *mut u16 = ptr::null_mut();
+            // SAFETY: `user_sid()` is a valid SID; `ConvertSidToStringSidW` allocates a NUL-terminated UTF-16 string.
+            if unsafe { ConvertSidToStringSidW(self.user_sid(), &mut raw_str) } == 0 || raw_str.is_null() {
+                return Err(StoreError::Io);
+            }
+            let _guard = LocalMem(raw_str.cast());
+            let mut len = 0usize;
+            // SAFETY: `raw_str` is NUL-terminated; cap scan length defensively at 256 UTF-16 units.
+            while len < 256 && unsafe { *raw_str.add(len) } != 0 {
+                len += 1;
+            }
+            if len == 0 || len == 256 {
+                return Err(StoreError::Io);
+            }
+            // SAFETY: `raw_str` is valid for `len` UTF-16 code units.
+            let slice = unsafe { std::slice::from_raw_parts(raw_str, len) };
+            let s = String::from_utf16(slice).map_err(|_| StoreError::Io)?;
+            if !s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+                return Err(StoreError::Io);
+            }
+            Ok(s)
+        }
+
+        fn dir_sddl(&self) -> Result<String, StoreError> {
+            let sid = self.user_sid_string()?;
+            Ok(format!("D:P(A;OICI;FA;;;{sid})(A;OICI;FA;;;SY)S:(ML;;NRNW;;;ME)"))
+        }
+
+        fn file_sddl(&self) -> Result<String, StoreError> {
+            let sid = self.user_sid_string()?;
+            Ok(format!("D:P(A;;FA;;;{sid})(A;;FA;;;SY)S:(ML;;NRNW;;;ME)"))
+        }
+    }
+
+    fn query_token_info(tok: HANDLE, class: i32, min_bytes: usize) -> Result<Vec<u64>, StoreError> {
+        let mut needed: u32 = 0;
+        // SAFETY: First call queries required buffer size.
+        let ok = unsafe { GetTokenInformation(tok, class, ptr::null_mut(), 0, &mut needed) };
+        if ok != 0 {
+            return Err(StoreError::Io);
+        }
+        // SAFETY: `GetLastError` reads thread-local last error.
+        if unsafe { GetLastError() } != ERROR_INSUFFICIENT_BUFFER || (needed as usize) < min_bytes {
+            return Err(StoreError::Io);
+        }
+        let mut buf = vec![0u64; (needed as usize).div_ceil(8)];
+        let mut written: u32 = 0;
+        // SAFETY: `buf` is at least `needed` bytes long and 8-byte aligned.
+        let ok = unsafe { GetTokenInformation(tok, class, buf.as_mut_ptr().cast(), needed, &mut written) };
+        if ok == 0 || (written as usize) < min_bytes {
+            return Err(StoreError::Io);
+        }
+        Ok(buf)
+    }
+
+    struct SecurityDesc {
+        mem: LocalMem,
+    }
+
+    impl SecurityDesc {
+        fn from_sddl(sddl: &str) -> Result<Self, StoreError> {
+            let wide = str_to_wide(sddl)?;
+            let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+            // SAFETY: `wide` is NUL-terminated UTF-16; `sd` is allocated with `LocalAlloc`.
+            let ok = unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(wide.as_ptr(), SDDL_REVISION_1, &mut sd, ptr::null_mut())
+            };
+            if ok == 0 || sd.is_null() {
+                return Err(StoreError::Io);
+            }
+            Ok(Self { mem: LocalMem(sd) })
+        }
+
+        fn raw(&self) -> PSECURITY_DESCRIPTOR {
+            self.mem.0
+        }
+
+        fn apply_to_handle(&self, h: HANDLE) -> Result<(), StoreError> {
+            let mut dacl_present = 0;
+            let mut dacl_defaulted = 0;
+            let mut dacl: *mut ACL = ptr::null_mut();
+            // SAFETY: `self.raw()` is a valid security descriptor owned by `self`.
+            if unsafe { GetSecurityDescriptorDacl(self.raw(), &mut dacl_present, &mut dacl, &mut dacl_defaulted) } == 0
+                || dacl_present == 0
+                || dacl.is_null()
+            {
+                return Err(StoreError::Io);
+            }
+            let mut sacl_present = 0;
+            let mut sacl_defaulted = 0;
+            let mut sacl: *mut ACL = ptr::null_mut();
+            // SAFETY: `self.raw()` is a valid security descriptor with a Mandatory Label SACL.
+            if unsafe { GetSecurityDescriptorSacl(self.raw(), &mut sacl_present, &mut sacl, &mut sacl_defaulted) } == 0
+                || sacl_present == 0
+                || sacl.is_null()
+            {
+                return Err(StoreError::Io);
+            }
+            // SAFETY: `h` has `WRITE_DAC | WRITE_OWNER`; `dacl` and `sacl` remain valid for the duration of the call.
+            let rc = unsafe {
+                SetSecurityInfo(
+                    h,
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    dacl,
+                    sacl,
+                )
+            };
+            if rc != ERROR_SUCCESS {
+                return Err(StoreError::Io);
+            }
+            Ok(())
+        }
+    }
+
+    fn file_info(h: HANDLE) -> Result<BY_HANDLE_FILE_INFORMATION, StoreError> {
+        // SAFETY: `BY_HANDLE_FILE_INFORMATION` is a plain Win32 C struct.
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { zeroed() };
+        // SAFETY: `h` is a valid open file/directory handle.
+        if unsafe { GetFileInformationByHandle(h, &mut info) } == 0 {
+            return Err(StoreError::Io);
+        }
+        Ok(info)
+    }
+
+    fn set_not_content_indexed(h: HANDLE) -> Result<(), StoreError> {
+        let info = file_info(h)?;
+        let mut attrs = info.dwFileAttributes | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED;
+        if attrs != FILE_ATTRIBUTE_NORMAL {
+            attrs &= !FILE_ATTRIBUTE_NORMAL;
+        }
+        // Zero timestamps leave all four NTFS timestamps unchanged.
+        let basic = FILE_BASIC_INFO {
+            CreationTime: 0,
+            LastAccessTime: 0,
+            LastWriteTime: 0,
+            ChangeTime: 0,
+            FileAttributes: attrs,
+        };
+        // SAFETY: `h` has `FILE_WRITE_ATTRIBUTES`; `basic` has the exact `FILE_BASIC_INFO` layout.
+        let ok = unsafe {
+            SetFileInformationByHandle(
+                h,
+                FileBasicInfo,
+                (&basic as *const FILE_BASIC_INFO).cast(),
+                size_of::<FILE_BASIC_INFO>() as u32,
+            )
+        };
+        if ok == 0 {
+            return Err(StoreError::Io);
+        }
+        Ok(())
+    }
+
+    fn is_handle_owned_by_us(h: HANDLE, tok: &TokenIdentity) -> Result<bool, StoreError> {
+        let mut owner_sid: PSID = ptr::null_mut();
+        let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+        // SAFETY: `h` has `READ_CONTROL`; `sd` is freed via `LocalMem` on return.
+        let rc = unsafe {
+            GetSecurityInfo(
+                h,
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                &mut owner_sid,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut sd,
+            )
+        };
+        let _guard = LocalMem(sd);
+        if rc != ERROR_SUCCESS {
+            return Err(StoreError::Io);
+        }
+        Ok(tok.is_owned_by_us(owner_sid))
+    }
+
+    fn verify_append_security(h: HANDLE, tok: &TokenIdentity) -> Result<(), StoreError> {
+        let mut owner_sid: PSID = ptr::null_mut();
+        let mut dacl: *mut ACL = ptr::null_mut();
+        let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+        // SAFETY: `h` has `READ_CONTROL`; `sd` owns `owner_sid` and `dacl` until `_guard` drops.
+        let rc = unsafe {
+            GetSecurityInfo(
+                h,
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                &mut owner_sid,
+                ptr::null_mut(),
+                &mut dacl,
+                ptr::null_mut(),
+                &mut sd,
+            )
+        };
+        let _guard = LocalMem(sd);
+        if rc != ERROR_SUCCESS || sd.is_null() || !tok.is_owned_by_us(owner_sid) {
+            return Err(StoreError::Io);
+        }
+        let mut control: u16 = 0;
+        let mut revision: u32 = 0;
+        // SAFETY: `sd` is valid.
+        if unsafe { GetSecurityDescriptorControl(sd, &mut control, &mut revision) } == 0
+            || (control & SE_DACL_PROTECTED) == 0
+        {
+            return Err(StoreError::Io);
+        }
+        if dacl.is_null() {
+            return Err(StoreError::Io);
+        }
+        let mut acl_info = ACL_SIZE_INFORMATION { AceCount: 0, AclBytesInUse: 0, AclBytesFree: 0 };
+        // SAFETY: `dacl` is a valid non-null ACL inside `sd`.
+        if unsafe {
+            GetAclInformation(
+                dacl,
+                (&mut acl_info as *mut ACL_SIZE_INFORMATION).cast(),
+                size_of::<ACL_SIZE_INFORMATION>() as u32,
+                AclSizeInformation,
+            )
+        } == 0
+        {
+            return Err(StoreError::Io);
+        }
+        for i in 0..acl_info.AceCount {
+            let mut ace_ptr: *mut c_void = ptr::null_mut();
+            // SAFETY: `i < acl_info.AceCount` on a valid ACL.
+            if unsafe { GetAce(dacl, i, &mut ace_ptr) } == 0 || ace_ptr.is_null() {
+                return Err(StoreError::Io);
+            }
+            // SAFETY: Every ACE begins with an `ACE_HEADER`.
+            let header = unsafe { *(ace_ptr as *const ACE_HEADER) };
+            // Reject any non-standard allow ACE (e.g. callback/object ACE) as well as unexpected types.
+            if header.AceType != ACCESS_ALLOWED_ACE_TYPE as u8
+                || (header.AceSize as usize) < size_of::<ACCESS_ALLOWED_ACE>()
+            {
+                return Err(StoreError::Io);
+            }
+            // SAFETY: `header.AceType == ACCESS_ALLOWED_ACE_TYPE` and `AceSize >= size_of::<ACCESS_ALLOWED_ACE>()`.
+            let sid = unsafe { ptr::addr_of!((*(ace_ptr as *const ACCESS_ALLOWED_ACE)).SidStart) as PSID };
+            if !tok.is_allowed_ace_sid(sid) {
+                return Err(StoreError::Io);
+            }
+        }
+        Ok(())
+    }
+
+    fn open_handle_raw(
+        path: &Path,
+        access: u32,
+        share: u32,
+        disposition: u32,
+        flags: u32,
+        sa: Option<&SECURITY_ATTRIBUTES>,
+    ) -> Result<OwnedHandle, u32> {
+        let wide = path_to_wide(path).map_err(|_| ERROR_INVALID_PARAMETER)?;
+        let sa_ptr = sa.map_or(ptr::null(), |s| s as *const SECURITY_ATTRIBUTES);
+        // SAFETY: `wide` is NUL-terminated UTF-16; `sa_ptr` is NULL or valid for the call.
+        let h = unsafe { CreateFileW(wide.as_ptr(), access, share, sa_ptr, disposition, flags, ptr::null_mut()) };
+        if h.is_null() || h == INVALID_HANDLE_VALUE {
+            // SAFETY: `GetLastError` reads thread-local last error.
+            Err(unsafe { GetLastError() })
+        } else {
+            Ok(OwnedHandle(h))
+        }
+    }
+
+    fn reopen_handle(h: HANDLE, access: u32, share: u32, flags: u32) -> Result<OwnedHandle, StoreError> {
+        // SAFETY: `h` is an open file/directory handle.
+        OwnedHandle::new(unsafe { ReOpenFile(h, access, share, flags) })
+    }
+
+    fn verify_dir_component(p: &Path) -> Result<bool, StoreError> {
+        match open_handle_raw(
+            p,
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        ) {
+            Ok(h) => {
+                let info = file_info(h.raw())?;
+                if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0
+                    || (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                {
+                    return Err(StoreError::Io);
+                }
+                Ok(true)
+            }
+            Err(ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND) => Ok(false),
+            Err(_) => Err(StoreError::Io),
+        }
+    }
+
+    /// Walks every path component without following reparse points and creates missing directories
+    /// with the strict security descriptor. Rejects `..` components and any reparse point along the path.
+    fn ensure_dir_no_reparse(abs_dir: &Path, dir_sd: &SecurityDesc) -> Result<(), StoreError> {
+        let mut cur = PathBuf::new();
+        for comp in abs_dir.components() {
+            match comp {
+                Component::Prefix(p) => cur.push(p.as_os_str()),
+                Component::RootDir => cur.push(Component::RootDir.as_os_str()),
+                Component::CurDir => continue,
+                Component::ParentDir => return Err(StoreError::Io),
+                Component::Normal(seg) => {
+                    cur.push(seg);
+                    if verify_dir_component(&cur)? {
+                        continue;
+                    }
+                    let wide = path_to_wide(&cur)?;
+                    let sa = SECURITY_ATTRIBUTES {
+                        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+                        lpSecurityDescriptor: dir_sd.raw(),
+                        bInheritHandle: 0,
+                    };
+                    // SAFETY: `wide` is NUL-terminated UTF-16 and `sa` is valid for the call.
+                    if unsafe { CreateDirectoryW(wide.as_ptr(), &sa) } == 0 {
+                        // SAFETY: `GetLastError` reads thread-local last error.
+                        if unsafe { GetLastError() } != ERROR_ALREADY_EXISTS {
+                            return Err(StoreError::Io);
+                        }
+                    }
+                    if !verify_dir_component(&cur)? {
+                        return Err(StoreError::Io);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn is_ex_unsupported(err: u32) -> bool {
+        matches!(err, ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED | ERROR_INVALID_PARAMETER)
+    }
+
+    fn mark_delete_handle(h: HANDLE) -> Result<(), StoreError> {
+        let ex = FILE_DISPOSITION_INFO_EX {
+            Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+        };
+        // SAFETY: `h` has `DELETE`; `ex` matches `FileDispositionInfoEx`.
+        if unsafe {
+            SetFileInformationByHandle(
+                h,
+                FileDispositionInfoEx,
+                (&ex as *const FILE_DISPOSITION_INFO_EX).cast(),
+                size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
+            )
+        } != 0
+        {
+            return Ok(());
+        }
+        // SAFETY: `GetLastError` reads thread-local last error.
+        if !is_ex_unsupported(unsafe { GetLastError() }) {
+            return Err(StoreError::Io);
+        }
+        let basic = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+        // SAFETY: `h` has `DELETE`; `basic` matches `FileDispositionInfo`.
+        if unsafe {
+            SetFileInformationByHandle(
+                h,
+                FileDispositionInfo,
+                (&basic as *const FILE_DISPOSITION_INFO).cast(),
+                size_of::<FILE_DISPOSITION_INFO>() as u32,
+            )
+        } == 0
+        {
+            return Err(StoreError::Io);
+        }
+        Ok(())
+    }
+
+    /// Deletes a non-directory entry (deleting a file symlink itself without following it).
+    /// Missing file is success; directories and directory junctions fail with `StoreError::Io`.
+    fn delete_file_safe(path: &Path) -> Result<(), StoreError> {
+        let h = match open_handle_raw(
+            path,
+            DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+            None,
+        ) {
+            Ok(h) => h,
+            Err(ERROR_FILE_NOT_FOUND) => return Ok(()),
+            Err(_) => return Err(StoreError::Io),
+        };
+        let info = file_info(h.raw())?;
+        if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+            return Err(StoreError::Io);
+        }
+        mark_delete_handle(h.raw())
+    }
+
+    fn rename_by_handle(h: HANDLE, dst_abs: &Path) -> Result<(), StoreError> {
+        let wide = path_to_wide(dst_abs)?;
+        // `FileNameLength` is in bytes and excludes the trailing NUL.
+        let name_bytes = u32::try_from((wide.len() - 1).checked_mul(2).ok_or(StoreError::Io)?).map_err(|_| StoreError::Io)?;
+        let header_len = offset_of!(FILE_RENAME_INFO, FileName);
+        let total_len = header_len.checked_add(wide.len().checked_mul(2).ok_or(StoreError::Io)?).ok_or(StoreError::Io)?;
+        let total_u32 = u32::try_from(total_len).map_err(|_| StoreError::Io)?;
+        // `Vec<u64>` guarantees alignment >= align_of::<FILE_RENAME_INFO>() on both 32-bit and 64-bit targets.
+        let mut buf = vec![0u64; total_len.div_ceil(8)];
+        // SAFETY: `buf` is zero-initialized, 8-byte aligned, and at least `total_len` bytes long.
+        unsafe {
+            let info = buf.as_mut_ptr() as *mut FILE_RENAME_INFO;
+            (*info).Anonymous.Flags = FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS;
+            (*info).RootDirectory = ptr::null_mut();
+            (*info).FileNameLength = name_bytes;
+            let dst = (buf.as_mut_ptr() as *mut u8).add(header_len) as *mut u16;
+            ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
+        }
+        // SAFETY: `h` has `DELETE`; `buf` contains a valid `FILE_RENAME_INFO` of `total_u32` bytes.
+        if unsafe { SetFileInformationByHandle(h, FileRenameInfoEx, buf.as_ptr().cast(), total_u32) } != 0 {
+            return Ok(());
+        }
+        // SAFETY: `GetLastError` reads thread-local last error.
+        if !is_ex_unsupported(unsafe { GetLastError() }) {
+            return Err(StoreError::Io);
+        }
+        // Fallback for filesystems that do not support `FileRenameInfoEx`.
+        // SAFETY: `buf` holds the same `FILE_RENAME_INFO`; clear the union before writing `ReplaceIfExists`.
+        unsafe {
+            let info = buf.as_mut_ptr() as *mut FILE_RENAME_INFO;
+            (*info).Anonymous.Flags = 0;
+            (*info).Anonymous.ReplaceIfExists = 1;
+        }
+        // SAFETY: `h` has `DELETE`; `buf` contains a valid `FILE_RENAME_INFO` of `total_u32` bytes.
+        if unsafe { SetFileInformationByHandle(h, FileRenameInfo, buf.as_ptr().cast(), total_u32) } == 0 {
+            return Err(StoreError::Io);
+        }
+        Ok(())
+    }
+
+    fn read_capped(h: HANDLE, cap: u64) -> Result<Vec<u8>, StoreError> {
+        let cap_usize = usize::try_from(cap).map_err(|_| StoreError::Io)?;
+        let mut out = Vec::new();
+        let mut chunk = [0u8; 64 * 1024];
+        while out.len() < cap_usize {
+            let want = (cap_usize - out.len()).min(chunk.len()) as u32;
+            let mut got: u32 = 0;
+            // SAFETY: `h` has `FILE_READ_DATA`; `chunk` is writable for `want` bytes.
+            if unsafe { ReadFile(h, chunk.as_mut_ptr(), want, &mut got, ptr::null_mut()) } == 0 {
+                return Err(StoreError::Io);
+            }
+            if got == 0 {
+                break;
+            }
+            out.extend_from_slice(&chunk[..got as usize]);
+        }
+        Ok(out)
+    }
+
+    fn write_all_handle(h: HANDLE, mut data: &[u8]) -> Result<(), StoreError> {
+        while !data.is_empty() {
+            let want = data.len().min(1 << 20) as u32;
+            let mut wrote: u32 = 0;
+            // SAFETY: `h` has write access; `data` is valid for `want` bytes.
+            if unsafe { WriteFile(h, data.as_ptr(), want, &mut wrote, ptr::null_mut()) } == 0 || wrote == 0 {
+                return Err(StoreError::Io);
+            }
+            data = &data[wrote as usize..];
+        }
+        Ok(())
+    }
+
+    impl LearnStore {
+        /// Creates `dir` without traversing reparse points, pins it against rename/delete,
+        /// checks ownership (`TokenUser || TokenOwner`), tightens DACL + Mandatory Label +
+        /// `FILE_ATTRIBUTE_NOT_CONTENT_INDEXED` via `ReOpenFile`, then loads `FILE`.
+        pub fn open(dir: &Path) -> Result<(LearnStore, Vec<Record>, Opened), StoreError> {
+            let abs_dir = absolute_path(dir)?;
+            let tok = TokenIdentity::current()?;
+            let dir_sd = SecurityDesc::from_sddl(&tok.dir_sddl()?)?;
+            ensure_dir_no_reparse(&abs_dir, &dir_sd)?;
+
+            // Step 1: read-only open without `FILE_SHARE_DELETE` pins the directory against rename/delete
+            // while still allowing concurrent `LearnStore::open` calls on the same directory.
+            let dir_handle = open_handle_raw(
+                &abs_dir,
+                FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                None,
+            )
+            .map_err(|_| StoreError::Io)?;
+
+            // SAFETY: `dir_handle` is a valid open handle.
+            if unsafe { GetFileType(dir_handle.raw()) } != FILE_TYPE_DISK {
+                return Err(StoreError::Io);
+            }
+            let info = file_info(dir_handle.raw())?;
+            if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0
+                || (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            {
+                return Err(StoreError::Io);
+            }
+            if !is_handle_owned_by_us(dir_handle.raw(), &tok)? {
+                return Err(StoreError::Ownership);
+            }
+
+            // Step 2: elevate on the exact same directory object via `ReOpenFile` (zero TOCTOU).
+            let write_handle = reopen_handle(
+                dir_handle.raw(),
+                WRITE_DAC | WRITE_OWNER | FILE_WRITE_ATTRIBUTES | READ_CONTROL,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            )?;
+            dir_sd.apply_to_handle(write_handle.raw())?;
+            set_not_content_indexed(write_handle.raw())?;
+            drop(write_handle);
+
+            let store = LearnStore { dir: dir.to_path_buf(), abs_dir, _dir_handle: dir_handle };
+            let (records, opened) = store.load(&tok)?;
+            Ok((store, records, opened))
+        }
+
+        fn load(&self, tok: &TokenIdentity) -> Result<(Vec<Record>, Opened), StoreError> {
+            let path = self.abs_dir.join(FILE);
+            // Step 1: read-only open without following reparse points and with full sharing so even
+            // an externally opened hardlink or directory/junction can be inspected and rejected safely.
+            let h = match open_handle_raw(
+                &path,
+                FILE_READ_DATA | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                OPEN_EXISTING,
+                FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+                None,
+            ) {
+                Ok(h) => h,
+                Err(ERROR_FILE_NOT_FOUND) => return Ok((Vec::new(), Opened::Fresh)),
+                Err(_) => return Err(StoreError::Io),
+            };
+            // SAFETY: `h` is a valid open handle.
+            if unsafe { GetFileType(h.raw()) } != FILE_TYPE_DISK {
+                return Ok((Vec::new(), Opened::Corrupt));
+            }
+            let Ok(info) = file_info(h.raw()) else {
+                return Ok((Vec::new(), Opened::Corrupt));
+            };
+            if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0
+                || (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                || info.nNumberOfLinks != 1
+                || !is_handle_owned_by_us(h.raw(), tok)?
+            {
+                // Never read, modify ACLs, or rename directories, reparse points, foreign-owned files,
+                // or hardlinks: leave them untouched for a subsequent atomic `save()` to replace.
+                return Ok((Vec::new(), Opened::Corrupt));
+            }
+            let file_len = ((info.nFileSizeHigh as u64) << 32) | (info.nFileSizeLow as u64);
+            let bytes = if file_len <= MAX_BYTES { read_capped(h.raw(), MAX_BYTES + 1)? } else { Vec::new() };
+            let mut lines = bytes.split(|&b| b == b'\n');
+            if file_len > MAX_BYTES || bytes.len() as u64 > MAX_BYTES || lines.next() != Some(HEADER.as_bytes()) {
+                self.quarantine(h, tok)?;
+                return Ok((Vec::new(), Opened::Corrupt));
+            }
+            let (mut records, mut skipped) = (Vec::<Record>::new(), 0);
+            let mut at = std::collections::HashMap::new();
+            for line in lines.filter(|l| !l.is_empty()) {
+                let Some(r) = std::str::from_utf8(line).ok().and_then(parse) else {
+                    skipped += 1;
+                    continue;
+                };
+                match at.entry((r.context.clone(), r.reading.clone(), r.word.clone())) {
+                    std::collections::hash_map::Entry::Occupied(e) => records[*e.get()] = r,
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        e.insert(records.len());
+                        records.push(r);
+                    }
+                }
+            }
+            Ok((records, Opened::Loaded { skipped }))
+        }
+
+        /// Step 2 of load: elevates the verified file handle via `ReOpenFile`, tightens its DACL,
+        /// Mandatory Label and `FILE_ATTRIBUTE_NOT_CONTENT_INDEXED`, closes the original read handle,
+        /// and atomically renames the file to `CORRUPT` via `FileRenameInfoEx`.
+        fn quarantine(&self, h: OwnedHandle, tok: &TokenIdentity) -> Result<(), StoreError> {
+            let qh = reopen_handle(
+                h.raw(),
+                DELETE | WRITE_DAC | WRITE_OWNER | FILE_WRITE_ATTRIBUTES | READ_CONTROL,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                FILE_FLAG_OPEN_REPARSE_POINT,
+            )?;
+            let file_sd = SecurityDesc::from_sddl(&tok.file_sddl()?)?;
+            file_sd.apply_to_handle(qh.raw())?;
+            set_not_content_indexed(qh.raw())?;
+            drop(h);
+            rename_by_handle(qh.raw(), &self.abs_dir.join(CORRUPT))
+        }
+
+        pub fn save(&self, records: &[Record]) -> Result<(), StoreError> {
+            self.rewrite(records, false)
+        }
+
+        pub fn save_forgetting(&self, records: &[Record]) -> Result<(), StoreError> {
+            self.rewrite(records, true)
+        }
+
+        fn rewrite(&self, records: &[Record], rename_unsynced: bool) -> Result<(), StoreError> {
+            let mut buf = String::with_capacity(64 + records.len() * 40);
+            buf.push_str(HEADER);
+            buf.push('\n');
+            lines(records, &mut buf);
+
+            let tok = TokenIdentity::current()?;
+            let file_sd = SecurityDesc::from_sddl(&tok.file_sddl()?)?;
+            let tmp = self.abs_dir.join(TMP);
+            delete_file_safe(&tmp)?;
+
+            let sa = SECURITY_ATTRIBUTES {
+                nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: file_sd.raw(),
+                bInheritHandle: 0,
+            };
+            let h = open_handle_raw(
+                &tmp,
+                DELETE | GENERIC_WRITE | READ_CONTROL | WRITE_DAC | WRITE_OWNER | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE,
+                0,
+                CREATE_NEW,
+                FILE_ATTRIBUTE_NOT_CONTENT_INDEXED | FILE_FLAG_OPEN_REPARSE_POINT,
+                Some(&sa),
+            )
+            .map_err(|_| StoreError::Io)?;
+
+            let res = (|| -> Result<(), StoreError> {
+                file_sd.apply_to_handle(h.raw())?;
+                set_not_content_indexed(h.raw())?;
+                write_all_handle(h.raw(), buf.as_bytes())?;
+                // SAFETY: `h` is a valid open handle with write access.
+                if unsafe { FlushFileBuffers(h.raw()) } == 0 && !rename_unsynced {
+                    return Err(StoreError::Io);
+                }
+                rename_by_handle(h.raw(), &self.abs_dir.join(FILE))
+            })();
+
+            if res.is_err() {
+                let _ = mark_delete_handle(h.raw());
+                drop(h);
+                let _ = delete_file_safe(&tmp);
+                return Err(StoreError::Io);
+            }
+            Ok(())
+        }
+
+        pub fn append(&self, records: &[Record]) -> Result<(), StoreError> {
+            let mut buf = String::new();
+            lines(records, &mut buf);
+            let tok = TokenIdentity::current()?;
+            let h = open_handle_raw(
+                &self.abs_dir.join(FILE),
+                FILE_APPEND_DATA | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                OPEN_EXISTING,
+                FILE_FLAG_OPEN_REPARSE_POINT,
+                None,
+            )
+            .map_err(|_| StoreError::Io)?;
+
+            // SAFETY: `h` is a valid open handle.
+            if unsafe { GetFileType(h.raw()) } != FILE_TYPE_DISK {
+                return Err(StoreError::Io);
+            }
+            let info = file_info(h.raw())?;
+            if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0
+                || (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                || info.nNumberOfLinks != 1
+            {
+                return Err(StoreError::Io);
+            }
+            let len = ((info.nFileSizeHigh as u64) << 32) | (info.nFileSizeLow as u64);
+            let buf_len = buf.len() as u64;
+            if len <= HEADER.len() as u64 || len.checked_add(buf_len).is_none_or(|n| n > MAX_BYTES) {
+                return Err(StoreError::Io);
+            }
+            verify_append_security(h.raw(), &tok)?;
+
+            let want = u32::try_from(buf.len()).map_err(|_| StoreError::Io)?;
+            let mut wrote: u32 = 0;
+            // SAFETY: `h` has `FILE_APPEND_DATA`; single `WriteFile` appends atomically at EOF.
+            let ok = unsafe { WriteFile(h.raw(), buf.as_ptr(), want, &mut wrote, ptr::null_mut()) };
+            if ok != 0 && wrote == want {
+                Ok(())
+            } else {
+                Err(StoreError::Io)
+            }
+        }
+
+        /// Deletes `FILE`, `TMP`, and `CORRUPT` via `FILE_FLAG_OPEN_REPARSE_POINT` + `FileDispositionInfoEx`,
+        /// attempting all three while preserving the directory and its ACL.
+        pub fn clear(&self) -> Result<(), StoreError> {
+            let mut res = Ok(());
+            for name in [FILE, TMP, CORRUPT] {
+                if delete_file_safe(&self.abs_dir.join(name)).is_err() {
+                    res = Err(StoreError::Io);
+                }
+            }
+            res
+        }
+    }
+}
+
+/// Unsupported platforms (neither Unix nor Windows): fail closed without touching the filesystem.
+#[cfg(not(any(unix, windows)))]
 impl LearnStore {
     pub fn open(_dir: &Path) -> Result<(LearnStore, Vec<Record>, Opened), StoreError> {
         Err(StoreError::Io)
