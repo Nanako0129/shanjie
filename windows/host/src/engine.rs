@@ -307,6 +307,28 @@ unsafe fn apply_w1_setters_raw(e: *mut ShanjieEngine, s: &Settings) -> bool {
     }
 }
 
+/// Applies only the W1-active in-place setters that differ between `old` and `new` to a single live engine.
+///
+/// # Safety
+/// `e` is a live engine handle under `SHARED`.
+unsafe fn apply_changed_w1_setters_raw(e: *mut ShanjieEngine, old: &Settings, new: &Settings) {
+    // SAFETY: caller contract; snapshots returned by setters are freed immediately by `snap`.
+    unsafe {
+        if old.demote_sensitive != new.demote_sensitive {
+            let _ = snap(|o| core_ffi::shanjie_engine_set_demote(e, u32::from(new.demote_sensitive), o));
+        }
+        if old.key_scheme != new.key_scheme {
+            let _ = snap(|o| core_ffi::shanjie_engine_set_key_scheme(e, u32::from(new.key_scheme.min(1)), o));
+        }
+        if old.rerank != new.rerank {
+            let _ = snap(|o| core_ffi::shanjie_engine_set_rerank(e, u32::from(new.rerank), o));
+        }
+        if old.rerank_level != new.rerank_level {
+            let _ = snap(|o| core_ffi::shanjie_engine_set_rerank_level(e, u32::from(new.rerank_level.min(2)), o));
+        }
+    }
+}
+
 /// Hot-applies non-pack settings changes in place (WIN-W1 §1.3).
 /// Starts `rerank_thread` lazily via `Once` when `Rerank` flips `0 -> 1`.
 /// Updates BOTH `g.eng` and `g.pending_eng` (if queued) so a pending swap never reverts settings.
@@ -323,28 +345,13 @@ pub fn apply_settings_in_place(new: &Settings) -> u64 {
         return g.config_gen;
     }
     if setters_changed {
-        let mut apply_changed = |e: *mut ShanjieEngine| {
-            // SAFETY: live engine under `SHARED`.
-            unsafe {
-                if old.demote_sensitive != new.demote_sensitive {
-                    let _ = snap(|o| core_ffi::shanjie_engine_set_demote(e, u32::from(new.demote_sensitive), o));
-                }
-                if old.key_scheme != new.key_scheme {
-                    let _ = snap(|o| core_ffi::shanjie_engine_set_key_scheme(e, u32::from(new.key_scheme.min(1)), o));
-                }
-                if old.rerank != new.rerank {
-                    let _ = snap(|o| core_ffi::shanjie_engine_set_rerank(e, u32::from(new.rerank), o));
-                }
-                if old.rerank_level != new.rerank_level {
-                    let _ = snap(|o| core_ffi::shanjie_engine_set_rerank_level(e, u32::from(new.rerank_level.min(2)), o));
-                }
-            }
-        };
         if let Some(eng) = g.eng.as_ref() {
-            apply_changed(eng.as_ptr());
+            // SAFETY: live engine under `SHARED`.
+            unsafe { apply_changed_w1_setters_raw(eng.as_ptr(), &old, new) };
         }
         if let Some(pending) = g.pending_eng.as_ref() {
-            apply_changed(pending.as_ptr());
+            // SAFETY: live parked engine under `SHARED`.
+            unsafe { apply_changed_w1_setters_raw(pending.as_ptr(), &old, new) };
         }
         if !new.rerank {
             drop(rr().discard());
@@ -402,11 +409,24 @@ pub fn install_rebuilt(new_eng: EngineBox, settings: &Settings) -> u64 {
     let levels_mask = unsafe { query_rerank_levels(new_eng.as_ptr()) };
     let (config_gen, old_to_drop) = {
         let mut g = lock_wait();
+        let old_settings = g.settings.clone().unwrap_or_default();
         let old = if g.owner.is_none() || !g.composing {
             own(&mut g, None);
             g.eng_gen = g.eng_gen.wrapping_add(1);
             g.eng.replace(new_eng)
         } else {
+            // While active composition keeps `g.eng` live, also sync any changed in-place setters onto `g.eng`
+            // so the active engine never diverges from the newly published `g.client_config`.
+            if old_settings.affects_w1_engine_setter(settings) {
+                if let Some(eng) = g.eng.as_ref() {
+                    // SAFETY: live engine under `SHARED`.
+                    unsafe { apply_changed_w1_setters_raw(eng.as_ptr(), &old_settings, settings) };
+                }
+                if !settings.rerank {
+                    drop(rr().discard());
+                    RR_CHANGED.notify_all();
+                }
+            }
             g.pending_eng.replace(new_eng)
         };
         g.rerank_levels_mask = levels_mask;

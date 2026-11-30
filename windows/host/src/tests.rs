@@ -1038,3 +1038,64 @@ fn hkcu_invalid_values_and_app_profiles_cap_and_diff_noop() {
     check(!driver.apply(Settings::default()), "identical settings diff is a no-op");
     check(engine::config_gen() == gen_before, "config_gen unchanged on no-op diff");
 }
+
+/// WIN-W1 §1.3 / Finding 2: connecting from the settings executable (matching `settings_exe`)
+/// to poll `T_GET_CONFIG` / `T_GET_DIAG` must NOT record an `app_switch` entry, so diagnostics
+/// remain `empty == true` until a real non-settings client connects.
+#[test]
+fn settings_app_connection_does_not_pollute_diag_and_empty_stays_true() {
+    use crate::diag;
+    use std::os::windows::ffi::OsStrExt;
+
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    installed();
+    diag::init(true);
+    let (_, empty0, text0) = diag::export();
+    check(empty0 && text0.is_empty(), "diag starts empty");
+
+    let me = token::process_facts().need("own token");
+    let is_plain_medium = !me.elevated && me.integrity == token::MEDIUM_RID && me.app_container.is_none() && !me.restricted;
+    let own_exe: Vec<u16> = std::env::current_exe().need("current_exe").as_os_str().encode_wide().collect();
+    let pipe_str = format!(r"\\.\pipe\shanjie-host-settings-diag-test-{}", std::process::id());
+    check(server::start_with_settings_exe(&pipe_str, 4, me, own_exe), "settings-diag test server starts");
+
+    let pipe_w: Vec<u16> = pipe_str.encode_utf16().chain([0]).collect();
+    let access = 0x0000_0001 | 0x0000_0002 | 0x0010_0000 | 0x0002_0000;
+    let flags = FILE_FLAGS_AND_ATTRIBUTES(FILE_FLAG_OVERLAPPED.0 | SECURITY_SQOS_PRESENT.0 | SECURITY_IDENTIFICATION.0);
+    // SAFETY: NUL-terminated pipe name.
+    let h = unsafe { CreateFileW(PCWSTR(pipe_w.as_ptr()), access, FILE_SHARE_MODE(0), None, OPEN_EXISTING, flags, None) }.need("open settings-diag test pipe");
+    let pipe = Pipe::new(h).need("event");
+
+    // 1. Hello + GetConfig from a client whose image matches `settings_exe`.
+    let hello = proto::encode_client(1, &ClientMsg::Hello { build_hash: proto::BUILD_HASH, pid: std::process::id(), tid: 0, app_id: vec![] }).need("encode hello");
+    pipe.write_all(&hello, deadline()).need("write hello");
+    let f1 = pipe.read_frame(deadline()).need("read welcome");
+    check(matches!(proto::decode_server(&f1), Some((1, ServerMsg::Welcome { .. }))), "settings-image Hello welcomed");
+
+    let get_cfg = proto::encode_client(2, &ClientMsg::GetConfig).need("encode get_config");
+    pipe.write_all(&get_cfg, deadline()).need("write get_config");
+    let f2 = pipe.read_frame(deadline()).need("read config");
+    check(matches!(proto::decode_server(&f2), Some((2, ServerMsg::Config(_)))), "settings-image GetConfig answered");
+
+    // Host diag buffer MUST still be completely empty (settings self-connection was NOT recorded).
+    let (_, empty1, text1) = diag::export();
+    check(empty1 && text1.is_empty(), "settings-image Hello/GetConfig did not pollute diag buffer");
+
+    // 2. Send T_GET_DIAG over the pipe: plain Medium gets `Diag { empty: true, text: [] }`;
+    //    elevated CI/188 runner is strictly disconnected by `may_get_diag`.
+    let get_diag = proto::encode_client(3, &ClientMsg::GetDiag).need("encode get_diag");
+    pipe.write_all(&get_diag, deadline()).need("write get_diag");
+    if is_plain_medium {
+        let f3 = pipe.read_frame(deadline()).need("read diag");
+        check(matches!(proto::decode_server(&f3), Some((3, ServerMsg::Diag { empty: true, ref text, .. })) if text.is_empty()), "T_GET_DIAG returns empty=true when only settings connected");
+    } else {
+        check(pipe.read_frame(Some(Instant::now() + Duration::from_secs(3))).is_err(), "elevated caller is still disconnected on T_GET_DIAG even when image matches");
+    }
+    drop(pipe);
+
+    // 3. Positive control: connecting to the shared server (whose settings_exe is `shanjie-settings.exe`,
+    //    not this test binary) DOES record an `app_switch` entry.
+    let _c = Client::welcomed();
+    let (_, empty2, text2) = diag::export();
+    check(!empty2 && !text2.is_empty(), "non-settings client Hello records app_switch");
+}

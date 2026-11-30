@@ -18,6 +18,8 @@ use crate::guard;
 use crate::startup;
 use shanjie_win_proto::settings::{self, Settings};
 use std::path::PathBuf;
+#[cfg(test)]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
@@ -284,18 +286,32 @@ fn create_event() -> Option<EventHandle> {
 
 /// Watches `HKCU\<IDS.settings_key>` (or non-recursively `HKCU\Software` while absent) forever.
 fn watcher_loop(dir: PathBuf, shared: Option<SharedHandle>, initial: Settings) {
-    let Some(ev) = create_event() else { return };
     let mut driver = ReloadDriver::new(dir, shared, initial);
-    let subkey = startup::settings_subkey();
+    watch_subkey_debounced(startup::settings_subkey(), DEBOUNCE, None, None, |fresh| {
+        driver.apply(fresh);
+    });
+}
 
-    loop {
+/// Core `RegNotifyChangeKeyValue` + debounce watch loop, parameterized so unit tests can drive
+/// the exact production coalescing logic against a volatile HKCU test subkey and stop cleanly.
+fn watch_subkey_debounced(
+    subkey: &str,
+    debounce: Duration,
+    stop: Option<&std::sync::atomic::AtomicBool>,
+    mut on_armed: Option<&mut dyn FnMut()>,
+    mut on_settings: impl FnMut(Settings),
+) {
+    let Some(ev) = create_event() else { return };
+    let stopped = || stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Acquire));
+
+    while !stopped() {
         let Ok(hkcu) = open_hkcu(KEY_READ) else {
             std::thread::sleep(ERROR_BACKOFF);
             continue;
         };
         match open_path_nolink(hkcu.0, subkey, KEY_READ | KEY_NOTIFY) {
             Ok(key) => {
-                loop {
+                while !stopped() {
                     // SAFETY: valid event handle.
                     unsafe {
                         let _ = ResetEvent(ev.0);
@@ -306,7 +322,7 @@ fn watcher_loop(dir: PathBuf, shared: Option<SharedHandle>, initial: Settings) {
                     let rc = unsafe { RegNotifyChangeKeyValue(key.0, true, REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET, Some(ev.0), true) };
                     if rc == ERROR_KEY_DELETED {
                         // Key was deleted: close handle (by breaking), fall back to defaults, return to watching HKCU\Software.
-                        driver.apply(Settings::default());
+                        on_settings(Settings::default());
                         break;
                     }
                     if rc != ERROR_SUCCESS {
@@ -315,23 +331,39 @@ fn watcher_loop(dir: PathBuf, shared: Option<SharedHandle>, initial: Settings) {
                     }
                     // Re-verify no symlink was introduced and read fresh settings.
                     let fresh = read_settings_from_key(hkcu.0, subkey).settings;
-                    driver.apply(fresh);
+                    on_settings(fresh);
                     if open_path_nolink(hkcu.0, subkey, KEY_QUERY_VALUE).is_err() {
-                        driver.apply(Settings::default());
+                        on_settings(Settings::default());
                         break;
                     }
-                    // SAFETY: waiting on our own event handle.
-                    if unsafe { WaitForSingleObject(ev.0, INFINITE) } != WAIT_OBJECT_0 {
-                        std::thread::sleep(ERROR_BACKOFF);
-                        break;
+                    if let Some(cb) = on_armed.as_deref_mut() {
+                        cb();
+                    }
+                    // SAFETY: waiting on our own event handle (bounded timeout when a stop flag is supplied).
+                    let wait_ms = if stop.is_some() { 100 } else { INFINITE };
+                    loop {
+                        if stopped() {
+                            return;
+                        }
+                        let w = unsafe { WaitForSingleObject(ev.0, wait_ms) };
+                        if w == WAIT_OBJECT_0 {
+                            break;
+                        }
+                        if stop.is_none() {
+                            std::thread::sleep(ERROR_BACKOFF);
+                            break;
+                        }
+                    }
+                    if stopped() {
+                        return;
                     }
                     // Coalesce burst writes (200 ms debounce).
-                    std::thread::sleep(DEBOUNCE);
+                    std::thread::sleep(debounce);
                 }
             }
             Err(rc) if rc == ERROR_FILE_NOT_FOUND.0 || rc == ERROR_PATH_NOT_FOUND.0 => {
                 // Key does not exist: NEVER create it; watch HKCU\Software non-recursively for subkey creation.
-                driver.apply(Settings::default());
+                on_settings(Settings::default());
                 let Ok(sw) = open_layer_nolink(hkcu.0, "Software", KEY_READ | KEY_NOTIFY) else {
                     std::thread::sleep(ERROR_BACKOFF);
                     continue;
@@ -351,17 +383,119 @@ fn watcher_loop(dir: PathBuf, shared: Option<SharedHandle>, initial: Settings) {
                     continue;
                 }
                 // SAFETY: waiting on our own event handle.
-                if unsafe { WaitForSingleObject(ev.0, INFINITE) } != WAIT_OBJECT_0 {
-                    std::thread::sleep(ERROR_BACKOFF);
-                    continue;
+                let wait_ms = if stop.is_some() { 100 } else { INFINITE };
+                loop {
+                    if stopped() {
+                        return;
+                    }
+                    let w = unsafe { WaitForSingleObject(ev.0, wait_ms) };
+                    if w == WAIT_OBJECT_0 {
+                        break;
+                    }
+                    if stop.is_none() {
+                        break;
+                    }
                 }
-                std::thread::sleep(DEBOUNCE);
+                if stopped() {
+                    return;
+                }
+                std::thread::sleep(debounce);
             }
             Err(_) => {
                 // Symlink (`ERROR_ACCESS_DENIED`) or unexpected failure: fall back to defaults and back off.
-                driver.apply(Settings::default());
+                on_settings(Settings::default());
                 std::thread::sleep(ERROR_BACKOFF);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    use windows::Win32::System::Registry::{RegCreateKeyExW, RegDeleteTreeW, RegSetValueExW, KEY_WRITE, REG_OPTION_VOLATILE};
+
+    /// WIN-W1 §3.1: burst writes to HKCU within < 50 ms coalesce into a single reload callback after the 200 ms debounce window.
+    #[test]
+    fn hkcu_burst_writes_coalesce_into_one_debounced_reload() {
+        let pid = std::process::id();
+        let hkcu = open_hkcu(KEY_READ | KEY_WRITE).expect("RegOpenCurrentUser");
+        let rel = format!(r"Software\shanjie-w1-test-debounce-{pid}");
+        let rel_w = wide_nul(&rel);
+
+        let mut h = HKEY::default();
+        // SAFETY: volatile test key under current user's HKCU, deleted below.
+        let rc = unsafe { RegCreateKeyExW(hkcu.0, PCWSTR(rel_w.as_ptr()), None, PCWSTR::null(), REG_OPTION_VOLATILE, KEY_WRITE, None, &mut h, None) };
+        assert_eq!(rc, ERROR_SUCCESS, "create volatile debounce key");
+
+        let armed = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let applies = Arc::new(Mutex::new(Vec::<Settings>::new()));
+
+        let armed_t = Arc::clone(&armed);
+        let stop_t = Arc::clone(&stop);
+        let applies_t = Arc::clone(&applies);
+        let rel_t = rel.clone();
+        let watcher = std::thread::spawn(move || {
+            let mut armed_cb = || {
+                armed_t.store(true, Ordering::Release);
+            };
+            watch_subkey_debounced(&rel_t, DEBOUNCE, Some(&stop_t), Some(&mut armed_cb), |s| {
+                if armed_t.load(Ordering::Acquire) {
+                    applies_t.lock().unwrap().push(s);
+                }
+            });
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !armed.load(Ordering::Acquire) {
+            assert!(Instant::now() < deadline, "watcher armed in time");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Write 5 distinct DWORD values in a rapid burst (< 50 ms total).
+        let burst_start = Instant::now();
+        let writes: [(&str, u32); 5] = [
+            (settings::VAL_KEY_SCHEME, 0),
+            (settings::VAL_RERANK_LEVEL, 2),
+            (settings::VAL_DEMOTE_SENSITIVE, 0),
+            (settings::VAL_PACK_ACG, 0),
+            (settings::VAL_PACK_IT, 0),
+        ];
+        for (name, val) in writes {
+            let nw = wide_nul(name);
+            let bytes = val.to_le_bytes();
+            // SAFETY: live volatile key handle and 4-byte DWORD buffer.
+            let wrc = unsafe { RegSetValueExW(h, PCWSTR(nw.as_ptr()), None, REG_DWORD, Some(&bytes)) };
+            assert_eq!(wrc, ERROR_SUCCESS);
+        }
+        assert!(burst_start.elapsed() < Duration::from_millis(150), "burst finished well within the 200 ms debounce window");
+
+        // Wait past the 200 ms debounce window and allow the watcher one pass to read + invoke callback.
+        let wait_until = Instant::now() + Duration::from_secs(3);
+        while applies.lock().unwrap().is_empty() {
+            assert!(Instant::now() < wait_until, "debounced reload fired");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Give an extra 150 ms to verify no spurious duplicate reloads fire for the same burst.
+        std::thread::sleep(Duration::from_millis(150));
+
+        stop.store(true, Ordering::Release);
+        watcher.join().expect("watcher thread exited cleanly");
+
+        // SAFETY: close and delete volatile test key.
+        unsafe {
+            let _ = RegCloseKey(h);
+            let _ = RegDeleteTreeW(hkcu.0, PCWSTR(rel_w.as_ptr()));
+        }
+
+        let got = applies.lock().unwrap();
+        assert_eq!(got.len(), 1, "5 burst writes within <50 ms must coalesce into exactly 1 reload after 200 ms debounce");
+        let last = &got[0];
+        assert_eq!(last.key_scheme, 0);
+        assert_eq!(last.rerank_level, 2);
+        assert!(!last.demote_sensitive);
+        assert!(!last.pack_acg && !last.pack_it);
     }
 }

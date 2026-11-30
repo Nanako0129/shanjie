@@ -609,3 +609,60 @@ fn hot_reload_key_scheme_rerank_packs_and_rebuild_failure() {
     restore_test_baseline();
     s.end(&[a]);
 }
+
+const LAZY_RERANK_CHILD_ENV: &str = "SHANJIE_LAZY_RERANK_CHILD";
+
+/// Isolated subprocess body for `lazy_rerank_thread_starts_only_on_zero_to_one_transition`.
+/// Returns immediately unless `SHANJIE_LAZY_RERANK_CHILD=1` so the main test process is unaffected.
+#[test]
+fn child_lazy_rerank_thread_startup() {
+    if std::env::var_os(LAZY_RERANK_CHILD_ENV).is_none() {
+        return;
+    }
+    let root = repo_root();
+    let mut cfg = Settings::default();
+    cfg.key_scheme = 0;
+    cfg.rerank = false;
+
+    // 1. Start with rerank=false: `rerank_thread` MUST NOT start.
+    let e = engine::load_with_settings(root, &cfg).need("load engine with rerank=false");
+    engine::install_with_settings(e, &cfg);
+    check(probe::RERANK_THREAD_STARTS.load(Ordering::SeqCst) == 0, "rerank=false at startup spawns 0 rerank threads");
+
+    let a = owner(91);
+    let o_off = type_keys(a, SENTENCE);
+    check(!o_off.pending && probe::RERANK_THREAD_STARTS.load(Ordering::SeqCst) == 0, "typing with rerank=false still spawns 0 rerank threads");
+    engine::release(a);
+
+    // 2. Hot-reload Rerank 0 -> 1: `rerank_thread` starts lazily exactly once and actively reranks.
+    cfg.rerank = true;
+    engine::apply_settings_in_place(&cfg);
+    check(probe::RERANK_THREAD_STARTS.load(Ordering::SeqCst) == 1, "Rerank 0 -> 1 starts rerank_thread exactly once");
+    type_sentence(a);
+    finished(a);
+    let (_, snap_out) = snapshot(a, 0);
+    check(snap_out.preedit == w("我等一下再過去"), "lazily spawned rerank_thread produces reranked output");
+    engine::release(a);
+
+    // 3. Subsequent 1 -> 0 -> 1 transitions keep the single thread (count remains 1).
+    cfg.rerank = false;
+    engine::apply_settings_in_place(&cfg);
+    cfg.rerank = true;
+    engine::apply_settings_in_place(&cfg);
+    check(probe::RERANK_THREAD_STARTS.load(Ordering::SeqCst) == 1, "subsequent 1 -> 0 -> 1 keeps rerank_thread count at 1");
+}
+
+/// WIN-W1 §3.1: in a fresh host process started with `Rerank=0`, no rerank thread is spawned until
+/// hot-reload transitions `Rerank` from `0 -> 1`, and later `1 -> 0 -> 1` keeps the count at 1.
+#[test]
+fn lazy_rerank_thread_starts_only_on_zero_to_one_transition() {
+    let exe = std::env::current_exe().need("current_exe");
+    let out = std::process::Command::new(exe)
+        .env(LAZY_RERANK_CHILD_ENV, "1")
+        .args(["--exact", "rerank_tests::child_lazy_rerank_thread_startup", "--nocapture"])
+        .output()
+        .need("spawn lazy rerank child");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    check(out.status.success() && stdout.contains("1 passed"), &format!("lazy rerank child failed: stdout={stdout} stderr={stderr}"));
+}

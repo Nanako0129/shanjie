@@ -196,12 +196,27 @@ mod tests {
     use windows::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
     use windows::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
     use windows::Win32::System::Pipes::{ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT};
+    use windows::Win32::System::Threading::GetCurrentProcess;
 
-    /// WIN-W1 §3.1 (W1-02): connecting to a pipe hosted by a process whose image is NOT `shanjie-host.exe`
-    /// must be rejected by `server_ok` / `open_verified`.
+    /// WIN-W1 §3.1 (W1-02): `server_ok` strictly enforces fail-closed image path, pipe owner SID == current user,
+    /// and Medium non-AC non-restricted server token (passing on both Medium desktop and elevated CI/188 runners).
     #[test]
     fn server_ok_rejects_mismatched_server_image() {
         let me = token::process_facts().expect("own token");
+        let own_exe = exe_path().expect("own exe path");
+        let bogus_host = PathBuf::from(r"C:\NonExistent\shanjie-host.exe");
+
+        // 1. Image path verification: exact match succeeds, mismatched path fails closed.
+        // SAFETY: pseudo handle of current process.
+        unsafe {
+            let self_proc = GetCurrentProcess();
+            assert!(image_ok(&own_exe, self_proc), "own image path matches");
+            assert!(!image_ok(&bogus_host, self_proc), "mismatched image path rejected");
+            let want_token_ok = me.integrity == token::MEDIUM_RID && me.app_container.is_none() && !me.restricted;
+            assert_eq!(server_token_ok(&me, self_proc), want_token_ok, "server_token_ok matches strict Medium non-AC non-restricted rule");
+        }
+
+        // 2. End-to-end pipe verification: mismatched server image is ALWAYS rejected.
         let name: Vec<u16> = format!(r"\\.\pipe\shanjie-settings-test-srv-{}", std::process::id()).encode_utf16().chain([0]).collect();
         // SAFETY: test pipe owned by `Pipe`.
         let server = unsafe {
@@ -222,11 +237,8 @@ mod tests {
         // SAFETY: `ov` stays alive across connect.
         let pending = unsafe { ConnectNamedPipe(server.handle(), Some(&mut ov)) };
 
-        // Expecting `C:\NonExistent\shanjie-host.exe` must REJECT this test binary as server.
-        let bogus_host = PathBuf::from(r"C:\NonExistent\shanjie-host.exe");
         assert!(open_verified(&me, &name, &bogus_host).is_none(), "mismatched server image must be refused");
 
-        // Positive control: expecting this test binary's own path succeeds on a fresh pipe instance.
         if let Err(e) = pending {
             if crate::pipeio::win32(&e) == ERROR_IO_PENDING.0 {
                 let mut n = 0u32;
@@ -238,6 +250,9 @@ mod tests {
         }
         drop(server);
 
+        // 3. Matching own image on a fresh pipe instance:
+        //    - Plain Medium desktop where pipe owner == user SID -> passes `server_ok`.
+        //    - Elevated shell (e.g. CI/188 with HIGH_RID / BUILTIN\Administrators owner) -> STILL fails closed.
         let name2: Vec<u16> = format!(r"\\.\pipe\shanjie-settings-test-srv-ok-{}", std::process::id()).encode_utf16().chain([0]).collect();
         // SAFETY: test pipe owned by `Pipe`.
         let server2 = unsafe {
@@ -257,7 +272,14 @@ mod tests {
         let mut ov2 = OVERLAPPED { hEvent: server2.event(), ..Default::default() };
         // SAFETY: `ov2` stays alive.
         let _ = unsafe { ConnectNamedPipe(server2.handle(), Some(&mut ov2)) };
-        let own_exe = exe_path().expect("own exe path");
-        assert!(open_verified(&me, &name2, &own_exe).is_some(), "matching own exe passes server_ok");
+        let expect_pass = me.integrity == token::MEDIUM_RID
+            && me.app_container.is_none()
+            && !me.restricted
+            && pipe_owner(server2.handle()).as_deref() == Some(me.user.as_slice());
+        assert_eq!(
+            open_verified(&me, &name2, &own_exe).is_some(),
+            expect_pass,
+            "server_ok must pass iff Medium non-AC non-restricted user owns the pipe and image matches"
+        );
     }
 }

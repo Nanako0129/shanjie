@@ -1,9 +1,13 @@
 //! Diagnostic preview dialog (read-only, non-selectable) and privacy-hardened clipboard copy (WIN-W1 §1.4, W1-02).
 //!
-//! Security invariants:
+//! Security & soundness invariants:
 //! - The preview renders text with a custom painted viewport (`DrawTextW`), NOT an `EDIT` control, so
 //!   text cannot be selected or copied via Ctrl+C around our `clear_gen` recheck and privacy exclusion flags.
-//! - Before writing to the clipboard, "複製" re-queries `T_GET_DIAG` and aborts if `clear_gen` changed.
+//! - Window state lives strictly in `thread_local! { RefCell<Option<PreviewState>> }` matched by `HWND`
+//!   (never in `GWLP_USERDATA`), and every `RefCell` borrow is dropped BEFORE any Win32 call that can
+//!   dispatch window messages synchronously.
+//! - Before writing to the clipboard, "複製" re-queries `T_GET_DIAG`, rejects empty snapshots, and aborts
+//!   if `clear_gen` changed.
 //! - Inside a single `OpenClipboard` transaction, writes `CF_UNICODETEXT` PLUS all three Windows clipboard
 //!   privacy exclusion formats:
 //!   1. `ExcludeClipboardContentFromMonitorProcessing` = 0
@@ -14,15 +18,17 @@
 use crate::guard;
 use crate::pipe::{self, DiagSnapshot};
 use crate::token::Facts;
+use std::cell::RefCell;
 use std::ffi::c_void;
+use std::rc::Rc;
 use std::sync::Once;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, GlobalFree, HANDLE, HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateFontW, DeleteObject, DrawTextW, EndPaint, FillRect, GetSysColor, GetSysColorBrush, InvalidateRect, SelectObject, SetBkMode, SetTextColor, CLIP_DEFAULT_PRECIS,
-    COLOR_3DFACE, COLOR_WINDOW, COLOR_WINDOWTEXT, DEFAULT_CHARSET, DEFAULT_QUALITY, DT_CALCRECT, DT_LEFT, DT_NOPREFIX, DT_WORDBREAK, FIXED_PITCH, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS,
-    PAINTSTRUCT, TRANSPARENT,
+    BeginPaint, CreateFontW, DeleteObject, DrawTextW, EndPaint, FillRect, GetDC, GetSysColor, GetSysColorBrush, InvalidateRect, ReleaseDC, SelectObject, SetBkMode, SetTextColor,
+    CLIP_DEFAULT_PRECIS, COLOR_3DFACE, COLOR_WINDOW, COLOR_WINDOWTEXT, DEFAULT_CHARSET, DEFAULT_QUALITY, DT_CALCRECT, DT_LEFT, DT_NOPREFIX, DT_WORDBREAK, FIXED_PITCH, HFONT, HGDIOBJ,
+    OUT_DEFAULT_PRECIS, PAINTSTRUCT, TRANSPARENT,
 };
 use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -32,11 +38,11 @@ use windows::Win32::UI::Controls::SetScrollInfo;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW, GetScrollInfo, GetWindowLongPtrW, LoadCursorW, MoveWindow, PostMessageW,
-    RegisterClassExW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TranslateMessage, BN_CLICKED, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CS_HREDRAW, CS_VREDRAW,
-    GWLP_USERDATA, HMENU, IDC_ARROW, MSG, SB_LINEDOWN, SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP, SB_THUMBTRACK, SB_VERT, SCROLLBAR_COMMAND, SCROLLINFO, SIF_ALL, SIF_POS, SW_SHOW, WM_CLOSE,
-    WM_COMMAND, WM_DESTROY, WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT, WM_SETFONT, WM_SIZE, WM_VSCROLL, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_DLGMODALFRAME,
-    WS_POPUP, WS_SYSMENU, WS_VISIBLE, WS_VSCROLL,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW, GetScrollInfo, IsWindow, LoadCursorW, MoveWindow, PostMessageW, PostQuitMessage,
+    RegisterClassExW, SendMessageW, SetForegroundWindow, ShowWindow, TranslateMessage, BN_CLICKED, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CS_HREDRAW, CS_VREDRAW, HMENU, IDC_ARROW, MSG,
+    SB_LINEDOWN, SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP, SB_THUMBTRACK, SB_VERT, SCROLLBAR_COMMAND, SCROLLINFO, SIF_ALL, SIF_POS, SW_SHOW, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_DESTROY,
+    WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT, WM_SETFONT, WM_SIZE, WM_VSCROLL, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU,
+    WS_VISIBLE, WS_VSCROLL,
 };
 
 const FMT_EXCLUDE_MONITOR: PCWSTR = w!("ExcludeClipboardContentFromMonitorProcessing");
@@ -133,18 +139,23 @@ pub fn copy_diag_checked(hwnd: Option<HWND>, text_utf16: &[u16], preview_clear_g
 
 // ---- Non-selectable read-only preview modal dialog ----
 
-struct PreviewState<'a> {
-    me: &'a Facts,
-    snap: DiagSnapshot,
-    text_with_crlf: Vec<u16>,
-    mono_font: HFONT,
-    ui_font: HFONT,
+struct PreviewState {
+    me: Rc<Facts>,
+    dlg: HWND,
     canvas: HWND,
     btn_cancel: HWND,
     btn_copy: HWND,
+    snap: DiagSnapshot,
+    text_with_crlf: Vec<u16>,
+    mono_font: HFONT,
     scroll_y: i32,
     content_h: i32,
     done: bool,
+}
+
+thread_local! {
+    /// Active modal preview state on this UI thread, matched by `HWND` (zero `GWLP_USERDATA` pointers).
+    static PREVIEW: RefCell<Option<PreviewState>> = const { RefCell::new(None) };
 }
 
 fn to_crlf_utf16(src: &[u16]) -> Vec<u16> {
@@ -195,56 +206,90 @@ fn scale(v: i32, dpi: u32) -> i32 {
     (v * dpi as i32 + 48) / 96
 }
 
-fn update_canvas_scroll(state: &mut PreviewState) {
-    if state.canvas.0.is_null() {
+fn update_canvas_scroll() {
+    let Some((canvas, mono_font, mut tmp)) = PREVIEW.with(|cell| {
+        let g = cell.borrow();
+        let s = g.as_ref()?;
+        if s.canvas.0.is_null() {
+            return None;
+        }
+        Some((s.canvas, s.mono_font, s.text_with_crlf.clone()))
+    }) else {
         return;
-    }
+    };
+
     let mut rc = RECT::default();
-    // SAFETY: live child window.
-    unsafe {
-        if GetClientRect(state.canvas, &mut rc).is_err() {
+    // SAFETY: live child window; zero `PREVIEW` borrow held during Win32/GDI calls.
+    let (view_h, measured_h) = unsafe {
+        if GetClientRect(canvas, &mut rc).is_err() {
             return;
         }
         let view_h = (rc.bottom - rc.top).max(1);
         let pad = 8;
         let mut calc = RECT { left: pad, top: pad, right: (rc.right - pad).max(pad + 1), bottom: 0 };
-        let hdc = windows::Win32::Graphics::Gdi::GetDC(Some(state.canvas));
-        if !hdc.is_invalid() {
-            let old = SelectObject(hdc, HGDIOBJ(state.mono_font.0));
-            let mut tmp = state.text_with_crlf.clone();
+        let hdc = GetDC(Some(canvas));
+        let measured = if !hdc.is_invalid() {
+            let old = SelectObject(hdc, HGDIOBJ(mono_font.0));
             let h = DrawTextW(hdc, &mut tmp, &mut calc, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX | DT_CALCRECT);
             SelectObject(hdc, old);
-            windows::Win32::Graphics::Gdi::ReleaseDC(Some(state.canvas), hdc);
-            state.content_h = h + pad * 2;
-        }
-        let max_scroll = (state.content_h - view_h).max(0);
-        state.scroll_y = state.scroll_y.clamp(0, max_scroll);
-        let si = SCROLLINFO {
-            cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
-            fMask: SIF_ALL,
-            nMin: 0,
-            nMax: state.content_h.max(view_h) - 1,
-            nPage: view_h as u32,
-            nPos: state.scroll_y,
-            nTrackPos: 0,
+            ReleaseDC(Some(canvas), hdc);
+            Some(h + pad * 2)
+        } else {
+            None
         };
-        SetScrollInfo(state.canvas, SB_VERT, &si, true);
-        let _ = InvalidateRect(Some(state.canvas), None, true);
+        (view_h, measured)
+    };
+
+    let Some((content_h, scroll_y)) = PREVIEW.with(|cell| {
+        let mut g = cell.borrow_mut();
+        let s = g.as_mut()?;
+        if s.canvas != canvas {
+            return None;
+        }
+        if let Some(ch) = measured_h {
+            s.content_h = ch;
+        }
+        let max_scroll = (s.content_h - view_h).max(0);
+        s.scroll_y = s.scroll_y.clamp(0, max_scroll);
+        Some((s.content_h, s.scroll_y))
+    }) else {
+        return;
+    };
+
+    let si = SCROLLINFO {
+        cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
+        fMask: SIF_ALL,
+        nMin: 0,
+        nMax: content_h.max(view_h) - 1,
+        nPage: view_h as u32,
+        nPos: scroll_y,
+        nTrackPos: 0,
+    };
+    // SAFETY: live child window; zero `PREVIEW` borrow held.
+    unsafe {
+        SetScrollInfo(canvas, SB_VERT, &si, true);
+        let _ = InvalidateRect(Some(canvas), None, true);
     }
 }
 
 unsafe extern "system" fn canvas_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     guard::run(LRESULT(0), || {
-        // SAFETY: GWLP_USERDATA holds pointer to `PreviewState` alive for the modal loop.
-        let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut PreviewState;
-        if ptr.is_null() {
+        let ours = PREVIEW.with(|cell| cell.borrow().as_ref().is_some_and(|s| s.canvas == hwnd));
+        if !ours {
+            // SAFETY: non-matching or not-yet-registered window falls through to DefWindowProcW.
             return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
         }
-        let state = unsafe { &mut *ptr };
         match msg {
             WM_PAINT => {
+                let Some((mono_font, scroll_y, content_h, mut tmp)) = PREVIEW.with(|cell| {
+                    let g = cell.borrow();
+                    let s = g.as_ref().filter(|s| s.canvas == hwnd)?;
+                    Some((s.mono_font, s.scroll_y, s.content_h, s.text_with_crlf.clone()))
+                }) else {
+                    return LRESULT(0);
+                };
                 let mut ps = PAINTSTRUCT::default();
-                // SAFETY: standard BeginPaint/EndPaint pair.
+                // SAFETY: standard BeginPaint/EndPaint pair; zero `PREVIEW` borrow held.
                 unsafe {
                     let hdc = BeginPaint(hwnd, &mut ps);
                     let mut rc = RECT::default();
@@ -252,10 +297,9 @@ unsafe extern "system" fn canvas_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
                     FillRect(hdc, &rc, GetSysColorBrush(COLOR_WINDOW));
                     SetBkMode(hdc, TRANSPARENT);
                     SetTextColor(hdc, COLORREF(GetSysColor(COLOR_WINDOWTEXT)));
-                    let old = SelectObject(hdc, HGDIOBJ(state.mono_font.0));
+                    let old = SelectObject(hdc, HGDIOBJ(mono_font.0));
                     let pad = 8;
-                    let mut draw_rc = RECT { left: pad, top: pad - state.scroll_y, right: (rc.right - pad).max(pad + 1), bottom: rc.bottom + state.content_h };
-                    let mut tmp = state.text_with_crlf.clone();
+                    let mut draw_rc = RECT { left: pad, top: pad - scroll_y, right: (rc.right - pad).max(pad + 1), bottom: rc.bottom + content_h };
                     DrawTextW(hdc, &mut tmp, &mut draw_rc, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
                     SelectObject(hdc, old);
                     let _ = EndPaint(hwnd, &ps);
@@ -264,23 +308,29 @@ unsafe extern "system" fn canvas_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
             }
             WM_VSCROLL => {
                 let mut si = SCROLLINFO { cbSize: std::mem::size_of::<SCROLLINFO>() as u32, fMask: SIF_ALL, ..Default::default() };
-                // SAFETY: live scrollbar query.
-                unsafe {
-                    if GetScrollInfo(hwnd, SB_VERT, &mut si).is_ok() {
-                        let cmd = SCROLLBAR_COMMAND((wparam.0 & 0xFFFF) as i32);
-                        let mut pos = si.nPos;
-                        match cmd {
-                            SB_LINEUP => pos -= 24,
-                            SB_LINEDOWN => pos += 24,
-                            SB_PAGEUP => pos -= si.nPage as i32,
-                            SB_PAGEDOWN => pos += si.nPage as i32,
-                            SB_THUMBTRACK => pos = si.nTrackPos,
-                            _ => {}
+                // SAFETY: live scrollbar query with zero `PREVIEW` borrow held.
+                if unsafe { GetScrollInfo(hwnd, SB_VERT, &mut si) }.is_ok() {
+                    let cmd = SCROLLBAR_COMMAND((wparam.0 & 0xFFFF) as i32);
+                    let mut pos = si.nPos;
+                    match cmd {
+                        SB_LINEUP => pos -= 24,
+                        SB_LINEDOWN => pos += 24,
+                        SB_PAGEUP => pos -= si.nPage as i32,
+                        SB_PAGEDOWN => pos += si.nPage as i32,
+                        SB_THUMBTRACK => pos = si.nTrackPos,
+                        _ => {}
+                    }
+                    let max_pos = (si.nMax - si.nPage as i32 + 1).max(0);
+                    let clamped = pos.clamp(0, max_pos);
+                    PREVIEW.with(|cell| {
+                        if let Some(s) = cell.borrow_mut().as_mut().filter(|s| s.canvas == hwnd) {
+                            s.scroll_y = clamped;
                         }
-                        let max_pos = (si.nMax - si.nPage as i32 + 1).max(0);
-                        state.scroll_y = pos.clamp(0, max_pos);
-                        si.fMask = SIF_POS;
-                        si.nPos = state.scroll_y;
+                    });
+                    si.fMask = SIF_POS;
+                    si.nPos = clamped;
+                    // SAFETY: live child window; zero `PREVIEW` borrow held.
+                    unsafe {
                         SetScrollInfo(hwnd, SB_VERT, &si, true);
                         let _ = InvalidateRect(Some(hwnd), None, true);
                     }
@@ -290,23 +340,32 @@ unsafe extern "system" fn canvas_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
             WM_MOUSEWHEEL => {
                 let delta = ((wparam.0 >> 16) as i16) as i32;
                 let mut rc = RECT::default();
-                // SAFETY: live child window.
-                unsafe {
-                    let _ = GetClientRect(hwnd, &mut rc);
-                    let view_h = (rc.bottom - rc.top).max(1);
-                    let max_scroll = (state.content_h - view_h).max(0);
-                    state.scroll_y = (state.scroll_y - (delta / 120) * 48).clamp(0, max_scroll);
-                    let si = SCROLLINFO { cbSize: std::mem::size_of::<SCROLLINFO>() as u32, fMask: SIF_POS, nPos: state.scroll_y, ..Default::default() };
-                    SetScrollInfo(hwnd, SB_VERT, &si, true);
-                    let _ = InvalidateRect(Some(hwnd), None, true);
+                // SAFETY: live child window with zero `PREVIEW` borrow held.
+                let _ = unsafe { GetClientRect(hwnd, &mut rc) };
+                let view_h = (rc.bottom - rc.top).max(1);
+                let new_pos = PREVIEW.with(|cell| {
+                    let mut g = cell.borrow_mut();
+                    let s = g.as_mut().filter(|s| s.canvas == hwnd)?;
+                    let max_scroll = (s.content_h - view_h).max(0);
+                    s.scroll_y = (s.scroll_y - (delta / 120) * 48).clamp(0, max_scroll);
+                    Some(s.scroll_y)
+                });
+                if let Some(pos) = new_pos {
+                    let si = SCROLLINFO { cbSize: std::mem::size_of::<SCROLLINFO>() as u32, fMask: SIF_POS, nPos: pos, ..Default::default() };
+                    // SAFETY: live child window; zero `PREVIEW` borrow held.
+                    unsafe {
+                        SetScrollInfo(hwnd, SB_VERT, &si, true);
+                        let _ = InvalidateRect(Some(hwnd), None, true);
+                    }
                 }
                 LRESULT(0)
             }
             WM_NCDESTROY => {
-                // SAFETY: detach state pointer before teardown completes.
-                unsafe {
-                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                }
+                PREVIEW.with(|cell| {
+                    if let Some(s) = cell.borrow_mut().as_mut().filter(|s| s.canvas == hwnd) {
+                        s.canvas = HWND::default();
+                    }
+                });
                 LRESULT(0)
             }
             _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
@@ -316,16 +375,22 @@ unsafe extern "system" fn canvas_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
 
 unsafe extern "system" fn preview_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     guard::run(LRESULT(0), || {
-        // SAFETY: GWLP_USERDATA points to `PreviewState` during the modal loop.
-        let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut PreviewState;
-        if ptr.is_null() {
+        let ours = PREVIEW.with(|cell| cell.borrow().as_ref().is_some_and(|s| s.dlg == hwnd));
+        if !ours {
+            // SAFETY: non-matching or not-yet-registered window falls through to DefWindowProcW.
             return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
         }
-        let state = unsafe { &mut *ptr };
         match msg {
             WM_SIZE => {
+                let Some((canvas, btn_copy, btn_cancel)) = PREVIEW.with(|cell| {
+                    let g = cell.borrow();
+                    let s = g.as_ref().filter(|s| s.dlg == hwnd)?;
+                    Some((s.canvas, s.btn_copy, s.btn_cancel))
+                }) else {
+                    return LRESULT(0);
+                };
                 let mut rc = RECT::default();
-                // SAFETY: live window.
+                // SAFETY: live window and children; zero `PREVIEW` borrow held across MoveWindow.
                 unsafe {
                     let dpi = GetDpiForWindow(hwnd).max(96);
                     let _ = GetClientRect(hwnd, &mut rc);
@@ -334,11 +399,11 @@ unsafe extern "system" fn preview_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM,
                     let btn_h = scale(28, dpi);
                     let btn_y = rc.bottom - pad - btn_h;
                     let canvas_h = (btn_y - pad * 2).max(40);
-                    let _ = MoveWindow(state.canvas, pad, pad, (rc.right - pad * 2).max(100), canvas_h, true);
-                    let _ = MoveWindow(state.btn_copy, rc.right - pad - btn_w, btn_y, btn_w, btn_h, true);
-                    let _ = MoveWindow(state.btn_cancel, rc.right - pad * 2 - btn_w * 2, btn_y, btn_w, btn_h, true);
+                    let _ = MoveWindow(canvas, pad, pad, (rc.right - pad * 2).max(100), canvas_h, true);
+                    let _ = MoveWindow(btn_copy, rc.right - pad - btn_w, btn_y, btn_w, btn_h, true);
+                    let _ = MoveWindow(btn_cancel, rc.right - pad * 2 - btn_w * 2, btn_y, btn_w, btn_h, true);
                 }
-                update_canvas_scroll(state);
+                update_canvas_scroll();
                 LRESULT(0)
             }
             WM_COMMAND => {
@@ -346,17 +411,23 @@ unsafe extern "system" fn preview_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM,
                 let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
                 if code == BN_CLICKED {
                     if id == ID_BTN_COPY {
-                        let me = state.me;
-                        let clear_gen = state.snap.clear_gen;
-                        let _ = copy_diag_checked(Some(hwnd), &state.snap.text, clear_gen, || pipe::get_diag(me).map(|s| s.clear_gen));
-                        // SAFETY: post close to exit modal loop cleanly.
+                        let copied_args = PREVIEW.with(|cell| {
+                            let g = cell.borrow();
+                            let s = g.as_ref().filter(|s| s.dlg == hwnd)?;
+                            Some((Rc::clone(&s.me), s.snap.clear_gen, s.snap.text.clone()))
+                        });
+                        if let Some((me, clear_gen, text)) = copied_args {
+                            // P3: reject empty snapshots during recheck in addition to `clear_gen` mismatch.
+                            let _ = copy_diag_checked(Some(hwnd), &text, clear_gen, || pipe::get_diag(&me).filter(|s| !s.empty).map(|s| s.clear_gen));
+                        }
+                        // SAFETY: post close to exit modal loop cleanly; zero `PREVIEW` borrow held.
                         unsafe {
                             let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
                         }
                         return LRESULT(0);
                     }
                     if id == ID_BTN_CANCEL {
-                        // SAFETY: post close.
+                        // SAFETY: post close with zero `PREVIEW` borrow held.
                         unsafe {
                             let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
                         }
@@ -366,22 +437,32 @@ unsafe extern "system" fn preview_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM,
                 LRESULT(0)
             }
             WM_CLOSE => {
-                state.done = true;
-                // SAFETY: destroys modal dialog.
+                PREVIEW.with(|cell| {
+                    if let Some(s) = cell.borrow_mut().as_mut().filter(|s| s.dlg == hwnd) {
+                        s.done = true;
+                    }
+                });
+                // SAFETY: destroys modal dialog; zero `PREVIEW` borrow held so WM_DESTROY/WM_NCDESTROY re-entry is safe.
                 unsafe {
                     let _ = DestroyWindow(hwnd);
                 }
                 LRESULT(0)
             }
             WM_DESTROY => {
-                state.done = true;
+                PREVIEW.with(|cell| {
+                    if let Some(s) = cell.borrow_mut().as_mut().filter(|s| s.dlg == hwnd) {
+                        s.done = true;
+                    }
+                });
                 LRESULT(0)
             }
             WM_NCDESTROY => {
-                // SAFETY: detach state pointer before teardown completes.
-                unsafe {
-                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                }
+                PREVIEW.with(|cell| {
+                    if let Some(s) = cell.borrow_mut().as_mut().filter(|s| s.dlg == hwnd) {
+                        s.dlg = HWND::default();
+                        s.done = true;
+                    }
+                });
                 LRESULT(0)
             }
             _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
@@ -389,13 +470,96 @@ unsafe extern "system" fn preview_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM,
     })
 }
 
+/// Creates the preview dialog and its child controls (without showing or storing any `GWLP_USERDATA`).
+/// Returns `(dlg, canvas, btn_cancel, btn_copy)` on success.
+fn create_preview_windows(owner: Option<HWND>, hinst: HINSTANCE, ui_font: HFONT, dpi: u32, dark: bool) -> Option<(HWND, HWND, HWND, HWND)> {
+    register_preview_classes(hinst);
+    let w_px = scale(540, dpi);
+    let h_px = scale(400, dpi);
+    // SAFETY: Win32 popup and child control creation; zero `PREVIEW` borrow held.
+    unsafe {
+        let dlg = CreateWindowExW(
+            WS_EX_DLGMODALFRAME,
+            w!("ShanjieDiagPreviewDlg"),
+            w!("診斷紀錄預覽"),
+            WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN,
+            120,
+            120,
+            w_px,
+            h_px,
+            owner,
+            None,
+            Some(hinst),
+            None,
+        )
+        .ok()?;
+        let dark_val: i32 = i32::from(dark);
+        let _ = DwmSetWindowAttribute(dlg, DWMWA_USE_IMMERSIVE_DARK_MODE, (&dark_val as *const i32).cast::<c_void>(), std::mem::size_of::<i32>() as u32);
+
+        let canvas = CreateWindowExW(
+            Default::default(),
+            w!("ShanjieDiagCanvas"),
+            PCWSTR::null(),
+            WS_CHILD | WS_VISIBLE | WS_BORDER | WS_VSCROLL,
+            0,
+            0,
+            100,
+            100,
+            Some(dlg),
+            None,
+            Some(hinst),
+            None,
+        )
+        .unwrap_or_default();
+
+        let btn_cancel = CreateWindowExW(
+            Default::default(),
+            w!("BUTTON"),
+            w!("取消"),
+            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+            0,
+            0,
+            80,
+            28,
+            Some(dlg),
+            Some(HMENU(ID_BTN_CANCEL as *mut c_void)),
+            Some(hinst),
+            None,
+        )
+        .unwrap_or_default();
+        if !btn_cancel.0.is_null() {
+            let _ = SendMessageW(btn_cancel, WM_SETFONT, Some(WPARAM(ui_font.0 as usize)), Some(LPARAM(1)));
+        }
+
+        let btn_copy = CreateWindowExW(
+            Default::default(),
+            w!("BUTTON"),
+            w!("複製"),
+            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
+            0,
+            0,
+            80,
+            28,
+            Some(dlg),
+            Some(HMENU(ID_BTN_COPY as *mut c_void)),
+            Some(hinst),
+            None,
+        )
+        .unwrap_or_default();
+        if !btn_copy.0.is_null() {
+            let _ = SendMessageW(btn_copy, WM_SETFONT, Some(WPARAM(ui_font.0 as usize)), Some(LPARAM(1)));
+        }
+
+        Some((dlg, canvas, btn_cancel, btn_copy))
+    }
+}
+
 /// Displays the read-only non-selectable diagnostic preview dialog modally over `owner`.
-pub fn show_diag_preview(owner: HWND, me: &Facts, snap: DiagSnapshot, ui_font: HFONT, dark: bool) {
+pub fn show_diag_preview(owner: HWND, me: Rc<Facts>, snap: DiagSnapshot, ui_font: HFONT, dark: bool) {
     // SAFETY: Win32 modal popup lifecycle with balanced EnableWindow, DestroyWindow, and font cleanup.
     unsafe {
         let Ok(hmod) = GetModuleHandleW(None) else { return };
         let hinst = HINSTANCE(hmod.0);
-        register_preview_classes(hinst);
         let dpi = GetDpiForWindow(owner).max(96);
         let mono_font = CreateFontW(
             -scale(12, dpi),
@@ -413,106 +577,64 @@ pub fn show_diag_preview(owner: HWND, me: &Facts, snap: DiagSnapshot, ui_font: H
             FIXED_PITCH.0 as u32,
             w!("Consolas"),
         );
-        let text_with_crlf = to_crlf_utf16(&snap.text);
-        let mut state = Box::new(PreviewState {
-            me,
-            snap,
-            text_with_crlf,
-            mono_font,
-            ui_font,
-            canvas: HWND::default(),
-            btn_cancel: HWND::default(),
-            btn_copy: HWND::default(),
-            scroll_y: 0,
-            content_h: 0,
-            done: false,
-        });
-        let w_px = scale(540, dpi);
-        let h_px = scale(400, dpi);
-        let Ok(dlg) = CreateWindowExW(
-            WS_EX_DLGMODALFRAME,
-            w!("ShanjieDiagPreviewDlg"),
-            w!("診斷紀錄預覽"),
-            WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN,
-            120,
-            120,
-            w_px,
-            h_px,
-            Some(owner),
-            None,
-            Some(hinst),
-            None,
-        ) else {
+        let Some((dlg, canvas, btn_cancel, btn_copy)) = create_preview_windows(Some(owner), hinst, ui_font, dpi, dark) else {
             let _ = DeleteObject(HGDIOBJ(mono_font.0));
             return;
         };
-        let dark_val: i32 = i32::from(dark);
-        let _ = DwmSetWindowAttribute(dlg, DWMWA_USE_IMMERSIVE_DARK_MODE, (&dark_val as *const i32).cast::<c_void>(), std::mem::size_of::<i32>() as u32);
 
-        let state_ptr = (&mut *state as *mut PreviewState) as isize;
-        SetWindowLongPtrW(dlg, GWLP_USERDATA, state_ptr);
-
-        if let Ok(canvas) = CreateWindowExW(
-            Default::default(),
-            w!("ShanjieDiagCanvas"),
-            PCWSTR::null(),
-            WS_CHILD | WS_VISIBLE | WS_BORDER | WS_VSCROLL,
-            0,
-            0,
-            100,
-            100,
-            Some(dlg),
-            None,
-            Some(hinst),
-            None,
-        ) {
-            SetWindowLongPtrW(canvas, GWLP_USERDATA, state_ptr);
-            state.canvas = canvas;
-        }
-        if let Ok(b) = CreateWindowExW(
-            Default::default(),
-            w!("BUTTON"),
-            w!("取消"),
-            WS_CHILD | WS_VISIBLE | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_PUSHBUTTON as u32),
-            0,
-            0,
-            80,
-            28,
-            Some(dlg),
-            Some(HMENU(ID_BTN_CANCEL as *mut c_void)),
-            Some(hinst),
-            None,
-        ) {
-            let _ = SendMessageW(b, WM_SETFONT, Some(WPARAM(state.ui_font.0 as usize)), Some(LPARAM(1)));
-            state.btn_cancel = b;
-        }
-        if let Ok(b) = CreateWindowExW(
-            Default::default(),
-            w!("BUTTON"),
-            w!("複製"),
-            WS_CHILD | WS_VISIBLE | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
-            0,
-            0,
-            80,
-            28,
-            Some(dlg),
-            Some(HMENU(ID_BTN_COPY as *mut c_void)),
-            Some(hinst),
-            None,
-        ) {
-            let _ = SendMessageW(b, WM_SETFONT, Some(WPARAM(state.ui_font.0 as usize)), Some(LPARAM(1)));
-            state.btn_copy = b;
-        }
+        let text_with_crlf = to_crlf_utf16(&snap.text);
+        PREVIEW.with(|cell| {
+            *cell.borrow_mut() = Some(PreviewState {
+                me,
+                dlg,
+                canvas,
+                btn_cancel,
+                btn_copy,
+                snap,
+                text_with_crlf,
+                mono_font,
+                scroll_y: 0,
+                content_h: 0,
+                done: false,
+            });
+        });
 
         let _ = EnableWindow(owner, false);
         let _ = ShowWindow(dlg, SW_SHOW);
-        // Trigger initial layout.
+        // Trigger initial layout (with zero `PREVIEW` borrow held).
         let _ = SendMessageW(dlg, WM_SIZE, Some(WPARAM(0)), Some(LPARAM(0)));
 
         let mut msg = MSG::default();
-        while !state.done && GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        let mut quit_code: Option<i32> = None;
+        loop {
+            let done = PREVIEW.with(|cell| cell.borrow().as_ref().is_none_or(|s| s.done));
+            if done {
+                break;
+            }
+            let r = GetMessageW(&mut msg, None, 0, 0).0;
+            if r == 0 {
+                // WM_QUIT arrived while modal dialog was open: tear down cleanly and re-post for outer loop.
+                quit_code = Some(msg.wParam.0 as i32);
+                break;
+            }
+            if r < 0 {
+                break;
+            }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
+        }
+
+        let live_dlg = PREVIEW.with(|cell| cell.borrow().as_ref().map(|s| s.dlg).filter(|h| !h.0.is_null()));
+        if let Some(d) = live_dlg {
+            if IsWindow(Some(d)).as_bool() {
+                let _ = DestroyWindow(d);
+            }
+        }
+        PREVIEW.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
+        if let Some(code) = quit_code {
+            PostQuitMessage(code);
         }
 
         let _ = EnableWindow(owner, true);
@@ -524,8 +646,10 @@ pub fn show_diag_preview(owner: HWND, me: &Facts, snap: DiagSnapshot, ui_font: H
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::token;
     use std::sync::{Mutex, PoisonError};
     use windows::Win32::System::DataExchange::{GetClipboardData, IsClipboardFormatAvailable};
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongPtrW, GWLP_USERDATA};
 
     static CLIP_LOCK: Mutex<()> = Mutex::new(());
 
@@ -561,6 +685,51 @@ mod tests {
             }
             let _ = EmptyClipboard();
             let _ = CloseClipboard();
+        }
+    }
+
+    /// Finding 1 regression: preview dialog and canvas NEVER store raw pointers in `GWLP_USERDATA`,
+    /// and re-entrant `WM_SIZE` / `WM_CLOSE` -> `DestroyWindow` -> `WM_DESTROY`/`WM_NCDESTROY` do not alias or panic.
+    #[test]
+    fn preview_window_uses_thread_local_and_leaves_gwlp_userdata_zero() {
+        let me = Rc::new(token::process_facts().expect("own token"));
+        // SAFETY: hidden test popup created and destroyed cleanly on this thread.
+        unsafe {
+            let hinst = HINSTANCE(GetModuleHandleW(None).expect("hmod").0);
+            let (dlg, canvas, btn_cancel, btn_copy) = create_preview_windows(None, hinst, HFONT::default(), 96, false).expect("create hidden preview");
+            let snap = DiagSnapshot { clear_gen: 1, empty: false, text: "line1\nline2\n".encode_utf16().collect() };
+            let text_with_crlf = to_crlf_utf16(&snap.text);
+            PREVIEW.with(|cell| {
+                *cell.borrow_mut() = Some(PreviewState {
+                    me,
+                    dlg,
+                    canvas,
+                    btn_cancel,
+                    btn_copy,
+                    snap,
+                    text_with_crlf,
+                    mono_font: HFONT::default(),
+                    scroll_y: 0,
+                    content_h: 0,
+                    done: false,
+                });
+            });
+
+            assert_eq!(GetWindowLongPtrW(dlg, GWLP_USERDATA), 0, "preview dialog GWLP_USERDATA must be 0");
+            assert_eq!(GetWindowLongPtrW(canvas, GWLP_USERDATA), 0, "preview canvas GWLP_USERDATA must be 0");
+
+            // Exercise re-entrant layout (`preview_wnd_proc` WM_SIZE -> MoveWindow(canvas) -> canvas_wnd_proc)
+            // and re-entrant teardown (`WM_CLOSE` -> `DestroyWindow` -> `WM_DESTROY` / `WM_NCDESTROY`).
+            let _ = SendMessageW(dlg, WM_SIZE, Some(WPARAM(0)), Some(LPARAM(0)));
+            let _ = SendMessageW(dlg, WM_CLOSE, Some(WPARAM(0)), Some(LPARAM(0)));
+
+            PREVIEW.with(|cell| {
+                let g = cell.borrow();
+                assert!(g.as_ref().is_some_and(|s| s.done && s.dlg.0.is_null() && s.canvas.0.is_null()));
+            });
+            PREVIEW.with(|cell| {
+                *cell.borrow_mut() = None;
+            });
         }
     }
 }

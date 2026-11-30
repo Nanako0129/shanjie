@@ -388,7 +388,10 @@ fn serve(p: &Pipe, conn: u64, sctx: &ServerCtx) {
         timing::record(timing::EV_HOST_APPCONTAINER, 1, 1);
     }
     // W1-02: host derives sanitized process basename strictly from verified `client.pid`, never `Hello.app_id`.
-    diag::record_app_switch(&diag::process_basename(client.pid));
+    // Skip recording `shanjie-settings.exe` itself so opening/focusing/polling settings never fabricates diag entries.
+    if !pid_image_matches(client.pid, &sctx.settings_exe) {
+        diag::record_app_switch(&diag::process_basename(client.pid));
+    }
     if !send(p, seq, &ServerMsg::Welcome { build_hash: proto::BUILD_HASH, config: engine::client_config() }) {
         return;
     }
