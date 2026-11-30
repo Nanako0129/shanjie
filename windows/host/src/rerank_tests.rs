@@ -847,17 +847,17 @@ fn async_prediction_triggers_poll_order_zero_cand_and_no_change() {
     idle();
     pred_idle();
 
-    // 3. Trigger 3 (`pick`).
+    // 3. Trigger 3 (`pick`): calls `shanjie_engine_pred_take` and clears the passive row.
     let o_ni = type_keys(a, "s u 3");
     let _ = if o_ni.pred_pending { wait_pred_snapshot(a, 0).1 } else { o_ni };
-    let t_before_pick = probe::PRED_TAKES.load(Ordering::SeqCst);
+    let t_before_pick = probe::PRED_TAKE_CALLS.load(Ordering::SeqCst);
     let picked = match engine::pick(a, 0) {
         Answer::Out(o) => o,
         Answer::Busy => fail("pick failed unexpectedly: Busy"),
         Answer::NotReady => fail("pick failed unexpectedly: NotReady"),
     };
     check(picked.ran && !picked.core_error && !picked.preedit.is_empty(), "engine::pick selects passive prediction");
-    check(probe::PRED_TAKES.load(Ordering::SeqCst) > t_before_pick, "engine::pick triggers pred_take");
+    check(probe::PRED_TAKE_CALLS.load(Ordering::SeqCst) > t_before_pick && !picked.pred_pending && picked.candidates.is_empty(), "engine::pick invokes pred_take and clears passive row");
     engine::release(a);
     idle();
     pred_idle();
@@ -931,7 +931,7 @@ fn pick_semantics_no_catch_up_and_error_handling() {
         pre_rerank_pred0 = pred_snap.candidates[0].clone();
 
         let waits_before = probe::ENTER_WAITS.load(Ordering::SeqCst);
-        let t_before = probe::PRED_TAKES.load(Ordering::SeqCst);
+        let t_before = probe::PRED_TAKE_CALLS.load(Ordering::SeqCst);
         let picked = match engine::pick(a, 0) {
             Answer::Out(o) => o,
             Answer::Busy => fail("pick with RR in flight failed: Busy"),
@@ -940,7 +940,7 @@ fn pick_semantics_no_catch_up_and_error_handling() {
         check(probe::ENTER_WAITS.load(Ordering::SeqCst) == waits_before, "engine::pick NEVER calls catch_up()");
         check(picked.ran && !picked.core_error && picked.handled, "pick succeeds while RR is still gated");
         check(picked.preedit.ends_with(&pre_rerank_pred0) || picked.commit.ends_with(&pre_rerank_pred0) || !picked.preedit.is_empty(), "pick used pre-rerank prediction");
-        check(probe::PRED_TAKES.load(Ordering::SeqCst) > t_before, "pick triggers pred_take");
+        check(probe::PRED_TAKE_CALLS.load(Ordering::SeqCst) > t_before, "pick invokes pred_take");
     }
     idle();
     pred_idle();
