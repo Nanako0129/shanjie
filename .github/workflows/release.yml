@@ -1022,8 +1022,8 @@ jobs:
             'SIGNPATH_SIGNING_POLICY_SLUG_BINARIES',
             'SIGNPATH_SIGNING_POLICY_SLUG_MSI'
           )
-          $present = @($names | Where-Object { -not [string]::IsNullOrWhiteSpace((Get-Item "Env:$_" -ErrorAction SilentlyContinue).Value) })
-          $missing = @($names | Where-Object { [string]::IsNullOrWhiteSpace((Get-Item "Env:$_" -ErrorAction SilentlyContinue).Value) })
+          $present = @($names | Where-Object { -not [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($_)) })
+          $missing = @($names | Where-Object { [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($_)) })
           if ($present.Count -eq 0) {
             Write-Host 'SignPath secrets/variables are not configured in the release Environment; skipping Windows signing without blocking macOS release.'
             'enabled=false' | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
@@ -1121,8 +1121,9 @@ jobs:
             $sig = Get-AuthenticodeSignature -LiteralPath $p
             if ($sig.Status -ne 'Valid') { throw "$name Authenticode status is $($sig.Status)" }
             if ($null -eq $sig.TimeStamperCertificate) { throw "$name has no RFC3161 timestamp certificate" }
-            if ($null -eq $sig.SignerCertificate -or $sig.SignerCertificate.Subject -notmatch 'SignPath Foundation') {
-              throw "$name signer subject mismatch: $($sig.SignerCertificate.Subject)"
+            $subj = if ($null -ne $sig.SignerCertificate) { $sig.SignerCertificate.Subject } else { '<null>' }
+            if ($null -eq $sig.SignerCertificate -or $subj -notmatch 'SignPath Foundation') {
+              throw "$name signer subject mismatch: $subj"
             }
             $vi = [Diagnostics.FileVersionInfo]::GetVersionInfo($p)
             if ($vi.ProductName -cne '善解輸入法' -or $vi.ProductVersion -cne $env:VERSION) {
@@ -1214,7 +1215,7 @@ jobs:
             $got = (Get-FileHash -Algorithm SHA256 -LiteralPath $p).Hash.ToLowerInvariant()
             if ($got -cne $want[$name]) { throw "$name signed SHA-256 mismatch: got $got, expected $($want[$name])" }
             $sig = Get-AuthenticodeSignature -LiteralPath $p
-            if ($sig.Status -ne 'Valid' -or $null -eq $sig.TimeStamperCertificate -or $sig.SignerCertificate.Subject -notmatch 'SignPath Foundation') {
+            if ($sig.Status -ne 'Valid' -or $null -eq $sig.TimeStamperCertificate -or $null -eq $sig.SignerCertificate -or $sig.SignerCertificate.Subject -notmatch 'SignPath Foundation') {
               throw "$name failed Authenticode verification before MSI packing"
             }
           }
@@ -1273,7 +1274,7 @@ jobs:
           Set-StrictMode -Version Latest
           $ErrorActionPreference = 'Stop'
           foreach ($n in 'SIGNPATH_API_TOKEN', 'SIGNPATH_ORGANIZATION_ID', 'SIGNPATH_PROJECT_SLUG', 'SIGNPATH_SIGNING_POLICY_SLUG_MSI') {
-            if ([string]::IsNullOrWhiteSpace((Get-Item "Env:$n" -ErrorAction SilentlyContinue).Value)) {
+            if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($n))) {
               throw "error: $n is empty in the release Environment"
             }
           }
@@ -1326,8 +1327,9 @@ jobs:
           $sig = Get-AuthenticodeSignature -LiteralPath $p
           if ($sig.Status -ne 'Valid') { throw "MSI Authenticode status is $($sig.Status)" }
           if ($null -eq $sig.TimeStamperCertificate) { throw 'MSI has no RFC3161 timestamp certificate' }
-          if ($null -eq $sig.SignerCertificate -or $sig.SignerCertificate.Subject -notmatch 'SignPath Foundation') {
-            throw "MSI signer subject mismatch: $($sig.SignerCertificate.Subject)"
+          $subj = if ($null -ne $sig.SignerCertificate) { $sig.SignerCertificate.Subject } else { '<null>' }
+          if ($null -eq $sig.SignerCertificate -or $subj -notmatch 'SignPath Foundation') {
+            throw "MSI signer subject mismatch: $subj"
           }
           $sha = (Get-FileHash -Algorithm SHA256 -LiteralPath $p).Hash.ToLowerInvariant()
           $line = "$sha  $($env:MSI_NAME)"

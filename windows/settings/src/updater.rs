@@ -388,6 +388,40 @@ pub fn notification_text(ver: (u16, u16, u16)) -> (&'static str, String) {
     )
 }
 
+/// Accepts ONLY HTTP 200 OK; any 3xx redirect (e.g. 302) or 4xx/5xx fails without reading a body (W9-03).
+pub fn validate_http_status(status: u32) -> Result<(), u32> {
+    if status == 200 {
+        Ok(())
+    } else {
+        Err(status)
+    }
+}
+
+/// Streams chunked/arbitrary response bytes with a hard `MAX_MANIFEST_BYTES` (16 KiB) cap and total deadline (W9-03).
+pub fn read_bounded_body<F>(deadline: std::time::Instant, mut next_chunk: F) -> Result<Vec<u8>, u32>
+where
+    F: FnMut(&mut [u8]) -> Result<usize, u32>,
+{
+    let mut body = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        if std::time::Instant::now() > deadline {
+            return Err(12002); // ERROR_WINHTTP_TIMEOUT
+        }
+        let remaining = MAX_MANIFEST_BYTES.saturating_sub(body.len());
+        let cap = buf.len().min(remaining + 1);
+        let got = next_chunk(&mut buf[..cap])?;
+        if got == 0 {
+            break;
+        }
+        if body.len().saturating_add(got) > MAX_MANIFEST_BYTES {
+            return Err(WIN32_ERROR_INVALID_PARAMETER);
+        }
+        body.extend_from_slice(&buf[..got]);
+    }
+    Ok(body)
+}
+
 #[cfg(windows)]
 mod win_impl {
     use super::*;
@@ -456,8 +490,19 @@ mod win_impl {
 
     /// Hardened WinHTTP GET returning raw body bytes up to `MAX_MANIFEST_BYTES` (W9-03).
     pub fn fetch_https_manifest(url: &str) -> Result<Vec<u8>, u32> {
+        fetch_https_manifest_with_timeouts(url, 5000, 5000, 5000, 10_000, TOTAL_HTTP_BUDGET)
+    }
+
+    pub(crate) fn fetch_https_manifest_with_timeouts(
+        url: &str,
+        resolve_ms: i32,
+        connect_ms: i32,
+        send_ms: i32,
+        receive_ms: i32,
+        total_budget: Duration,
+    ) -> Result<Vec<u8>, u32> {
         let parsed = parse_https_url(url).ok_or(WIN32_ERROR_INVALID_PARAMETER)?;
-        let deadline = Instant::now() + TOTAL_HTTP_BUDGET;
+        let deadline = Instant::now() + total_budget;
 
         // SAFETY: static agent string, AUTOMATIC_PROXY, no proxy bypass, synchronous mode.
         let session = unsafe { WinHttpOpen(w!("Shanjie-Updater"), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), 0) };
@@ -466,9 +511,9 @@ mod win_impl {
         }
         let session = WinHttpHandle(session);
 
-        // Hard timeouts: resolve 5s, connect 5s, send 5s, receive 10s.
+        // Hard timeouts: resolve 5s, connect 5s, send 5s, receive 10s (overridable in tests).
         // SAFETY: live session handle.
-        unsafe { WinHttpSetTimeouts(session.0, 5000, 5000, 5000, 10_000) }.map_err(|e| win32_err(&e))?;
+        unsafe { WinHttpSetTimeouts(session.0, resolve_ms, connect_ms, send_ms, receive_ms) }.map_err(|e| win32_err(&e))?;
 
         // TLS 1.2 + TLS 1.3, with explicit Win10 22H2 ERROR_INVALID_PARAMETER fallback to TLS 1.2 only.
         choose_tls_protocol(|flags| set_option_u32(session.0, WINHTTP_OPTION_SECURE_PROTOCOLS, flags))?;
@@ -519,9 +564,7 @@ mod win_impl {
             )
         }
         .map_err(|e| win32_err(&e))?;
-        if status != 200 {
-            return Err(status);
-        }
+        validate_http_status(status)?;
 
         // Fast-reject declared Content-Length > MAX_MANIFEST_BYTES.
         let mut clen: u32 = 0;
@@ -544,37 +587,19 @@ mod win_impl {
             return Err(WIN32_ERROR_INVALID_PARAMETER);
         }
 
-        let mut body = Vec::new();
-        let mut chunk = [0u8; 4096];
-        loop {
-            if Instant::now() > deadline {
-                return Err(12002); // ERROR_WINHTTP_TIMEOUT
-            }
+        read_bounded_body(deadline, |dst| {
             let mut avail: u32 = 0;
             // SAFETY: live request handle.
             unsafe { WinHttpQueryDataAvailable(req.0, &mut avail) }.map_err(|e| win32_err(&e))?;
             if avail == 0 {
-                break;
+                return Ok(0);
             }
-            let remaining = MAX_MANIFEST_BYTES.saturating_sub(body.len());
-            if remaining == 0 {
-                // More data available beyond hard 16 KiB limit -> abort immediately!
-                return Err(WIN32_ERROR_INVALID_PARAMETER);
-            }
-            // Ask for up to `min(chunk.len(), remaining + 1)` so an overflow of even 1 byte is detected immediately.
-            let want = (avail as usize).min(chunk.len()).min(remaining + 1) as u32;
+            let want = (avail as usize).min(dst.len()) as u32;
             let mut got: u32 = 0;
-            // SAFETY: `chunk` holds at least `want` bytes.
-            unsafe { WinHttpReadData(req.0, chunk.as_mut_ptr().cast(), want, &mut got) }.map_err(|e| win32_err(&e))?;
-            if got == 0 {
-                break;
-            }
-            if body.len() + (got as usize) > MAX_MANIFEST_BYTES {
-                return Err(WIN32_ERROR_INVALID_PARAMETER);
-            }
-            body.extend_from_slice(&chunk[..got as usize]);
-        }
-        Ok(body)
+            // SAFETY: `dst` holds at least `want` bytes.
+            unsafe { WinHttpReadData(req.0, dst.as_mut_ptr().cast(), want, &mut got) }.map_err(|e| win32_err(&e))?;
+            Ok(got as usize)
+        })
     }
 
     pub fn now_unix() -> u64 {
@@ -976,13 +1001,52 @@ mod tests {
         assert!(!is_newer((1, 2, 2), (1, 2, 3)));
     }
 
+    #[test]
+    fn http_status_rejects_302_and_non_200_and_chunked_reader_enforces_16kib_and_deadline() {
+        // W9-03: HTTP 200 accepted; 302 redirect and any non-200 status rejected without reading body.
+        assert!(validate_http_status(200).is_ok());
+        for bad in [204, 301, 302, 303, 307, 308, 400, 403, 404, 500, 502] {
+            assert_eq!(validate_http_status(bad), Err(bad), "status {bad} must be rejected");
+        }
+
+        // Exact 16 KiB across chunked reads succeeds.
+        let future = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut chunks_ok = vec![vec![b'a'; 4096]; 4].into_iter();
+        let got = read_bounded_body(future, |dst| match chunks_ok.next() {
+            Some(c) => {
+                let n = c.len().min(dst.len());
+                dst[..n].copy_from_slice(&c[..n]);
+                Ok(n)
+            }
+            None => Ok(0),
+        })
+        .expect("exact 16 KiB chunked body succeeds");
+        assert_eq!(got.len(), MAX_MANIFEST_BYTES);
+
+        // 16 KiB + 1 byte chunked stream MUST abort immediately with INVALID_PARAMETER.
+        let mut chunks_over = vec![vec![b'a'; 4096], vec![b'b'; 4096], vec![b'c'; 4096], vec![b'd'; 4096], vec![b'e'; 1]].into_iter();
+        let err = read_bounded_body(future, |dst| match chunks_over.next() {
+            Some(c) => {
+                let n = c.len().min(dst.len());
+                dst[..n].copy_from_slice(&c[..n]);
+                Ok(n)
+            }
+            None => Ok(0),
+        });
+        assert_eq!(err, Err(WIN32_ERROR_INVALID_PARAMETER), "chunked body > 16 KiB must abort");
+
+        // Expired deadline returns ERROR_WINHTTP_TIMEOUT (12002) without looping.
+        let past = std::time::Instant::now() - std::time::Duration::from_millis(1);
+        assert_eq!(read_bounded_body(past, |_| Ok(1)), Err(12002));
+    }
+
     #[cfg(windows)]
     #[test]
-    fn winhttp_rejects_untrusted_tls_and_non_https() {
+    fn winhttp_rejects_untrusted_tls_enforces_timeout_and_non_https() {
         // Non-HTTPS is rejected before WinHTTP is even opened.
         assert!(fetch_https_manifest("http://127.0.0.1:1/windows-update.txt").is_err());
 
-        // Local TCP listener speaking plain HTTP (302 redirect) on an HTTPS request MUST fail TLS handshake (never follows 302).
+        // 1. Local TCP listener speaking plain HTTP 302 on an HTTPS request MUST fail TLS handshake (never follows 302).
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind localhost");
         let port = listener.local_addr().unwrap().port();
         let handle = std::thread::spawn(move || {
@@ -993,5 +1057,29 @@ mod tests {
         });
         assert!(fetch_https_manifest(&format!("https://127.0.0.1:{port}/windows-update.txt")).is_err());
         let _ = handle.join();
+
+        // 2. Silent TCP peer MUST fail promptly via WinHttpSetTimeouts (never hangs indefinitely).
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").expect("bind silent localhost");
+        let silent_port = silent.local_addr().unwrap().port();
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let silent_thread = std::thread::spawn(move || {
+            if let Ok((_conn, _)) = silent.accept() {
+                let _ = rx.recv_timeout(std::time::Duration::from_secs(5));
+            }
+        });
+        let t0 = std::time::Instant::now();
+        let res = fetch_https_manifest_with_timeouts(
+            &format!("https://127.0.0.1:{silent_port}/windows-update.txt"),
+            300,
+            300,
+            300,
+            400,
+            std::time::Duration::from_millis(1000),
+        );
+        let elapsed = t0.elapsed();
+        let _ = tx.send(());
+        let _ = silent_thread.join();
+        assert!(res.is_err(), "silent peer must fail with timeout");
+        assert!(elapsed < std::time::Duration::from_secs(4), "timeout must fire promptly, got {elapsed:?}");
     }
 }

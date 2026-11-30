@@ -1620,7 +1620,7 @@ fn handle_pane_command(id: usize, code: u32) {
                 Some(st.hwnd.0 as usize)
             });
             if let Some(raw_hwnd) = target_hwnd {
-                let _ = std::thread::Builder::new().spawn(move || {
+                let spawned = std::thread::Builder::new().spawn(move || {
                     guard::run((), || {
                         let res = updater::check_now();
                         {
@@ -1633,6 +1633,13 @@ fn handle_pane_command(id: usize, code: u32) {
                         }
                     });
                 });
+                if spawned.is_err() {
+                    APP.with(|cell| {
+                        if let Some(st) = cell.borrow_mut().as_mut() {
+                            st.checking_update = false;
+                        }
+                    });
+                }
             }
         }
         ID_ABOUT_DOWNLOAD => {

@@ -41,7 +41,7 @@ mod win_impl {
     use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
     use windows::core::{w, PCWSTR, PWSTR};
-    use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, WAIT_OBJECT_0};
+    use windows::Win32::Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, HANDLE, WAIT_OBJECT_0};
     use windows::Win32::Security::{TOKEN_DUPLICATE, TOKEN_QUERY};
     use windows::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
     use windows::Win32::System::Registry::{RegQueryValueExW, HKEY, KEY_READ, REG_DWORD, REG_QWORD, REG_VALUE_TYPE};
@@ -73,8 +73,10 @@ mod win_impl {
             return (true, 0);
         };
         let subkey = format!(r"{}\Update", IDS.settings_key);
-        let Ok(key) = settings_reg::open_path_nolink(hkcu.0, &subkey, KEY_READ) else {
-            return (true, 0);
+        let key = match settings_reg::open_path_nolink(hkcu.0, &subkey, KEY_READ) {
+            Ok(k) => k,
+            Err(rc) if rc == ERROR_FILE_NOT_FOUND || rc == ERROR_PATH_NOT_FOUND => return (true, 0),
+            Err(_) => return (false, 0),
         };
         let auto_check = query_dword(key.0, w!("UpdateAutoCheck")).map_or(true, |v| v != 0);
         let last_check = query_qword(key.0, w!("UpdateLastCheck")).unwrap_or(0);
