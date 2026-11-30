@@ -618,7 +618,7 @@ fn hot_reload_key_scheme_rerank_packs_and_rebuild_failure() {
 #[test]
 fn all_five_packs_default_mask_29_and_hot_switch_via_shared() {
     // Representative unique words from data/packs/{acg,it,meme,beauty,quotes}-add.tsv:
-    const ACG_KEYS: &str = "g p 6 u . 6 g 3"; // ㄕㄣˊ-ㄧㄡˊ-ㄕˇ -> 榊遊矢
+    const ACG_KEYS: &str = "x j i 6 v m 0 6 g . 3 x u 3 r u 0 4"; // ㄌㄨㄛˊ-ㄒㄩㄢˊ-ㄕㄡˇ-ㄌㄧˇ-ㄐㄧㄢˋ -> 螺旋手裡劍
     const IT_KEYS: &str = "u / 6 a j 4 1 l 3 c j 4 f u 4"; // ㄧㄥˊ-ㄇㄨˋ-ㄅㄠˇ-ㄏㄨˋ-ㄑㄧˋ -> 螢幕保護器
     const MEME_KEYS: &str = "d k 3 u 3 n k 4 n k 4"; // ㄎㄜˇ-ㄧˇ-ㄙㄜˋ-ㄙㄜˋ -> 可以色色
     const BEAUTY_KEYS: &str = "a o 6 h 9 3 e l space"; // ㄇㄟˊ-ㄘㄞˇ-ㄍㄠ -> 眉彩膏
@@ -643,7 +643,7 @@ fn all_five_packs_default_mask_29_and_hot_switch_via_shared() {
         let (shown, sent, _) = direct_cold.typed(QUOTES_KEYS);
         check(shown != w("馬冬梅") && sent != w("馬冬梅"), "cold default mask 29 keeps quotes pack off");
         let (shown, sent, _) = direct_cold.typed(ACG_KEYS);
-        check(shown == w("榊遊矢") && sent == w("榊遊矢"), "cold default mask 29 decodes ACG word");
+        check(shown == w("螺旋手裡劍") && sent == w("螺旋手裡劍"), "cold default mask 29 decodes ACG word");
         let (shown, sent, _) = direct_cold.typed(IT_KEYS);
         check(shown == w("螢幕保護器") && sent == w("螢幕保護器"), "cold default mask 29 decodes IT word");
     }
