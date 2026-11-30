@@ -38,10 +38,12 @@ enum TestData {
     static let lexiconBinName = "lexicon-core.sjlx"
 
     /// lexicon-core.sjlx built once per test process from the repository's texts by the evaluation CLI, as scripts/build-app.sh builds the app's
-    /// (`shanjie-eval lexbin build`); nil when the CLI is not built or fails (the tests that need it then fail with `lexiconBinProblem`).
+    /// (`shanjie-eval lexbin build`); nil when the CLI is not built or fails (the tests that need it then fail with `lexiconBinProblem`). One fixed
+    /// path in the build folder, so runs leave no copies behind: the CLI writes a new file and renames it over the old one, so parallel test
+    /// processes (the same bytes) never see a half-written file, and an engine that mapped the old one keeps reading it.
     static let lexiconBin: URL? = {
         let cli = repo.appendingPathComponent("target/release/shanjie-eval")
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("shanjie-tests-lexbin-\(UUID().uuidString)", isDirectory: true)
+        let dir = repo.appendingPathComponent("target/swift-tests", isDirectory: true)
         let out = dir.appendingPathComponent(lexiconBinName)
         guard FileManager.default.isExecutableFile(atPath: cli.path),
               (try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)) != nil else { return nil }
