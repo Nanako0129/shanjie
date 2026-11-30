@@ -1064,7 +1064,9 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel::<()>();
         let silent_thread = std::thread::spawn(move || {
             if let Ok((_conn, _)) = silent.accept() {
-                let _ = rx.recv_timeout(std::time::Duration::from_secs(5));
+                // Hold the connection strictly longer than the test's 10 s ceiling so the test
+                // proves WinHttpSetTimeouts aborted the handshake rather than a peer socket close.
+                let _ = rx.recv_timeout(std::time::Duration::from_secs(15));
             }
         });
         let t0 = std::time::Instant::now();
@@ -1077,9 +1079,10 @@ mod tests {
             std::time::Duration::from_millis(1000),
         );
         let elapsed = t0.elapsed();
-        let _ = tx.send(());
+        let peer_still_open = tx.send(()).is_ok();
         let _ = silent_thread.join();
         assert!(res.is_err(), "silent peer must fail with timeout");
+        assert!(peer_still_open, "peer must still be holding the socket open when WinHTTP times out (elapsed {elapsed:?})");
         assert!(elapsed < std::time::Duration::from_secs(10), "timeout must fire promptly, got {elapsed:?}");
     }
 }
