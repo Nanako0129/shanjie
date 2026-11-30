@@ -112,6 +112,7 @@ impl Engine {
     /// Test and tool hook: the table (shared across engines), or none.
     #[doc(hidden)]
     pub fn set_digit_table(&mut self, table: Option<Arc<DigitTable>>) {
+        self.catch_up_pred(); // docs/spec/prediction.md §12.4: the digit table is read by the row (`digits_active`, the digit queries) and the row stays; an owed row is computed first
         self.digit_table = table;
         self.digit_cache = None;
     }

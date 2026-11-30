@@ -1,5 +1,5 @@
 //! Measurement probe for the prediction row (feature `pred-probe`, off by default; contract pred-latency §3.1): at each of the
-//! ten `recompute_pred` call sites the engine records the call's time, how many starts it queried, each start's `predict_*_capped`
+//! ten `recompute_pred` call sites (and, since `set_pred_async`, at the eleventh, the catch-up of an owed row) the engine records the call's time, how many starts it queried, each start's `predict_*_capped`
 //! time and kind, whether it ran the `PREDICT_SCAN` limit, and the unfinished symbols. The records sit on the engine; the probe
 //! (`core/examples/pred_probe.rs`) reads them with `pred_probe_take`. Nothing here is in the shipping build.
 
@@ -33,7 +33,8 @@ pub struct PredStart {
 #[derive(Clone, Debug)]
 pub struct PredCall {
     /// The call site: `rerank_apply`, `set_prediction`, `set_candidate_length_cap`, `end_run_then`, `key`, `forget_pred`, `pick`,
-    /// `forget_window`, `settle_with`, `drun_boundary`.
+    /// `forget_window`, `settle_with`, `drun_boundary`, and `catch_up` (a key, a pick or a setting computing a row that `set_pred_async` left owed). With
+    /// `set_pred_async` the sites `key`, `pick` and `rerank_apply` time the plan only (`nanos`, no `recs`): the queries run in `PredJob::run`.
     pub site: &'static str,
     /// Wall time of the whole call, `clear_pred` included.
     pub nanos: u64,
@@ -94,7 +95,11 @@ impl Engine {
     }
 
     pub(super) fn pred_probe_rec(&self, kind: PredKind, t: Instant, scan: bool, pa: bool) {
-        let nanos = t.elapsed().as_nanos() as u64;
+        self.pred_probe_push(kind, t.elapsed().as_nanos() as u64, scan, pa);
+    }
+
+    /// One query's record from a time measured elsewhere (`PredJob::run` measures its queries on its own thread; `finish_pred` records them).
+    pub(super) fn pred_probe_push(&self, kind: PredKind, nanos: u64, scan: bool, pa: bool) {
         if let Some(c) = self.pred_probe.borrow_mut().cur.as_mut() {
             c.recs.push(PredStart { kind, nanos, scan, pa });
         }
@@ -136,5 +141,80 @@ impl Engine {
     #[doc(hidden)]
     pub fn pred_probe_row(&self) -> (Vec<(String, Vec<String>, usize)>, Option<usize>) {
         (self.pred.iter().map(|p| (p.word.clone(), p.reading.clone(), p.start)).collect(), self.pred_sel)
+    }
+}
+
+// ---------- the comparison of the "drop" timing (contract pred-latency-2 §3 item 3) ----------
+
+/// Whether an event read the prediction row, for the comparison below: a key, pick or setting got past a catch-up point (`Engine::pred_catch_ups` went up
+/// during it) and left the row not owed. A typing key re-plans the row and leaves it owed, and so does `apply_rerank`; their row is empty under the drop
+/// timing and the synchronous run's is not, so they are not compared. Tab, the keys that open the window, a digit pick, `pick`, ⌘⌫ and every key that gives the
+/// caught-up row back (`nothing(old)`) end with the row computed: those are.
+pub fn reads_row(catch_ups_before: u64, catch_ups_after: u64, pending_after: bool) -> bool {
+    catch_ups_after > catch_ups_before && !pending_after
+}
+
+/// What `compare_drop` found.
+#[derive(Debug, PartialEq, Eq)]
+pub struct DropCmp {
+    /// The drop run's events that read the row (their line ends with the flag 1).
+    pub compared: usize,
+    /// Of those, the `pass`, `row` and `seq` of each whose line differs from the synchronous run's, or has no such line there.
+    pub mismatches: Vec<(String, String, String)>,
+}
+
+/// Compares the two `arm<N>-<P>*.pred.txt` files of one arm. A line of the synchronous run is `pass row seq event selected items` (tab separated, in
+/// `pred_probe.rs` of the example); a line of the drop run has the flag of `reads_row` (0 or 1) as a seventh field. Only lines flagged 1 are compared, with
+/// the synchronous run's line of the same `pass row seq`, in their first six fields.
+pub fn compare_drop(sync: &str, drop: &str) -> DropCmp {
+    let key = |f: &[&str]| (f[0].to_string(), f[1].to_string(), f[2].to_string());
+    let mut by_key = std::collections::HashMap::new();
+    for l in sync.lines() {
+        let f: Vec<&str> = l.split('\t').collect();
+        if f.len() >= 6 {
+            by_key.insert(key(&f), f[..6].join("\t"));
+        }
+    }
+    let mut out = DropCmp { compared: 0, mismatches: Vec::new() };
+    for l in drop.lines() {
+        let f: Vec<&str> = l.split('\t').collect();
+        if f.len() != 7 || f[6] != "1" {
+            continue;
+        }
+        out.compared += 1;
+        if by_key.get(&key(&f)) != Some(&f[..6].join("\t")) {
+            out.mismatches.push(key(&f));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_events_that_read_the_row_and_left_it_computed_are_flagged() {
+        assert!(reads_row(3, 4, false), "Tab: caught up, then entered the row");
+        assert!(!reads_row(3, 3, false), "a key that never met an owed row");
+        assert!(!reads_row(3, 4, true), "a typing key or apply_rerank: caught up, then planned again");
+        assert!(!reads_row(3, 3, true), "a key that left the row owed");
+    }
+
+    #[test]
+    fn compare_drop_judges_the_flagged_lines_only() {
+        let sync = "1\t1\t1\tk\t-\t好嗎/ㄇㄚ/2\n1\t1\t2\tk\t0\t好嗎/ㄇㄚ/2\n1\t1\t3\tk\t-\t\n";
+        // Line 1 is a typing key (the synchronous run has its row, the drop run's is still owed: not flagged), line 2 a Tab on the caught-up row, line 3 a key that cleared the row.
+        let same = "1\t1\t1\tk\t-\t\t0\n1\t1\t2\tk\t0\t好嗎/ㄇㄚ/2\t1\n1\t1\t3\tk\t-\t\t1\n";
+        assert_eq!(compare_drop(sync, same), DropCmp { compared: 2, mismatches: vec![] });
+        // The flagged Tab line shows another row: a mismatch, reported with its place.
+        let other = "1\t1\t1\tk\t-\t\t0\n1\t1\t2\tk\t0\t好嗎/ㄇㄚ/3\t1\n";
+        assert_eq!(compare_drop(sync, other), DropCmp { compared: 1, mismatches: vec![("1".into(), "1".into(), "2".into())] });
+        // A different row on an unflagged line is the owed (empty) row: not compared.
+        let owed = "1\t1\t2\tk\t-\t\t0\n";
+        assert_eq!(compare_drop(sync, owed), DropCmp { compared: 0, mismatches: vec![] });
+        // A flagged line the synchronous run has no line for is a mismatch too.
+        let extra = "1\t1\t9\tk\t0\t好嗎/ㄇㄚ/2\t1\n";
+        assert_eq!(compare_drop(sync, extra).mismatches.len(), 1);
     }
 }

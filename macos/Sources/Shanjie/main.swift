@@ -70,6 +70,24 @@ final class DefaultsPredictionStore: PredictionStore {
     }
 }
 
+/// The diagnostic preferences of the prediction row's background mode (docs/spec/macos-shell.md §14.1, §14.4), not in the settings window; `defaults write` only.
+/// `predictionAsync`: absent means on, read when an engine is built. `predictionTimingLog`: absent means off. `predictionTimingLogFile`: where the log is appended.
+@MainActor
+final class DefaultsPredictionAsyncStore: PredictionAsyncStore {
+    var predictionAsync: Bool? {
+        get { UserDefaults.standard.object(forKey: "predictionAsync") as? Bool }
+        set { UserDefaults.standard.set(newValue, forKey: "predictionAsync") }
+    }
+    var predictionTimingLog: Bool? {
+        get { UserDefaults.standard.object(forKey: "predictionTimingLog") as? Bool }
+        set { UserDefaults.standard.set(newValue, forKey: "predictionTimingLog") }
+    }
+    var predictionTimingLogFile: String? {
+        get { UserDefaults.standard.string(forKey: "predictionTimingLogFile") }
+        set { UserDefaults.standard.set(newValue, forKey: "predictionTimingLogFile") }
+    }
+}
+
 /// The "可省略韻母" switch (docs/spec/prediction.md §6), key `abbreviation` in the same domain; absent means off.
 @MainActor
 final class DefaultsAbbreviationStore: AbbreviationStore {
@@ -366,7 +384,8 @@ func runServer() -> Never {
         englishNoticeStore: DefaultsEnglishNoticeStore(), englishNotice: EnglishNoticeAdapter(), diagLogStore: DefaultsDiagLogStore(),
         // docs/spec/macos-shell.md §13.1: the only place the real counter is passed; no permission needed.
         flagsCounter: { CGEventSource.counterForEventType(.combinedSessionState, eventType: .flagsChanged) },
-        halfPunctStore: DefaultsHalfPunctStore())
+        halfPunctStore: DefaultsHalfPunctStore(),
+        predictionAsyncStore: DefaultsPredictionAsyncStore(), predRunner: QueuePredRunner())
     // docs/spec/install-and-update.md §2.2, §3.7, §7.2–§7.4: the state always exists (the 關於 page shows the version); Sparkle starts only inside the .app.
     let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.0.0"
     let updates = Updates(store: DefaultsUpdateStore(), version: version)

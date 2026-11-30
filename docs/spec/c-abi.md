@@ -72,16 +72,17 @@
 | 2 | `SHANJIE_ERR_INVALID` | 輸入不合法：字串不是 UTF-8、`ch` 不是合法 scalar、`kind`／layout／mode／profile／語意校正強度超出範圍、遮罩或旗標有未定義的位元、設定值不是 0 或 1（`set_fuzzy` 例外：任一位元）、標點表格式不合法或超過上限、`pick` 的 `index` 超出這次輸出或沒有候選窗也沒有預測列 |
 | 3 | `SHANJIE_ERR_LOAD` | 資料載入失敗：資料檔或模型讀不到、格式錯、與模型不配對；`learning_open` 的 I/O 失敗或資料夾不歸目前帳號所有 |
 | 4 | `SHANJIE_ERR_INTERNAL` | 內部錯誤：攔下的 panic、解碼錯誤，或輸出字串含 NUL |
-| 5 | `SHANJIE_NO_CHANGE` | 只有 `shanjie_engine_rerank_apply` 會回：沒有改變 |
+| 5 | `SHANJIE_NO_CHANGE` | 只有 `shanjie_engine_rerank_apply` 與 `shanjie_engine_pred_apply` 會回：沒有改變 |
 
 - 回傳非 0 時，輸出指標（`*out`、`*job`）一律設成 NULL，而且不配置任何記憶體；`out` 本身是 NULL 時什麼都不寫（回 1）。
-- 碼 5：沒有結果（還沒 run，或 run 回 4）、結果過期、組字裡已不是工作記下的詞、候選窗開著、預測列已進入、每段都選第一名、同一個工作已經套用過。
+- 碼 5：沒有結果（還沒 run，或 run 回 4）、結果過期、組字裡已不是工作記下的詞、候選窗開著、預測列已進入、每段都選第一名、同一個工作已經套用過（前幾項是 `rerank_apply`；`pred_apply` 的碼 5 見 §5.5）。
 - 載入函式失敗時引擎維持原狀（沒有就沒有，有舊的就用舊的）：`load_lm`、`load_tinylm`、`load_colloquial`、`set_punctuation`。
 
 ### 4.2 各族函式怎麼用碼
 
 - **按鍵與選取**（`shanjie_engine_key`、`shanjie_engine_pick`）：非 0 時殼當作「不處理」直通，而且不記錄這個按鍵。`pick` 回 2 時狀態不變。
 - **重排的三個函式**（`rerank_take`、`rerank_run`、`rerank_apply`）：它們沒有對應的按鍵，非 0 **不代表**按鍵直通。`rerank_run` 沒有引擎，碼 4 不重設任何東西。
+- **預測列的三個函式**（`pred_take`、`pred_run`、`pred_apply`，§5.5）：同上，沒有對應的按鍵，非 0 不代表直通；`pred_run` 沒有引擎，碼 4 不重設任何東西。`set_pred_async` 只回碼（0、1、2），沒有快照；`pred_pending`、`pred_catch_ups` 是只讀的查詢，碼 1 或 4，4 也不重設。
 - **共用部分的三個函式**（`engine_share`、`engine_new_shared`、`shared_free`，§5.4）：`share` 回 1（NULL）或 3（引擎沒有載入 n-gram 模型，沒有東西可共用）；`new_shared` 的碼同 `new_packs`（1：`shared` 或 `out` 為 NULL、遮罩非 0 而 `packs_dir` 為 NULL；2：排列或遮罩超出範圍、`packs_dir` 不是 UTF-8；3：讀不了或解析不了某個檔；4：內部錯誤）。非 0 時 `*out` 一律是 NULL。
 - **回傳快照的設定函式**：碼 1、2、4，成功回 0 與快照（`handled` 1、`commit` 空，除非這次設定結束了一個英文段而讓組字區到達第 128 個單位，那時 `commit` 是送出的整串）。
 - **不回輸出的函式**（`set_punctuation`、`set_left_context`、`set_learning`、`learning_*`、`rerank_levels`）：只有碼，沒有快照。`set_left_context` 收到不是 UTF-8 的字串回 2 並清掉前文；NULL 或空字串表示沒有前文。核心拿前文做三件事：結尾 ≤ 2 個漢字當 n-gram 的歷史詞與學習的鍵；最後 64 個字元裡兩個都是漢字的相鄰字元對集合給解碼的前文重現項（`docs/spec/decoder.md` §4.6，不保存原文）；會意模型宣告的前文長度，或結尾的英文詞，給重排與英文表。這些都不經 C ABI 回傳。
@@ -89,7 +90,7 @@
 ### 4.3 碼 4 之後
 
 - 解碼、載入、設定、重排工作與按鍵這一類呼叫回 4 時，引擎自動 `reset`（丟棄模式）：組字區、固定詞與前文清空，語言模型、設定與 ASCII 狀態保留，之後的輸出和新建、載入相同模型、使用相同設定的引擎相同。`set_profile` 回 4 時新的設定保留，只丟棄組字（設定是殼的意圖，組字才可能只改一半）。
-- 不重設的例外：`shanjie_rerank_run`（沒有引擎）；沒有改任何狀態的函式（`rerank_levels`、`learning_status`）；`set_punctuation`、`set_left_context`、`set_learning`、`learning_open`、`learning_clear`（沒有組字狀態在半路上）。
+- 不重設的例外：`shanjie_rerank_run`、`shanjie_pred_run`（沒有引擎）；沒有改任何狀態的函式（`rerank_levels`、`learning_status`、`pred_pending`、`pred_catch_ups`）；`set_punctuation`、`set_left_context`、`set_learning`、`learning_open`、`learning_clear`（沒有組字狀態在半路上）。
 - panic 一律變成碼 4，不會穿過 C 邊界。
 
 ## 5. 所有權與執行緒
@@ -97,7 +98,7 @@
 ### 5.1 輸出
 
 - 非 NULL 的 `ShanjieOutput*` 由呼叫端用 `shanjie_output_free` 釋放，恰好一次。輸出自己擁有字串與候選陣列的副本，有效期到釋放為止，不受之後的 `key`、`reset`、`set_*`、`load_lm`、`engine_free` 影響。
-- `shanjie_engine_free(NULL)`、`shanjie_output_free(NULL)`、`shanjie_rerank_free(NULL)`、`shanjie_shared_free(NULL)` 什麼都不做。重複釋放、或釋放不是核心配置的指標，是未定義行為。
+- `shanjie_engine_free(NULL)`、`shanjie_output_free(NULL)`、`shanjie_rerank_free(NULL)`、`shanjie_pred_free(NULL)`、`shanjie_shared_free(NULL)` 什麼都不做。重複釋放、或釋放不是核心配置的指標，是未定義行為。
 - 殼收到輸出後，在同一個呼叫裡複製成 Swift `String` 並立刻釋放，不保留輸出指標。
 
 ### 5.2 引擎
@@ -105,7 +106,7 @@
 - 引擎 handle 不是 thread-safe：同一時間只能有一條執行緒在用它（殼裡是 IMK 主執行緒）。
 - 建立（`shanjie_engine_new*`、`shanjie_engine_new_shared`）與 `load_*` 可以在另一條執行緒做完，再把整個 handle 交給之後使用它的執行緒；交接之後原本的執行緒不再碰它。
 - `shanjie_engine_free` 可以在任何一條執行緒呼叫，只要沒有別的呼叫同時在用這個 handle；之後不得再用這個 handle。
-- 不帶引擎的呼叫可以在任何執行緒：`shanjie_rerank_run`、`shanjie_rerank_free`（§5.3），以及 `shanjie_engine_new_shared`、`shanjie_shared_free`（§5.4）。
+- 不帶引擎的呼叫可以在任何執行緒：`shanjie_rerank_run`、`shanjie_rerank_free`（§5.3）、`shanjie_pred_run`、`shanjie_pred_free`（§5.5），以及 `shanjie_engine_new_shared`、`shanjie_shared_free`（§5.4）。
 - 依據：`Engine` 是 `Send`（`ffi.rs` 與 `core/tests/engine_share.rs` 的編譯期斷言）；`core/tests/engine_share.rs` 與 `ffi.rs` 的 `share_and_new_shared_through_the_c_abi` 都在另一條執行緒建引擎、交回原本的執行緒打字。
 
 ### 5.3 重排工作
@@ -134,6 +135,20 @@
 - 未定義行為（不做執行期檢查，和 §5.3 同一種寫法）：`new_shared` 還在進行時釋放它用的 handle、同一個 handle 釋放兩次、釋放之後再拿去 `new_shared`、釋放不是 `shanjie_engine_share` 交出的指標。
 - 裡面沒有使用者輸入：沒有前文、組字、選字記憶、候選文字；只有模型、表與資料目錄的路徑。路徑不寫進任何紀錄。
 - Rust API 同名：`Engine::share()`、`Engine::new_shared()`。評測 CLI 與重播不用它們。
+
+### 5.5 預測列工作
+
+預測列的背景算法（`docs/spec/prediction.md` §12）。所有權、執行緒與碼照 §5.3 的重排工作；差別只在下面幾條。
+
+- 函式：`shanjie_engine_set_pred_async(engine, on)`（碼 0／1／2，沒有快照；`on` 只能是 0 或 1，預設 0）、`shanjie_engine_pred_take(engine, **job)`、`shanjie_pred_run(job)`、`shanjie_engine_pred_apply(engine, job, **out)`、`shanjie_pred_free(job)`、`shanjie_engine_pred_pending(engine, *pending)`、`shanjie_engine_pred_catch_ups(engine, *count)`。型別 `ShanjiePredJob` 對 C 不透明。
+- `set_pred_async` 關著（預設）時，這一組函式都用不到，`key`、`pick`、`rerank_apply` 的輸出和之前逐位元組相同。打開時，這三個呼叫不在呼叫裡算預測列，輸出的預測列是空的（`candidate_count` 0）；輸出結構沒有加欄位。
+- `pred_take` 交出上一次規劃留下的工作，只交一次；沒有工作時（沒規劃過、這一列不需要查詢、已經取走、或之後列被清空、補算或重新規劃）回 0 且 `*job` 為 NULL。
+- 工作只放擁有的資料與 `Arc`（查詢說明、模型狀態、數字與英文的表與快取），不借用引擎，所以引擎釋放之後仍可 `run` 或 `free`。`run` 不碰引擎，可在任何執行緒、不能取消；每次 `run` 開頭先清掉前一次的結果，回 4 時不留結果。
+- `pred_apply` 在引擎的執行緒、`run` 回傳之後呼叫，不釋放工作。回 0 時附快照（`handled` 1、`commit` 空，含這一列）。回 5（`*out` 為 NULL、什麼都不改）：沒有結果、這份工作已經不是「還欠著」的那一份（它讀的東西變了、列已被按鍵或設定同步補算、列被清空或重新規劃）、同一個工作已經套用過。回 5 時殼什麼都不畫：畫面由讓它過期的那個呼叫的輸出決定。
+- `pred_pending`：`*pending` 為 1 表示預測列還欠著（規劃過，之後沒被套用、補算或清空），否則 0。殼在一個呼叫沒取到新工作時用它分辨「等的那一列還會來」和「不會有列」。
+- `pred_catch_ups`：`*count` 是引擎建立以來，按鍵、`pick` 或設定自己補算還欠著的列的次數（診斷用，殼的計時紀錄讀它）。
+- 補算（`docs/spec/prediction.md` §12.4）：過了「進入列的按鍵」之後的每一個鍵、窗關著的 `pick`，以及改了列讀的東西卻保留列的設定，遇到還欠著的列時先用呼叫前的狀態同步算完，這份工作之後套用回 5。直通鍵與被核心吃掉的鍵（規則 1o）不補算，列仍欠著。清空列的呼叫（`set_prediction`、`set_profile`、提交…）直接結束欠著。
+- 工作與結果內含打出來的文字：不寫進任何紀錄（含指標）。
 
 ## 6. 呼叫順序與預設值
 
@@ -169,6 +184,7 @@
 | `set_ascii` | 0 |
 | `set_rerank` | 0 |
 | `set_rerank_level` | 1（標準） |
+| `set_pred_async` | 0（預測列在呼叫裡算；只有殼打開，`docs/spec/prediction.md` §12.2） |
 | `set_learning` | 0（失敗時關閉：沒有明確開就不學） |
 | 標點候選表 | 核心內建的預設表（`set_punctuation` 成功後才換） |
 
@@ -198,10 +214,10 @@
   - 經 C ABI 的重播：子行程裡經 C ABI 跑完前 20 列（`c_abi_replay_20_rows_prints_only_harness_lines`），結果與按鍵重播測試相同；子行程的 stdout、stderr 除了 libtest 自己的 harness 行之外沒有其他內容，也不含任何一列的句子或讀音。
   - 兩個 free 函式傳 NULL 不崩潰；各種錯誤碼的情境回傳正確的碼且 `*out` 為 NULL。
   - 共用部分（§5.4）：`share_and_new_shared_through_the_c_abi`（子行程；`share` 的碼 1、3，`new_shared` 的碼 1、2、3（壞的詞包檔）且 `*out` 為 NULL；資料目錄的複本上移走 `std-exempt.tsv` 之後遮罩 0 與 29 都回 3、沒有引擎，放回去之後同一個 handle 回 0 而且打得出字；來源引擎釋放之後仍建得出；另一條執行緒 `new_shared` 的同時來源引擎在原本的執行緒打字）。輸出和從檔案建的引擎逐鍵相同、哪幾樣共用、讀音表何時重建，見 `core/tests/engine_share.rs`。
-  - 各族的碼：`child_lm`（`load_lm` 的碼 1、2、3，失敗時保留原本的模型，`reset` 保留模型與設定）、`rerank_codes_through_the_c_abi`（`load_tinylm`、`set_rerank`、take／run／apply 的所有 NULL 組合、沒有工作時 NULL、還沒 run 就 apply 回 5、同一個工作再 apply 回 5、apply 注入 panic 回 4、引擎釋放後工作仍可 run 與 free）、`r2_rerank_run_panic_is_silent`（第二次 run 在注入點 panic 回 4，不留結果，apply 回 5）、`rerank_level_through_the_c_abi`（強度的碼與遮罩）、`english_codes_through_the_c_abi`（含 `set_ascii`）、`fuzzy_codes_through_the_c_abi`、`candidate_vertical_through_the_c_abi`、`digits_through_the_c_abi`、`expand_and_pick_through_the_c_abi`、`half_punct_through_the_c_abi`。
+  - 各族的碼：`child_lm`（`load_lm` 的碼 1、2、3，失敗時保留原本的模型，`reset` 保留模型與設定）、`rerank_codes_through_the_c_abi`（`load_tinylm`、`set_rerank`、take／run／apply 的所有 NULL 組合、沒有工作時 NULL、還沒 run 就 apply 回 5、同一個工作再 apply 回 5、apply 注入 panic 回 4、引擎釋放後工作仍可 run 與 free）、`r2_rerank_run_panic_is_silent`（第二次 run 在注入點 panic 回 4，不留結果，apply 回 5）、`pred_codes_through_the_c_abi`（`set_pred_async` 的碼、`pred_take`／`pred_run`／`pred_apply`／`pred_free` 的 NULL 組合、預設關時沒有工作、打開後輸出沒有列而套用後的列等於同步模式、Tab 補算後工作過期回 5 且補算次數加一、重新規劃後舊工作過期、`pred_run` 與 `pred_apply` 注入 panic 回 4、引擎釋放後工作仍可 run 與 free）、`rerank_level_through_the_c_abi`（強度的碼與遮罩）、`english_codes_through_the_c_abi`（含 `set_ascii`）、`fuzzy_codes_through_the_c_abi`、`candidate_vertical_through_the_c_abi`、`digits_through_the_c_abi`、`expand_and_pick_through_the_c_abi`、`half_punct_through_the_c_abi`。
 - **C 標頭冒煙測試**（`core/tests/c/abi_smoke.c`）：`cargo test` 只從 Rust 呼叫匯出函式，看不到標頭與 Rust 結構是否一致，所以要用 C 編譯器實際編譯、連結一次。驅動程式只 include `shanjie.h`，參數是資料目錄（第二個參數是語言模型路徑，第三個是學習資料夾）：
   - 兩種排列各做一次：`shanjie_engine_new` 回 0；依排列送出「你好」的按鍵（標準 `s u 3 c l 3`、倚天 `n e 3 h z 3`），每鍵都 `shanjie_output_free`；Enter 之後 `handled == 1`、`commit` 是「你好」、`preedit` 是空字串、`cursor_utf16 == 0`、`candidate_count == 0`、`candidates == NULL`、`candidate_selected == -1`；再送 `ㄋㄧˇ` 和空白鍵，候選已開（`candidate_count` 在 1–9、`candidates[0]` 不是 NULL、`candidate_selected == 0`）；`shanjie_engine_reset(e, 1, &o)` 之後 `commit`、`preedit` 都是空字串；`shanjie_engine_free(e)`，最後對 `shanjie_engine_free(NULL)`、`shanjie_output_free(NULL)` 各呼叫一次。
-  - 有語言模型的檢查（編號 301–317：`load_lm`、`set_profile`、`reset` 保留模型；820–826、870–877：`set_abbreviation` 與 `set_candidate_length_cap` 的回傳碼及預測列重算；860–867：`set_punct_layout` 與 `reset` 模式 2、3）、選字記憶（518–521，要第三個參數）、重排（901–918：沒有 n-gram 時 `load_tinylm` 回 3、NULL 回 1、不存在的檔案回 3；`rerank_free(NULL)`）、強度（951–960）、常談表（961–963）、模糊輸入（1101–1107：位元超出回 2 且 `*out` 為 NULL）、共用部分（1201–1215：沒有模型時 `share` 回 3、NULL 回 1、`new_shared` 的碼 1 與 2 且 `*out` 為 NULL、來源引擎釋放後建出的引擎打得出「你好」、詞包檔不存在時照樣建成、`shared_free(NULL)`）、部分符號使用半形（1216–1226，`run_half_punct`：`SHANJIE_HALF_PUNCT_*` 常數、`shanjie_engine_set_half_punct` 的 NULL 與無效位元回傳碼、`` Shift+` `` 出 `~` 與恢復 `0` 後出 `～`）。
+  - 有語言模型的檢查（編號 301–317：`load_lm`、`set_profile`、`reset` 保留模型；820–826、870–877：`set_abbreviation` 與 `set_candidate_length_cap` 的回傳碼及預測列重算；860–867：`set_punct_layout` 與 `reset` 模式 2、3）、選字記憶（518–521，要第三個參數）、重排（901–918：沒有 n-gram 時 `load_tinylm` 回 3、NULL 回 1、不存在的檔案回 3；`rerank_free(NULL)`）、預測列工作（919–928：`pred_take`、`pred_run`、`pred_apply` 的 NULL 組合與沒有工作時 NULL、`set_pred_async` 的 0／1／2、`pred_pending` 與 `pred_catch_ups` 的值與 NULL、`pred_free(NULL)`）、強度（951–960）、常談表（961–963）、模糊輸入（1101–1107：位元超出回 2 且 `*out` 為 NULL）、共用部分（1201–1215：沒有模型時 `share` 回 3、NULL 回 1、`new_shared` 的碼 1 與 2 且 `*out` 為 NULL、來源引擎釋放後建出的引擎打得出「你好」、詞包檔不存在時照樣建成、`shared_free(NULL)`）、部分符號使用半形（1216–1226，`run_half_punct`：`SHANJIE_HALF_PUNCT_*` 常數、`shanjie_engine_set_half_punct` 的 NULL 與無效位元回傳碼、`` Shift+` `` 出 `~` 與恢復 `0` 後出 `～`）。
   - 全部通過時 exit 0；任何一項不符時只印項目編號（不印任何字串內容）並 exit 1。
   - 指令（repo 根目錄，`$T` 是暫存目錄；CI 在 macOS runner 上做同樣的事，另加 `--locked`，並先檢查擷取的連結參數不是空的，因為 macOS 的 `cc` 不帶這些旗標也能連結）：
 

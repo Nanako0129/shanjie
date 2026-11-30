@@ -10,17 +10,20 @@
  *    (shanjie_engine_new*, shanjie_engine_new_shared) and the shanjie_engine_load_* calls may be done on another thread, then the
  *    whole handle is given to the thread that uses it; the first thread does not touch it afterwards. shanjie_engine_free may be called
  *    on any thread when no other call is using the handle. The calls that take no engine may run on any thread: shanjie_rerank_run
- *    and shanjie_rerank_free (S7c-2a, below), and shanjie_engine_new_shared and shanjie_shared_free (parts shared between engines, below).
+ *    and shanjie_rerank_free (S7c-2a, below), shanjie_pred_run and shanjie_pred_free (the prediction row's job, below), and
+ *    shanjie_engine_new_shared and shanjie_shared_free (parts shared between engines, below).
  *  - Any non-zero return of shanjie_engine_key / shanjie_engine_pick: treat the key as not handled (pass it
- *    through) and do not record it. The non-zero codes of shanjie_engine_rerank_take, shanjie_rerank_run and
- *    shanjie_engine_rerank_apply do NOT mean pass-through: they have no key.
+ *    through) and do not record it. The non-zero codes of shanjie_engine_rerank_take, shanjie_rerank_run,
+ *    shanjie_engine_rerank_apply and the prediction row's shanjie_engine_pred_take, shanjie_pred_run, shanjie_engine_pred_apply do NOT
+ *    mean pass-through: they have no key.
  *
  * Return codes: 0 success, 1 a required pointer is NULL, 2 invalid input (data_dir or LM path not
  * UTF-8, ch not a Unicode scalar, kind / layout / mode / profile / rerank level out of range, fuzzy flags with an undefined bit), 3 data load failed
  * (including an unreadable or malformed LM file, and since S2k a missing or mismatching classes.sjc beside
  * it), 4 internal error (caught panic or decode/encode
- * error; the engine has already been reset in discard mode; exception: shanjie_rerank_run has no engine and
- * resets nothing), 5 SHANJIE_NO_CHANGE (shanjie_engine_rerank_apply only). shanjie_engine_load_lm failing leaves the
+ * error; the engine has already been reset in discard mode; exception: shanjie_rerank_run and shanjie_pred_run have no engine and
+ * reset nothing, and neither do the read-only shanjie_engine_pred_pending and shanjie_engine_pred_catch_ups), 5 SHANJIE_NO_CHANGE
+ * (shanjie_engine_rerank_apply and shanjie_engine_pred_apply only). shanjie_engine_load_lm failing leaves the
  * LM state as it was (no LM, or the previously loaded one).
  *
  * Memory and lifetime:
@@ -601,6 +604,49 @@ int32_t shanjie_engine_rerank_apply(ShanjieEngine *engine, ShanjieRerankJob *job
 //   the same job). Undefined behaviour: freeing a job twice, run or apply after free, freeing a pointer rerank_take did not hand
 //   out, and using one job from two threads at once (apply or free while run is still running).
 void    shanjie_rerank_free(ShanjieRerankJob *job);
+
+// The prediction row off the key path (docs/spec/prediction.md §12), in the shape of the rerank group above: a plan on the key path, the
+//   queries on any thread, the result applied back on the engine's thread. Opt-in per engine; off (the default) nothing here is used and the row is
+//   computed inside the key, the pick and the rerank apply, as before.
+typedef struct ShanjiePredJob ShanjiePredJob;
+// set_pred_async: on 1 shanjie_engine_key, shanjie_engine_pick and shanjie_engine_rerank_apply plan the row and leave it to a job: the output of
+//   that call carries an empty row (candidate_count 0, as when there is none) and the row is OWED until the job is applied. 0 (the default) computes
+//   it inside the call. 2 for any other value (state unchanged), 1 when engine is NULL. Changes nothing the row has now (no output): a row that is
+//   owed stays owed and a job already taken stays valid, whichever way the setting is turned.
+int32_t shanjie_engine_set_pred_async(ShanjieEngine *engine, uint32_t on);
+// pred_take: hands out the job of the last plan, once; 0 with *job NULL when there is none (nothing was planned, the row needed no query, the job
+//   was taken, or the row was cleared, computed or planned again since). 1 when engine or job is NULL (*job is set to NULL first whenever job is
+//   non-NULL); 4 internal (the engine is reset in discard mode, *job NULL). Every job handed out must be freed exactly once with shanjie_pred_free.
+int32_t shanjie_engine_pred_take(ShanjieEngine *engine, ShanjiePredJob **job);
+// pred_run: the queries of the job; keeps the result in the job. Callable on any thread; it needs no engine and the job does not borrow one, so it
+//   may run (or be freed) after shanjie_engine_free. It cannot be cancelled. 0 success, 1 job NULL, 4 caught panic: no engine is touched and no result
+//   is kept, not even an earlier run's (a later apply returns SHANJIE_NO_CHANGE).
+int32_t shanjie_pred_run(ShanjiePredJob *job);
+// pred_apply: on the engine's thread, after run returned. Takes the job's result: 0 and a snapshot (handled 1, commit "") that carries the row,
+//   when the row was still owed for this job. SHANJIE_NO_CHANGE with *out NULL (nothing changes) when there is no result (not run, or run returned
+//   4), or the row is no longer owed for this job: something it reads changed, a key or setting needed the row and computed it, it was cleared or
+//   planned again, or this job was applied before (a second apply of the same job never changes anything). The shell then draws nothing for it:
+//   what is on screen is decided by the output of the call that made it stale. Does not free the job. 1 when engine, job or out is NULL (*out NULL); 4
+//   internal (the engine is reset in discard mode, *out NULL).
+int32_t shanjie_engine_pred_apply(ShanjieEngine *engine, ShanjiePredJob *job, ShanjieOutput **out);
+// pred_free(NULL) does nothing. Like run, it may be called on any thread, once run has returned (never while run is running on the same job).
+//   Undefined behaviour: freeing a job twice, run or apply after free, freeing a pointer pred_take did not hand out, and using one job from two
+//   threads at once.
+void    shanjie_pred_free(ShanjiePredJob *job);
+// pred_pending: *pending is 1 while the row is owed (planned, and neither applied, computed by a key, pick or setting that needed it, nor cleared), else 0.
+//   Reads only: 0 success, 1 engine or pending NULL, 4 caught panic (nothing is reset). The shell reads it after a call whose output took no new job, to
+//   tell "the row I am waiting for is still coming" (1) from "there is no row coming" (0).
+int32_t shanjie_engine_pred_pending(ShanjieEngine *engine, uint32_t *pending);
+// pred_catch_ups (diagnostics): *count is how many times a key, a pick or a setting computed an owed row itself since the engine was made: the price of the
+//   next call arriving before the job was applied. Reads only; codes like pred_pending.
+int32_t shanjie_engine_pred_catch_ups(ShanjieEngine *engine, uint64_t *count);
+// Owed rows and what reads them: every key that gets past the keys of an entered row (Tab entering the row, Down and Space opening the window with the row's items first,
+//   a key that does nothing and so gives the row back, any key that changes the composition) and shanjie_engine_pick with the window closed compute an owed row first, from
+//   the state the last call left, then go on as without set_pred_async; the job in hand is then stale. So do the settings that change what the row reads while keeping the
+//   row (set_english, set_abbreviation, set_candidate_length_cap, set_left_context, learning_open / clear, set_today, load_lm, load_tinylm, ...). Pass-through keys (rule 1
+//   modifiers, Page Up and Down outside a vertical window) and the keys the engine eats (rule 1o) leave it owed. Every call that clears the row (set_prediction, set_profile,
+//   set_demote, set_rerank, set_fuzzy, a commit, ...) ends it. The row's content, order and learning are those of the synchronous mode.
+// Logging: a job and its result hold typed text. Never log them or their pointers (the rules at the top).
 
 // Parts shared between engines (docs/spec/c-abi.md §5.4): a pack switch builds a new engine without reading the model files or building the
 //   always-on lexicon again.

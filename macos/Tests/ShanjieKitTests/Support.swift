@@ -231,7 +231,11 @@ final class FakePanel: CandidatePanel {
         hint = text
     }
 
+    /// How many times the panel was hidden (the prediction row's wait must not hide it, docs/spec/macos-shell.md §14.3).
+    private(set) var hides = 0
+
     func hide() {
+        hides += 1
         visible = false
         hint = nil
         items = []
@@ -406,6 +410,49 @@ final class HeldRerankRunner: RerankRunner {
     /// Completes until nothing is held (a completion may start the job that waited).
     func drain() {
         while !held.isEmpty { complete() }
+    }
+}
+
+/// The prediction runner of the tests (docs/spec/macos-shell.md §14.2): jobs are held until the test completes them, on this thread, as the app's queue would
+/// finish them and hand the code back through the main queue.
+@MainActor
+final class HeldPredRunner: PredRunner {
+    private(set) var held: [(job: PredJob, done: @MainActor @Sendable (Int32) -> Void)] = []
+    /// Jobs handed over so far.
+    private(set) var received = 0
+
+    func run(_ job: PredJob, done: @escaping @MainActor @Sendable (Int32) -> Void) {
+        received += 1
+        held.append((job, done))
+    }
+
+    /// Runs the oldest held job and hands back its code.
+    func complete(file: StaticString = #filePath, line: UInt = #line) {
+        guard !held.isEmpty else { return XCTFail("no job is with the runner", file: file, line: line) }
+        let (job, done) = held.removeFirst()
+        done(job.run())
+    }
+
+    /// Completes until nothing is held (a completion starts the job that waited).
+    func drain() {
+        while !held.isEmpty { complete() }
+    }
+}
+
+/// The wait timers the shell asked for (`Shell.predSchedule`), fired by hand.
+@MainActor
+final class HeldTimers {
+    private(set) var pending: [(ms: Int, fire: @MainActor @Sendable () -> Void)] = []
+    func schedule(_ ms: Int, _ fire: @escaping @MainActor @Sendable () -> Void) { pending.append((ms, fire)) }
+    /// Fires the newest timer (the older ones belong to waits a later job restarted: they do nothing when fired).
+    func fireLast(file: StaticString = #filePath, line: UInt = #line) {
+        guard let last = pending.popLast() else { return XCTFail("no timer", file: file, line: line) }
+        last.fire()
+    }
+    func fireAll() {
+        let all = pending
+        pending = []
+        all.forEach { $0.fire() }
     }
 }
 

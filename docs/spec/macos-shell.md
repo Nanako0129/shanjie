@@ -544,3 +544,71 @@ IMK 對每個 client 各建一個 controller，但引擎只有一個。殼用 `w
 - `LogTests.testShellLogsNothingButStaticTextAndCodes`（§6.1）：用標記 bundle ID 啟用、單按 Shift 切換、經假剪貼簿複製，標記不出現在整個程序的日誌與 stdout／stderr，紀錄的事件行不出現在殼的 subsystem。
 
 實機（要真人或虛擬機）：設定頁、預覽 sheet、剪貼簿內容，終端機開著「加密的鍵盤輸入」時單按 Shift 只多 `toggle`、沒有 `shift`，以及 `flags`：沙盒裡的輸入法讀得到系統計數（單按 Shift 幾次後用 `open -a` 換 App，匯出有那個 App 的 `flags … all`）、在密碼欄打字的那一段沒有 `flags` 行。
+
+## 14. 預測列在背景算
+
+核心可以把預測列留給背景執行緒算（`docs/spec/prediction.md` §12）：按鍵當下只回傳組字結果，列等工作算完再補上。只有 macOS 殼打開它。
+
+### 14.1 開關與核心設定
+
+- 診斷偏好鍵 `predictionAsync`（Bool，UserDefaults，沒有這個鍵算開）。**每次建引擎時讀**（`Shell.setUp`，換版面、換詞包建新引擎時也讀），開就送 `shanjie_engine_set_pred_async(1)`，關就留在核心的同步模式；改了鍵要等下一次建引擎（輸入法重新啟動）才生效。設定視窗不顯示這個鍵，只給量測與回滾用（`defaults write … predictionAsync -bool false`）。
+- 沒有預測列（`prediction` 關）時這個設定沒有效果：核心不規劃工作。`Shell` 的建構參數 `predictionAsyncStore` 預設是「關」的記憶體版（其他測試要的同步行為）；App 傳 `DefaultsPredictionAsyncStore`（沒有鍵算開）。
+- 背景模式關著時，殼不取預測列的工作，輸出、畫面與之前逐位元組相同。
+
+### 14.2 工作、佇列、套用
+
+- 每次 `Session.apply(_:)` 在決定候選窗之前取預測列的工作（`takePred`，`shanjie_engine_pred_take`）；非 0 碼照 `takeRerank` 處理（清組字區與面板、只記碼）。取到的工作交給 `Shell.enqueuePred`。
+- **佇列**：`QueuePredRunner`，序列佇列 `com.nyanako.inputmethod.shanjie.prediction`，QoS `.userInteractive`（不和語意校正共用佇列，免得預測列排在重排後面）。執行中的工作保留，排隊的只留最新一份，做完用 `DispatchQueue.main.async` 回主執行緒（`PredJob.run` 之後才 `apply`，同 `RerankJob` 的不變式 2）。測試傳 `PredRunner` 的替身，由測試手動完成。
+- **套用**：`Shell.predFinished` 在主執行緒檢查 session 仍是 owner、引擎仍是同一個（弱引用用 `===` 比），再 `shanjie_engine_pred_apply`：回 0 就 `apply(o)` 重畫（組字區與列照一般輸出的規則，列屬於這份工作取走時的那一鍵）；回 5 什麼都不做，也不結束等待（畫面由讓它過期的那個呼叫的輸出決定）；其他碼照 `fail` 處理。
+- 換引擎（`build`、`installIfReady`）時丟掉排隊的工作並結束等待；執行中的工作回來時引擎已經不同，不套用。
+
+### 14.3 等待中的舊列
+
+「等待」從一次 `apply(_:)` 取到新工作開始（每取到一份新工作就重新開始，計時從頭）。
+
+- 等待中，殼不把上一份預測列收起來，照舊畫著，但**不接受點選**：`candidateSelected(at:)` 直接回傳，不送 `pick`（那份列不是引擎現在的列）。進入等待時面板上沒有預測列（沒有列、是候選窗或提示）就照一般輸出畫，等待照樣開始（只為了計時紀錄）。
+- 結束等待的方式：
+  1. **工作套用回 0**：畫上新列。
+  2. **下一次 `apply(o)` 的輸出決定面板**：輸出有列、候選窗或英文段提示時，照輸出重畫；沒有取到新工作而且核心已經不欠列（`shanjie_engine_pred_pending` 為 0，例如清掉列的 Esc）時，照輸出收起。取到新工作時重新進入等待，列照舊留著。
+  3. **100 ms 內前兩者都沒發生**：計時器（`Shell.predSchedule`，測試手動觸發）收起列，並記一次「逾時收起」。之後同一份工作才套用回 0、列又畫上，仍只算那一次逾時收起。
+- **沒有取到新工作、但 `pred_pending` 仍是 1** 的 `apply(o)`（核心吃掉的鍵，例如在未完成音節後的 Option+字母；`set_candidate_vertical` 這類只改外觀的設定）：不重畫列也不收起，組字區照 `o` 畫，繼續等待。手上的工作仍有效，套用後畫上。`pred_pending` 讀失敗（碼 4）時當作沒有欠著。
+- 回 5 不結束等待，也不收列。
+- 面板被任何其他呼叫畫上或收起（`showCandidates`、`showHint`、`hideCandidates`）時等待結束；過期的計時器（等待已結束或已被新工作重新開始）觸發時什麼都不做。
+- 這樣快速打字時列不會在每一鍵之間閃一下消失。
+
+### 14.4 計時紀錄的設定
+
+- 診斷偏好鍵 `predictionTimingLog`（Bool，沒有算關，出貨預設關）打開紀錄；`predictionTimingLogFile`（字串）是附加寫入的檔案路徑，沒有就只存在記憶體（`Shell.predLog.lines`，測試讀它）。兩個鍵都不在設定視窗，只用 `defaults write`；每次建引擎時重讀。
+- 只在開著時記時間；計數 `timeoutHides` 與 `flickers` 不論開關都累計（只有記憶體裡的數字）。
+
+### 14.5 計時紀錄的格式與事件
+
+一行一筆，欄位用 tab 隔開，時間是單調時鐘（`CLOCK_MONOTONIC`）的微秒；欄位只有數字和封閉的幾個字，**不記**打的字、候選、預測列的內容、bundle ID：
+
+| 行 | 意義 |
+|---|---|
+| `mode background\|sync\|off` | 每建一個引擎記一行：背景、同步、預測列關 |
+| `key <n> <t>` | 第 n 個送進核心的鍵到達核心 |
+| `marked <n> <t>` | 組字區畫上（鍵的輸出，或工作套用後的輸出） |
+| `row <n> <t> drawn\|hidden` | 第 n 鍵的預測列畫上，或收起 |
+| `delivered <n> <0\|1>` | 下一鍵到達時寫：第 n 鍵有沒有在它之前畫上自己的列 |
+| `timeout <n> <t>` | 逾時收起 |
+| `flicker <n> <t>` | 閃 |
+| `catchups <n> <c>` | 第 n 鍵處理完之後，核心累計的同步補算次數（`shanjie_engine_pred_catch_ups`） |
+
+事件定義（和 `docs/contracts/pred-latency-2.md` §3 第 6 項一致）：
+- **逾時收起**：等待中 100 ms 到了，殼收起列。之後同一份工作套用回 0、列又畫上，也算在這一類，不算閃。
+- **閃**：一鍵的區間內（這一鍵的 `apply(o)` 到下一鍵的 `apply(o)` 之間），列因為「等待中的 `apply(o)` 沒取到新工作」而被收起，之後由工作套用回 0 又畫上。實作上：等待中、沒有新工作的 `apply(o)` 收起了畫著的列、而這時還有工作在跑或排隊，就記下；那份工作套用後列又畫上時記一次。照 §14.3（`pred_pending` 仍是 1 就繼續等待），這種事件不會發生，驗收要求次數是 0。
+
+### 14.6 驗證
+
+`PredictionAsyncTests`（真核心、真模型，在聊天 App；佇列與計時器由測試手動完成）：
+- `testThePreferenceIsReadWhenTheEngineIsBuiltAndAbsentMeansOn`：沒有鍵算開、存了 false 是關，關著時沒有工作、按鍵輸出自己帶列。
+- `testTheKeyDrawsTheCompositionAtOnceAndTheJobDrawsTheRow`、`testWhileWaitingThePreviousRowStaysDrawnAndTheClickIsInert`：列留著、不收起、點選不送 `pick`，新列畫上後點選照常。
+- `testTimeoutThenLateApplyIsOneTimeoutHide`：逾時後才套用 → 一次逾時收起、零閃。
+- `testAnEatenKeyWhileWaitingDoesNotHideTheRow`：等待中核心吃掉的鍵、之後工作套用 → 面板沒有收起過、零逾時收起、零閃。
+- `testTheWaitEndsByARowByTheJobAndNotByACodeFive`、`testAnOutputWithNothingOwedEndsTheWaitAndHidesTheRow`、`testAStaleTimerDoesNothing`：結束等待的方式與過期的計時器。
+- `testTheTimingLogRecordsKeysRowsAndCatchUps`：紀錄的行、封閉的文法、補算次數、預設關。
+
+實機（VM）：三種設定交錯的量測由驗收 6 做（`docs/contracts/pred-latency-2.md` §3），讀 §14.5 的紀錄。
+

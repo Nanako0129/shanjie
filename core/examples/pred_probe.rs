@@ -7,14 +7,23 @@
 //!   OUT=$(mktemp -d)
 //!   B=target/release/examples/pred_probe
 //!   $B run --arm 1|2|3 --profile chat|formal --pred on|off --out $OUT   one arm, one setting, one process; run on and off alternately
-//!   $B report $OUT                                                      p50/p95 per class (on, off, difference), the stop statistic, the shares,
+//!   $B run --arm 1|2|3 --profile chat|formal --pred on --pred-async now|drop --out $OUT   the same with `Engine::set_pred_async` on (contract pred-latency-2)
+//!   $B report $OUT                                                      p50/p95 per class (on, off, difference), the stop statistic, the shares; the async runs against off,
 //!                                                                       and the SLOWKEY-0 tables of the digit layer (contract slowkey-0 §1.2, §4)
+//!   $B compare-drop $OUT arm1-chat                                      the "drop" run's rows after the events that read the row against the synchronous run's
+//!
+//! `--pred-async now`: after every call that may plan a row (key, rerank apply, pick) and before it is logged, the job is taken, run and applied, each timed on its own
+//! (events `j` for `PredJob::run`, `u` for `apply_pred_job`; the event of the call itself times only the call). The background thread is always in time. `--pred-async drop`: the job is
+//! taken and never applied, so only the catch-ups of the keys that read the row remain. Both write `arm<N>-<P>-<now|drop>.{rows.tsv,pred.txt,sent.txt}`; the synchronous run writes
+//! `arm<N>-<P>.sent.txt` too (every commit with its place), which the async runs must equal byte for byte, and `arm<N>-<P>-now.pred.txt` equals `arm<N>-<P>.pred.txt`. The
+//! `drop` prediction file has a flag as its seventh column (`pred_probe::reads_row`) and `compare-drop` judges the flagged lines only.
 //!
 //! Arms: 1 the public rows `eval/dev/user-typing.txt` then dev302, typed key by key (the context from the rows file); 2 the same rows with learning on, a
 //! first pass that re-picks like `shanjie-replay --correct` (space opens the window, space pages, the right item is chosen with `Engine::pick`, then Enter), a second
 //! pass that types them as they are (the first pass ends with the `@pick` lines of the keys file, see `run_script`); 3 the synthetic sequences of `core/tests/data/pred_probe_keys.txt` (format at its top).
 //! Output in `--out`: `arm<N>-<profile>-<on|off>.rows.tsv` (the records) and, with the row on, `arm<N>-<profile>.pred.txt` (every prediction row, items and
 //! readings; byte-identical for two runs of the same commit). Only public rows and the synthetic file are typed. Single thread, one engine.
+use core::engine::pred_probe::{compare_drop, reads_row};
 use core::engine::*;
 use core::lm::Profile;
 use core::tinylm::RerankLevel;
@@ -34,7 +43,7 @@ type R<T> = Result<T, String>;
 /// A fixed day for the learner, so two runs learn and decay the same.
 const DAY: i64 = 20_000;
 /// The ten call sites and the contract's numbers for them on the main of 2026-11-28 (`git grep -n 'recompute_pred()' -- core/src`).
-const SITES: [(&str, &str); 10] = [
+const SITES: [(&str, &str); 11] = [
     ("rerank_apply", "1839"),
     ("set_prediction", "2399"),
     ("set_candidate_length_cap", "2470"),
@@ -45,6 +54,8 @@ const SITES: [(&str, &str); 10] = [
     ("forget_window", "5747"),
     ("settle_with", "308"),
     ("drun_boundary", "568"),
+    // Not a call site of the synchronous engine: a key, pick or setting computing a row `set_pred_async` left owed (never in a synchronous run).
+    ("catch_up", "-"),
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -66,7 +77,28 @@ impl Class {
     }
 }
 
-/// One thing the probe did to the engine: a key (`k`), a rerank apply (`a`), a pick (`p`) or a setting call (`s`).
+/// How the prediction row's job is handled (`--pred-async`): not at all (the engine computes the row in the call), taken, run and applied at once, or taken and dropped.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pa {
+    Sync,
+    Now,
+    Drop,
+}
+
+impl Pa {
+    /// The file name part after `arm<N>-<profile>` for the records of the run: `on` and `off` as before, `now` and `drop` for the async runs.
+    fn tag(self, pred_on: bool) -> &'static str {
+        match (self, pred_on) {
+            (Pa::Sync, true) => "on",
+            (Pa::Sync, false) => "off",
+            (Pa::Now, _) => "now",
+            (Pa::Drop, _) => "drop",
+        }
+    }
+}
+
+/// One thing the probe did to the engine: a key (`k`), a rerank apply (`a`), a pick (`p`), a setting call (`s`), and with `--pred-async now` the job's run (`j`)
+/// and apply (`u`) after the call before them.
 struct Ev {
     pass: u8,
     row: usize,
@@ -85,12 +117,19 @@ struct Ev {
 struct Probe {
     e: Engine,
     pred_on: bool,
+    pa: Pa,
     pass: u8,
     row: usize,
     seq: usize,
     cur: Option<Output>,
     evs: Vec<Ev>,
     pred_txt: String,
+    /// What the engine committed, with its place (`pass row seq`): the text the row would have sent. One line per call that committed something.
+    sent_txt: String,
+    /// The commit of the call being logged (`log` writes it into `sent_txt` with the sequence number and clears it).
+    commit: String,
+    /// `Engine::pred_catch_ups` before the call being logged.
+    cu0: u64,
 }
 
 fn kind_name(k: core::engine::pred_probe::PredKind) -> &'static str {
@@ -112,16 +151,52 @@ impl Probe {
         if self.pred_on {
             let items: Vec<String> = row.iter().map(|(w, r, s)| format!("{w}/{}/{s}", r.join("-"))).collect();
             let sel = sel.map_or("-".to_string(), |s| s.to_string());
-            let _ = writeln!(self.pred_txt, "{}\t{}\t{}\t{ev}\t{sel}\t{}", self.pass, self.row, self.seq, items.join(" "));
+            // The drop run's lines carry the flag the comparison judges by (`pred_probe::reads_row`); the others are as they always were.
+            let flag = if self.pa == Pa::Drop { format!("\t{}", reads_row(self.cu0, self.e.pred_catch_ups(), self.e.pred_pending()) as u8) } else { String::new() };
+            let _ = writeln!(self.pred_txt, "{}\t{}\t{}\t{ev}\t{sel}\t{}{flag}", self.pass, self.row, self.seq, items.join(" "));
+        }
+        let commit = std::mem::take(&mut self.commit);
+        if !commit.is_empty() {
+            let _ = writeln!(self.sent_txt, "{}\t{}\t{}\t{commit}", self.pass, self.row, self.seq);
         }
         self.evs.push(Ev { pass: self.pass, row: self.row, seq: self.seq, ev, class, nanos, row_len: row.len(), units: self.e.pending_units().join("+"), calls, digits });
     }
 
+    /// `--pred-async`: the job the call just planned. `now` takes it, runs it and applies it, each timed (events `j` and `u`, with the same pass, row and sequence number as
+    /// the call, not logged to the prediction file), and puts the row the apply brought into `o` as `Engine::key` puts a row into its output (candidates, selected, total,
+    /// vertical); `drop` takes it and never applies it; the synchronous run has none.
+    fn settle(&mut self, class: Class, o: Option<&mut Output>) -> R<()> {
+        match self.pa {
+            Pa::Sync => {}
+            Pa::Drop => drop(self.e.take_pred_job()),
+            Pa::Now => {
+                let Some(job) = self.e.take_pred_job() else { return Ok(()) };
+                let t = Instant::now();
+                let result = job.run();
+                let run_nanos = t.elapsed().as_nanos() as u64;
+                let t = Instant::now();
+                let done = self.e.apply_pred_job(result).map_err(|_| "engine error on apply_pred_job")?;
+                let apply_nanos = t.elapsed().as_nanos() as u64;
+                if let (Some(done), Some(o)) = (done, o) {
+                    (o.candidates, o.selected, o.total, o.vertical) = (done.candidates, done.selected, done.total, done.vertical);
+                }
+                for (ev, nanos) in [('j', run_nanos), ('u', apply_nanos)] {
+                    self.evs.push(Ev { pass: self.pass, row: self.row, seq: self.seq + 1, ev, class, nanos, row_len: 0, units: String::new(), calls: Vec::new(), digits: Vec::new() });
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn key(&mut self, k: Key, class: Class) -> R<()> {
+        self.cu0 = self.e.pred_catch_ups();
         let t = Instant::now();
         let o = self.e.key(k);
         let nanos = t.elapsed().as_nanos() as u64;
-        self.cur = Some(o.map_err(|_| "engine error on a key")?);
+        let mut o = o.map_err(|_| "engine error on a key")?;
+        self.commit = o.commit.clone();
+        self.settle(class, Some(&mut o))?;
+        self.cur = Some(o);
         self.log('k', class, nanos);
         Ok(())
     }
@@ -130,9 +205,11 @@ impl Probe {
     fn rerank(&mut self, class: Class) -> R<()> {
         let Some(job) = self.e.take_rerank_job() else { return Ok(()) };
         let result = job.run();
+        self.cu0 = self.e.pred_catch_ups();
         let t = Instant::now();
-        let o = self.e.apply_rerank(result).map_err(|_| "engine error on apply_rerank")?;
+        let mut o = self.e.apply_rerank(result).map_err(|_| "engine error on apply_rerank")?;
         let nanos = t.elapsed().as_nanos() as u64;
+        self.settle(class, o.as_mut())?;
         if let Some(o) = o {
             self.cur = Some(o);
         }
@@ -142,10 +219,13 @@ impl Probe {
 
     /// `Engine::pick`; whether it did something.
     fn pick(&mut self, index: usize) -> R<bool> {
+        self.cu0 = self.e.pred_catch_ups();
         let t = Instant::now();
-        let o = self.e.pick(index).map_err(|_| "engine error on pick")?;
+        let mut o = self.e.pick(index).map_err(|_| "engine error on pick")?;
         let nanos = t.elapsed().as_nanos() as u64;
         let did = o.is_some();
+        self.commit = o.as_ref().map_or_else(String::new, |o| o.commit.clone());
+        self.settle(Class::Other, o.as_mut())?;
         if let Some(o) = o {
             self.cur = Some(o);
         }
@@ -268,7 +348,7 @@ fn root() -> PathBuf {
     common::root()
 }
 
-fn build(profile: Profile, learn: bool, pred_on: bool) -> R<Probe> {
+fn build(profile: Profile, learn: bool, pred_on: bool, pa: Pa) -> R<Probe> {
     let root = root();
     let lm = root.join("data/lm/bigram.sjlm");
     let tl = root.join("data/lm/tinylm.sjtl");
@@ -290,7 +370,9 @@ fn build(profile: Profile, learn: bool, pred_on: bool) -> R<Probe> {
     e.set_today(Some(DAY));
     let _ = e.pred_probe_take_digits();
     let _ = e.pred_probe_take(); // the builder's `set_prediction(false)` is not a measurement
-    let mut p = Probe { e, pred_on, pass: 1, row: 0, seq: 0, cur: None, evs: Vec::new(), pred_txt: String::new() };
+    // Before the first `set_prediction(true)`, so no row is ever planned by a synchronous engine and left owed by the other.
+    e.set_pred_async(pa != Pa::Sync);
+    let mut p = Probe { e, pred_on, pa, pass: 1, row: 0, seq: 0, cur: None, evs: Vec::new(), pred_txt: String::new(), sent_txt: String::new(), commit: String::new(), cu0: 0 };
     p.setting(|e| e.set_prediction(pred_on))?;
     Ok(p)
 }
@@ -298,9 +380,11 @@ fn build(profile: Profile, learn: bool, pred_on: bool) -> R<Probe> {
 impl Probe {
     /// A setting call that recomputes the row (`set_prediction`, `set_candidate_length_cap`), recorded as an event.
     fn setting(&mut self, f: impl FnOnce(&mut Engine) -> Result<Output, EngineError>) -> R<()> {
+        self.cu0 = self.e.pred_catch_ups();
         let t = Instant::now();
         let o = f(&mut self.e).map_err(|_| "a setting failed")?;
         let nanos = t.elapsed().as_nanos() as u64;
+        self.commit = o.commit.clone();
         self.cur = Some(o);
         self.log('s', Class::Other, nanos);
         Ok(())
@@ -512,7 +596,7 @@ fn coverage(arm: u8, evs: &[Ev], learned: Option<usize>) -> (String, Vec<String>
 
 fn run(args: &[String]) -> R<()> {
     let (mut arm, mut profile, mut pred, mut out) = (0u8, Profile::Chat, true, None::<PathBuf>);
-    let mut pname = "chat";
+    let (mut pname, mut pa) = ("chat", Pa::Sync);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let mut val = || it.next().ok_or_else(|| "missing option value".to_string());
@@ -524,6 +608,14 @@ fn run(args: &[String]) -> R<()> {
                 _ => return Err("--profile must be chat or formal".into()),
             },
             "--pred" => pred = matches!(val()?.as_str(), "on"),
+            "--pred-async" => {
+                pa = match val()?.as_str() {
+                    "none" => Pa::Sync,
+                    "now" => Pa::Now,
+                    "drop" => Pa::Drop,
+                    _ => return Err("--pred-async must be none, now or drop".into()),
+                }
+            }
             "--out" => out = Some(PathBuf::from(val()?)),
             _ => return Err("unknown argument".into()),
         }
@@ -532,8 +624,11 @@ fn run(args: &[String]) -> R<()> {
     if !(1..=3).contains(&arm) {
         return Err("--arm must be 1, 2 or 3".into());
     }
+    if pa != Pa::Sync && !pred {
+        return Err("--pred-async needs --pred on".into());
+    }
     let len = common::load_lenient()?;
-    let mut p = build(profile, arm == 2, pred)?;
+    let mut p = build(profile, arm == 2, pred, pa)?;
     let t0 = Instant::now();
     let mut learned = None;
     match arm {
@@ -563,17 +658,48 @@ fn run(args: &[String]) -> R<()> {
             run_script(&mut p, &root().join("core/tests/data/pred_probe_keys.txt"), false)?;
         }
     }
-    let tag = if pred { "on" } else { "off" };
+    let tag = pa.tag(pred);
     std::fs::write(out.join(format!("arm{arm}-{pname}-{tag}.rows.tsv")), write_rows(&p.evs)).map_err(|_| "cannot write the rows file")?;
     if pred {
-        std::fs::write(out.join(format!("arm{arm}-{pname}.pred.txt")), &p.pred_txt).map_err(|_| "cannot write the prediction file")?;
+        // The synchronous run's prediction file keeps the name it always had; an async run's has its mode in it.
+        let stem = if pa == Pa::Sync { format!("arm{arm}-{pname}") } else { format!("arm{arm}-{pname}-{tag}") };
+        std::fs::write(out.join(format!("{stem}.pred.txt")), &p.pred_txt).map_err(|_| "cannot write the prediction file")?;
+        std::fs::write(out.join(format!("{stem}.sent.txt")), &p.sent_txt).map_err(|_| "cannot write the sent file")?;
     }
-    let (text, zero) = coverage(arm, &p.evs, learned);
-    print!("{text}");
-    println!("arm {arm} {pname} pred={tag}: {:.1} s", t0.elapsed().as_secs_f64());
-    if pred && !zero.is_empty() {
-        println!("arm {arm} {pname}: ZERO {}", zero.join(", "));
-        std::process::exit(3);
+    println!("arm {arm} {pname} pred={tag}: events {} ({} keys, {} catch-ups)", p.evs.len(), p.evs.iter().filter(|v| v.ev == 'k').count(), p.e.pred_catch_ups());
+    // The coverage table counts what the records of `predict_*_capped` show; with `--pred-async` those records are made in `PredJob::run`, which the engine's probe does not see,
+    // so the table (and its stop on a zero) is the synchronous run's.
+    if pa == Pa::Sync {
+        let (text, zero) = coverage(arm, &p.evs, learned);
+        print!("{text}");
+        println!("arm {arm} {pname} pred={tag}: {:.1} s", t0.elapsed().as_secs_f64());
+        if pred && !zero.is_empty() {
+            println!("arm {arm} {pname}: ZERO {}", zero.join(", "));
+            std::process::exit(3);
+        }
+    } else {
+        println!("arm {arm} {pname} pred={tag}: {:.1} s", t0.elapsed().as_secs_f64());
+    }
+    Ok(())
+}
+
+/// `compare-drop DIR arm<N>-<profile>`: the drop run's prediction file against the synchronous run's, only after the events that read the row
+/// (`pred_probe::compare_drop`), and the two sent-text files byte for byte. Exits 4 on any difference (the contract's §4 stop).
+fn compare_drop_cmd(dir: &Path, stem: &str) -> R<()> {
+    let read = |f: String| std::fs::read_to_string(dir.join(f)).map_err(|_| "cannot read a file of the run");
+    let (sync, drop) = (read(format!("{stem}.pred.txt"))?, read(format!("{stem}-drop.pred.txt"))?);
+    let (sent_sync, sent_drop) = (read(format!("{stem}.sent.txt"))?, read(format!("{stem}-drop.sent.txt"))?);
+    let c = compare_drop(&sync, &drop);
+    let sent_same = sent_sync == sent_drop;
+    println!("{stem}: {} events that read the row compared, {} differ; sent text {}", c.compared, c.mismatches.len(), if sent_same { "identical" } else { "DIFFERENT" });
+    for (pass, row, seq) in c.mismatches.iter().take(20) {
+        println!("differs at pass {pass} row {row} seq {seq}");
+    }
+    if c.compared == 0 {
+        println!("{stem}: nothing compared: the drop run never read an owed row");
+    }
+    if !c.mismatches.is_empty() || !sent_same || c.compared == 0 {
+        std::process::exit(4);
     }
     Ok(())
 }
@@ -921,6 +1047,48 @@ fn report(dir: &Path) -> R<()> {
         slowest(&a);
     }
     slowkey_stop(dir, &names)?;
+    report_async(dir, &names)
+}
+
+/// The `-now` runs (`--pred-async now`) against the same arm's row-off run, per class of key (the contract pred-latency-2 §3 item 5, one row of it): `Engine::key`
+/// (p50 within 0.10 ms and p95 within 0.30 ms of the off run's), `PredJob::run` (reported only) and `apply_pred_job` (p95 within 0.30 ms). Only the last pass counts, as above.
+fn report_async(dir: &Path, names: &[String]) -> R<()> {
+    let load = |f: &str| {
+        std::fs::read_to_string(dir.join(f)).ok().map(|t| {
+            let mut p = parse_rows(&t);
+            let last = p.evs.iter().map(|v| v.pass).max().unwrap_or(1);
+            p.evs.retain(|v| v.pass == last);
+            p
+        })
+    };
+    let ms = |p: &Parsed, ev: char, class: Class| -> Vec<f64> { p.evs.iter().filter(|v| v.ev == ev && v.class == class).map(|v| v.nanos as f64 / 1e6).collect() };
+    let verdict = |over: bool| if over { "OVER" } else { "ok" };
+    for now in names.iter().filter(|n| n.ends_with("-now.rows.tsv")) {
+        let base = now.trim_end_matches("-now.rows.tsv");
+        let Some(a) = load(now) else { continue };
+        let off = load(&format!("{base}-off.rows.tsv"));
+        println!("== {base} (the job taken, run and applied right after each call)");
+        for class in [Class::Mid, Class::Done, Class::Other] {
+            let (mut k, mut j, mut u) = (ms(&a, 'k', class), ms(&a, 'j', class), ms(&a, 'u', class));
+            let (n, k50, k95) = (k.len(), pct(&mut k, 0.5), pct(&mut k, 0.95));
+            match off.as_ref().map(|o| ms(o, 'k', class)) {
+                Some(mut o) => {
+                    let (o50, o95) = (pct(&mut o, 0.5), pct(&mut o, 0.95));
+                    println!(
+                        "class {:<5} keys {n:>5}  Engine::key p50 {k50:.3} p95 {k95:.3} ms  off p50 {o50:.3} p95 {o95:.3} ms  diff p50 {:.3} ({}) p95 {:.3} ({})",
+                        class.name(),
+                        k50 - o50,
+                        verdict(k50 - o50 > 0.10),
+                        k95 - o95,
+                        verdict(k95 - o95 > 0.30)
+                    )
+                }
+                None => println!("class {:<5} keys {n:>5}  Engine::key p50 {k50:.3} p95 {k95:.3} ms  (no off run beside it)", class.name()),
+            }
+            let (j50, j95, u50, u95) = (pct(&mut j, 0.5), pct(&mut j, 0.95), pct(&mut u, 0.5), pct(&mut u, 0.95));
+            println!("  jobs {:>5}  PredJob::run p50 {j50:.3} p95 {j95:.3} ms  apply_pred_job p50 {u50:.3} p95 {u95:.3} ({}) ms", j.len(), verdict(u95 > 0.30));
+        }
+    }
     Ok(())
 }
 
@@ -929,7 +1097,11 @@ fn main() {
     let r = match args.first().map(String::as_str) {
         Some("run") => run(&args[1..]),
         Some("report") => args.get(1).map_or(Err("report needs the folder".to_string()), |d| report(Path::new(d))),
-        _ => Err("usage: pred_probe run --arm N --profile chat|formal --pred on|off --out DIR | pred_probe report DIR".into()),
+        Some("compare-drop") => match (args.get(1), args.get(2)) {
+            (Some(d), Some(stem)) => compare_drop_cmd(Path::new(d), stem),
+            _ => Err("compare-drop needs the folder and arm<N>-<profile>".to_string()),
+        },
+        _ => Err("usage: pred_probe run --arm N --profile chat|formal --pred on|off [--pred-async none|now|drop] --out DIR | pred_probe report DIR | pred_probe compare-drop DIR arm<N>-<profile>".into()),
     };
     if let Err(e) = r {
         eprintln!("error: {e}");
