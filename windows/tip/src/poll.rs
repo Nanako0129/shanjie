@@ -10,26 +10,188 @@
 //!   both again before it sends anything, asks, and writes the snapshot in the same session, so the snapshot is never older than the composition it lands in.
 //! - `Late`: the answers of polls that timed out before a byte arrived are dropped when they turn up, by their seq.
 use crate::timing::{poll_result, EV_KEY_PENDING, EV_POLL, EV_RERANK_SHOWN};
-use shanjie_win_proto::{self as proto, Out};
+use shanjie_win_proto::{self as proto, ClientConfig, Out};
 
 /// How often the timer fires while it is armed.
 pub const TICK_MS: u32 = 30;
 /// How long after the last key answer with the flag the polls go on.
 pub const WINDOW_MS: u64 = 600;
+/// How long an already-shown passive prediction row stays inert (`waiting = true`) when an output has 0 candidates and `pred_pending = true`.
+pub const INERTIA_MS: u64 = 100;
 /// The deadline of one poll, write and read together (the key's is 200 ms): it runs on the UI thread outside any key.
 pub const POLL_MS: u64 = 40;
 
+/// Host process executable basenames covered by `BrowserFirstSyllable` (WIN-W2 §1.3, case-insensitive).
+pub const BROWSER_EXES: [&str; 8] = ["chrome.exe", "msedge.exe", "brave.exe", "vivaldi.exe", "opera.exe", "arc.exe", "firefox.exe", "zen.exe"];
+
+/// Case-insensitive match of a host process executable basename against the 8 supported browsers.
+pub fn is_browser_exe(basename: &str) -> bool {
+    BROWSER_EXES.iter().any(|b| basename.eq_ignore_ascii_case(b))
+}
+
+/// `docs/spec/prediction.md` §9.2: at most one syllable in `preedit`, where consecutive Zhuyin symbols (`U+3105..=U+3129`)
+/// and tones (`ˊ U+02CA`, `ˇ U+02C7`, `ˋ U+02CB`, `˙ U+02D9`) count as one unit and any other scalar counts as one.
+pub fn single_syllable(preedit: &[u16]) -> bool {
+    let mut count = 0u32;
+    let mut in_zhuyin = false;
+    for r in char::decode_utf16(preedit.iter().copied()) {
+        let Ok(ch) = r else { return false };
+        let u = ch as u32;
+        let zhuyin = matches!(u, 0x3105..=0x3129 | 0x02CA | 0x02C7 | 0x02CB | 0x02D9);
+        if !zhuyin || !in_zhuyin {
+            count += 1;
+            if count > 1 {
+                return false;
+            }
+        }
+        in_zhuyin = zhuyin;
+    }
+    true
+}
+
+/// Whether `BrowserFirstSyllable` hides a passive prediction row for this `Out` / `Snapshot` (WIN-W2 §1.3).
+pub fn hides_first_syllable_row(cfg: &ClientConfig, out: &Out, is_browser: bool) -> bool {
+    cfg.browser_first_syllable
+        && !cfg.abbreviation
+        && out.candidate_selected == -1
+        && !out.candidates.is_empty()
+        && out.english_run_utf16_len == 0
+        && is_browser
+        && single_syllable(&out.preedit)
+}
+
 /// What one poll came to.
 pub enum Asked {
-    /// The rerank changed the composition: all of it as it is now, and the number to hand back with the next poll.
-    Snapshot { snap: u64, out: Out, pending: bool },
-    Idle { pending: bool },
+    /// Rerank or prediction changed the composition/row: all of it as it is now, and the number to hand back with the next poll.
+    Snapshot { snap: u64, out: Out, pending: bool, pred_pending: bool },
+    Idle { pending: bool, pred_pending: bool },
     /// A job is waiting or running, or the engine was busy.
     Running,
     /// No byte of the answer arrived in time. The connection stays (the late answer is dropped when it comes, `Late`).
     TimedOut,
     /// Anything else: the answer was cut off part-way, was malformed or of the wrong type, the pipe broke. The connection is closed.
     Failed,
+}
+
+/// Result of writing a snapshot into the TSF document.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum WriteOutcome {
+    Failed,
+    /// Preedit and cursor matched what is already in the document (passive prediction row snapshot): no `EV_RERANK_SHOWN`.
+    Unchanged,
+    /// Preedit or cursor changed (semantic rerank applied): records `EV_RERANK_SHOWN`.
+    Changed,
+}
+
+/// Unified 3-way rule for `(candidates.is_empty(), pred_pending)` shared by key/pick `Out` and `PollResult::Snapshot` (WIN-W2 §1.3).
+#[derive(Clone, PartialEq, Eq)]
+pub enum RowAction<S> {
+    /// `!candidates.is_empty()`: `Some(s)` shows/replaces and clears waiting; `None` (suppressed by password/browser/rect) hides immediately.
+    Replace(Option<S>),
+    /// `candidates.is_empty() && !pred_pending`: hide immediately and clear waiting.
+    Hide,
+    /// `candidates.is_empty() && pred_pending`: retain currently shown passive row as inert (`waiting = true`) with 100 ms timer, or hide if none.
+    KeepWaitingOrHide,
+}
+
+/// Computes the unified 3-way `RowAction` for an `Out` and its captured `Option<S>`.
+pub fn row_action_for<S>(out: &Out, show: Option<S>) -> RowAction<S> {
+    if !out.candidates.is_empty() {
+        RowAction::Replace(show)
+    } else if out.pred_pending {
+        RowAction::KeepWaitingOrHide
+    } else {
+        RowAction::Hide
+    }
+}
+
+/// Effect on the popup window after resolving a `RowAction` against current passive-row visibility.
+#[derive(Clone, PartialEq, Eq)]
+pub enum ApplyEffect<S> {
+    Show(S),
+    RetainInert,
+    Hide,
+}
+
+/// Generation-guarded UI presentation queue + 100 ms inertia state machine (pure, cross-platform).
+pub struct Presentation<S> {
+    gen: u64,
+    pending: Option<(u64, RowAction<S>)>,
+    inertia_until_ms: Option<u64>,
+}
+
+impl<S> Default for Presentation<S> {
+    fn default() -> Self {
+        Self { gen: 0, pending: None, inertia_until_ms: None }
+    }
+}
+
+impl<S> Presentation<S> {
+    pub fn generation(&self) -> u64 {
+        self.gen
+    }
+
+    /// Advances the generation and drops any queued deferred poll presentation.
+    pub fn invalidate(&mut self) {
+        self.gen = self.gen.wrapping_add(1);
+        self.pending = None;
+    }
+
+    pub fn clear_inertia(&mut self) {
+        self.inertia_until_ms = None;
+    }
+
+    pub fn inertia_armed(&self) -> bool {
+        self.inertia_until_ms.is_some()
+    }
+
+    /// Queues a deferred presentation from `PollSession` only if `expected_gen` is still current.
+    pub fn schedule(&mut self, expected_gen: u64, action: RowAction<S>) -> bool {
+        if expected_gen != self.gen {
+            return false;
+        }
+        self.pending = Some((expected_gen, action));
+        true
+    }
+
+    /// Takes the queued deferred presentation on the UI timer tick iff its generation is still current.
+    pub fn take_due(&mut self) -> Option<RowAction<S>> {
+        let (g, action) = self.pending.take()?;
+        (g == self.gen).then_some(action)
+    }
+
+    /// Resolves a `RowAction` against `passive_shown` and updates the 100 ms inertia deadline.
+    pub fn resolve(&mut self, action: RowAction<S>, passive_shown: bool, now_ms: u64) -> ApplyEffect<S> {
+        match action {
+            RowAction::Replace(Some(s)) => {
+                self.inertia_until_ms = None;
+                ApplyEffect::Show(s)
+            }
+            RowAction::Replace(None) | RowAction::Hide => {
+                self.inertia_until_ms = None;
+                ApplyEffect::Hide
+            }
+            RowAction::KeepWaitingOrHide => {
+                if passive_shown {
+                    self.inertia_until_ms = Some(now_ms + INERTIA_MS);
+                    ApplyEffect::RetainInert
+                } else {
+                    self.inertia_until_ms = None;
+                    ApplyEffect::Hide
+                }
+            }
+        }
+    }
+
+    /// Returns `true` when the 100 ms inertia window has expired and clears the deadline.
+    pub fn inertia_expired(&mut self, now_ms: u64) -> bool {
+        if self.inertia_until_ms.is_some_and(|until| now_ms >= until) {
+            self.inertia_until_ms = None;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 /// The world as one asynchronous edit session sees it.
@@ -40,8 +202,12 @@ pub trait Port {
     fn now_us(&self) -> u64;
     /// Sends one poll that confirms snapshot `acked` (0: none) and reads its answer.
     fn ask(&mut self, acked: u64) -> Asked;
-    /// Sets the text, the underline and the caret of the open composition, and nothing else. False when the document refused.
-    fn write(&mut self, out: &Out) -> bool;
+    /// Updates text/underline/caret if changed (`Changed` / `Unchanged`), or `Failed` if the document refused.
+    fn write(&mut self, out: &Out) -> WriteOutcome;
+    /// Captures and schedules UI presentation for a valid `Snapshot` inside the edit session.
+    fn on_snapshot(&mut self, out: &Out);
+    /// Notifies UI presentation when `Idle` arrives (e.g. hides an inert retained row if `!pred_pending`).
+    fn on_idle(&mut self, pred_pending: bool);
     /// The host's state for the composition is out of reach or cannot be trusted (docs/spec/windows-tip.md §5.6, first row): the composition ends, its text stays, the connection closes.
     fn give_up(&mut self);
     /// One line of the timing file (numbers only).
@@ -82,18 +248,23 @@ impl Poller {
         self.generation += 1;
     }
 
-    /// The host answered a key with an `Out`. `pending`: the answer carries the flag and the composition is open. Arms the timer and starts the span again, or
-    /// stops the timer when nothing is pending. `record` gets event 74 when the flag is set.
-    pub fn key_answered(&mut self, pending: bool, now_ms: u64, now_us: u64, record: impl FnOnce(u32, u64, u64)) {
-        if !pending {
+    /// The host answered a key (or pick) with an `Out`. Arms the timer when `rerank_pending || pred_pending`,
+    /// or stops it when neither is pending. Only `rerank_pending` records `EV_KEY_PENDING` and sets `flagged_us`
+    /// for `EV_RERANK_SHOWN` so passive prediction updates never misreport rerank timing (WIN-W2 §1.3).
+    pub fn key_answered(&mut self, rerank_pending: bool, pred_pending: bool, now_ms: u64, now_us: u64, record: impl FnOnce(u32, u64, u64)) {
+        if !rerank_pending && !pred_pending {
             return self.stop();
         }
         self.armed = true;
         self.until_ms = now_ms + WINDOW_MS;
-        self.flagged_us = Some(now_us);
         // A session asked for before this key will not ask (its generation is old): the next tick may ask for a new one.
         self.asked = None;
-        record(EV_KEY_PENDING, 1, 1);
+        if rerank_pending {
+            self.flagged_us = Some(now_us);
+            record(EV_KEY_PENDING, 1, 1);
+        } else {
+            self.flagged_us = None;
+        }
     }
 
     fn stop(&mut self) {
@@ -152,23 +323,32 @@ impl Poller {
         let t1 = p.now_us();
         p.record(EV_POLL, t1.saturating_sub(t0), result);
         match asked {
-            Asked::Snapshot { snap, out, pending } => {
-                // A snapshot that is not "this composition, changed" (it commits, it is empty, it has a window) is a malformed answer; so is one the document refuses.
-                if !proto::snapshot_ok(&out) || !p.write(&out) {
+            Asked::Snapshot { snap, out, pending, pred_pending } => {
+                // A snapshot that is not "this composition, changed" (it commits, it is empty, it has a candidate window) is malformed; so is one the document refuses.
+                if !proto::snapshot_ok(&out) {
+                    p.give_up();
+                    return self.ended();
+                }
+                let wrote = p.write(&out);
+                if wrote == WriteOutcome::Failed {
                     p.give_up();
                     return self.ended();
                 }
                 self.acked = snap;
-                if let Some(t) = self.flagged_us.take() {
-                    let now = p.now_us();
-                    p.record(EV_RERANK_SHOWN, t, now.max(t));
+                if wrote == WriteOutcome::Changed {
+                    if let Some(t) = self.flagged_us.take() {
+                        let now = p.now_us();
+                        p.record(EV_RERANK_SHOWN, t, now.max(t));
+                    }
                 }
-                if !pending {
+                p.on_snapshot(&out);
+                if !pending && !pred_pending {
                     self.stop();
                 }
             }
-            Asked::Idle { pending } => {
-                if !pending {
+            Asked::Idle { pending, pred_pending } => {
+                p.on_idle(pred_pending);
+                if !pending && !pred_pending {
                     self.stop();
                 }
             }
@@ -302,7 +482,7 @@ mod tests {
         /// The host's side of one poll (`engine::poll` for the owner).
         fn host(&mut self, acked: u64) -> Asked {
             match &self.snapshot {
-                Some((id, out)) if *id != acked => return Asked::Snapshot { snap: *id, out: out.clone(), pending: true },
+                Some((id, out)) if *id != acked => return Asked::Snapshot { snap: *id, out: out.clone(), pending: true, pred_pending: false },
                 _ => self.snapshot = None,
             }
             match self.job {
@@ -311,10 +491,10 @@ mod tests {
                     self.snaps += 1;
                     let o = Out { preedit: self.reranked.clone(), cursor_utf16: self.reranked.len() as u32, ..out("", true) };
                     self.snapshot = Some((self.snaps, o.clone()));
-                    Asked::Snapshot { snap: self.snaps, out: o, pending: true }
+                    Asked::Snapshot { snap: self.snaps, out: o, pending: true, pred_pending: false }
                 }
                 Some(false) => Asked::Running,
-                None => Asked::Idle { pending: false },
+                None => Asked::Idle { pending: false, pred_pending: false },
             }
         }
         fn text(&self) -> Option<&[u16]> {
@@ -338,21 +518,28 @@ mod tests {
                     Asked::TimedOut
                 }
                 Some(Fault::Failed) => Asked::Failed,
-                Some(Fault::Forged(o)) => Asked::Snapshot { snap: 99, out: o, pending: true },
+                Some(Fault::Forged(o)) => Asked::Snapshot { snap: 99, out: o, pending: true, pred_pending: false },
                 None => self.host(acked),
             }
         }
-        fn write(&mut self, o: &Out) -> bool {
+        fn write(&mut self, o: &Out) -> WriteOutcome {
             self.clock_us += 300;
             match &mut self.comp {
                 Some(c) => {
+                    let changed = c.1 != o.preedit;
                     c.1 = o.preedit.clone();
-                    self.writes.push(o.preedit.clone());
-                    true
+                    if changed {
+                        self.writes.push(o.preedit.clone());
+                        WriteOutcome::Changed
+                    } else {
+                        WriteOutcome::Unchanged
+                    }
                 }
-                None => false,
+                None => WriteOutcome::Failed,
             }
         }
+        fn on_snapshot(&mut self, _out: &Out) {}
+        fn on_idle(&mut self, _pred_pending: bool) {}
         fn give_up(&mut self) {
             self.gave_up += 1;
             self.comp = None;
@@ -395,7 +582,7 @@ mod tests {
         fn answered(&mut self, pending: bool) {
             let (now_ms, now_us) = (self.now_ms, self.w.clock_us);
             let w = &mut self.w;
-            self.p.key_answered(pending, now_ms, now_us, |e, a, b| w.lines.push((e, a, b)));
+            self.p.key_answered(pending, false, now_ms, now_us, |e, a, b| w.lines.push((e, a, b)));
         }
         /// The host's job finishes its run.
         fn job_done(&mut self) {
@@ -611,7 +798,7 @@ mod tests {
     #[test]
     fn nothing_is_asked_while_the_candidate_window_is_open() {
         let mut p = Poller::default();
-        p.key_answered(true, 0, 0, |_, _, _| {});
+        p.key_answered(true, false, 0, 0, |_, _, _| {});
         assert!(p.tick(30, Some(1), true).is_none() && p.armed(), "no session with the window open, the timer stays");
         assert!(p.tick(60, Some(1), false).is_some());
     }
@@ -682,5 +869,153 @@ mod tests {
             assert!(!l.timed_out(5, read), "{read} bytes were taken off the pipe: the stream is cut inside a message");
             assert!(matches!(l.judge(5, 6), Seq::Bad), "and nothing is owed");
         }
+    }
+
+    #[test]
+    fn poller_arms_on_pred_pending_and_passive_snapshot_does_not_emit_ev_rerank_shown() {
+        struct PredPort {
+            comp: usize,
+            asked: Option<Asked>,
+            lines: Vec<(u32, u64, u64)>,
+            snaps_seen: usize,
+        }
+        impl Port for PredPort {
+            fn comp(&self) -> Option<usize> {
+                Some(self.comp)
+            }
+            fn now_us(&self) -> u64 {
+                10_000
+            }
+            fn ask(&mut self, _acked: u64) -> Asked {
+                self.asked.take().unwrap_or(Asked::Idle { pending: false, pred_pending: false })
+            }
+            fn write(&mut self, _out: &Out) -> WriteOutcome {
+                WriteOutcome::Unchanged
+            }
+            fn on_snapshot(&mut self, _out: &Out) {
+                self.snaps_seen += 1;
+            }
+            fn on_idle(&mut self, _pred_pending: bool) {}
+            fn give_up(&mut self) {}
+            fn record(&mut self, event: u32, a: u64, b: u64) {
+                self.lines.push((event, a, b));
+            }
+        }
+
+        let mut p = Poller::default();
+        let mut rec = Vec::new();
+        // Key returned rerank pending = false, pred_pending = true: poller arms, NO EV_KEY_PENDING!
+        p.key_answered(false, true, 100, 1_000, |e, a, b| rec.push((e, a, b)));
+        assert!(p.armed());
+        assert!(rec.is_empty(), "pred_pending alone does not record EV_KEY_PENDING");
+
+        let req = p.tick(130, Some(1), false).expect("polls while pred_pending is true");
+        let pred_out = Out {
+            candidates: vec![w("好"), w("們")],
+            candidate_total: 2,
+            candidate_vertical: 2,
+            ..out("你", false)
+        };
+        let mut port = PredPort {
+            comp: 1,
+            asked: Some(Asked::Snapshot { snap: 1, out: pred_out, pending: false, pred_pending: false }),
+            lines: Vec::new(),
+            snaps_seen: 0,
+        };
+        p.session(req, &mut port);
+        assert_eq!(port.snaps_seen, 1);
+        assert!(!p.armed(), "poller stops when both pending and pred_pending are false");
+        assert!(!port.lines.iter().any(|(e, _, _)| *e == EV_RERANK_SHOWN), "passive prediction snapshot must not report EV_RERANK_SHOWN");
+    }
+
+    #[test]
+    fn unified_three_way_rule_inertia_and_generation_guard() {
+        let mut pres: Presentation<Vec<Vec<u16>>> = Presentation::default();
+        let row_a = vec![w("好"), w("們")];
+
+        // 1. !empty replaces and clears inertia.
+        let o1 = Out { candidates: row_a.clone(), candidate_total: 2, candidate_vertical: 2, ..out("你", false) };
+        let eff1 = pres.resolve(row_action_for(&o1, Some(row_a.clone())), false, 1000);
+        assert!(matches!(eff1, ApplyEffect::Show(_)));
+        assert!(!pres.inertia_armed());
+
+        // 2. empty && pred_pending retains passive row inert (`RetainInert`) and arms 100 ms timer.
+        let o2 = Out { pred_pending: true, ..out("你", false) };
+        let eff2 = pres.resolve(row_action_for(&o2, None), true, 1050);
+        assert!(matches!(eff2, ApplyEffect::RetainInert));
+        assert!(pres.inertia_armed());
+        assert!(!pres.inertia_expired(1149));
+
+        // 3. Another empty && pred_pending (e.g. from rerank_apply snapshot) restarts the 100 ms timer.
+        let eff3 = pres.resolve(row_action_for(&o2, None), true, 1140);
+        assert!(matches!(eff3, ApplyEffect::RetainInert));
+        assert!(!pres.inertia_expired(1150), "restarted deadline is 1240");
+        assert!(pres.inertia_expired(1240));
+        assert!(!pres.inertia_armed());
+
+        // 4. empty && !pred_pending hides immediately and clears inertia.
+        let _ = pres.resolve(row_action_for(&o2, None), true, 1300);
+        assert!(pres.inertia_armed());
+        let o4 = out("你", false);
+        let eff4 = pres.resolve(row_action_for(&o4, None), true, 1320);
+        assert!(matches!(eff4, ApplyEffect::Hide));
+        assert!(!pres.inertia_armed());
+
+        // 5. Generation guard: a queued PollSession Show is discarded if a newer key/close invalidated the generation.
+        let g0 = pres.generation();
+        assert!(pres.schedule(g0, RowAction::Replace(Some(row_a.clone()))));
+        pres.invalidate();
+        assert!(pres.take_due().is_none(), "stale deferred Show dropped after invalidate");
+        assert!(!pres.schedule(g0, RowAction::Replace(Some(row_a))), "stale generation cannot schedule");
+    }
+
+    #[test]
+    fn browser_first_syllable_rules_cover_all_gates() {
+        for exe in ["chrome.exe", "Chrome.EXE", "msedge.exe", "BRAVE.EXE", "vivaldi.exe", "opera.exe", "arc.exe", "firefox.exe", "zen.exe"] {
+            assert!(is_browser_exe(exe), "{exe} is a supported browser");
+        }
+        assert!(!is_browser_exe("notepad.exe") && !is_browser_exe("explorer.exe") && !is_browser_exe("electron.exe"));
+
+        // single_syllable per docs/spec/prediction.md §9.2
+        assert!(single_syllable(&w("")));
+        assert!(single_syllable(&w("ㄘㄜ")));
+        assert!(single_syllable(&w("ㄘㄜˋ")));
+        assert!(single_syllable(&w("測")));
+        assert!(single_syllable(&w("1")));
+        assert!(!single_syllable(&w("測ㄕ")));
+        assert!(!single_syllable(&w("ㄘ測")));
+        assert!(!single_syllable(&w("你我")));
+
+        let mut cfg = ClientConfig::default();
+        cfg.browser_first_syllable = true;
+        cfg.abbreviation = false;
+        let passive_first = Out {
+            candidates: vec![w("測試")],
+            candidate_total: 1,
+            candidate_vertical: 2,
+            ..out("ㄘㄜ", false)
+        };
+        // All gates met -> hide!
+        assert!(hides_first_syllable_row(&cfg, &passive_first, true));
+        // Not browser -> keep!
+        assert!(!hides_first_syllable_row(&cfg, &passive_first, false));
+        // Setting off -> keep!
+        cfg.browser_first_syllable = false;
+        assert!(!hides_first_syllable_row(&cfg, &passive_first, true));
+        cfg.browser_first_syllable = true;
+        // Abbreviation on -> keep!
+        cfg.abbreviation = true;
+        assert!(!hides_first_syllable_row(&cfg, &passive_first, true));
+        cfg.abbreviation = false;
+        // Entered (candidate_selected >= 0) -> keep!
+        let entered = Out { candidate_selected: 0, ..passive_first.clone() };
+        assert!(!hides_first_syllable_row(&cfg, &entered, true));
+        // English run open -> keep!
+        let eng_run = Out { english_run_utf16_len: 1, ..passive_first.clone() };
+        assert!(!hides_first_syllable_row(&cfg, &eng_run, true));
+        // Second syllable -> keep!
+        let second_syl = Out { cursor_utf16: 2, ..out("測ㄕ", false) };
+        let second_syl = Out { candidates: vec![w("測試")], candidate_total: 1, candidate_vertical: 2, ..second_syl };
+        assert!(!hides_first_syllable_row(&cfg, &second_syl, true));
     }
 }

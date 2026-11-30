@@ -4,6 +4,7 @@
 //! in its message; the parent finds the marker in neither stdout, stderr nor the debug output. Positive controls prove each capture works:
 //! a child with the default hook panics unwrapped (the marker must show on stderr), a child calls `OutputDebugStringW` (the marker must
 //! arrive as a debug event). The marker is ASCII so a debug-output code page cannot hide it.
+use crate::candlayout::Mode;
 use crate::{cand, guard};
 use std::ffi::c_void;
 use std::process::Command;
@@ -77,27 +78,35 @@ fn child_candidate_window() {
     debug_string(RAN);
     let marker: Vec<u16> = MARKER.encode_utf16().collect();
     let rect = RECT { left: 100, top: 100, right: 160, bottom: 124 };
-    cand::show(cand::Show { rect, owner: HWND::default(), items: vec![marker.clone(), marker], selected: 0, t_out: 0 });
-    let Some((hwnd, shown)) = cand::window_for_test() else {
-        eprintln!("check failed: no candidate window was made");
-        panic!("check failed");
-    };
-    // SAFETY: plain queries on a window of this thread. The window's own WS_VISIBLE bit, not IsWindowVisible: IsWindowVisible also needs the
-    // desktop window to be visible, which it is not in a non-interactive window station (a test run over ssh), whatever this code does.
-    let (visible, title_len, title) = unsafe {
-        let mut buf = [0u16; 16];
-        (style_visible(hwnd), GetWindowTextLengthW(hwnd), GetWindowTextW(hwnd, &mut buf))
-    };
-    if !(shown && visible && title_len == 0 && title == 0) {
-        eprintln!("check failed: shown {shown} visible {visible} title length {title_len} {title}");
-        panic!("check failed");
-    }
-    cand::hide();
-    // SAFETY: as above.
-    let still_visible = unsafe { style_visible(hwnd) };
-    if still_visible {
-        eprintln!("check failed: the window is still visible after hide");
-        panic!("check failed");
+    for (mode, selected) in [
+        (Mode::CandidateWindow, Some(0)),
+        (Mode::VerticalPred, None),
+        (Mode::VerticalPred, Some(0)),
+        (Mode::HorizontalPred, None),
+        (Mode::HorizontalPred, Some(0)),
+    ] {
+        cand::show(cand::Show { rect, owner: HWND::default(), items: vec![marker.clone(), marker.clone()], selected, mode, t_out: 0 });
+        let Some((hwnd, shown)) = cand::window_for_test() else {
+            eprintln!("check failed: no candidate window was made");
+            panic!("check failed");
+        };
+        // SAFETY: plain queries on a window of this thread. The window's own WS_VISIBLE bit, not IsWindowVisible: IsWindowVisible also needs the
+        // desktop window to be visible, which it is not in a non-interactive window station (a test run over ssh), whatever this code does.
+        let (visible, title_len, title) = unsafe {
+            let mut buf = [0u16; 16];
+            (style_visible(hwnd), GetWindowTextLengthW(hwnd), GetWindowTextW(hwnd, &mut buf))
+        };
+        if !(shown && visible && title_len == 0 && title == 0) {
+            eprintln!("check failed: shown {shown} visible {visible} title length {title_len} {title}");
+            panic!("check failed");
+        }
+        cand::hide();
+        // SAFETY: as above.
+        let still_visible = unsafe { style_visible(hwnd) };
+        if still_visible {
+            eprintln!("check failed: the window is still visible after hide");
+            panic!("check failed");
+        }
     }
     cand::destroy();
 }

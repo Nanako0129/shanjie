@@ -400,9 +400,9 @@ fn get_config_on(link: &mut Link) -> bool {
 }
 
 #[cfg(windows)]
-fn call(link: &mut Link, ctx: u64, k: Key) -> Result<(Out, bool), Step> {
+fn call_msg(link: &mut Link, m: &ClientMsg) -> Result<(Out, bool), Step> {
     let deadline = Instant::now() + REPLY;
-    let seq = link.send(&ClientMsg::Key { ctx, key: k, allow_learning: false, left_context: Vec::new() }, deadline).map_err(Step::Write)?;
+    let seq = link.send(m, deadline).map_err(Step::Write)?;
     let t0 = timing::now_us();
     match link.answer(seq, deadline) {
         Ok(ServerMsg::Out(mut o)) => {
@@ -419,6 +419,41 @@ fn call(link: &mut Link, ctx: u64, k: Key) -> Result<(Out, bool), Step> {
         Ok(m) => Err(Step::Answer(m)),
         Err(e) => Err(Step::Read(e)),
     }
+}
+
+#[cfg(windows)]
+fn call(link: &mut Link, ctx: u64, k: Key) -> Result<(Out, bool), Step> {
+    call_msg(link, &ClientMsg::Key { ctx, key: k, allow_learning: false, left_context: Vec::new() })
+}
+
+/// Mouse pick of candidate/prediction index `index` for `ctx` (WIN-W2 §1.3).
+/// Never reconnects or retries on failure: an open composition's host state cannot survive a dropped pipe.
+#[cfg(windows)]
+pub fn pick(ctx: u64, index: u32) -> Reply {
+    if blocked() {
+        return Reply::Pass;
+    }
+    LINK.try_with(|cell| {
+        let Ok(mut slot) = cell.try_borrow_mut() else { return Reply::Pass };
+        let Some(link) = slot.as_mut() else { return Reply::Pass };
+        match call_msg(link, &ClientMsg::Pick { ctx, index }) {
+            Ok((o, keep)) => {
+                if !keep {
+                    *slot = None;
+                }
+                Reply::Out(o)
+            }
+            Err(step) => {
+                *slot = None;
+                match step {
+                    Step::Write(e) | Step::Read(e) => failed(e),
+                    Step::Answer(m) => refused(&m),
+                }
+                Reply::Pass
+            }
+        }
+    })
+    .unwrap_or(Reply::Pass)
 }
 
 /// One key for `ctx` (this thread's context; its meaning stays inside this connection). `composing`: this instance has a composition
@@ -493,7 +528,7 @@ pub fn get_config() {
 /// The snapshot's own checks (`proto::snapshot_ok`) are the caller's (`poll::Poller::session`).
 #[cfg(windows)]
 pub fn poll(ctx: u64, acked: u64) -> Asked {
-    const NOTHING: Asked = Asked::Idle { pending: false };
+    const NOTHING: Asked = Asked::Idle { pending: false, pred_pending: false };
     if blocked() {
         return NOTHING;
     }
@@ -534,9 +569,9 @@ fn poll_on(link: &mut Link, ctx: u64, acked: u64) -> Asked {
                     if link.version_mismatch {
                         sanitize_mismatched_out(&mut out);
                     }
-                    Asked::Snapshot { snap, out, pending: p.pending }
+                    Asked::Snapshot { snap, out, pending: p.pending, pred_pending: p.pred_pending }
                 }
-                PollResult::Idle => Asked::Idle { pending: p.pending },
+                PollResult::Idle => Asked::Idle { pending: p.pending, pred_pending: p.pred_pending },
                 PollResult::Running => Asked::Running,
             }
         }
@@ -1120,9 +1155,10 @@ mod tests {
         f[6..8].copy_from_slice(&proto::T_PUSHED.to_le_bytes());
         server.write_all(&f, soon()).expect("written");
         assert!(matches!(super::poll_on(&mut l, 7, 0), Asked::Running));
-        assert!(matches!(super::poll_on(&mut l, 7, 0), Asked::Idle { pending: true }));
-        assert!(matches!(super::poll_on(&mut l, 7, 0), Asked::Snapshot { snap: 3, pending: true, .. }));
+        assert!(matches!(super::poll_on(&mut l, 7, 0), Asked::Idle { pending: true, pred_pending: false }));
+        assert!(matches!(super::poll_on(&mut l, 7, 0), Asked::Snapshot { snap: 3, pending: true, pred_pending: false, .. }));
         assert!(matches!(super::poll_on(&mut l, 7, 3), Asked::Failed), "T_PUSHED is malformed");
+        assert!(matches!(super::poll(7, 0), Asked::Idle { pending: false, pred_pending: false }));
     }
 
     /// WIN-W1 §1.2 (W1-05): `config_gen` mismatch on `Out` triggers `T_GET_CONFIG` refresh,
@@ -1238,7 +1274,7 @@ mod tests {
             )
             .expect("snapshot written");
         match super::poll_on(&mut l, 7, 0) {
-            Asked::Snapshot { snap: 1, out, pending: true } => {
+            Asked::Snapshot { snap: 1, out, pending: true, pred_pending: true } => {
                 assert!(proto::snapshot_ok(&out));
                 assert!(out.candidates.is_empty() && out.candidate_selected == -1);
                 assert!(out.candidate_first == 0 && out.candidate_total == 0);
@@ -1248,6 +1284,37 @@ mod tests {
             }
             _ => panic!("expected sanitized Snapshot"),
         }
+    }
+
+    /// WIN-W2 §3.1: `client::pick` sends `T_PICK` over the live pipe without reconnecting/retrying on failure.
+    #[test]
+    fn pick_sends_t_pick_and_does_not_retry_on_failure() {
+        use super::{proto, ClientMsg, Reply, ServerMsg};
+        struct ClearLink;
+        impl Drop for ClearLink {
+            fn drop(&mut self) {
+                super::LINK.with(|cell| *cell.borrow_mut() = None);
+            }
+        }
+        let _clear = ClearLink;
+
+        let (server, client) = pair("pick");
+        let l = link(client);
+        super::LINK.with(|cell| *cell.borrow_mut() = Some(l));
+
+        let reply_out = composition("你", false);
+        server.write_all(&proto::encode_server(1, &ServerMsg::Out(reply_out)).unwrap(), soon()).expect("out written");
+        match super::pick(7, 2) {
+            Reply::Out(o) => assert!(o.ran && o.preedit == "你".encode_utf16().collect::<Vec<u16>>()),
+            _ => panic!("pick did not return Out"),
+        }
+        let req_frame = server.read_frame(soon()).expect("server reads T_PICK request");
+        assert!(matches!(proto::decode_client(&req_frame), Some((1, ClientMsg::Pick { ctx: 7, index: 2 }))));
+
+        // Broken pipe: `client::pick` returns `Pass`, drops the dead link, and NEVER retries/reconnects.
+        drop(server);
+        assert!(matches!(super::pick(7, 0), Reply::Pass));
+        assert!(super::LINK.with(|cell| cell.borrow().is_none()), "failed pick clears LINK without retrying");
     }
 }
 

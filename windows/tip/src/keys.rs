@@ -60,17 +60,19 @@ const VK_NEXT: u32 = 0x22;
 const KIND_PAGE_UP: u32 = 14;
 const KIND_PAGE_DOWN: u32 = 15;
 
-/// `None` for a key the core never sees (Alt or Win held, or a key outside the table): the key goes to the app. `window`: the last `Out` of this
-/// instance had a candidate window open (`candidate_selected >= 0`). Page Up and Page Down map only then and only with no modifier held, the one
-/// state in which the core takes them (`shanjie.h`: "only while the last output had candidate_vertical 1 and no modifier is held").
-pub fn map_key(vk: u32, m: Mods, window: bool) -> Option<Key> {
+/// `None` for a key the core never sees (Alt or Win held, or a key outside the table): the key goes to the app.
+/// `page_keys_open`: `out.candidate_vertical == 1 && out.candidate_selected >= 0` (vertical candidate window open).
+/// Page Up and Page Down map ONLY then and only with no modifier held: on an entered vertical prediction row
+/// (`candidate_vertical == 2`) or a passive prediction row (`candidate_selected == -1`), `page_keys_open` is false so
+/// `OnTestKeyDown` returns FALSE and never swallows `VK_PRIOR`/`VK_NEXT` into `VK_PROCESSKEY` (WIN-W2 §1.3).
+pub fn map_key(vk: u32, m: Mods, page_keys_open: bool) -> Option<Key> {
     if m.alt || m.win {
         return None;
     }
     let modifiers = (m.shift as u32 * MOD_SHIFT) | (m.ctrl as u32 * MOD_CONTROL) | (m.caps as u32 * MOD_CAPS);
     let (kind, ch) = if let Some(&(_, kind)) = SPECIAL.iter().find(|(v, _)| *v == vk) {
         (kind, 0)
-    } else if (vk == VK_PRIOR || vk == VK_NEXT) && window && modifiers == 0 {
+    } else if (vk == VK_PRIOR || vk == VK_NEXT) && page_keys_open && modifiers == 0 {
         (if vk == VK_PRIOR { KIND_PAGE_UP } else { KIND_PAGE_DOWN }, 0)
     } else if let Some(&(_, c)) = OEM.iter().find(|(v, _)| *v == vk) {
         (KIND_CHAR, c as u32)
@@ -82,6 +84,11 @@ pub fn map_key(vk: u32, m: Mods, window: bool) -> Option<Key> {
         return None;
     };
     Some(Key { kind, ch, modifiers })
+}
+
+/// True iff Page Up / Page Down should be claimed (`candidate_vertical == 1 && candidate_selected >= 0`).
+pub fn page_keys_open(out: &shanjie_win_proto::Out) -> bool {
+    out.candidate_vertical == 1 && out.candidate_selected >= 0
 }
 
 /// The keycaps whose Shift form is a punctuation key of docs/spec/keys-and-composition.md §8.1 (Shift+, gives ，, Shift+1 gives ！, …).
@@ -415,5 +422,49 @@ mod tests {
         let hp_all = ClientConfig { half_punct_mask: HALF_PUNCT_ALL_MASK, ..cfg(1) };
         assert!(may_eat(&hp_all, false, false, key(0xBC, shift)), "bit 18 eats Shift+, even in scheme 1");
         assert!(may_eat(&hp_all, false, false, key(0xBE, shift)), "bit 19 eats Shift+. even in scheme 1");
+    }
+
+    #[test]
+    fn entered_and_passive_prediction_rows_do_not_claim_page_keys() {
+        let base = shanjie_win_proto::Out {
+            config_gen: 1,
+            ran: true,
+            core_error: false,
+            took_over: false,
+            handled: true,
+            pending: false,
+            pred_pending: false,
+            commit: vec![],
+            preedit: vec![0x4F60],
+            cursor_utf16: 1,
+            candidate_selected: -1,
+            candidate_first: 0,
+            candidate_total: 2,
+            candidate_vertical: 2,
+            candidate_columns: 0,
+            english_run_utf16_start: 0,
+            english_run_utf16_len: 0,
+            active_span_utf16_start: 0,
+            active_span_utf16_len: 0,
+            candidates: vec![vec![0x597D], vec![0x5011]],
+        };
+        // Passive vertical/horizontal prediction rows: page_keys_open is false.
+        assert!(!page_keys_open(&base));
+        assert!(map_key(0x21, plain(), page_keys_open(&base)).is_none());
+        assert!(map_key(0x22, plain(), page_keys_open(&base)).is_none());
+
+        // Entered vertical prediction row (candidate_vertical == 2, candidate_selected == 0): STILL false!
+        let entered_v = shanjie_win_proto::Out { candidate_selected: 0, ..base.clone() };
+        assert!(!page_keys_open(&entered_v));
+        assert!(map_key(0x21, plain(), page_keys_open(&entered_v)).is_none());
+        assert!(map_key(0x22, plain(), page_keys_open(&entered_v)).is_none());
+        // Entered prediction row still maps and eats arrow/digit/enter keys.
+        assert!(may_eat(&cfg(1), true, true, map_key(0x28, plain(), page_keys_open(&entered_v)).unwrap()));
+
+        // Normal vertical candidate window (candidate_vertical == 1, candidate_selected == 0): true!
+        let win = shanjie_win_proto::Out { candidate_vertical: 1, candidate_selected: 0, ..base };
+        assert!(page_keys_open(&win));
+        assert!(map_key(0x21, plain(), page_keys_open(&win)).is_some());
+        assert!(map_key(0x22, plain(), page_keys_open(&win)).is_some());
     }
 }

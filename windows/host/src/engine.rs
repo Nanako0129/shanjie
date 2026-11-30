@@ -11,14 +11,16 @@
 //! - Old engines (`EngineBox`) are ALWAYS dropped AFTER releasing `SHARED`.
 //! - `catch_up()` and `key()` NEVER hold a raw `*mut ShanjieEngine` across `drop(g)`: after re-acquiring
 //!   `SHARED`, they check `g.eng_gen` and re-read `g.eng`.
-//! - Lock order is always `SHARED` -> `RR`; `SHARED` is never taken while `RR` is held.
+//! - Lock order is always `SHARED` -> `RR` and `SHARED` -> `PRED`; `SHARED` is never taken while
+//!   `RR` or `PRED` is held, and `RR` and `PRED` are never nested.
 
 use crate::guard;
+use crate::pred::{self, PredJob};
 pub use crate::rerank::Owner;
 use crate::rerank::Slots;
 use crate::startup::{exit, EXIT_POISONED, EXIT_RERANK};
 use crate::timing;
-use shanjie_core::ffi::{self as core_ffi, ShanjieEngine, ShanjieKey, ShanjieOutput, ShanjieRerankJob, ShanjieShared};
+use shanjie_core::ffi::{self as core_ffi, ShanjieEngine, ShanjieKey, ShanjieOutput, ShanjiePredJob, ShanjieRerankJob, ShanjieShared};
 use shanjie_win_proto::settings::{self, Settings};
 use shanjie_win_proto::{ClientConfig, Key, Out, PollResult, Polled, LEARNING_STATUS_UNAVAILABLE};
 
@@ -129,10 +131,11 @@ impl Drop for Job {
     }
 }
 
-/// The composition as the last applied rerank left it, kept until its owner confirms it wrote it (`poll`) or anything else happens.
+/// The composition as the last applied rerank or prediction job left it, kept until its owner confirms it wrote it (`poll`) or anything else happens.
 struct Snapshot {
     owner: Owner,
     id: u64,
+    from_rerank: bool,
     out: Out,
 }
 
@@ -303,6 +306,9 @@ pub fn install_with_settings(e: *mut ShanjieEngine, settings: &Settings) {
         ensure_rerank_thread();
     }
     let layout = settings.layout.min(1);
+    if settings.prediction {
+        pred::ensure_pred_thread();
+    }
     // SAFETY: `e` is not yet shared with any other thread.
     let levels_mask = unsafe { query_rerank_levels(e) };
     // SAFETY: uniquely owned handle from `load_with_settings` / `warmed_with_settings`, created with `layout`.
@@ -328,9 +334,9 @@ pub fn install_with_settings(e: *mut ShanjieEngine, settings: &Settings) {
     READY.store(true, Ordering::Release);
 }
 
-/// Compatibility wrapper for existing tests (`scheme`, `rerank`, W1 default settings).
+/// Compatibility wrapper for W0/W1 tests (`scheme`, `rerank`, `prediction = false`).
 pub fn install(e: *mut ShanjieEngine, scheme: u32, rerank: bool) {
-    let s = Settings { key_scheme: (scheme as u8).min(1), rerank, ..Settings::default() };
+    let s = Settings { key_scheme: (scheme as u8).min(1), rerank, prediction: false, ..Settings::default() };
     install_with_settings(e, &s);
 }
 
@@ -340,9 +346,10 @@ pub(crate) fn affects_rebuild(a: &Settings, b: &Settings) -> bool {
     active_packs_mask(a) != active_packs_mask(b) || a.layout.min(1) != b.layout.min(1)
 }
 
-/// Whether `a` and `b` differ in any in-place engine setter active in WIN-W7.
+/// Whether `a` and `b` differ in any in-place engine setter active in WIN-W2 / WIN-W7.
 pub(crate) fn affects_in_place_setter(a: &Settings, b: &Settings) -> bool {
     a.affects_w1_engine_setter(b)
+        || a.prediction != b.prediction
         || (a.fuzzy_flags & settings::FUZZY_ALL_MASK) != (b.fuzzy_flags & settings::FUZZY_ALL_MASK)
         || a.tone3_sandhi != b.tone3_sandhi
         || a.abbreviation != b.abbreviation
@@ -350,14 +357,14 @@ pub(crate) fn affects_in_place_setter(a: &Settings, b: &Settings) -> bool {
         || a.effective_half_punct_mask() != b.effective_half_punct_mask()
 }
 
-/// Whether any WIN-W7-relevant setting (engine setter, rebuild setting, `ClientConfig`, or diagnostics) changed.
+/// Whether any WIN-W2 / WIN-W7-relevant setting (engine setter, rebuild setting, `ClientConfig`, or diagnostics) changed.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn affects_w7_anything(a: &Settings, b: &Settings) -> bool {
     affects_rebuild(a, b) || affects_in_place_setter(a, b) || a.affects_client_config(b) || a.diag_log != b.diag_log
 }
 
-/// Applies all W7-active in-place setters (`KeyScheme`, `DemoteSensitive`, `Rerank`, `RerankLevel`,
-/// `FuzzyFlags`, `Tone3Sandhi`, `Abbreviation`, `PunctLayout`, `HalfPunct`/`HalfPunctMask`) to a single engine.
+/// Applies all W2 & W7-active in-place setters (`KeyScheme`, `DemoteSensitive`, `Rerank`, `RerankLevel`,
+/// `Prediction`, `FuzzyFlags`, `Tone3Sandhi`, `Abbreviation`, `PunctLayout`, `HalfPunct`/`HalfPunctMask`) to a single engine.
 ///
 /// # Safety
 /// `e` is a live engine handle, used exclusively on the calling thread or under `SHARED`.
@@ -366,6 +373,7 @@ unsafe fn apply_w7_setters_raw(e: *mut ShanjieEngine, s: &Settings) -> bool {
     let demote = u32::from(s.demote_sensitive);
     let rerank = u32::from(s.rerank);
     let level = u32::from(s.rerank_level.min(2));
+    let pred = u32::from(s.prediction);
     let fuzzy = s.fuzzy_flags & settings::FUZZY_ALL_MASK;
     let tone3 = u32::from(s.tone3_sandhi);
     let abbr = u32::from(s.abbreviation);
@@ -377,6 +385,7 @@ unsafe fn apply_w7_setters_raw(e: *mut ShanjieEngine, s: &Settings) -> bool {
             && snap(|o| core_ffi::shanjie_engine_set_key_scheme(e, scheme, o))
             && snap(|o| core_ffi::shanjie_engine_set_rerank(e, rerank, o))
             && snap(|o| core_ffi::shanjie_engine_set_rerank_level(e, level, o))
+            && snap(|o| core_ffi::shanjie_engine_set_prediction(e, pred, o))
             && snap(|o| core_ffi::shanjie_engine_set_fuzzy(e, fuzzy, o))
             && snap(|o| core_ffi::shanjie_engine_set_tone3(e, tone3, o))
             && snap(|o| core_ffi::shanjie_engine_set_abbreviation(e, abbr, o))
@@ -459,15 +468,15 @@ pub unsafe fn apply_windows_punctuation_raw(e: *mut ShanjieEngine) -> bool {
     unsafe { core_ffi::shanjie_engine_set_punctuation(e, WINDOWS_PUNCT_TABLE_CSTR.as_ptr()) == 0 }
 }
 
-/// Applies fixed W2–W8 settings, active W6/W7 settings, learning off, and the built-in Windows
-/// punctuation candidate table to a newly created engine handle.
+/// Applies async prediction, fixed engine defaults, active W2/W6/W7 settings, learning off,
+/// and the built-in Windows punctuation candidate table to a newly created engine handle.
 ///
 /// # Safety
 /// `e` is a live, uniquely owned `ShanjieEngine` handle not yet installed.
 unsafe fn configure_engine_raw(e: *mut ShanjieEngine, settings: &Settings) -> bool {
     // SAFETY: caller contract; snapshots returned by setters are freed immediately by `snap`.
     unsafe {
-        snap(|o| core_ffi::shanjie_engine_set_prediction(e, 0, o))
+        core_ffi::shanjie_engine_set_pred_async(e, 1) == 0
             && snap(|o| core_ffi::shanjie_engine_set_english(e, 0, o))
             && snap(|o| core_ffi::shanjie_engine_set_candidate_vertical(e, 1, o))
             && apply_w7_setters_raw(e, settings)
@@ -476,7 +485,7 @@ unsafe fn configure_engine_raw(e: *mut ShanjieEngine, settings: &Settings) -> bo
     }
 }
 
-/// Applies only the W7-active in-place setters that differ between `old` and `new` to a single live engine.
+/// Applies only the W2 & W7-active in-place setters that differ between `old` and `new` to a single live engine.
 ///
 /// # Safety
 /// `e` is a live engine handle under `SHARED`.
@@ -494,6 +503,9 @@ unsafe fn apply_changed_w7_setters_raw(e: *mut ShanjieEngine, old: &Settings, ne
         }
         if old.rerank_level.min(2) != new.rerank_level.min(2) {
             let _ = snap(|o| core_ffi::shanjie_engine_set_rerank_level(e, u32::from(new.rerank_level.min(2)), o));
+        }
+        if old.prediction != new.prediction {
+            let _ = snap(|o| core_ffi::shanjie_engine_set_prediction(e, u32::from(new.prediction), o));
         }
         let old_fuzzy = old.fuzzy_flags & settings::FUZZY_ALL_MASK;
         let new_fuzzy = new.fuzzy_flags & settings::FUZZY_ALL_MASK;
@@ -517,14 +529,17 @@ unsafe fn apply_changed_w7_setters_raw(e: *mut ShanjieEngine, old: &Settings, ne
     }
 }
 
-/// Hot-applies non-rebuild settings changes in place (WIN-W1 §1.3, WIN-W7 §1.1).
-/// Starts `rerank_thread` lazily via `Once` when `Rerank` flips `0 -> 1`.
+/// Hot-applies non-rebuild settings changes in place (WIN-W1 §1.3, WIN-W2 §1.1, WIN-W7 §1.1).
+/// Starts `rerank_thread` / `pred_thread` lazily via `Once` when `Rerank` / `Prediction` flips `0 -> 1`.
 /// Updates BOTH `g.eng` and `g.pending_eng` (if queued) so a pending swap never reverts settings.
 /// Invariant (b): `ClientConfig.layout` strictly preserves `g.live_layout` (never changes while `pending_eng` is parked).
 /// Increments `config_gen` only when `ClientConfig` (at `g.live_layout`) or active engine setters changed.
 pub fn apply_settings_in_place(new: &Settings) -> u64 {
     if new.rerank {
         ensure_rerank_thread();
+    }
+    if new.prediction {
+        pred::ensure_pred_thread();
     }
     let mut g = lock_wait();
     let old = g.settings.clone().unwrap_or_default();
@@ -550,6 +565,12 @@ pub fn apply_settings_in_place(new: &Settings) -> u64 {
             drop(rr().discard());
             RR_CHANGED.notify_all();
         }
+        if !new.prediction {
+            pred::discard();
+            if g.snap.as_ref().is_some_and(|s| !s.from_rerank) {
+                g.snap = None;
+            }
+        }
     }
     g.config_gen = g.config_gen.wrapping_add(1).max(1);
     next_cfg.config_gen = g.config_gen;
@@ -561,9 +582,9 @@ pub fn apply_settings_in_place(new: &Settings) -> u64 {
     g.config_gen
 }
 
-/// Builds a replacement engine from `shared` OUTSIDE the `SHARED` lock (WIN-W1 §1.3, W1-04; WIN-W6; WIN-W7 §1.1).
-/// Uses `settings.layout.min(1)` and full 5-pack mask (`active_packs_mask(settings) & 0x1F`), then applies all W7 settings.
-/// Returns `None` on any failure without affecting the live engine.
+/// Builds a replacement engine from `shared` OUTSIDE the `SHARED` lock (WIN-W1 §1.3, W1-04; WIN-W2 §1.1; WIN-W6; WIN-W7 §1.1).
+/// Uses `settings.layout.min(1)` and full 5-pack mask (`active_packs_mask(settings) & 0x1F`), then applies all W2/W7 settings
+/// and enables async prediction (`set_pred_async(1)`). Returns `None` on any failure without affecting the live engine.
 pub fn rebuild_from_shared(shared: &SharedHandle, dir: &Path, settings: &Settings) -> Option<EngineBox> {
     let packs_dir = CString::new(dir.join("data").join("packs").to_str()?).ok()?;
     let packs = active_packs_mask(settings);
@@ -585,13 +606,16 @@ pub fn rebuild_from_shared(shared: &SharedHandle, dir: &Path, settings: &Setting
     Some(unsafe { EngineBox::from_raw_layout(e, layout) })
 }
 
-/// Installs a rebuilt engine non-blockingly (WIN-W1 §1.3, WIN-W7 §1.1):
-/// - If `g.owner.is_none() || !g.composing`, swaps into `g.eng` at once, updates `ClientConfig.layout` and `config_gen` atomically, and discards rerank/snap state.
+/// Installs a rebuilt engine non-blockingly (WIN-W1 §1.3, WIN-W2 §1.1, WIN-W7 §1.1):
+/// - If `g.owner.is_none() || !g.composing`, swaps into `g.eng` at once, updates `ClientConfig.layout` and `config_gen` atomically, and discards rerank/pred/snap state.
 /// - If `g.owner.is_some() && g.composing`, parks it in `g.pending_eng` (replacing any earlier parked engine) while keeping `ClientConfig.layout` at `g.live_layout`!
 /// - Old engines (swapped-out `eng` or superseded `pending_eng`) are ALWAYS dropped AFTER releasing `SHARED`.
 pub fn install_rebuilt(new_eng: EngineBox, settings: &Settings) -> u64 {
     if settings.rerank {
         ensure_rerank_thread();
+    }
+    if settings.prediction {
+        pred::ensure_pred_thread();
     }
     // SAFETY: `new_eng` is uniquely owned before entering `SHARED`.
     let levels_mask = unsafe { query_rerank_levels(new_eng.as_ptr()) };
@@ -626,6 +650,12 @@ pub fn install_rebuilt(new_eng: EngineBox, settings: &Settings) -> u64 {
                 if !settings.rerank {
                     drop(rr().discard());
                     RR_CHANGED.notify_all();
+                }
+                if !settings.prediction {
+                    pred::discard();
+                    if g.snap.as_ref().is_some_and(|s| !s.from_rerank) {
+                        g.snap = None;
+                    }
                 }
             }
             let mut next_cfg = settings.to_client_config(g.client_config.config_gen, g.rerank_levels_mask, LEARNING_STATUS_UNAVAILABLE);
@@ -663,6 +693,7 @@ fn promote_pending(g: &mut Shared) -> Option<EngineBox> {
     g.snap = None;
     drop(rr().discard());
     RR_CHANGED.notify_all();
+    pred::discard();
     let s = g.settings.clone().unwrap_or_default();
     // SAFETY: `pending.eng` is uniquely owned and being installed under `SHARED`.
     unsafe {
@@ -743,9 +774,9 @@ unsafe fn snap(f: impl FnOnce(*mut *mut ShanjieOutput) -> i32) -> bool {
     rc == 0
 }
 
-/// Loads the engine of `dir/data` using all WIN-W6 & WIN-W7 active settings (`Layout`, `KeyScheme`, `DemoteSensitive`,
-/// `Rerank`, `RerankLevel`, `FuzzyFlags`, `Tone3Sandhi`, `Abbreviation`, `PunctLayout`, `HalfPunct`/`HalfPunctMask`, `Packs & 0x1F`)
-/// while holding W2–W8 settings fixed (`Prediction = 0`, `English = 0`, `CandidateVertical = 1`, `Learning = 0`).
+/// Loads the engine of `dir/data` using all WIN-W2, WIN-W6 & WIN-W7 active settings (`Layout`, `KeyScheme`, `DemoteSensitive`,
+/// `Rerank`, `RerankLevel`, `Prediction`, `FuzzyFlags`, `Tone3Sandhi`, `Abbreviation`, `PunctLayout`, `HalfPunct`/`HalfPunctMask`, `Packs & 0x1F`)
+/// with async prediction enabled (`set_pred_async(1)`), while holding W3–W8 settings fixed (`English = 0`, `CandidateVertical = 1`, `Learning = 0`).
 pub fn load_with_settings(dir: &Path, settings: &Settings) -> Option<*mut ShanjieEngine> {
     fn c(p: PathBuf) -> Option<CString> {
         CString::new(p.to_str()?).ok()
@@ -773,9 +804,9 @@ pub fn load_with_settings(dir: &Path, settings: &Settings) -> Option<*mut Shanji
     Some(e)
 }
 
-/// Compatibility wrapper used by existing tests (`scheme`, `rerank`, default W6 packs `ACG | IT | MEME | BEAUTY = 29`).
+/// Compatibility wrapper used by existing tests (`scheme`, `rerank`, `prediction = false`, default W6 packs `ACG | IT | MEME | BEAUTY = 29`).
 pub fn load(dir: &Path, scheme: u32, rerank: bool) -> Option<*mut ShanjieEngine> {
-    let s = Settings { key_scheme: (scheme as u8).min(1), rerank, ..Settings::default() };
+    let s = Settings { key_scheme: (scheme as u8).min(1), rerank, prediction: false, ..Settings::default() };
     load_with_settings(dir, &s)
 }
 
@@ -838,6 +869,13 @@ pub unsafe fn warm_with(e: *mut ShanjieEngine, keys: &[Key]) -> bool {
         probe::TAKES.fetch_add(1, Ordering::SeqCst);
         drop(Job(j));
     }
+    let mut pj: *mut ShanjiePredJob = ptr::null_mut();
+    // SAFETY: caller contract; a job handed out is freed once, by `PredJob`.
+    if unsafe { core_ffi::shanjie_engine_pred_take(e, &mut pj) } == 0 && !pj.is_null() {
+        #[cfg(test)]
+        probe::PRED_TAKES.fetch_add(1, Ordering::SeqCst);
+        drop(PredJob(pj));
+    }
     // SAFETY: caller contract.
     unsafe { reset(e) }
 }
@@ -860,7 +898,7 @@ pub fn warmed_with_settings(dir: &Path, settings: &Settings, e: *mut ShanjieEngi
 
 #[allow(dead_code)]
 pub fn warmed(dir: &Path, scheme: u32, rerank: bool, e: *mut ShanjieEngine) -> Option<*mut ShanjieEngine> {
-    let s = Settings { key_scheme: (scheme as u8).min(1), rerank, ..Settings::default() };
+    let s = Settings { key_scheme: (scheme as u8).min(1), rerank, prediction: false, ..Settings::default() };
     warmed_with_settings(dir, &s, e)
 }
 
@@ -880,6 +918,8 @@ struct CoreOut {
 }
 
 /// Copies and frees one output of the core; `None` for NULL.
+/// Passes through both open windows (`candidate_selected >= 0`) and passive prediction rows
+/// (`candidate_selected == -1 && candidate_count > 0`, `candidate_vertical ∈ {0, 2}`).
 ///
 /// # Safety
 /// `o` is NULL or a live output of the core that nothing else frees.
@@ -891,18 +931,18 @@ unsafe fn copy_out(o: *mut ShanjieOutput) -> Option<CoreOut> {
     let out = unsafe {
         let r = &*o;
         let s = |p: *const std::os::raw::c_char| CStr::from_ptr(p).to_string_lossy().into_owned();
-        let open = r.candidate_selected >= 0 && !r.candidates.is_null();
-        let candidates = if open { (0..r.candidate_count as usize).map(|i| s(*r.candidates.add(i))).collect() } else { Vec::new() };
-        let vertical = if open { (r.candidate_vertical.min(2)) as u8 } else { 0 };
-        let cols = if open && matches!(r.candidate_columns, 0 | 3 | 9) { r.candidate_columns as u8 } else { 0 };
+        let has_cands = r.candidate_count > 0 && !r.candidates.is_null();
+        let candidates = if has_cands { (0..r.candidate_count as usize).map(|i| s(*r.candidates.add(i))).collect() } else { Vec::new() };
+        let vertical = if has_cands { (r.candidate_vertical.min(2)) as u8 } else { 0 };
+        let cols = if r.candidate_selected >= 0 && matches!(r.candidate_columns, 0 | 3 | 9) { r.candidate_columns as u8 } else { 0 };
         CoreOut {
             handled: r.handled != 0,
             commit: s(r.commit),
             preedit: s(r.preedit),
             cursor: r.cursor_utf16,
             candidate_selected: r.candidate_selected,
-            candidate_first: if open { r.candidate_first } else { 0 },
-            candidate_total: if open { r.candidate_total } else { 0 },
+            candidate_first: if has_cands { r.candidate_first } else { 0 },
+            candidate_total: if has_cands { r.candidate_total } else { 0 },
             candidate_vertical: vertical,
             candidate_columns: cols,
             candidates,
@@ -963,7 +1003,7 @@ pub fn empty_out(handled: bool) -> Out {
     }
 }
 
-fn wire(config_gen: u64, took_over: bool, out: Option<CoreOut>, pending: bool) -> Out {
+fn wire(config_gen: u64, took_over: bool, out: Option<CoreOut>, pending: bool, pred_pending: bool) -> Out {
     match out {
         Some(o) => Out {
             config_gen,
@@ -972,7 +1012,7 @@ fn wire(config_gen: u64, took_over: bool, out: Option<CoreOut>, pending: bool) -
             took_over,
             handled: o.handled,
             pending,
-            pred_pending: false,
+            pred_pending,
             commit: o.commit.encode_utf16().collect(),
             preedit: o.preedit.encode_utf16().collect(),
             cursor_utf16: o.cursor,
@@ -994,7 +1034,7 @@ fn wire(config_gen: u64, took_over: bool, out: Option<CoreOut>, pending: bool) -
             took_over,
             handled: false,
             pending,
-            pred_pending: false,
+            pred_pending,
             commit: Vec::new(),
             preedit: Vec::new(),
             cursor_utf16: 0,
@@ -1022,9 +1062,20 @@ fn own(g: &mut Shared, owner: Option<Owner>) {
     g.snap = None;
     drop(rr().discard());
     RR_CHANGED.notify_all();
+    pred::discard();
 }
 
-/// Applies a finished job and frees it. Returns `(changed_out, displaced_old_engine)` — if a core error
+/// Queries `shanjie_engine_pred_pending(e)` under `SHARED`.
+///
+/// # Safety
+/// `e` is `g.eng`'s current live handle under `SHARED`.
+unsafe fn pred_pending_raw(e: *mut ShanjieEngine) -> bool {
+    let mut p = 0u32;
+    // SAFETY: caller contract; `p` is a valid out pointer.
+    unsafe { core_ffi::shanjie_engine_pred_pending(e, &mut p) == 0 && p != 0 }
+}
+
+/// Applies a finished rerank job and frees it. Returns `(changed_out, displaced_old_engine)` — if a core error
 /// cleared the owner and promoted `pending_eng`, the caller MUST drop `displaced_old_engine` AFTER releasing `SHARED`.
 ///
 /// # Safety
@@ -1042,6 +1093,80 @@ unsafe fn apply(g: &mut Shared, e: *mut ShanjieEngine, job: Job) -> (Option<Core
             (None, promote_pending(g))
         }
     }
+}
+
+/// Applies a finished prediction job and frees it. `SHANJIE_NO_CHANGE` (5) is discarded without clearing waiting state.
+///
+/// # Safety
+/// `e` is `g.eng`'s current live handle and `g` is the guard of `SHARED`.
+unsafe fn apply_pred(g: &mut Shared, e: *mut ShanjieEngine, job: PredJob) -> (Option<CoreOut>, Option<EngineBox>) {
+    let mut o: *mut ShanjieOutput = ptr::null_mut();
+    // SAFETY: caller contract; the job's run has returned and it is freed right after apply.
+    let (rc, out) = unsafe { (core_ffi::shanjie_engine_pred_apply(e, job.as_ptr(), &mut o), copy_out(o)) };
+    drop(job);
+    match rc {
+        0 => (out, None),
+        core_ffi::SHANJIE_NO_CHANGE => (None, None),
+        _ => {
+            own(g, None);
+            (None, promote_pending(g))
+        }
+    }
+}
+
+/// Takes any planned `PredJob` into `PRED` under `SHARED`, or discards stale `PRED` if nothing is owed.
+///
+/// # Safety
+/// `e` is `g.eng`'s current live handle under `SHARED`.
+unsafe fn take_pred_only(g: &mut Shared, e: *mut ShanjieEngine, me: Owner, ended: bool) -> (bool, Option<EngineBox>) {
+    let mut pj: *mut ShanjiePredJob = ptr::null_mut();
+    // SAFETY: `e` is live under `SHARED`.
+    let rc = unsafe { core_ffi::shanjie_engine_pred_take(e, &mut pj) };
+    if !pj.is_null() {
+        #[cfg(test)]
+        probe::PRED_TAKES.fetch_add(1, Ordering::SeqCst);
+        pred::put(me, pj);
+        (true, None)
+    } else if rc != 0 {
+        own(g, None);
+        (false, promote_pending(g))
+    } else {
+        if ended || !unsafe { pred_pending_raw(e) } {
+            pred::discard();
+        }
+        (true, None)
+    }
+}
+
+/// Pairs `rerank_take` and `pred_take` after `key` or `pick`, and promotes `pending_eng` if the composition ended cleanly.
+///
+/// # Safety
+/// `e` is `g.eng`'s current live handle under `SHARED`.
+unsafe fn take_jobs_after_engine_call(g: &mut Shared, e: *mut ShanjieEngine, me: Owner, out: Option<&CoreOut>) -> (bool, Option<EngineBox>) {
+    let ended = out.is_some_and(|o| o.preedit.is_empty() && o.candidate_selected < 0);
+    let mut j: *mut ShanjieRerankJob = ptr::null_mut();
+    // SAFETY: `e` is still the live `g.eng` under `SHARED`.
+    let rc = unsafe { core_ffi::shanjie_engine_rerank_take(e, &mut j) };
+    if !j.is_null() {
+        #[cfg(test)]
+        probe::TAKES.fetch_add(1, Ordering::SeqCst);
+        drop(rr().put(me, Job(j)));
+        RR_CHANGED.notify_all();
+    } else if rc != 0 {
+        own(g, None);
+        return (false, promote_pending(g));
+    } else if ended {
+        drop(rr().discard());
+    }
+    let (pred_ok, displaced) = unsafe { take_pred_only(g, e, me, ended) };
+    if !pred_ok {
+        return (false, displaced);
+    }
+    if ended && g.pending_eng.is_some() {
+        own(g, None);
+        return (true, promote_pending(g));
+    }
+    (true, None)
 }
 
 /// Waits for an in-flight rerank job before Enter, releasing `SHARED` during the wait.
@@ -1136,33 +1261,86 @@ pub fn key(me: Owner, k: Key) -> Answer {
     } else {
         g.composing = false;
     }
-    let mut old_b: Option<EngineBox> = None;
-    let mut j: *mut ShanjieRerankJob = ptr::null_mut();
     // SAFETY: `e` is still the live `g.eng` under `SHARED`.
-    let rc = unsafe { core_ffi::shanjie_engine_rerank_take(e, &mut j) };
-    if !j.is_null() {
-        #[cfg(test)]
-        probe::TAKES.fetch_add(1, Ordering::SeqCst);
-        drop(rr().put(me, Job(j)));
-        RR_CHANGED.notify_all();
-    } else if rc != 0 {
-        own(&mut g, None);
-        old_b = promote_pending(&mut g);
-    } else if out.as_ref().is_some_and(|o| o.preedit.is_empty() && o.candidate_selected < 0) {
-        drop(rr().discard());
-        // Composition ended cleanly: if a rebuilt engine is waiting, swap at this idle boundary.
-        if g.pending_eng.is_some() {
-            own(&mut g, None);
-            old_b = promote_pending(&mut g);
-        }
-    }
+    let (jobs_ok, old_b) = unsafe { take_jobs_after_engine_call(&mut g, e, me, out.as_ref()) };
     let pending = rr().pending(me);
+    let pred_pending = if jobs_ok { unsafe { pred_pending_raw(e) } || pred::pending(me) } else { false };
     let cfg_gen = g.config_gen;
     drop(g);
     // Old engines dropped strictly OUTSIDE `SHARED`.
     drop(old_a);
     drop(old_b);
-    Answer::Out(wire(cfg_gen, took_over, out, pending))
+    Answer::Out(wire(cfg_gen, took_over, out, pending, pred_pending))
+}
+
+/// Mouse pick of index `index` for `me` (WIN-W2 §1.1):
+/// - If `g.owner != Some(me)`: touches nothing and returns `Out { ran: true, core_error: true, took_over: true, handled: false, .. }`.
+/// - If `g.owner == Some(me)`: NEVER calls `catch_up()`; clears `g.snap = None` and calls `shanjie_engine_pick` directly under `SHARED`.
+pub fn pick(me: Owner, index: u32) -> Answer {
+    let mut g = match SHARED.try_lock() {
+        Ok(g) => g,
+        Err(TryLockError::WouldBlock) => return Answer::Busy,
+        Err(TryLockError::Poisoned(_)) => exit(EXIT_POISONED),
+    };
+    if g.eng.is_none() {
+        return Answer::NotReady;
+    }
+    if g.owner != Some(me) {
+        let mut o = empty_out(false);
+        o.config_gen = g.config_gen;
+        o.core_error = true;
+        o.took_over = true;
+        return Answer::Out(o);
+    }
+    g.snap = None;
+    let Some(e) = g.eng.as_ref().map(EngineBox::as_ptr) else {
+        return Answer::NotReady;
+    };
+    let mut o_ptr: *mut ShanjieOutput = ptr::null_mut();
+    // SAFETY: `e` is the live `g.eng` under `SHARED`; `o_ptr` is a valid out pointer.
+    let rc = unsafe { core_ffi::shanjie_engine_pick(e, index, &mut o_ptr) };
+    // SAFETY: output of the call above, copied and freed once.
+    let out = unsafe { copy_out(o_ptr) };
+    match rc {
+        0 => {
+            if let Some(o) = &out {
+                g.composing = !o.preedit.is_empty() || o.candidate_selected >= 0;
+                g.window = o.candidate_selected >= 0;
+            } else {
+                g.composing = false;
+                g.window = false;
+            }
+            // SAFETY: `e` is still the live `g.eng` under `SHARED`.
+            let (jobs_ok, old_eng) = unsafe { take_jobs_after_engine_call(&mut g, e, me, out.as_ref()) };
+            let pending = rr().pending(me);
+            let pred_pending = if jobs_ok { unsafe { pred_pending_raw(e) } || pred::pending(me) } else { false };
+            let cfg_gen = g.config_gen;
+            drop(g);
+            drop(old_eng);
+            Answer::Out(wire(cfg_gen, false, out, pending, pred_pending))
+        }
+        2 => {
+            // No prediction row / window or index out of range: state unchanged, never reset.
+            // If `pick` caught up an owed prediction row to empty before returning 2, discard any stale PRED slot.
+            if !unsafe { pred_pending_raw(e) } {
+                pred::discard();
+            }
+            let pending = rr().pending(me);
+            let pred_pending = pred::pending(me);
+            let cfg_gen = g.config_gen;
+            drop(g);
+            Answer::Out(wire(cfg_gen, false, None, pending, pred_pending))
+        }
+        _ => {
+            // Core returned 4 (or unexpected error) and reset itself in discard mode.
+            own(&mut g, None);
+            let old_eng = promote_pending(&mut g);
+            let cfg_gen = g.config_gen;
+            drop(g);
+            drop(old_eng);
+            Answer::Out(wire(cfg_gen, false, None, false, false))
+        }
+    }
 }
 
 fn not_yours(config_gen: u64) -> Polled {
@@ -1170,6 +1348,7 @@ fn not_yours(config_gen: u64) -> Polled {
 }
 
 /// `Poll { ctx, snap }` of `me`. Never waits for `SHARED`.
+/// Checks `RR` first, then `PRED`; returns `Running` if EITHER `RR` or `PRED` is pending/in-flight.
 pub fn poll(me: Owner, acked: u64) -> Polled {
     if OWNER_CONN.load(Ordering::SeqCst) != me.conn || OWNER_CTX.load(Ordering::SeqCst) != me.ctx {
         return not_yours(CONFIG_GEN.load(Ordering::Acquire));
@@ -1188,25 +1367,40 @@ pub fn poll(me: Owner, acked: u64) -> Polled {
     }
     match &g.snap {
         Some(s) if s.owner == me && s.id != acked => {
-            return Polled { config_gen: cfg_gen, pending: true, pred_pending: false, what: PollResult::Snapshot { snap: s.id, out: s.out.clone() } };
+            let pending = s.from_rerank || rr().pending(me);
+            let pred_pending = unsafe { pred_pending_raw(e) } || pred::pending(me);
+            return Polled { config_gen: cfg_gen, pending, pred_pending, what: PollResult::Snapshot { snap: s.id, out: s.out.clone() } };
         }
         Some(_) => g.snap = None,
         None => {}
     }
-    let done = rr().take_done(me);
     let mut old_eng: Option<EngineBox> = None;
-    if let Some(job) = done {
+    // 1. Check RR first.
+    if let Some(job) = rr().take_done(me) {
         // SAFETY: `e` is the live `g.eng` under `SHARED`.
         let (applied, displaced) = unsafe { apply(&mut g, e, job) };
         old_eng = displaced;
         cfg_gen = g.config_gen;
         if let Some(o) = applied {
+            g.composing = !o.preedit.is_empty() || o.candidate_selected >= 0;
+            g.window = o.candidate_selected >= 0;
+            let ended = o.preedit.is_empty() && o.candidate_selected < 0;
+            // SAFETY: `e` is still live under `SHARED`; immediately take any newly planned PredJob.
+            let (pred_ok, displaced2) = unsafe { take_pred_only(&mut g, e, me, ended) };
+            if !pred_ok {
+                drop(g);
+                drop(old_eng);
+                drop(displaced2);
+                return not_yours(cfg_gen);
+            }
+            let pred_pending = unsafe { pred_pending_raw(e) } || pred::pending(me);
             g.snaps += 1;
-            let (id, out) = (g.snaps, wire(cfg_gen, false, Some(o), true));
-            g.snap = Some(Snapshot { owner: me, id, out: out.clone() });
+            let (id, out) = (g.snaps, wire(cfg_gen, false, Some(o), true, pred_pending));
+            g.snap = Some(Snapshot { owner: me, id, from_rerank: true, out: out.clone() });
             drop(g);
             drop(old_eng);
-            return Polled { config_gen: cfg_gen, pending: true, pred_pending: false, what: PollResult::Snapshot { snap: id, out } };
+            drop(displaced2);
+            return Polled { config_gen: cfg_gen, pending: true, pred_pending, what: PollResult::Snapshot { snap: id, out } };
         }
         if g.owner != Some(me) {
             drop(g);
@@ -1214,8 +1408,38 @@ pub fn poll(me: Owner, acked: u64) -> Polled {
             return not_yours(cfg_gen);
         }
     }
-    let res = if rr().in_flight(me) {
-        Polled { config_gen: cfg_gen, pending: true, pred_pending: false, what: PollResult::Running }
+    // 2. Check PRED second (if RR had nothing applied).
+    if let Some(pjob) = pred::take_done(me) {
+        // SAFETY: `e` is the live `g.eng` under `SHARED`.
+        let (applied, displaced) = unsafe { apply_pred(&mut g, e, pjob) };
+        if displaced.is_some() {
+            old_eng = displaced;
+        }
+        cfg_gen = g.config_gen;
+        if let Some(o) = applied {
+            g.composing = !o.preedit.is_empty() || o.candidate_selected >= 0;
+            g.window = o.candidate_selected >= 0;
+            let pending = rr().pending(me);
+            let pred_pending = unsafe { pred_pending_raw(e) } || pred::pending(me);
+            g.snaps += 1;
+            let (id, out) = (g.snaps, wire(cfg_gen, false, Some(o), pending, pred_pending));
+            g.snap = Some(Snapshot { owner: me, id, from_rerank: false, out: out.clone() });
+            drop(g);
+            drop(old_eng);
+            return Polled { config_gen: cfg_gen, pending, pred_pending, what: PollResult::Snapshot { snap: id, out } };
+        }
+        if g.owner != Some(me) {
+            drop(g);
+            drop(old_eng);
+            return not_yours(cfg_gen);
+        }
+    }
+    // 3. Running if EITHER RR or PRED is pending/in-flight (or core pred_pending != 0).
+    let rr_pending = rr().pending(me);
+    let pred_owed = unsafe { pred_pending_raw(e) };
+    let pred_pending = pred_owed || pred::pending(me);
+    let res = if rr_pending || pred_pending {
+        Polled { config_gen: cfg_gen, pending: rr_pending, pred_pending, what: PollResult::Running }
     } else {
         not_yours(cfg_gen)
     };
@@ -1277,7 +1501,13 @@ pub mod probe {
     pub static ENTER_WAITS: AtomicU64 = AtomicU64::new(0);
     pub static ENGINE_FREES: AtomicU64 = AtomicU64::new(0);
     pub static RERANK_THREAD_STARTS: AtomicU64 = AtomicU64::new(0);
+    pub static PRED_TAKES: AtomicU64 = AtomicU64::new(0);
+    pub static PRED_FREES: AtomicU64 = AtomicU64::new(0);
+    pub static PRED_RUNNING: AtomicU64 = AtomicU64::new(0);
+    pub static PRED_RUNS: AtomicU64 = AtomicU64::new(0);
+    pub static PRED_THREAD_STARTS: AtomicU64 = AtomicU64::new(0);
     pub static GATE: Mutex<()> = Mutex::new(());
+    pub static PRED_GATE: Mutex<()> = Mutex::new(());
 
     pub struct Running;
     impl Running {
@@ -1295,6 +1525,21 @@ pub mod probe {
         }
     }
 
+    pub struct PredRunning;
+    impl PredRunning {
+        pub fn enter() -> PredRunning {
+            PRED_RUNNING.fetch_add(1, Ordering::SeqCst);
+            drop(PRED_GATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+            PredRunning
+        }
+    }
+    impl Drop for PredRunning {
+        fn drop(&mut self) {
+            PRED_RUNNING.fetch_sub(1, Ordering::SeqCst);
+            PRED_RUNS.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
     pub fn hold() -> MutexGuard<'static, Shared> {
         lock_wait()
     }
@@ -1309,6 +1554,15 @@ pub mod probe {
     }
     pub fn idle() -> bool {
         rr().is_idle()
+    }
+    pub fn pred_has_done(me: Owner) -> bool {
+        pred::has_done(me)
+    }
+    pub fn pred_queued() -> bool {
+        pred::has_queued()
+    }
+    pub fn pred_idle() -> bool {
+        pred::is_idle()
     }
     pub fn owner() -> Option<Owner> {
         lock_wait().owner

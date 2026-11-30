@@ -421,8 +421,19 @@ fn serve(p: &Pipe, conn: u64, sctx: &ServerCtx) {
                     return;
                 }
             }
-            Accept::Msg(seq, ClientMsg::Pick { .. }) | Accept::Msg(seq, ClientMsg::SetAscii { .. }) | Accept::Msg(seq, ClientMsg::Page { .. }) => {
-                // W1 stubs (W2/W3/W8 activate these against the core).
+            Accept::Msg(seq, ClientMsg::Pick { ctx, index }) => {
+                let m = match engine::pick(Owner { conn, ctx }, index) {
+                    Answer::Out(o) => ServerMsg::Out(o),
+                    Answer::Busy => ServerMsg::Busy,
+                    Answer::NotReady => ServerMsg::NotReady,
+                };
+                if !send(p, seq, &m) {
+                    return;
+                }
+                timing::record(timing::EV_KEY, t0, timing::now_us());
+            }
+            Accept::Msg(seq, ClientMsg::SetAscii { .. }) | Accept::Msg(seq, ClientMsg::Page { .. }) => {
+                // W1 stubs (W3/W8 activate these against the core).
                 if !send(p, seq, &ServerMsg::Out(engine::empty_out(false))) {
                     return;
                 }
