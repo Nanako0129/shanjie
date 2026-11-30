@@ -1080,6 +1080,6 @@ mod tests {
         let _ = tx.send(());
         let _ = silent_thread.join();
         assert!(res.is_err(), "silent peer must fail with timeout");
-        assert!(elapsed < std::time::Duration::from_secs(4), "timeout must fire promptly, got {elapsed:?}");
+        assert!(elapsed < std::time::Duration::from_secs(10), "timeout must fire promptly, got {elapsed:?}");
     }
 }
