@@ -556,15 +556,23 @@ fn only_the_latest_job_takes_effect() {
 /// jobs (the rerank's, the row's) is applied first, and when the row's is never applied, the key that reads the row next (Tab) agrees too.
 /// `old_row_empty`: the row of the n-gram path is empty, so the apply of the rerank leaves the row empty and plans nothing (the synchronous engine recomputes only
 /// a row that is showing).
-fn rerank_case(model: &Path, syls: &Syls, old_row_empty: bool) {
+fn rerank_case(model: &Path, syls: &[String], pending: &str, old_row_empty: bool) {
     let mut s = rerank_engine(model, false);
     type_syls(&mut s, syls);
+    let typed = pend_keys(pending).into_iter().map(|key| s.key(key).unwrap()).last();
+    if old_row_empty {
+        assert!(typed.expect("pending symbols").candidates.is_empty(), "premise: the row of the n-gram path is empty");
+    }
     let rjob = s.take_rerank_job().expect("a rerank job");
     let so = s.apply_rerank(rjob.run()).unwrap().expect("the rerank changes the display");
     let tab_s = s.key(k(KeyKind::Tab)).unwrap();
     for order in ["the row first", "the rerank first", "the row never"] {
         let mut a = rerank_engine(model, true);
         type_syls(&mut a, syls);
+        pend_keys(pending).into_iter().for_each(|key| drop(a.key(key).unwrap()));
+        if old_row_empty {
+            assert!(a.pred_pending(), "{order}: premise: a job was planned and its row is owed");
+        }
         let pred = a.take_pred_job();
         let rjob = a.take_rerank_job().expect("a rerank job");
         let ao = if order == "the row first" {
@@ -599,33 +607,21 @@ fn rerank_case(model: &Path, syls: &Syls, old_row_empty: bool) {
 fn the_rerank_and_the_row_agree_in_every_order() {
     let model = rerank_model();
     let syls = dev302().swap_remove(11).1;
-    rerank_case(&model, &syls, false);
+    rerank_case(&model, &syls, "", false);
 }
 
 /// The case docs/contracts/pred-latency-2.md §1.5 names: the n-gram path's row is empty and the rerank changes the path. The synchronous engine recomputes
-/// after the apply only a row that is showing, so the row stays empty; an async engine that saw its owed (also empty) row as "no row" and planned one on the new
-/// path would show a row. The rows are searched in dev302 (the n-gram row empty after the last key, the rerank changing the display), those where a recompute on
-/// the new path would show a row first; the search prints the row numbers and how many have a row on the new path (numbers only).
+/// after the apply only a row that is showing, so the row stays empty; an async engine that planned a new row because its owed row was not showing would
+/// show one, and one that left the owed row alone would keep a job of the old path. dev302 has no syllable boundary where the row is empty and the toy rerank
+/// changes the path (searched when this test was written: every row after a syllable has items), so the case is built: rows 12 and 27 (the toy model changes
+/// both) typed whole, then the unfinished symbols ㄅ ㄩ, which no reading starts with. The queries are planned (the row is owed) and find nothing, and the
+/// keys do not re-decode, so the rerank job of the last syllable still applies. The path after the change gives an empty row too, so the test shows that
+/// nothing is planned and the answers agree; it cannot show a row appearing.
 #[test]
 fn a_rerank_that_changes_a_path_whose_row_was_empty_leaves_the_row_empty_in_every_order() {
     let model = rerank_model();
-    let mut e = rerank_engine(&model, false);
-    let mut found: Vec<(usize, bool)> = Vec::new();
-    for (n, (_, syls)) in dev302().into_iter().enumerate() {
-        e.reset(ResetMode::Discard);
-        let typed = type_syls(&mut e, &syls);
-        let Some(job) = e.take_rerank_job() else { continue };
-        if !typed.candidates.is_empty() || e.apply_rerank(job.run()).unwrap().is_none() {
-            continue;
-        }
-        let after = e.set_prediction(true).unwrap(); // a recompute on the new path
-        found.push((n + 1, !after.candidates.is_empty()));
-    }
-    eprintln!("old row empty and rerank changes the path: {} rows, {} of them with a row on the new path", found.len(), found.iter().filter(|f| f.1).count());
-    assert!(!found.is_empty(), "premise: dev302 has a row whose n-gram row is empty and that the toy rerank changes");
-    found.sort_by_key(|f| !f.1);
-    for (n, _) in found.into_iter().take(4) {
+    for n in [12, 27] {
         let syls = dev302().swap_remove(n - 1).1;
-        rerank_case(&model, &syls, true);
+        rerank_case(&model, &syls, "ㄅㄩ", true);
     }
 }
