@@ -45,17 +45,14 @@ fn is_floor(score: f64) -> bool {
 fn build_floor_mc(lex: &Lexicon, base: impl BufRead) -> std::io::Result<HashMap<(u32, char), f64>> {
     // The single-character rows of one-syllable readings, per character; a reading's entries are best first, so the first row of a word is its score.
     let mut by_char: HashMap<char, Vec<(u32, f64)>> = HashMap::new();
-    for (r, rd) in lex.readings.iter().enumerate() {
-        if rd.key_len != 1 {
-            continue;
-        }
-        let syl = lex.key_pool[rd.key_off as usize];
-        for p in lex.range(r) {
-            let mut cs = lex.word(p).chars();
+    for (syl, range) in lex.single_readings() {
+        for p in range {
+            let (w, score) = lex.entry(p);
+            let mut cs = w.chars();
             if let (Some(c), None) = (cs.next(), cs.next()) {
                 let v = by_char.entry(c).or_default();
                 if !v.iter().any(|&(s, _)| s == syl) {
-                    v.push((syl, lex.ents[p].score));
+                    v.push((syl, score));
                 }
             }
         }
@@ -70,7 +67,7 @@ fn build_floor_mc(lex: &Lexicon, base: impl BufRead) -> std::io::Result<HashMap<
     let mut extra: HashMap<(u32, char), f64> = HashMap::new();
     for (reading, word, score) in rows {
         for (c, syl) in word.chars().zip(reading.split('-')) {
-            if let (true, Some(&id)) = (by_char.contains_key(&c), lex.syl_ids.get(syl)) {
+            if let (true, Some(id)) = (by_char.contains_key(&c), lex.syl_id(syl)) {
                 *extra.entry((id, c)).or_insert(0.0) += 10f64.powf(score);
             }
         }
@@ -195,7 +192,7 @@ impl ReadingDecode {
             let (Some(w), Some(syl), Some(t), None) = (f.next(), f.next(), f.next(), f.next()) else { return Err(bad()) };
             let (mut cs, t) = (w.chars(), t.parse::<f64>().ok().filter(|t| t.is_finite()));
             let (Some(c), None, Some(t)) = (cs.next(), cs.next(), t) else { return Err(bad()) };
-            let Some(&id) = lex.syl_ids.get(syl).filter(|_| lex.syllable_score(syl, w).is_some()) else {
+            let Some(id) = lex.syl_id(syl).filter(|_| lex.syllable_score(syl, w).is_some()) else {
                 return Err(format!("line {n}: the lexicon has no single-character pair {w} {syl}"));
             };
             if table.insert((id, c), t).is_some() {
@@ -211,13 +208,10 @@ impl ReadingDecode {
     /// reading it back changes nothing.
     pub fn dump_table(&self, lex: &Lexicon) -> String {
         let mut pairs: Vec<(char, String)> = Vec::new();
-        for (r, rd) in lex.readings.iter().enumerate() {
-            if rd.key_len != 1 {
-                continue;
-            }
-            let syl = &lex.syl_names[lex.key_pool[rd.key_off as usize] as usize];
-            for p in lex.range(r) {
-                let mut cs = lex.word(p).chars();
+        for (syl, range) in lex.single_readings() {
+            let syl = &lex.syl_names()[syl as usize];
+            for p in range {
+                let mut cs = lex.entry(p).0.chars();
                 if let (Some(c), None) = (cs.next(), cs.next()) {
                     pairs.push((c, syl.clone()));
                 }
@@ -254,13 +248,9 @@ impl ReadingDecode {
     pub fn with_mass_from_reader(mut self, lex: &Lexicon, base: impl BufRead) -> std::io::Result<ReadingDecode> {
         // The single-character readings per character (syllable ids, first occurrence first).
         let mut by_char: HashMap<char, Vec<u32>> = HashMap::new();
-        for (r, rd) in lex.readings.iter().enumerate() {
-            if rd.key_len != 1 {
-                continue;
-            }
-            let syl = lex.key_pool[rd.key_off as usize];
-            for p in lex.range(r) {
-                let mut cs = lex.word(p).chars();
+        for (syl, range) in lex.single_readings() {
+            for p in range {
+                let mut cs = lex.entry(p).0.chars();
                 if let (Some(c), None) = (cs.next(), cs.next()) {
                     let v = by_char.entry(c).or_default();
                     if !v.contains(&syl) {
@@ -269,17 +259,17 @@ impl ReadingDecode {
                 }
             }
         }
-        let body = |syl: u32| lex.syl_names[syl as usize].chars().filter(|c| !TONE_MARKS.contains(c)).collect::<String>();
+        let body = |syl: u32| lex.syl_names()[syl as usize].chars().filter(|c| !TONE_MARKS.contains(c)).collect::<String>();
         by_char.retain(|c, v| {
             let c = c.to_string();
             v.len() >= 2
-                && v.iter().all(|&s| self.logp(lex, &lex.syl_names[s as usize], &c) == Some(0.0))
+                && v.iter().all(|&s| self.logp(lex, &lex.syl_names()[s as usize], &c) == Some(0.0))
                 && v.iter().map(|&s| body(s)).collect::<HashSet<_>>().len() >= 2
         });
         let mut m: HashMap<(u32, char), f64> = HashMap::new();
         for (reading, word, score) in multi_rows_reader(base, |c| by_char.contains_key(&c))? {
             for (c, syl) in word.chars().zip(reading.split('-')) {
-                if let (true, Some(&id)) = (by_char.contains_key(&c), lex.syl_ids.get(syl)) {
+                if let (true, Some(id)) = (by_char.contains_key(&c), lex.syl_id(syl)) {
                     if by_char[&c].contains(&id) {
                         *m.entry((id, c)).or_insert(0.0) += 10f64.powf(score);
                     }
@@ -293,7 +283,7 @@ impl ReadingDecode {
             }
             for &s in readings {
                 let t = ((m.get(&(s, *c)).copied().unwrap_or(0.0) + MASS_EPS) / (mx + MASS_EPS)).log10();
-                let syl = lex.syl_names[s as usize].as_str();
+                let syl = lex.syl_names()[s as usize].as_str();
                 let exempt = SANDHI.contains(&(syl, c.to_string().as_str())) || self.exempt.contains(&(syl.to_string(), *c));
                 if mass_adopts(t) && !exempt {
                     self.mass.insert((s, *c), t);
@@ -313,15 +303,12 @@ impl ReadingDecode {
     pub fn with_syllable_norm(mut self, lex: &Lexicon) -> ReadingDecode {
         self.norm.clear();
         let mut by_syl: HashMap<u32, Vec<(char, f64)>> = HashMap::new();
-        for (r, rd) in lex.readings.iter().enumerate() {
-            if rd.key_len != 1 {
-                continue;
-            }
-            let v = by_syl.entry(lex.key_pool[rd.key_off as usize]).or_default();
-            for p in lex.range(r) {
-                let mut cs = lex.word(p).chars();
+        for (syl, range) in lex.single_readings() {
+            let v = by_syl.entry(syl).or_default();
+            for p in range {
+                let mut cs = lex.entry(p).0.chars();
                 if let (Some(c), None) = (cs.next(), cs.next()) {
-                    let s = lex.ents[p].score;
+                    let s = lex.entry(p).1;
                     match v.iter_mut().find(|(x, _)| *x == c) {
                         Some(e) => e.1 = e.1.max(s),
                         None => v.push((c, s)),
@@ -337,7 +324,7 @@ impl ReadingDecode {
         self.norm_built = true;
         let Some(no_count) = pairs.iter().max_by_key(|&(&bits, &n)| (n, bits)).map(|(&bits, _)| f64::from_bits(bits)) else { return self };
         for (syl, cs) in &by_syl {
-            let name = &lex.syl_names[*syl as usize];
+            let name = &lex.syl_names()[*syl as usize];
             let k = cs.iter().filter(|&&(_, s)| s > no_count).filter_map(|&(c, _)| self.logp(lex, name, &c.to_string())).fold(f64::NEG_INFINITY, f64::max);
             if k.is_finite() && k < 0.0 {
                 self.norm.insert(*syl, k);
@@ -362,8 +349,8 @@ impl ReadingDecode {
         if let Some(tb) = &self.table {
             lex.syllable_score(syl, word)?;
             let mut cs = word.chars();
-            return Some(match (cs.next(), cs.next(), lex.syl_ids.get(syl)) {
-                (Some(c), None, Some(&id)) => tb.get(&(id, c)).copied().unwrap_or(0.0),
+            return Some(match (cs.next(), cs.next(), lex.syl_id(syl)) {
+                (Some(c), None, Some(id)) => tb.get(&(id, c)).copied().unwrap_or(0.0),
                 _ => 0.0,
             });
         }
@@ -373,17 +360,17 @@ impl ReadingDecode {
             t = 0.0;
         }
         if is_floor(s) {
-            let mc = lex.syl_ids.get(syl).zip(word.chars().next()).and_then(|(&id, c)| self.floor_mc.get(&(id, c)));
+            let mc = lex.syl_id(syl).zip(word.chars().next()).and_then(|(id, c)| self.floor_mc.get(&(id, c)));
             t = mc.copied().unwrap_or(t);
         }
         if !self.mass.is_empty() {
-            let id = lex.syl_ids.get(syl).zip(word.chars().next()).filter(|_| word.chars().count() == 1);
-            t = id.and_then(|(&id, c)| self.mass.get(&(id, c))).copied().unwrap_or(t);
+            let id = lex.syl_id(syl).zip(word.chars().next()).filter(|_| word.chars().count() == 1);
+            t = id.and_then(|(id, c)| self.mass.get(&(id, c))).copied().unwrap_or(t);
         }
         if word.chars().next().is_some_and(|c| self.exempt.contains(&(syl.to_string(), c))) {
             t = 0.0;
         }
-        if let Some(k) = lex.syl_ids.get(syl).and_then(|id| self.norm.get(id)).filter(|_| word.chars().count() == 1) {
+        if let Some(k) = lex.syl_id(syl).and_then(|id| self.norm.get(&id)).filter(|_| word.chars().count() == 1) {
             t = (t - k).min(0.0);
         }
         Some(t)

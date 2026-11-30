@@ -11,6 +11,8 @@ windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Storage
 
 [features]
 tinylm-force-route-a = []
+# Measurement only: per-phase wall time of Engine::key (core/src/phase.rs). Never in a shipping build.
+phase-timing = []
 # Measurement probe for the prediction row (docs/contracts/pred-latency.md): records every `recompute_pred` call on the engine. Off in every shipping build.
 pred-probe = []
 

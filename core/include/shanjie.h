@@ -112,8 +112,9 @@ int32_t shanjie_engine_new(const char *data_dir, uint32_t layout, ShanjieEngine 
 // acg-pack (docs/spec/lexicon-and-packs.md §4.1, §4.2): word packs. packs is a bit mask (SHANJIE_PACK_ACG = ACG, packs_dir/acg-add.tsv;
 //   SHANJIE_PACK_QUOTES = classic quotes, packs_dir/quotes-add.tsv; SHANJIE_PACK_IT = IT+AI, packs_dir/it-add.tsv; SHANJIE_PACK_MEME = meme, packs_dir/meme-add.tsv; SHANJIE_PACK_BEAUTY = beauty, packs_dir/beauty-add.tsv; the files are read
 //   in that order (ACG, quotes, IT, meme, beauty), the bits combine);
-//   the rows are parsed into the lexicon, so the set is fixed for the engine's life: the shell turns a pack on or
-//   off by creating another engine (shanjie_engine_new_shared below builds one from the first one's loaded parts), like a layout
+//   the rows are a layer over the always-on lexicon (docs/spec/lexicon-and-packs.md §1.5), made when the engine is created, so the set
+//   is fixed for the engine's life: the shell turns a pack on or off by creating another engine (shanjie_engine_new_shared below builds
+//   one from the first one's loaded parts and its always-on lexicon: only the layer is built), like a layout
 //   change. packs 0 ignores packs_dir (may be NULL)
 //   and is exactly shanjie_engine_new; a missing pack file contributes nothing (same engine as without it).
 //   2 for a bit outside the mask (SHANJIE_PACK_ACG | SHANJIE_PACK_QUOTES | SHANJIE_PACK_IT | SHANJIE_PACK_MEME | SHANJIE_PACK_BEAUTY) or a non-UTF-8 data_dir or packs_dir, 1 for a NULL packs_dir with a non-zero mask, 3 when a pack file exists but cannot
@@ -601,12 +602,14 @@ int32_t shanjie_engine_rerank_apply(ShanjieEngine *engine, ShanjieRerankJob *job
 //   out, and using one job from two threads at once (apply or free while run is still running).
 void    shanjie_rerank_free(ShanjieRerankJob *job);
 
-// Parts shared between engines (docs/spec/c-abi.md §5.4): a pack switch builds a new engine without reading the model files again.
+// Parts shared between engines (docs/spec/c-abi.md §5.4): a pack switch builds a new engine without reading the model files or building the
+//   always-on lexicon again.
 //   A ShanjieShared owns only data: the loaded n-gram model (the .sjlm file, classes.sjc, kn.sjkn and the two trigram tables inside
 //   it are read-only memory maps), the small model (its .sjtl is a read-only memory map too: the same no-rewrite-in-place rule as
 //   load_tinylm), the colloquial table (its .sjlm file is a read-only memory map), the digit table,
 //   the English follower table and the reading table when it can be reused (no enabled pack of
-//   either engine holds a one-syllable reading), plus the data folder's path. No user input is in it (no left context, composition,
+//   either engine holds a one-syllable reading), the always-on lexicon (base, overlay, sandhi and names rows; no pack row) and its
+//   capped entries with their part of the prediction index and of the legal tails, plus the data folder's path. No user input is in it (no left context, composition,
 //   candidates or choice memory). It borrows nothing from the engine, so it stays valid after the engine is freed, and it never changes.
 //   The path is never written to a log.
 typedef struct ShanjieShared ShanjieShared;
@@ -616,12 +619,12 @@ typedef struct ShanjieShared ShanjieShared;
 int32_t shanjie_engine_share(ShanjieEngine *engine, ShanjieShared **out);
 // new_shared: callable on any thread. Equal to shanjie_engine_new_packs (the data folder is the source engine's) followed by
 //   shanjie_engine_load_lm, shanjie_engine_load_tinylm and shanjie_engine_load_colloquial, with the parts of shared used instead of
-//   reading them; the lexicon (mcbpmf-data.txt, overlay-add.tsv, sandhi-add.tsv and names-add.tsv read line by line; the enabled packs'
-//   files read whole into one temporary text that is freed before the engine is returned; the pack words stay in the lexicon as bits
-//   of its word index, the pack text is not kept), the capped lexicon (overlay-add.tsv and
-//   names-add.tsv read again line by line, none of their text kept), the reading table when it cannot be reused (mcbpmf-data.txt read
-//   again line by line), the prediction index, the digit and word tables and the files demote.tsv, variant-order.tsv,
-//   rerank-protect.tsv, std-exempt.tsv and mixed-words.tsv are read or built again. Every step must
+//   reading them: only the packs' layer over the shared always-on lexicon is built (the layer, its capped entries, its part of the
+//   prediction index and of the digit tables). It reads the enabled pack files (whole, into one temporary text that is freed before the
+//   engine is returned; the layer keeps what the cap and the colloquial term need of its rows, not the text), demote.tsv,
+//   variant-order.tsv, rerank-protect.tsv, std-exempt.tsv and mixed-words.tsv. It does not read mcbpmf-data.txt, overlay-add.tsv,
+//   sandhi-add.tsv or names-add.tsv (a change to them after share is not seen), except mcbpmf-data.txt when the reading table cannot
+//   be reused and is built again (line by line). The prediction index, the digit and word tables are built again for the layer. Every step must
 //   succeed: any failure returns non-zero with *out NULL and no engine (never one without a model). Codes as shanjie_engine_new_packs:
 //   1 shared or out NULL (or packs_dir NULL with a non-zero mask); 2 layout or packs out of range, or packs_dir not UTF-8; 3 a
 //   file cannot be read or parsed; 4 internal. The new engine is in the state new_packs plus the three load calls leave: default

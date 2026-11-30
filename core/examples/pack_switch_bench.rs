@@ -6,7 +6,8 @@
 //!   B=target/release/examples/pack_switch_bench
 //!   $B typing  data/lexicon data/packs data/lm <from mask> <to mask> <rounds>    every round: p95 per key without and with a build
 //!   $B build   data/lexicon data/packs data/lm <from mask> <to mask> <rounds>    shared and from-files builds alternating, in this process
-//!   $B memory  data/lexicon data/packs data/lm <mask a> <mask b> <switches> shared|files   footprint over the switches (macOS only)
+//!   $B memory  data/lexicon data/packs data/lm <mask a> <mask b> <switches> shared|files   footprint of one engine, the peak while it was built
+//!                                                                                      from the files (startup_peak_mib), and over the switches (macOS only)
 //!   $B phases  data/lexicon data/packs data/lm <mask> <rounds>                   each construction step alone (reported only)
 //! Every line starts with `pack-switch bench:` and has `name=value` fields; the first line of a run is the load at the start, the last the load at
 //! the end. `typing` and `build` check their own criterion and exit 1 when a row fails; `memory` only reports (two processes are compared by hand).
@@ -259,7 +260,8 @@ fn memory(d: &Dirs, a: u32, b: u32, switches: usize, shared_path: bool) {
     let mut cur = build_files(d, a);
     std::thread::sleep(std::time::Duration::from_millis(300));
     let one = footprint_mib();
-    sampler.lap();
+    // The largest footprint since the process started: what building the first engine from the files reached.
+    let startup_peak = sampler.lap();
     let mut both = Vec::new();
     for i in 0..switches {
         let to = if i % 2 == 0 { b } else { a };
@@ -277,9 +279,10 @@ fn memory(d: &Dirs, a: u32, b: u32, switches: usize, shared_path: bool) {
     let max = |v: &[Option<f64>]| v.iter().flatten().copied().fold(None, |m: Option<f64>, x| Some(m.map_or(x, |m| m.max(x))));
     let tail = &both[both.len().saturating_sub(4)..];
     say(&format!(
-        "memory path={} one_engine_mib={} first_both_mib={} peak_mib={} steady_mib={}",
+        "memory path={} one_engine_mib={} startup_peak_mib={} first_both_mib={} peak_mib={} steady_mib={}",
         if shared_path { "shared" } else { "files" },
         mib(one),
+        mib(startup_peak),
         mib(both[0]),
         mib(max(&both)),
         mib(max(tail))
@@ -294,9 +297,13 @@ fn phases(d: &Dirs, mask: u32, rounds: usize) {
         let i = Instant::now();
         let mut e = Engine::new_with_packs(&d.lex, L, d.packs_arg(mask)).expect("new_with_packs");
         t[0].push(ms(i));
+        #[cfg(feature = "phase-timing")]
+        eprintln!("laps new_with_packs {}", core::phase::laps());
         let i = Instant::now();
         e.load_lm(&d.lm.join("bigram.sjlm")).expect("load_lm");
         t[1].push(ms(i));
+        #[cfg(feature = "phase-timing")]
+        eprintln!("laps load_lm {}", core::phase::laps());
         let i = Instant::now();
         e.load_tinylm(&d.lm.join("tinylm.sjtl")).expect("load_tinylm");
         t[2].push(ms(i));

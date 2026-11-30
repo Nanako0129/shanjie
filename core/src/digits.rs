@@ -242,6 +242,9 @@ fn tone_mark_of_key(k: char) -> Option<char> {
 pub struct Legal {
     prefixes: HashSet<String>,
     han: HashSet<String>,
+    /// The sets of the lexicon's core, when this one holds only what the layer's readings add (`over`): both sets are unions over the readings,
+    /// and a layer only adds entries, so a lookup asks here, then there.
+    under: Option<std::sync::Arc<Legal>>,
 }
 
 impl Legal {
@@ -268,7 +271,16 @@ impl Legal {
                 }
             }
         }
-        Legal { prefixes, han }
+        Legal { prefixes, han, under: None }
+    }
+
+    /// The test over `under` (the core's readings) and the layer's `readings`.
+    pub fn over<'a>(under: std::sync::Arc<Legal>, readings: impl Iterator<Item = (Vec<&'a str>, Vec<(&'a str, f64)>)>) -> Legal {
+        Legal { under: Some(under), ..Legal::new(readings) }
+    }
+
+    fn has_prefix(&self, s: &str) -> bool {
+        self.prefixes.contains(s) || self.under.as_ref().is_some_and(|u| u.has_prefix(s))
     }
 
     /// `new` as it was written before the syllable cache (each syllable's prefixes and string redone at every reading), kept for the test that builds both ways.
@@ -286,7 +298,7 @@ impl Legal {
                 han.extend(syls.iter().map(|s| s.to_string()));
             }
         }
-        Legal { prefixes, han }
+        Legal { prefixes, han, under: None }
     }
 
     /// The two sets (tests).
@@ -297,7 +309,7 @@ impl Legal {
 
     /// Whether `syl` (with its tone mark, none for tone 1) is a complete syllable of an entry with a Han character.
     pub fn has_han_syllable(&self, syl: &str) -> bool {
-        self.han.contains(syl)
+        self.han.contains(syl) || self.under.as_ref().is_some_and(|u| u.has_han_syllable(syl))
     }
 
     /// Keys -> units when they form a legal tail, else `None`. Last key a tone key or Space: a complete syllable that exists in the
@@ -313,14 +325,14 @@ impl Legal {
             let mark = tone_mark_of_key(last);
             let mut full = s.clone();
             full.extend(mark);
-            if !self.han.contains(&full) {
+            if !self.has_han_syllable(&full) {
                 return None;
             }
             s.push(mark.unwrap_or(' '));
             return Some(units_of(&s));
         }
         let s: String = keys.iter().map(|&k| symbol_of_key(k)).collect::<Option<String>>()?;
-        self.prefixes.contains(&s).then(|| units_of(&s))
+        self.has_prefix(&s).then(|| units_of(&s))
     }
 }
 

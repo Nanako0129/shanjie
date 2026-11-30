@@ -348,6 +348,42 @@ fn a_missing_late_file_fails_the_whole_build_and_it_loads_again_once_the_file_is
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// docs/spec/c-abi.md §5.4: the always-on lexicon is shared, so `new_shared` reads none of its four files, except `mcbpmf-data.txt` when the
+/// reading table cannot be reused (a pack with a one-syllable row) and is built again from it.
+#[test]
+#[cfg_attr(debug_assertions, ignore = "builds engines from the files: far too slow in an opt-level 1 debug build; the release core job (macOS) and make test-rust run it")]
+fn a_shared_build_reads_the_base_file_only_to_build_the_reading_table_again() {
+    let dir = data_copy("core-files");
+    let single = std::env::temp_dir().join(format!("shanjie-share-test-{}-single", std::process::id()));
+    let _ = std::fs::remove_dir_all(&single);
+    std::fs::create_dir_all(&single).unwrap();
+    std::fs::write(single.join("acg-add.tsv"), "ㄌㄧˇ\t妳\t-6.8\tacg\nㄉㄧㄥˋ-ㄩㄢˊ-ㄊㄤˊ\t碇源堂\t-7.04116568\tacg\n").unwrap();
+    let src = from_files_in(&dir, &packs(), 29);
+    let shared = src.share().unwrap();
+    let types = |pack_dir: &Path, mask: u32, what: &str| {
+        let mut e = Engine::new_shared(&shared, L, Some((pack_dir, mask))).unwrap_or_else(|_| panic!("{what}: mask {mask} does not build"));
+        assert!(run(&mut e, &pack_rows(), Profile::Chat, false).iter().any(|o| !o.preedit.is_empty()), "{what}: mask {mask} types");
+    };
+    let base = std::fs::read(dir.join("mcbpmf-data.txt")).unwrap();
+    std::fs::remove_file(dir.join("mcbpmf-data.txt")).unwrap();
+    for mask in [0, 29] {
+        types(&packs(), mask, "without mcbpmf-data.txt");
+    }
+    assert!(Engine::new_shared(&shared, L, Some((&single, 1))).is_err(), "a one-syllable pack row needs the base file for the reading table: no engine");
+    std::fs::write(dir.join("mcbpmf-data.txt"), base).unwrap();
+    types(&single, 1, "the base file back");
+    // New with the shared lexicon core: the other three files are not read at all.
+    for f in ["overlay-add.tsv", "sandhi-add.tsv", "names-add.tsv"] {
+        std::fs::remove_file(dir.join(f)).unwrap();
+    }
+    for mask in [0, 29] {
+        types(&packs(), mask, "without the overlay, sandhi and names files");
+    }
+    for d in [dir, single] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
 /// The English follower table (`english-next.tsv`, optional, not in the shipped data folder yet): shared when the source loaded one.
 #[test]
 #[cfg_attr(debug_assertions, ignore = "builds engines from the files and compares rows: far too slow in an opt-level 1 debug build; the release core job (macOS) and make test-rust run it")]

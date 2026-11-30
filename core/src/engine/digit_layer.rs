@@ -203,7 +203,12 @@ impl Engine {
             return Some(DigitEnv { st, table, cache: c, profile: self.profile, reorder });
         }
         let idx = st.capped.predict_index(&st.lm);
-        let cache = Arc::new(DigitCache { key, legal: Legal::new(st.capped.readings(&st.lm)), words: idx.digit_words(&table.all_words()) });
+        crate::lap!("digit_idx");
+        let legal = st.capped.legal(&st.lm);
+        crate::lap!("digit_legal");
+        let words = idx.digit_words_shared(&table.all_words());
+        crate::lap!("digit_words");
+        let cache = Arc::new(DigitCache { key, legal, words });
         self.digit_cache = Some(cache.clone());
         Some(DigitEnv { st, table, cache, profile: self.profile, reorder })
     }
