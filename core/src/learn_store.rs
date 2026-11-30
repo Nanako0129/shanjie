@@ -389,15 +389,15 @@ mod win {
         GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
     };
     use windows_sys::Win32::Security::Authorization::{
-        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SetSecurityInfo,
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo,
         SDDL_REVISION_1, SE_FILE_OBJECT,
     };
     use windows_sys::Win32::Security::{
-        AclSizeInformation, EqualSid, GetAce, GetAclInformation, GetSecurityDescriptorControl, GetSecurityDescriptorDacl,
-        GetSecurityDescriptorSacl, GetTokenInformation, IsWellKnownSid, TokenOwner, TokenUser, WinLocalSystemSid,
-        ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION,
-        LABEL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
-        PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, SE_DACL_PROTECTED, TOKEN_OWNER, TOKEN_QUERY, TOKEN_USER,
+        AclSizeInformation, EqualSid, GetAce, GetAclInformation, GetSecurityDescriptorControl, GetTokenInformation,
+        IsWellKnownSid, SetKernelObjectSecurity, TokenOwner, TokenUser, WinLocalSystemSid, ACCESS_ALLOWED_ACE,
+        ACE_HEADER, ACL, ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION, LABEL_SECURITY_INFORMATION,
+        OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, SE_DACL_PROTECTED, TOKEN_OWNER,
+        TOKEN_QUERY, TOKEN_USER,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateDirectoryW, CreateFileW, FileBasicInfo, FileDispositionInfo, FileDispositionInfoEx, FileRenameInfo,
@@ -571,9 +571,8 @@ mod win {
 
         fn dir_dacl_sddl(&self) -> Result<String, StoreError> {
             let sid = self.user_sid_string()?;
-            // No `OICI`: every store file sets its own explicit protected DACL, and omitting inheritance
-            // prevents `SetSecurityInfo` on the directory from propagating ACL edits onto any pre-existing
-            // hardlink peer inside the directory.
+            // No `OICI`: every store file sets its own explicit protected DACL, and `SetKernelObjectSecurity`
+            // updates only the directory object itself without traversing children or hardlink peers.
             Ok(format!("D:P(A;;FA;;;{sid})(A;;FA;;;SY)"))
         }
 
@@ -637,39 +636,15 @@ mod win {
         }
 
         fn apply_to_handle(&self, h: HANDLE) -> Result<(), StoreError> {
-            let mut dacl_present = 0;
-            let mut dacl_defaulted = 0;
-            let mut dacl: *mut ACL = ptr::null_mut();
-            // SAFETY: `self.raw()` is a valid security descriptor owned by `self`.
-            if unsafe { GetSecurityDescriptorDacl(self.raw(), &mut dacl_present, &mut dacl, &mut dacl_defaulted) } == 0
-                || dacl_present == 0
-                || dacl.is_null()
-            {
-                return Err(StoreError::Io);
-            }
-            let mut sacl_present = 0;
-            let mut sacl_defaulted = 0;
-            let mut sacl: *mut ACL = ptr::null_mut();
-            // SAFETY: `self.raw()` is a valid security descriptor with a Mandatory Label SACL.
-            if unsafe { GetSecurityDescriptorSacl(self.raw(), &mut sacl_present, &mut sacl, &mut sacl_defaulted) } == 0
-                || sacl_present == 0
-                || sacl.is_null()
-            {
-                return Err(StoreError::Io);
-            }
-            // SAFETY: `h` has `WRITE_DAC | WRITE_OWNER`; `dacl` and `sacl` remain valid for the duration of the call.
-            let rc = unsafe {
-                SetSecurityInfo(
-                    h,
-                    SE_FILE_OBJECT,
-                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION,
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                    dacl,
-                    sacl,
-                )
+            // Use `SetKernelObjectSecurity` (direct `NtSetSecurityObject`) rather than `SetSecurityInfo`:
+            // it applies the self-relative SD's protected DACL (`SE_DACL_PROTECTED`) and Mandatory Label
+            // (`S:(ML;;NRNW;;;ME)`) to ONLY the object referenced by `h`, with zero subtree auto-inheritance
+            // walk so pre-existing children or hardlink peers inside the directory are never touched.
+            // SAFETY: `h` has `WRITE_DAC | WRITE_OWNER`; `self.raw()` is a valid SD with both DACL and SACL.
+            let ok = unsafe {
+                SetKernelObjectSecurity(h, DACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION, self.raw())
             };
-            if rc != ERROR_SUCCESS {
+            if ok == 0 {
                 return Err(StoreError::Io);
             }
             Ok(())
@@ -1034,7 +1009,7 @@ mod win {
             let abs_dir = absolute_path(dir)?;
             let tok = TokenIdentity::current()?;
             // Use DACL-only SECURITY_ATTRIBUTES at CreateDirectoryW time (no SACL so SeSecurityPrivilege is
-            // never required), then apply DACL + Mandatory Label (`S:(ML;;NRNW;;;ME)`) via SetSecurityInfo below.
+            // never required), then apply DACL + Mandatory Label (`S:(ML;;NRNW;;;ME)`) via SetKernelObjectSecurity below.
             let dir_create_sd = SecurityDesc::from_sddl(&tok.dir_dacl_sddl()?)?;
             let dir_sd = SecurityDesc::from_sddl(&tok.dir_sddl()?)?;
             ensure_dir_no_reparse(&abs_dir, &dir_create_sd)?;
