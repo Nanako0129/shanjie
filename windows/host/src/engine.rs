@@ -111,6 +111,8 @@ pub struct Shared {
     /// Monotonic counter incremented every time `eng` is replaced, so `catch_up()` detects swaps across `drop(g)`.
     eng_gen: u64,
     owner: Option<Owner>,
+    /// The owner currently has an open composition (`!preedit.is_empty() || candidate_selected >= 0`).
+    composing: bool,
     /// The owner's last output had the candidate window open: an Enter then picks a row and does not wait for the rerank.
     window: bool,
     /// The one applied snapshot of the process; stored and cleared only under this lock.
@@ -152,6 +154,7 @@ static SHARED: Mutex<Shared> = Mutex::new(Shared {
     pending_eng: None,
     eng_gen: 0,
     owner: None,
+    composing: false,
     window: false,
     snap: None,
     snaps: 0,
@@ -399,11 +402,8 @@ pub fn install_rebuilt(new_eng: EngineBox, settings: &Settings) -> u64 {
     let levels_mask = unsafe { query_rerank_levels(new_eng.as_ptr()) };
     let (config_gen, old_to_drop) = {
         let mut g = lock_wait();
-        let old = if g.owner.is_none() {
-            g.window = false;
-            g.snap = None;
-            drop(rr().discard());
-            RR_CHANGED.notify_all();
+        let old = if g.owner.is_none() || !g.composing {
+            own(&mut g, None);
             g.eng_gen = g.eng_gen.wrapping_add(1);
             g.eng.replace(new_eng)
         } else {
@@ -772,6 +772,7 @@ fn own(g: &mut Shared, owner: Option<Owner>) {
     g.owner = owner;
     OWNER_CTX.store(owner.map_or(0, |o| o.ctx), Ordering::SeqCst);
     OWNER_CONN.store(owner.map_or(0, |o| o.conn), Ordering::SeqCst);
+    g.composing = false;
     g.window = false;
     g.snap = None;
     drop(rr().discard());
@@ -885,7 +886,10 @@ pub fn key(me: Owner, k: Key) -> Answer {
         send(e, k)
     };
     if let Some(o) = &out {
+        g.composing = !o.preedit.is_empty() || o.candidate_selected >= 0;
         g.window = o.candidate_selected >= 0;
+    } else {
+        g.composing = false;
     }
     let mut old_b: Option<EngineBox> = None;
     let mut j: *mut ShanjieRerankJob = ptr::null_mut();

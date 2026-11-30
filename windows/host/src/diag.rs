@@ -198,8 +198,8 @@ mod tests {
     fn sanitize_basename_enforces_whitelist_and_bounds() {
         assert_eq!(sanitize_basename(r"C:\Windows\System32\notepad.exe"), "notepad.exe");
         assert_eq!(sanitize_basename("/usr/bin/my_app-1.2"), "my_app-1.2");
-        assert_eq!(sanitize_basename(r"C:\Apps\My App (中文)\evil\nname.exe"), "name.exe");
-        assert_eq!(sanitize_basename(r"C:\Apps\bad name 中文\t.exe"), "t.exe");
+        assert_eq!(sanitize_basename("C:\\Apps\\My App (中文)\\evil\nname.exe"), "evil?name.exe");
+        assert_eq!(sanitize_basename("C:\\Apps\\bad name 中文\\t\t.exe"), "t?.exe");
         assert_eq!(sanitize_basename(r"C:\Apps\space name 中文.exe"), "space?name???.exe");
         assert_eq!(sanitize_basename(""), "-");
         assert_eq!(sanitize_basename(r"C:\trailing\"), "-");
