@@ -968,7 +968,7 @@ mod tests {
         let cfg_v2 = ClientConfig { config_gen: 2, key_scheme: 0, ..ClientConfig::default() };
         server.write_all(&proto::encode_server(1, &ServerMsg::Out(out_v2)).unwrap(), soon()).expect("out written");
         server.write_all(&proto::encode_server(2, &ServerMsg::Config(cfg_v2)).unwrap(), soon()).expect("cfg written");
-        let (o, keep) = super::call(&mut l, 7, Key { kind: 1, ch: 's' as u32, modifiers: 0 }).expect("key call");
+        let Ok((o, keep)) = super::call(&mut l, 7, Key { kind: 1, ch: 's' as u32, modifiers: 0 }) else { panic!("key call") };
         assert!(keep && o.config_gen == 2);
         assert!(l.config == cfg_v2 && l.config.key_scheme == 0, "ClientConfig updated on config_gen mismatch");
 
