@@ -363,7 +363,8 @@ names-add.tsv: common proper nouns (brands, shops, companies, transit stations,
   abbreviations were drawn with reference to the school-name list of VanguardLexicon
   (https://github.com/vChewing/vChewing-VanguardLexicon , phrases-custom-schoolnames-cht.txt, commit
   d2b587032607cbfb483e807c68ac551d298a521c). Only the names themselves were taken, not its frequencies, readings or
-  arrangement, and each name was checked against the official school directories listed above. Its copyright notice,
+  arrangement; full names are checked against the official school directories listed above (abbreviations have no
+  official directory). Its copyright notice,
   as in its LICENSE files:
       © 2021-2022 vChewing Project, Maintained by Shiki Suen.
       © 2021-2022 vChewing Project (唯音專案). 先鋒語料庫維護：孫志貴 (Shiki Suen)。
