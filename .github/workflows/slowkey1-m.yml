@@ -1,0 +1,90 @@
+# Measurement only, on the branch measure/slowkey1-m (never merged): M for SLOWKEY-1 acceptance 4 (contract revision 4, research repository
+# docs/contracts/slowkey-1.md §3 item 4). The tree is the base commit 2dcfe8e4 plus this file; the job checks that nothing else differs, builds
+# the base pack_switch_bench, runs the acceptance's command 3 times one after another, and prints and uploads the medians over the runs of
+# shared_ms_median and files_ms_median (the same median rule as the judge: index round((n-1)/2), halves up).
+name: slowkey1-m
+
+on:
+  push:
+    branches: [measure/slowkey1-m]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: slowkey1-m
+  cancel-in-progress: false
+
+jobs:
+  m:
+    runs-on: xcode-27
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Base tree only
+        run: |
+          set -euo pipefail
+          git diff --quiet 2dcfe8e42160df39b4b255c422a3a31bd727f3c8 HEAD -- . ':!.github/workflows/slowkey1-m.yml'
+          echo "tree = 2dcfe8e4 + this workflow"
+
+      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067 # master
+        with:
+          toolchain: 1.97.1
+
+      - name: Fetch the language model
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/fetch-models.sh
+
+      - name: Build pack_switch_bench (release)
+        run: cargo build --release --locked -p core --example pack_switch_bench
+
+      - name: Machine
+        run: |
+          set -euo pipefail
+          sw_vers
+          sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize
+          uptime
+
+      - name: Three runs
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          for i in 1 2 3; do
+            rc=0
+            target/release/examples/pack_switch_bench build data/lexicon data/packs data/lm 29 31 5 > "out/m-$i.out" 2> "out/m-$i.err" || rc=$?
+            case "$rc" in 0|1) ;; *) echo "run $i: pack_switch_bench exit $rc"; cat "out/m-$i.err"; exit 1;; esac
+            echo "run $i: rc $rc load $(sysctl -n vm.loadavg): $(grep -h 'build from=' "out/m-$i.out" | tail -n 1 || true)"
+          done
+
+      - name: Medians
+        run: |
+          set -euo pipefail
+          python3 - out <<'EOF'
+          import math, os, re, sys
+          out = sys.argv[1]
+          rx = re.compile(r"\bbuild from=(\d+) to=(\d+) .*shared_ms_median=([0-9.]+) .*files_ms_median=([0-9.]+)")
+          sh, fi = [], []
+          for i in (1, 2, 3):
+              hits = [rx.search(l) for l in open(os.path.join(out, f"m-{i}.out"), encoding="utf-8")]
+              hits = [h for h in hits if h]
+              if len(hits) != 1:
+                  sys.exit(f"m-{i}.out: expected one build line, found {len(hits)}")
+              sh.append(float(hits[0].group(3))); fi.append(float(hits[0].group(4)))
+          def med(v):
+              s = sorted(v)
+              return s[int(math.floor((len(s) - 1) * 0.5 + 0.5))]
+          line = f"M shared={med(sh):g} files={med(fi):g}  (runs shared {sh} files {fi})"
+          print(line)
+          open(os.path.join(out, "M.txt"), "w", encoding="utf-8").write(line + "\n")
+          EOF
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: slowkey1-m
+          path: out/
