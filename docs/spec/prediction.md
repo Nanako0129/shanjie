@@ -386,7 +386,7 @@ Google 文件使用 EditContext，回給輸入法的組字範圍是 `{1, n}`（�
 
 ### 12.2 開關
 
-`Engine::set_pred_async(bool)`，C ABI 的 `shanjie_engine_set_pred_async`，預設關。打開時 `key`、`pick`、`apply_rerank` 規劃之後不在呼叫裡算，輸出的預測列是空的（`candidate_count` 0）；`take_pred_job` 取走工作、`PredJob::run` 算、`apply_pred_job` 套用（C ABI：`pred_take`、`pred_run`、`pred_apply`、`pred_free`，見 `docs/spec/c-abi.md` §5.5）。開關本身不改列的任何狀態：欠著的列仍欠著，已取走的工作仍有效。只有 macOS 殼打開它；Windows、評測 CLI 與重播預設不開。
+`Engine::set_pred_async(bool)`，C ABI 的 `shanjie_engine_set_pred_async`，預設關。打開時 `key`、`pick`、`apply_rerank` 規劃之後不在呼叫裡算，輸出的預測列是空的（`candidate_count` 0）；`take_pred_job` 取走工作、`PredJob::run` 算、`apply_pred_job` 套用（C ABI：`pred_take`、`pred_run`、`pred_apply`、`pred_free`，見 `docs/spec/c-abi.md` §5.5）。開關本身不改列的任何狀態：欠著的列仍欠著，已取走的工作仍有效。只有 macOS 殼打開它（診斷偏好鍵 `predictionAsync`，沒有鍵算開，見 `docs/spec/macos-shell.md` §14.1）；Windows、評測 CLI 與重播預設不開。
 
 ### 12.3 還欠著與過期
 
@@ -419,7 +419,7 @@ Google 文件使用 EditContext，回給輸入法的組字範圍是 `{1, n}`（�
 
 ### 12.6 殼
 
-殼在等待預測列的期間（取到工作之後、套用之前）不把上一份列收起來，照舊畫著，但不接受點選，這樣快速打字時列不會在每一鍵之間閃一下消失。
+殼在等待預測列的期間（取到工作之後、套用之前）不把上一份列收起來，照舊畫著，但不接受點選，這樣快速打字時列不會在每一鍵之間閃一下消失。規則與計時紀錄見 `docs/spec/macos-shell.md` §14。
 
 ### 12.7 驗證
 
