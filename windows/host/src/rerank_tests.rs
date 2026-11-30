@@ -847,9 +847,10 @@ fn async_prediction_triggers_poll_order_zero_cand_and_no_change() {
     idle();
     pred_idle();
 
-    // 3. Trigger 3 (`pick`): calls `shanjie_engine_pred_take` and clears the passive row.
+    // 3. Trigger 3 (`pick`): invokes both `rerank_take` and `pred_take`, and clears the passive row.
     let o_ni = type_keys(a, "s u 3");
     let _ = if o_ni.pred_pending { wait_pred_snapshot(a, 0).1 } else { o_ni };
+    let rr_before_pick = probe::RERANK_TAKE_CALLS.load(Ordering::SeqCst);
     let t_before_pick = probe::PRED_TAKE_CALLS.load(Ordering::SeqCst);
     let picked = match engine::pick(a, 0) {
         Answer::Out(o) => o,
@@ -857,18 +858,25 @@ fn async_prediction_triggers_poll_order_zero_cand_and_no_change() {
         Answer::NotReady => fail("pick failed unexpectedly: NotReady"),
     };
     check(picked.ran && !picked.core_error && !picked.preedit.is_empty(), "engine::pick selects passive prediction");
-    check(probe::PRED_TAKE_CALLS.load(Ordering::SeqCst) > t_before_pick && !picked.pred_pending && picked.candidates.is_empty(), "engine::pick invokes pred_take and clears passive row");
+    check(
+        probe::RERANK_TAKE_CALLS.load(Ordering::SeqCst) > rr_before_pick
+            && probe::PRED_TAKE_CALLS.load(Ordering::SeqCst) > t_before_pick
+            && !picked.pred_pending
+            && picked.candidates.is_empty(),
+        "engine::pick invokes rerank_take + pred_take and clears passive row",
+    );
     engine::release(a);
     idle();
     pred_idle();
 
     // 4. `pred_apply` rc == 0 with 0 candidates still delivers `PollResult::Snapshot`.
-    //    `ㄅㄥˇ` ("1 / 3") is a valid single syllable with zero multi-syllable continuations in lexicon or packs.
+    //    `ㄅㄩㄦ` ("1 m -") is an unfinished combination with zero lexicon or pack matches.
     let mut no_rr_cfg = cfg.clone();
     no_rr_cfg.rerank = false;
     engine::apply_settings_in_place(&no_rr_cfg);
-    let o_empty_pred = type_keys(a, "1 / 3");
-    let empty_snap = if o_empty_pred.pred_pending { wait_pred_snapshot(a, 0).1 } else { o_empty_pred };
+    let o_empty_pred = type_keys(a, "1 m -");
+    check(o_empty_pred.pred_pending, "unfinished ㄅㄩㄦ schedules async prediction job");
+    let (_, empty_snap) = wait_pred_snapshot(a, 0);
     check(empty_snap.candidates.is_empty() && empty_snap.candidate_selected == -1 && !empty_snap.pred_pending, "0-candidate pred_apply delivers Snapshot");
     engine::release(a);
     pred_idle();

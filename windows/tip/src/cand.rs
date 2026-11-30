@@ -199,6 +199,19 @@ pub fn capture(ec: u32, ctx: &ITfContext, composition: &windows::Win32::UI::Text
     }
 }
 
+/// Pure predicate for password and PIN `InputScope` numeric values (matches SDK `IS_*` constants).
+pub(crate) fn is_password_scope_id(scope: i32) -> bool {
+    matches!(scope, 31 | 63 | 64 | 65 | 66)
+}
+
+const _: () = {
+    assert!(IS_PASSWORD.0 == 31);
+    assert!(IS_NUMERIC_PASSWORD.0 == 63);
+    assert!(IS_NUMERIC_PIN.0 == 64);
+    assert!(IS_ALPHANUMERIC_PIN.0 == 65);
+    assert!(IS_ALPHANUMERIC_PIN_SET.0 == 66);
+};
+
 /// Password and PIN input scopes: neither candidate window nor prediction row is shown in these fields.
 ///
 /// # Safety
@@ -217,7 +230,7 @@ unsafe fn is_password(ec: u32, ctx: &ITfContext, range: &windows::Win32::UI::Tex
         }
         let found = std::slice::from_raw_parts(scopes, (n as usize).min(64))
             .iter()
-            .any(|s| matches!(s.0, x if x == IS_PASSWORD.0 || x == IS_NUMERIC_PASSWORD.0 || x == IS_NUMERIC_PIN.0 || x == IS_ALPHANUMERIC_PIN.0 || x == IS_ALPHANUMERIC_PIN_SET.0));
+            .any(|s| is_password_scope_id(s.0));
         CoTaskMemFree(Some(scopes.cast()));
         found
     }
@@ -991,4 +1004,19 @@ pub fn destroy() {
 #[cfg(test)]
 pub fn window_for_test() -> Option<(HWND, bool)> {
     state().map(|(h, _, s)| (h, s))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_password_scope_id;
+
+    #[test]
+    fn password_and_pin_input_scopes_suppress_prediction_row() {
+        for blocked in [31, 63, 64, 65, 66] {
+            assert!(is_password_scope_id(blocked), "scope {blocked} must suppress popup");
+        }
+        for allowed in [0, 1, 47, 52, 61] {
+            assert!(!is_password_scope_id(allowed), "scope {allowed} must not be treated as password/PIN");
+        }
+    }
 }

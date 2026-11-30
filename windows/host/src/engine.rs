@@ -922,6 +922,8 @@ unsafe fn take_jobs_after_engine_call(g: &mut Shared, e: *mut ShanjieEngine, me:
     let ended = out.is_some_and(|o| o.preedit.is_empty() && o.candidate_selected < 0);
     let mut j: *mut ShanjieRerankJob = ptr::null_mut();
     // SAFETY: `e` is still the live `g.eng` under `SHARED`.
+    #[cfg(test)]
+    probe::RERANK_TAKE_CALLS.fetch_add(1, Ordering::SeqCst);
     let rc = unsafe { core_ffi::shanjie_engine_rerank_take(e, &mut j) };
     if !j.is_null() {
         #[cfg(test)]
@@ -1040,7 +1042,7 @@ pub fn key(me: Owner, k: Key) -> Answer {
     // SAFETY: `e` is still the live `g.eng` under `SHARED`.
     let (jobs_ok, old_b) = unsafe { take_jobs_after_engine_call(&mut g, e, me, out.as_ref()) };
     let pending = rr().pending(me);
-    let pred_pending = if jobs_ok { (unsafe { pred_pending_raw(e) }) || pred::pending(me) } else { false };
+    let pred_pending = if jobs_ok && old_b.is_none() { (unsafe { pred_pending_raw(e) }) || pred::pending(me) } else { false };
     let cfg_gen = g.config_gen;
     drop(g);
     // Old engines dropped strictly OUTSIDE `SHARED`.
@@ -1089,7 +1091,7 @@ pub fn pick(me: Owner, index: u32) -> Answer {
             // SAFETY: `e` is still the live `g.eng` under `SHARED`.
             let (jobs_ok, old_eng) = unsafe { take_jobs_after_engine_call(&mut g, e, me, out.as_ref()) };
             let pending = rr().pending(me);
-            let pred_pending = if jobs_ok { (unsafe { pred_pending_raw(e) }) || pred::pending(me) } else { false };
+            let pred_pending = if jobs_ok && old_eng.is_none() { (unsafe { pred_pending_raw(e) }) || pred::pending(me) } else { false };
             let cfg_gen = g.config_gen;
             drop(g);
             drop(old_eng);
@@ -1268,6 +1270,7 @@ pub mod probe {
     use super::*;
 
     pub static TAKES: AtomicU64 = AtomicU64::new(0);
+    pub static RERANK_TAKE_CALLS: AtomicU64 = AtomicU64::new(0);
     pub static FREES: AtomicU64 = AtomicU64::new(0);
     pub static RUNNING: AtomicU64 = AtomicU64::new(0);
     pub static RUNNING_MAX: AtomicU64 = AtomicU64::new(0);

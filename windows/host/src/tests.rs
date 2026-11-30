@@ -1179,9 +1179,12 @@ fn prediction_row_tab_digit_esc_and_t_pick_over_pipe() {
     let exited = a.keyk(ctx, kind(ESC));
     check(exited.handled && exited.candidate_selected == -1 && exited.candidate_vertical == 2, "Esc exits prediction row back to passive");
 
-    // 3. Digit `'1'` selects item 0.
+    // 3. Re-enter prediction row with `Tab`, then digit `'1'` selects item 0.
+    let re_entered = a.keyk(ctx, tab_key);
+    check(re_entered.handled && re_entered.candidate_selected == 0 && !re_entered.candidates.is_empty(), "Tab re-enters prediction row");
+    let want_first = re_entered.candidates[0].clone();
     let d1 = a.key(ctx, '1');
-    check(d1.handled && !d1.preedit.is_empty(), "digit 1 selects prediction item");
+    check(d1.handled && d1.preedit == want_first, "digit 1 selects item 0 from entered prediction row");
 
     a.send(&ClientMsg::Release { ctx });
     std::thread::sleep(Duration::from_millis(50));

@@ -332,6 +332,8 @@ struct Outcome {
     pending: bool,
     /// The answer carried the prediction pending flag.
     pred_pending: bool,
+    /// `core_error && !took_over` (`rc == 2`): leave document, flags and open UI unchanged while keeping poll alive.
+    keep_ui: bool,
     t_out: u64,
 }
 
@@ -345,6 +347,7 @@ impl Default for Outcome {
             action: RowAction::Hide,
             pending: false,
             pred_pending: false,
+            keep_ui: false,
             t_out: 0,
         }
     }
@@ -412,12 +415,13 @@ impl TextService_Impl {
         });
     }
 
-    fn arm_inertia_timer(&self) {
+    fn arm_inertia_timer(&self, delay_ms: u32) {
         let _ = INERTIA_TIMER.try_with(|cell| {
             let Ok(mut slot) = cell.try_borrow_mut() else { return };
             let existing = slot.as_ref().map_or(0, |(id, _)| *id);
+            let delay = delay_ms.max(USER_TIMER_MINIMUM);
             // SAFETY: thread timer; procedure is guarded and DLL stays loaded once a connection existed.
-            let id = unsafe { SetTimer(None, existing, poll::INERTIA_MS as u32, Some(inertia_timer)) };
+            let id = unsafe { SetTimer(None, existing, delay, Some(inertia_timer)) };
             if id != 0 {
                 *slot = Some((id, self.to_object()));
             }
@@ -455,9 +459,14 @@ impl TextService_Impl {
     }
 
     fn check_inertia(&self) {
-        let expired = self.presentation.try_borrow_mut().is_ok_and(|mut pr| pr.inertia_expired(client::now_ms()));
-        if expired {
-            cand::hide();
+        let check = match self.presentation.try_borrow_mut() {
+            Ok(mut pr) => pr.inertia_check(client::now_ms()),
+            Err(_) => return,
+        };
+        match check {
+            poll::InertiaCheck::Expired => cand::hide(),
+            poll::InertiaCheck::Remaining(rem) => self.arm_inertia_timer(rem.min(poll::INERTIA_MS) as u32),
+            poll::InertiaCheck::Inactive => {}
         }
     }
 
@@ -477,7 +486,7 @@ impl TextService_Impl {
             }
             ApplyEffect::RetainInert => {
                 cand::set_waiting(true);
-                self.arm_inertia_timer();
+                self.arm_inertia_timer(poll::INERTIA_MS as u32);
             }
             ApplyEffect::Hide => {
                 self.kill_inertia_timer();
@@ -843,7 +852,7 @@ impl TextService_Impl {
                     let page_keys_open = keys::page_keys_open(&out);
                     let sel_open = out.candidate_selected >= 0;
                     let action = capture_action(ec, &ctx2, &svc.comp, &out, t_out);
-                    o2.set(Outcome { ran: true, eaten: out.handled, page_keys_open, sel_open, action, pending: out.pending, pred_pending: out.pred_pending, t_out });
+                    o2.set(Outcome { ran: true, eaten: out.handled, page_keys_open, sel_open, action, pending: out.pending, pred_pending: out.pred_pending, keep_ui: false, t_out });
                 }
                 Err(_) => {
                     // The document and the engine disagree now: drop both sides.
@@ -941,9 +950,16 @@ impl TextService_Impl {
                             end_stale(ec, &ctx2, tid, s);
                         }
                     }
-                    // On `core_error && !took_over`, do not modify the document!
+                    // On `core_error && !took_over` (`rc == 2`), preserve document, UI and in-flight poll flags!
                     if out.core_error {
-                        o2.set(Outcome { ran: true, ..Default::default() });
+                        o2.set(Outcome {
+                            ran: true,
+                            keep_ui: !out.took_over,
+                            pending: out.pending,
+                            pred_pending: out.pred_pending,
+                            t_out,
+                            ..Default::default()
+                        });
                         return Ok(());
                     }
                     match doc::apply(ec, &ctx2, &svc.comp, &sink, atom, &out) {
@@ -956,7 +972,7 @@ impl TextService_Impl {
                             let page_keys_open = keys::page_keys_open(&out);
                             let sel_open = out.candidate_selected >= 0;
                             let action = capture_action(ec, &ctx2, &svc.comp, &out, t_out);
-                            o2.set(Outcome { ran: true, eaten: out.handled, page_keys_open, sel_open, action, pending: out.pending, pred_pending: out.pred_pending, t_out });
+                            o2.set(Outcome { ran: true, eaten: out.handled, page_keys_open, sel_open, action, pending: out.pending, pred_pending: out.pred_pending, keep_ui: false, t_out });
                         }
                         Err(_) => {
                             let open = svc.comp.borrow_mut().take();
@@ -972,9 +988,11 @@ impl TextService_Impl {
                 let o = outcome.take();
                 if o.ran || o.eaten {
                     if granted.is_ok() {
-                        self.page_keys_open.set(o.page_keys_open);
-                        self.sel_open.set(o.sel_open);
-                        self.apply_row_action(o.action);
+                        if !o.keep_ui {
+                            self.page_keys_open.set(o.page_keys_open);
+                            self.sel_open.set(o.sel_open);
+                            self.apply_row_action(o.action);
+                        }
                     } else {
                         self.cand_closed();
                     }
