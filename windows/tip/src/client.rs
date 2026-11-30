@@ -965,7 +965,7 @@ mod tests {
             LINK.with(|cell| *cell.borrow_mut() = Some(link(client)));
             assert!(matches!(super::poll(7, 0), Asked::Failed), "{cut} bytes read, then the deadline: a failure");
             assert!(LINK.with(|cell| cell.borrow().is_none()), "the connection is closed");
-            assert!(matches!(super::poll(7, 0), Asked::Idle { pending: false }), "with no connection a poll asks nothing");
+            assert!(matches!(super::poll(7, 0), Asked::Idle { pending: false, pred_pending: false }), "with no connection a poll asks nothing");
         }
     }
 

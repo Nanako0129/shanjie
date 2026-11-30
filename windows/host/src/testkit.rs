@@ -195,7 +195,7 @@ impl Direct {
     #[allow(dead_code)]
     pub fn with_prediction(scheme: u32, rerank: bool) -> Direct {
         let mut s = shanjie_win_proto::settings::Settings::default();
-        s.key_scheme = scheme;
+        s.key_scheme = (scheme as u8).min(1);
         s.rerank = rerank;
         s.demote_sensitive = true;
         s.rerank_level = 1;
@@ -225,7 +225,7 @@ impl Direct {
     #[allow(dead_code)]
     pub fn set_pred_async(&self, on: bool) {
         // SAFETY: a live engine of this struct.
-        let rc = unsafe { core_ffi::shanjie_engine_set_pred_async(self.0, u8::from(on)) };
+        let rc = unsafe { core_ffi::shanjie_engine_set_pred_async(self.0, u32::from(on)) };
         check(rc == 0, "set_pred_async succeeds");
     }
 
