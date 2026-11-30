@@ -569,9 +569,19 @@ mod win {
             Ok(s)
         }
 
+        fn dir_dacl_sddl(&self) -> Result<String, StoreError> {
+            let sid = self.user_sid_string()?;
+            Ok(format!("D:P(A;OICI;FA;;;{sid})(A;OICI;FA;;;SY)"))
+        }
+
         fn dir_sddl(&self) -> Result<String, StoreError> {
             let sid = self.user_sid_string()?;
             Ok(format!("D:P(A;OICI;FA;;;{sid})(A;OICI;FA;;;SY)S:(ML;;NRNW;;;ME)"))
+        }
+
+        fn file_dacl_sddl(&self) -> Result<String, StoreError> {
+            let sid = self.user_sid_string()?;
+            Ok(format!("D:P(A;;FA;;;{sid})(A;;FA;;;SY)"))
         }
 
         fn file_sddl(&self) -> Result<String, StoreError> {
@@ -1019,8 +1029,11 @@ mod win {
         pub fn open(dir: &Path) -> Result<(LearnStore, Vec<Record>, Opened), StoreError> {
             let abs_dir = absolute_path(dir)?;
             let tok = TokenIdentity::current()?;
+            // Use DACL-only SECURITY_ATTRIBUTES at CreateDirectoryW time (no SACL so SeSecurityPrivilege is
+            // never required), then apply DACL + Mandatory Label (`S:(ML;;NRNW;;;ME)`) via SetSecurityInfo below.
+            let dir_create_sd = SecurityDesc::from_sddl(&tok.dir_dacl_sddl()?)?;
             let dir_sd = SecurityDesc::from_sddl(&tok.dir_sddl()?)?;
-            ensure_dir_no_reparse(&abs_dir, &dir_sd)?;
+            ensure_dir_no_reparse(&abs_dir, &dir_create_sd)?;
 
             // Step 1: read-only open without `FILE_SHARE_DELETE` pins the directory against rename/delete
             // while still allowing concurrent `LearnStore::open` calls on the same directory.
@@ -1153,13 +1166,16 @@ mod win {
             lines(records, &mut buf);
 
             let tok = TokenIdentity::current()?;
+            // CreateFileW takes DACL-only SECURITY_ATTRIBUTES (protected DACL from creation without needing
+            // SeSecurityPrivilege); `apply_to_handle` immediately sets `S:(ML;;NRNW;;;ME)` before any bytes are written.
+            let file_create_sd = SecurityDesc::from_sddl(&tok.file_dacl_sddl()?)?;
             let file_sd = SecurityDesc::from_sddl(&tok.file_sddl()?)?;
             let tmp = self.abs_dir.join(TMP);
             delete_file_safe(&tmp)?;
 
             let sa = SECURITY_ATTRIBUTES {
                 nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-                lpSecurityDescriptor: file_sd.raw(),
+                lpSecurityDescriptor: file_create_sd.raw(),
                 bInheritHandle: 0,
             };
             let h = open_handle_raw(

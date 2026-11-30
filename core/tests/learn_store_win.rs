@@ -40,16 +40,18 @@ mod win_tests {
         TokenElevation, TokenIntegrityLevel, TokenPrivileges, TokenUser, WinLocalSystemSid, ACCESS_ALLOWED_ACE,
         ACE_HEADER, ACL, ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION, DISABLE_MAX_PRIVILEGE,
         LABEL_SECURITY_INFORMATION, LUA_TOKEN, LUID_AND_ATTRIBUTES, PROTECTED_DACL_SECURITY_INFORMATION,
-        PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED, SID_AND_ATTRIBUTES, SYSTEM_MANDATORY_LABEL_ACE,
-        TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_ELEVATION,
-        TOKEN_MANDATORY_LABEL, TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER,
+        PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, SE_DACL_PROTECTED, SID_AND_ATTRIBUTES,
+        SYSTEM_MANDATORY_LABEL_ACE, TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY,
+        TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_MANDATORY_LABEL, TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateDirectoryW, CreateFileW, CreateHardLinkW, CreateSymbolicLinkW, GetFileInformationByHandle,
-        BY_HANDLE_FILE_INFORMATION, FILE_APPEND_DATA, FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, FILE_FLAG_BACKUP_SEMANTICS,
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, OPEN_EXISTING, READ_CONTROL,
-        SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE, WRITE_DAC, WRITE_OWNER,
+        CreateDirectoryW, CreateFileW, CreateHardLinkW, CreateSymbolicLinkW, FileBasicInfo,
+        GetFileInformationByHandle, ReOpenFile, SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        FILE_APPEND_DATA, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, FILE_BASIC_INFO,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
+        FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA,
+        OPEN_EXISTING, READ_CONTROL, SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE, SYNCHRONIZE, WRITE_DAC,
+        WRITE_OWNER,
     };
     use windows_sys::Win32::System::Ioctl::FSCTL_SET_REPARSE_POINT;
     use windows_sys::Win32::System::SystemServices::{
@@ -748,12 +750,19 @@ mod win_tests {
         assert!(unsafe { ConvertStringSidToSidW(il_w.as_ptr(), &mut il_sid) } != 0 && !il_sid.is_null());
         let _il_guard = LocalMem(il_sid);
 
-        let tml = TOKEN_MANDATORY_LABEL {
-            Label: SID_AND_ATTRIBUTES { Sid: il_sid, Attributes: SE_GROUP_INTEGRITY as u32 },
-        };
-        let tml_len = size_of::<TOKEN_MANDATORY_LABEL>() as u32 + unsafe { GetLengthSid(il_sid) };
-        // SAFETY: `restricted` has `TOKEN_ADJUST_DEFAULT` and `tml` matches `TokenIntegrityLevel`.
-        let ok = unsafe { SetTokenInformation(restricted.0, TokenIntegrityLevel, (&tml as *const TOKEN_MANDATORY_LABEL).cast(), tml_len) };
+        // Allocate `TOKEN_MANDATORY_LABEL` + SID payload in a contiguous 8-byte aligned buffer of >= `tml_len` bytes.
+        let sid_len = unsafe { GetLengthSid(il_sid) } as usize;
+        let tml_len = (size_of::<TOKEN_MANDATORY_LABEL>() + sid_len) as u32;
+        let mut tml_buf = vec![0u64; (tml_len as usize).div_ceil(8)];
+        // SAFETY: `tml_buf` is 8-byte aligned and holds `size_of::<TOKEN_MANDATORY_LABEL>() + sid_len` bytes.
+        unsafe {
+            let sid_dst = (tml_buf.as_mut_ptr() as *mut u8).add(size_of::<TOKEN_MANDATORY_LABEL>());
+            ptr::copy_nonoverlapping(il_sid as *const u8, sid_dst, sid_len);
+            let tml = tml_buf.as_mut_ptr() as *mut TOKEN_MANDATORY_LABEL;
+            (*tml).Label = SID_AND_ATTRIBUTES { Sid: sid_dst as PSID, Attributes: SE_GROUP_INTEGRITY as u32 };
+        }
+        // SAFETY: `restricted` has `TOKEN_ADJUST_DEFAULT` and `tml_buf` is valid for `tml_len` bytes.
+        let ok = unsafe { SetTokenInformation(restricted.0, TokenIntegrityLevel, tml_buf.as_ptr().cast(), tml_len) };
         assert!(ok != 0, "SetTokenInformation(TokenIntegrityLevel, {role}) failed: {}", unsafe { GetLastError() });
 
         let exe = std::env::current_exe().unwrap();
@@ -810,11 +819,148 @@ mod win_tests {
         let rc_med = spawn_de_elevated_child("S-1-16-8192", "medium", &parent, "f11_child_medium");
         let diag_med = fs::read_to_string(parent.join("diag-medium.txt")).unwrap_or_default();
         assert_eq!(rc_med, 0, "F11 Medium-IL child failed (exit={rc_med}, diag={diag_med})");
+        assert_eq!(diag_med, "ok", "F11 Medium-IL child did not complete assertions (diag={diag_med})");
 
         let rc_low = spawn_de_elevated_child("S-1-16-4096", "low", &parent, "f11_child_low");
         let diag_low = fs::read_to_string(parent.join("diag-low.txt")).unwrap_or_default();
         assert_eq!(rc_low, 0, "F11 Low-IL child failed (exit={rc_low}, diag={diag_low})");
+        assert_eq!(diag_low, "ok", "F11 Low-IL child did not complete assertions (diag={diag_low})");
 
+        let _ = fs::remove_dir_all(&parent);
+    }
+
+    /// Diagnostic unit test exercising each Win32 directory primitive independently with explicit `GetLastError()` reporting.
+    #[test]
+    fn win32_dir_primitives_step_by_step() {
+        let parent = temp_parent("primitives");
+        let dir = parent.join("store");
+        let sid = current_user_sid_string();
+
+        // Step 1: CreateDirectoryW with DACL-only SECURITY_ATTRIBUTES (no SACL).
+        let dacl_only = format!("D:P(A;OICI;FA;;;{sid})(A;OICI;FA;;;SY)");
+        let dacl_w = to_wide_str(&dacl_only);
+        let mut create_sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+        assert!(
+            unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    dacl_w.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut create_sd,
+                    ptr::null_mut(),
+                )
+            } != 0
+                && !create_sd.is_null(),
+            "step1 SDDL parse failed: gle={}",
+            unsafe { GetLastError() }
+        );
+        let _create_guard = LocalMem(create_sd);
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: create_sd,
+            bInheritHandle: 0,
+        };
+        let dir_w = to_wide_path(&dir);
+        assert!(
+            unsafe { CreateDirectoryW(dir_w.as_ptr(), &sa) } != 0,
+            "step1 CreateDirectoryW (DACL-only) failed: gle={}",
+            unsafe { GetLastError() }
+        );
+
+        // Step 2: CreateFileW dir pin without FILE_SHARE_DELETE.
+        let pin_raw = unsafe {
+            CreateFileW(
+                dir_w.as_ptr(),
+                FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                ptr::null_mut(),
+            )
+        };
+        assert!(pin_raw != INVALID_HANDLE_VALUE, "step2 CreateFileW dir pin failed: gle={}", unsafe { GetLastError() });
+        let pin = OwnedHandle(pin_raw);
+
+        // Step 3: ReOpenFile on pinned dir handle with WRITE_DAC | WRITE_OWNER | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | READ_CONTROL.
+        let write_raw = unsafe {
+            ReOpenFile(
+                pin.0,
+                WRITE_DAC | WRITE_OWNER | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | READ_CONTROL,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            )
+        };
+        assert!(write_raw != INVALID_HANDLE_VALUE, "step3 ReOpenFile dir failed: gle={}", unsafe { GetLastError() });
+        let write_h = OwnedHandle(write_raw);
+
+        // Step 4: SetSecurityInfo(DACL | PROTECTED_DACL | LABEL) with S:(ML;;NRNW;;;ME).
+        let full_sddl = format!("D:P(A;OICI;FA;;;{sid})(A;OICI;FA;;;SY)S:(ML;;NRNW;;;ME)");
+        let full_w = to_wide_str(&full_sddl);
+        let mut full_sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+        assert!(
+            unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    full_w.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut full_sd,
+                    ptr::null_mut(),
+                )
+            } != 0
+                && !full_sd.is_null(),
+            "step4 full SDDL parse failed: gle={}",
+            unsafe { GetLastError() }
+        );
+        let _full_guard = LocalMem(full_sd);
+        let (mut dp, mut dd, mut sp, mut sd_def) = (0, 0, 0, 0);
+        let (mut dacl, mut sacl): (*mut ACL, *mut ACL) = (ptr::null_mut(), ptr::null_mut());
+        assert!(unsafe { GetSecurityDescriptorDacl(full_sd, &mut dp, &mut dacl, &mut dd) } != 0 && dp != 0 && !dacl.is_null());
+        assert!(unsafe { GetSecurityDescriptorSacl(full_sd, &mut sp, &mut sacl, &mut sd_def) } != 0 && sp != 0 && !sacl.is_null());
+        let rc = unsafe {
+            SetSecurityInfo(
+                write_h.0,
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                dacl,
+                sacl,
+            )
+        };
+        assert_eq!(rc, ERROR_SUCCESS, "step4 SetSecurityInfo(DACL|PROTECTED_DACL|LABEL) failed: rc={rc}");
+
+        // Step 5: SetFileInformationByHandle(FileBasicInfo) setting FILE_ATTRIBUTE_NOT_CONTENT_INDEXED.
+        let mut fi: BY_HANDLE_FILE_INFORMATION = unsafe { zeroed() };
+        assert!(
+            unsafe { GetFileInformationByHandle(write_h.0, &mut fi) } != 0,
+            "step5 GetFileInformationByHandle failed: gle={}",
+            unsafe { GetLastError() }
+        );
+        let mut attrs = fi.dwFileAttributes | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED;
+        if attrs != FILE_ATTRIBUTE_NORMAL {
+            attrs &= !FILE_ATTRIBUTE_NORMAL;
+        }
+        let basic = FILE_BASIC_INFO {
+            CreationTime: 0,
+            LastAccessTime: 0,
+            LastWriteTime: 0,
+            ChangeTime: 0,
+            FileAttributes: attrs,
+        };
+        assert!(
+            unsafe {
+                SetFileInformationByHandle(
+                    write_h.0,
+                    FileBasicInfo,
+                    (&basic as *const FILE_BASIC_INFO).cast(),
+                    size_of::<FILE_BASIC_INFO>() as u32,
+                )
+            } != 0,
+            "step5 SetFileInformationByHandle(FileBasicInfo) failed: gle={}",
+            unsafe { GetLastError() }
+        );
+
+        drop(write_h);
+        drop(pin);
         let _ = fs::remove_dir_all(&parent);
     }
 
