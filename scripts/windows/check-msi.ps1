@@ -103,7 +103,7 @@ else {
 }
 $expectedFiles = @(
     'shanjie_tip.dll', 'shanjie-host.exe', 'LICENSE',
-    'data\lexicon\mcbpmf-data.txt', 'data\lexicon\overlay-add.tsv', 'data\lexicon\sandhi-add.tsv', 'data\lexicon\names-add.tsv', 'data\lexicon\demote.tsv',
+    'data\lexicon\mcbpmf-data.txt', 'data\lexicon\overlay-add.tsv', 'data\lexicon\sandhi-add.tsv', 'data\lexicon\names-add.tsv', 'data\lexicon\lexicon-core.sjlx', 'data\lexicon\demote.tsv',
     'data\lexicon\variant-order.tsv', 'data\lexicon\std-exempt.tsv', 'data\lexicon\rerank-protect.tsv', 'data\lexicon\digits.tsv', 'data\lexicon\mixed-words.tsv',
     'data\packs\acg-add.tsv', 'data\packs\acg-sources.tsv', 'data\packs\acg.json', 'data\packs\it-add.tsv', 'data\packs\it-sources.tsv', 'data\packs\it.json',
     'data\lm\bigram.sjlm', 'data\lm\classes.sjc', 'data\lm\kn.sjkn', 'data\lm\trigram.sjt3', 'data\lm\trigram-chat.sjt3', 'data\lm\tinylm.sjtl', 'data\lm\colloquial.sjlm',
@@ -145,8 +145,24 @@ foreach ($rel in $hashFiles.Keys) {
     if ($got -ne $want) { Fail 'Files' "$rel has SHA-256 $got, data/$($hashFiles[$rel]).sha256 says $want" }
 }
 
+# lexicon-core.sjlx (docs/spec/lexicon-binary.md §7) is optional for the core: rebuilt from the repository's data\lexicon by the same evaluation CLI
+# (scripts/windows/build-msi.ps1 built it in the repository's target folder; cargo is a no-op when it is current), it must equal the installed one byte for byte.
+Section 'lexicon-core.sjlx'
+if ($files.ContainsKey('data\lexicon\lexicon-core.sjlx')) {
+    & cargo build --release --locked --manifest-path (Join-Path $Repo 'Cargo.toml') -p cli --bin shanjie-eval
+    if ($LASTEXITCODE -ne 0) { throw "cargo build of shanjie-eval exited with $LASTEXITCODE" }
+    $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $Repo 'target' }
+    $rebuilt = Join-Path $Work 'lexicon-core.sjlx'
+    & (Join-Path $target 'release\shanjie-eval.exe') lexbin build --lexicon (Join-Path $Repo 'data\lexicon') --out $rebuilt
+    if ($LASTEXITCODE -ne 0) { throw "shanjie-eval lexbin build exited with $LASTEXITCODE" }
+    $got = (Get-FileHash -Algorithm SHA256 -LiteralPath $files['data\lexicon\lexicon-core.sjlx']).Hash.ToLowerInvariant()
+    $want = (Get-FileHash -Algorithm SHA256 -LiteralPath $rebuilt).Hash.ToLowerInvariant()
+    Write-Host "$got  data\lexicon\lexicon-core.sjlx (rebuilt $want)"
+    if ($got -ne $want) { Fail 'Files' "data\lexicon\lexicon-core.sjlx differs from the one rebuilt from data\lexicon" }
+}
+
 # The attribution file's first paragraph names exactly these files (as scripts/build-app.sh writes them).
-$attributed = @('overlay-add.tsv', 'names-add.tsv', 'packs/acg-add.tsv', 'packs/acg-sources.tsv', 'packs/acg.json', 'packs/it-add.tsv', 'packs/it-sources.tsv', 'packs/it.json',
+$attributed = @('overlay-add.tsv', 'names-add.tsv', 'lexicon-core.sjlx', 'packs/acg-add.tsv', 'packs/acg-sources.tsv', 'packs/acg.json', 'packs/it-add.tsv', 'packs/it-sources.tsv', 'packs/it.json',
     'demote.tsv', 'std-exempt.tsv', 'digits.tsv', 'bigram.sjlm', 'classes.sjc', 'kn.sjkn', 'trigram.sjt3', 'trigram-chat.sjt3', 'tinylm.sjtl', 'colloquial.sjlm')
 Section 'CC-BY-SA-4.0-attribution.txt'
 if ($files.ContainsKey('LICENSES\CC-BY-SA-4.0-attribution.txt')) {

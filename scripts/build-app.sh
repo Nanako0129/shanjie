@@ -153,6 +153,8 @@ case "${SHANJIE_TIMING:-}" in
 esac
 
 cargo build --release --locked -p core
+# The evaluation CLI builds lexicon-core.sjlx below (docs/spec/lexicon-binary.md §7); scripts/check-app.sh rebuilds it with the same binary.
+cargo build --release --locked -p cli --bin shanjie-eval
 # --force-resolved-versions: Sparkle exactly as macos/Package.resolved pins it, never re-resolved.
 swift build -c release --package-path macos --force-resolved-versions ${TIMING_FLAGS[@]+"${TIMING_FLAGS[@]}"}
 BIN_DIR="$(swift build -c release --package-path macos --force-resolved-versions --show-bin-path)"
@@ -207,6 +209,9 @@ strip_xpc "$HSPARKLE"
 RES="$APP/Contents/Resources"
 # names-add.tsv: the always-on common proper nouns (docs/spec/lexicon-and-packs.md §1.1, §3); the core fails to start without it.
 cp data/lexicon/mcbpmf-data.txt data/lexicon/overlay-add.tsv data/lexicon/sandhi-add.tsv data/lexicon/names-add.tsv data/lexicon/demote.tsv data/lexicon/variant-order.tsv data/lexicon/std-exempt.tsv data/lexicon/rerank-protect.tsv "$RES/"
+# lexicon-core.sjlx: the always-on lexicon precompiled from the four texts and variant-order.tsv just copied (docs/spec/lexicon-binary.md §7). Optional for
+# the core (without it the engine builds the lexicon from the texts, and nothing says so), so check-app.sh requires it and rebuilds it to compare.
+target/release/shanjie-eval lexbin build --lexicon "$RES" --out "$RES/lexicon-core.sjlx"
 # digits.tsv: the count table of digits in the composition (docs/spec/english-mixed.md §7.2, §7.8). Optional for the core, but a bundle without it
 # silently loses the feature, so check-app.sh requires it and compares it with this file.
 cp data/lexicon/digits.tsv "$RES/"
@@ -268,7 +273,7 @@ cp LICENSES/Sparkle-MIT.txt "$RES/LICENSES/"
 # The per-unit attribution of the colloquial table's public sentences (docs/spec/semantic-rerank.md §4.7); no corpus text in it.
 cp -L data/lm/colloquial-attribution.tsv "$RES/LICENSES/"
 cat > "$RES/LICENSES/CC-BY-SA-4.0-attribution.txt" <<'EOF'
-overlay-add.tsv, names-add.tsv, packs/acg-add.tsv, packs/acg-sources.tsv, packs/acg.json, packs/it-add.tsv, packs/it-sources.tsv, packs/it.json, packs/meme-add.tsv, packs/meme-sources.tsv, packs/meme.json, demote.tsv, std-exempt.tsv, digits.tsv, english.tsv, bigram.sjlm,
+overlay-add.tsv, names-add.tsv, lexicon-core.sjlx, packs/acg-add.tsv, packs/acg-sources.tsv, packs/acg.json, packs/it-add.tsv, packs/it-sources.tsv, packs/it.json, packs/meme-add.tsv, packs/meme-sources.tsv, packs/meme.json, demote.tsv, std-exempt.tsv, digits.tsv, english.tsv, bigram.sjlm,
 classes.sjc, kn.sjkn, trigram.sjt3, trigram-chat.sjt3, tinylm.sjtl and colloquial.sjlm are licensed under the Creative Commons Attribution-ShareAlike 4.0 International license
 (CC BY-SA 4.0):
 https://creativecommons.org/licenses/by-sa/4.0/

@@ -7,6 +7,8 @@ that calls this script (ci.yml's windows-msi job; later the release workflow). T
       cargo builds shanjie-tip and shanjie-host with the release identity (`release-ids`; `-Timing` adds `timing`, for the marker check only,
       never for a package) and shanjie-installer-ca, in <dir>\cargo (its own --target-dir), then copies the three files a package takes to
       <dir>\bin: shanjie_tip.dll, shanjie-host.exe, installer-ca.dll. SHANJIE_BUILD_ID, when the caller sets it, goes into the build hash.
+      It also builds the evaluation CLI (shanjie-eval, in the repository's own target folder, where check-msi.ps1 finds the same binary) and with it
+      <dir>\bin\lexicon-core.sjlx from data\lexicon (docs/spec/lexicon-binary.md §7): data, not a program, so nothing signs it.
 
   build-msi.ps1 msi -Bin <dir> -Out <file.msi> [-Variant A|T] [-Source <wxs>] [-SkipValidation]
       Prints and checks the WiX version (the runner's WiX 3, at least 3.14.1), writes the generated file (CC-BY-SA-4.0-attribution.txt;
@@ -38,6 +40,12 @@ function Invoke-Checked([string]$Exe, [string[]]$Arguments) {
 
 function Get-Sha256([string]$Path) { (Get-FileHash -Algorithm SHA256 -LiteralPath $Path).Hash.ToLowerInvariant() }
 
+# The evaluation CLI cargo builds in the repository's target folder (CARGO_TARGET_DIR when set); check-msi.ps1 has the same function.
+function Get-EvalCli([string]$Root) {
+    $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $Root 'target' }
+    Join-Path $target 'release\shanjie-eval.exe'
+}
+
 if ($Stage -eq 'binaries') {
     $outDir = [IO.Path]::GetFullPath($Out, (Get-Location).Path)
     $features = if ($Timing) { 'release-ids,timing' } else { 'release-ids' }
@@ -51,13 +59,17 @@ if ($Stage -eq 'binaries') {
         Copy-Item -LiteralPath (Join-Path $release $pair[0]) -Destination (Join-Path $binDir $pair[1]) -Force
         '{0}  {1}' -f (Get-Sha256 (Join-Path $binDir $pair[1])), $pair[1]
     }
+    # The precompiled always-on lexicon (docs/spec/lexicon-binary.md §7), built by the same code as the engine's text route; check-msi.ps1 rebuilds it to compare.
+    Invoke-Checked 'cargo' @('build', '--release', '--locked', '--manifest-path', (Join-Path $Repo 'Cargo.toml'), '-p', 'cli', '--bin', 'shanjie-eval')
+    Invoke-Checked (Get-EvalCli $Repo) @('lexbin', 'build', '--lexicon', (Join-Path $Repo 'data\lexicon'), '--out', (Join-Path $binDir 'lexicon-core.sjlx'))
+    '{0}  {1}' -f (Get-Sha256 (Join-Path $binDir 'lexicon-core.sjlx')), 'lexicon-core.sjlx'
     return
 }
 
 # ---- msi ----
 if (-not $Bin) { throw '-Bin is required for the msi stage' }
 $binDir = (Resolve-Path $Bin).Path
-foreach ($f in 'shanjie_tip.dll', 'shanjie-host.exe', 'installer-ca.dll') {
+foreach ($f in 'shanjie_tip.dll', 'shanjie-host.exe', 'installer-ca.dll', 'lexicon-core.sjlx') {
     if (-not (Test-Path -LiteralPath (Join-Path $binDir $f) -PathType Leaf)) { throw "missing $f in $binDir" }
 }
 if (-not $Source) { $Source = Join-Path $Repo 'windows\installer\shanjie.wxs' }

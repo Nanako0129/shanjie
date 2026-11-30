@@ -1455,9 +1455,35 @@ fn load_lexicon_split(data_dir: &Path, packs: Option<(&Path, u32)>, extra_file: 
     load_lexicon_over(None, data_dir, packs, extra_file, names)
 }
 
-/// The always-on lexicon of `data_dir`: the base, then `overlay-add.tsv`, `sandhi-add.tsv` and (`names`) `names-add.tsv`, with the
-/// variant-order table applied. No pack row and no rerank-protect row: `load_lexicon_over` puts those over it.
+/// The precompiled always-on lexicon in the data directory (docs/spec/lexicon-binary.md): optional; when it is there the core is mapped from it
+/// instead of built from the text, and a file that fails any check (or is stale) is a load failure, never the text route.
+pub const LEXICON_BIN_FILE: &str = "lexicon-core.sjlx";
+
+/// Evaluation only (`shanjie-eval --lexicon-bin`, `shanjie-replay --lexicon-bin`): the `.sjlx` every lexicon load of this process maps instead
+/// of looking in the data directory, its five source files' SHA-256 checked too. `None`: the data directory decides again.
+static LEXICON_BIN: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+/// Evaluation only: sets the file of `LEXICON_BIN` (call it before loading the lexicon), like `tone3::set_neutral_delta`.
+pub fn set_lexicon_bin(path: Option<PathBuf>) {
+    *LEXICON_BIN.lock().unwrap_or_else(|e| e.into_inner()) = path;
+}
+
+/// The always-on lexicon of `data_dir` (see `load_lexicon_core_text`): mapped from `LEXICON_BIN_FILE` when the data directory has one (or from
+/// the `set_lexicon_bin` file), held against this run's settings and the source files (`lexbin::open`); otherwise built from the text.
 fn load_lexicon_core(data_dir: &Path, names: bool) -> Result<Lexicon, LoadError> {
+    let forced = LEXICON_BIN.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let path = forced.clone().unwrap_or_else(|| data_dir.join(LEXICON_BIN_FILE));
+    // `symlink_metadata`: only no entry at all means the text route; a dangling link is a file that fails to open.
+    if forced.is_none() && matches!(std::fs::symlink_metadata(&path), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+        return load_lexicon_core_text(data_dir, names);
+    }
+    let core = crate::lexbin::open(&path, data_dir, names, crate::tone3::neutral_delta(), forced.is_some()).map_err(|e| LoadError::Parse { path, detail: e.to_string() })?;
+    Ok(Lexicon::over(Arc::new(core)))
+}
+
+/// The always-on lexicon of `data_dir` built from the text: the base, then `overlay-add.tsv`, `sandhi-add.tsv` and (`names`) `names-add.tsv`, with the
+/// variant-order table applied. No pack row and no rerank-protect row: `load_lexicon_over` puts those over it.
+pub(crate) fn load_lexicon_core_text(data_dir: &Path, names: bool) -> Result<Lexicon, LoadError> {
     // Layer by layer, one pass: each file is streamed through a 64 KiB buffer line by line into the builder, so no file's whole text (the 21 MB
     // overlay) is ever held. The files are read in the order of the layers (base, overlay, sandhi, names), so a read error names the first
     // unreadable one; a bad base score or overlay row stops the feeding (the builder's own flags) while the reading goes on.
@@ -1645,6 +1671,12 @@ impl Engine {
             Err(_) => return Err(EngineError::LoadFailed), // there but unreadable (not UTF-8, permissions)
         }
         Ok(e)
+    }
+
+    /// Where this engine's always-on lexicon came from (docs/spec/lexicon-binary.md §5): `mmap` (a mapped `lexicon-core.sjlx`) or `text`. The
+    /// evaluation CLI, the replay and `pack_switch_bench` print it as `lexicon: source=…`; the C ABI does not carry it.
+    pub fn lexicon_source(&self) -> &'static str {
+        self.lex.core_source()
     }
 
     /// The parts of this engine a new engine can reuse (docs/spec/c-abi.md §5.4): only `Arc`s are copied, nothing is read. `None` without a data
@@ -6965,5 +6997,63 @@ mod pool_recur_tests {
         assert_eq!(j.pool_order(), [vec![1, 0]]);
         assert_eq!(j.stretches[0].masked, [false, false], "D is not masked");
         assert_eq!(j.run().picks(), [0], "D is chosen");
+    }
+}
+
+/// ITEM-G2 step 1 (docs/contracts/item-g-lexicon-mmap.md §3.3): the bytes of every `Core` field of the shipped core, and whether the engine of
+/// `pack_switch_bench memory` (mask 29, the models, the rerank on) has built the fuzzy tables. Prints only.
+#[cfg(test)]
+mod core_size {
+    use super::*;
+
+    fn map_bytes<V>(m: &HashMap<String, V>) -> usize {
+        // hashbrown: buckets = next power of two of len·8/7 (at least 4), one control byte each plus 16; the keys' heap bytes.
+        let buckets = if m.is_empty() { 0 } else { (m.capacity() * 8 / 7).next_power_of_two().max(4) };
+        buckets * (std::mem::size_of::<(String, V)>() + 1) + 16 + m.keys().map(|k| k.capacity()).sum::<usize>()
+    }
+
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "loads the models")]
+    fn the_core_fields_of_the_shipped_data() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf();
+        let (dir, packs, lm) = (root.join("data/lexicon"), root.join("data/packs"), root.join("data/lm"));
+        let mut e = Engine::new_with_packs(&dir, Layout::Standard, Some((&packs, 29))).unwrap();
+        e.load_lm(&lm.join("bigram.sjlm")).unwrap();
+        e.load_tinylm(&lm.join("tinylm.sjtl")).unwrap();
+        e.load_colloquial(&lm.join("colloquial.sjlm")).unwrap();
+        e.set_rerank(true).unwrap();
+        let c = &*e.lex.core;
+        let names = |v: &[String]| v.len() * 24 + v.iter().map(|s| s.capacity()).sum::<usize>();
+        let manual = c.manual.iter().map(|(w, r)| 48 + w.len() * 4 + r.len() * 24 + r.iter().map(|s| s.len()).sum::<usize>()).sum::<usize>();
+        let variants = c.variants.len() * std::mem::size_of::<(usize, crate::VariantRow)>()
+            + c.variants.iter().map(|(_, v)| v.reading.len() * 24 + v.reading.iter().map(|s| s.capacity()).sum::<usize>() + v.less.capacity() + v.more.capacity()).sum::<usize>();
+        let rows: Vec<(&str, usize, &str)> = vec![
+            // len × size_of of the builder's tables (`Reading` 12 B, `Ent` 16 B, exactly allocated: `assert_allocated_exactly`), now the image's sections.
+            ("words", c.words.n, "map"),
+            ("by_word", c.by_word.n * 4, "map"),
+            ("readings", c.readings.n * std::mem::size_of::<crate::Reading>(), "map"),
+            ("ents", c.ents.n * std::mem::size_of::<crate::Ent>(), "map"),
+            ("colloq", c.colloq.n * std::mem::size_of::<crate::Reading>(), "map"),
+            ("overlay_bits", c.overlay_bits.n * 8, "map"),
+            ("key_pool", c.key_pool.len() * 4, "heap"),
+            ("syl_names", names(&c.syl_names), "heap"),
+            ("syl_ids (estimate)", map_bytes(&c.syl_ids), "heap"),
+            ("colloq_syls (estimate)", map_bytes(&c.colloq_syls), "heap"),
+            ("manual", manual, "heap"),
+            ("variants", variants, "heap"),
+            ("overlay_extra", c.overlay_extra.len() * 16 + c.overlay_extra.iter().map(|s| s.len()).sum::<usize>(), "heap"),
+        ];
+        let mib = |b: usize| b as f64 / (1 << 20) as f64;
+        for (name, b, kind) in &rows {
+            println!("core-size: {name} {b} B {:.2} MiB {kind}", mib(*b));
+        }
+        let sum = |k: &str| rows.iter().filter(|r| r.2 == k).map(|r| r.1).sum::<usize>();
+        println!("core-size: mappable {} B {:.2} MiB, heap {} B {:.2} MiB, all {:.2} MiB", sum("map"), mib(sum("map")), sum("heap"), mib(sum("heap")), mib(sum("map") + sum("heap")));
+        println!("core-size: counts readings {} ents {} main_ents {} by_word {} key_pool {} syl_names {} colloq {} colloq_syls {} words {} manual {} variants {} overlay_extra {} image {}", c.readings.n, c.ents.n, c.main_ents, c.by_word.n, c.key_pool.len(), c.syl_names.len(), c.colloq.n, c.colloq_syls.len(), c.words.n, c.manual.len(), c.variants.len(), c.overlay_extra.len(), c.image().len());
+        // Invariant 18's self-check: whether every main entry has one character per syllable (then the check holds them to it).
+        let one_per = (0..c.n_readings()).all(|r| c.range(r).all(|p| c.word(p).chars().count() == c.reading(r).key_len as usize));
+        let longest = (0..c.main_ents).map(|p| c.ent(p).len).max().unwrap_or(0);
+        println!("core-size: every main entry one character per syllable {one_per}, longest main word {longest} B");
+        println!("core-size: tol built on the memory path (mask 29) {}", e.lex.tol.get().is_some());
     }
 }

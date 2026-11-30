@@ -70,6 +70,15 @@ scripts/install-ime.sh "build/善解（開發版）.app"
 
 各項檢查的細節在 `docs/spec/release-and-ci.md` §7。
 
+**主詞庫的預編譯檔**：App 與 Windows 安裝程式裡的 `lexicon-core.sjlx` 不在 repo 裡，`make bundle` 時從 `data/lexicon` 的文字建（格式與驗證見 `docs/spec/lexicon-binary.md`）。要自己建一份（例如量映射的記憶體與延遲）：
+
+```sh
+cargo build --release --locked -p cli --bin shanjie-eval
+target/release/shanjie-eval lexbin build --out "$(mktemp -d)/lexicon-core.sjlx"     # 預設讀 data/lexicon；--lexicon <資料夾> 換來源
+```
+
+`shanjie-eval` 與 `shanjie-replay` 的 `--lexicon-bin <檔>` 改從這個檔映射主詞庫（stderr 印 `lexicon: source=mmap`），輸出不變。不要把它放進 `data/lexicon`：引擎看到資料目錄裡有它就會映射，測試與評測的文字那一邊就不再是文字建的。`make test-swift` 的資源資料夾會用 `target/release/shanjie-eval` 自己建一份，所以它會先編評測 CLI。
+
 **量預測列的延遲（只給效能研究）**：core 有預設關的 cargo feature `pred-probe`。開著時，引擎在 `recompute_pred` 的 10 個呼叫點各記一筆（呼叫點、時間、查了幾個起點、每個起點的 `predict_*_capped` 時間與種類、有沒有走 `PREDICT_SCAN`、未完成單位的符號數）；不開時沒有任何行為或欄位改變。探針 `core/examples/pred_probe.rs`（`required-features`）照 App 的設定載入引擎，逐鍵打公開列（`eval/dev/user-typing.txt`、dev302）、開學習改選一輪、以及 `core/tests/data/pred_probe_keys.txt` 的合成按鍵序列，把每一鍵的紀錄與預測列全文寫進資料夾：
 
 ```sh

@@ -379,13 +379,39 @@ struct Real {
 }
 
 fn real() -> Real {
+    let dir = root().join("data/lexicon");
+    let always = vec![(read(dir.join("overlay-add.tsv")), OverlayLayer::Overlay), (read(dir.join("sandhi-add.tsv")), OverlayLayer::Sandhi), (read(dir.join("names-add.tsv")), OverlayLayer::Names)];
+    let variants = VariantOrder::parse(&read(dir.join("variant-order.tsv"))).unwrap();
+    let core_lex = Lexicon::parse_layers(&read(dir.join("mcbpmf-data.txt")), &always.iter().map(|(t, l)| (t.as_str(), *l)).collect::<Vec<_>>(), Some(&variants)).unwrap();
+    real_with(core_lex)
+}
+
+/// The always-on core mapped from a `lexicon-core.sjlx` built from data/lexicon (docs/spec/lexicon-binary.md §7), loaded the engine's way: from a
+/// data folder of links to data/lexicon's files plus the image (the image never goes into data/lexicon itself). The folder is removed again.
+#[cfg(unix)]
+fn mapped_core() -> Lexicon {
+    let dir = root().join("data/lexicon");
+    let tmp = std::env::temp_dir().join(format!("shanjie-pack-layer-mapped-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    for e in std::fs::read_dir(&dir).unwrap() {
+        let e = e.unwrap();
+        std::os::unix::fs::symlink(e.path(), tmp.join(e.file_name())).unwrap();
+    }
+    core::lexbin::write_atomic(&tmp.join(core::engine::LEXICON_BIN_FILE), &core::lexbin::build_image(&dir).unwrap()).unwrap();
+    let (lex, _) = core::engine::load_lexicon_packs_detailed(&tmp, None).unwrap();
+    std::fs::remove_dir_all(&tmp).unwrap();
+    assert_eq!(lex.core_source(), "mmap");
+    lex.core_view()
+}
+
+fn real_with(core_lex: Lexicon) -> Real {
     let (dir, lmdir) = (root().join("data/lexicon"), root().join("data/lm"));
     let lm = Lm::load(&lmdir.join("bigram.sjlm")).expect("model");
     let base = read(dir.join("mcbpmf-data.txt"));
     let always = vec![(read(dir.join("overlay-add.tsv")), OverlayLayer::Overlay), (read(dir.join("sandhi-add.tsv")), OverlayLayer::Sandhi), (read(dir.join("names-add.tsv")), OverlayLayer::Names)];
     let variants = VariantOrder::parse(&read(dir.join("variant-order.tsv"))).unwrap();
     let demote = Demote::parse(&read(dir.join("demote.tsv"))).unwrap();
-    let core_lex = Lexicon::parse_layers(&base, &always.iter().map(|(t, l)| (t.as_str(), *l)).collect::<Vec<_>>(), Some(&variants)).unwrap();
     let core_capped_text = Arc::new(CappedCore::build(&core_lex, &capping_overlay(&dir, "").unwrap(), "", &lm, Some(&demote), None));
     let core_capped = Arc::new(capped_core_streamed(&core_lex, &dir, &lm, Some(&demote)).unwrap());
     let colloq_table = Arc::new(core::colloquial::ColloquialTable::load(&lmdir.join("colloquial.sjlm")).unwrap());
@@ -461,10 +487,33 @@ fn check_mask(r: &Real, mask: u32) -> Vec<String> {
 #[test]
 #[cfg_attr(debug_assertions, ignore = "builds 64 lexicons of the real data and walks every prediction bucket: far too slow in an opt-level 1 debug build; the release core job and make test-rust run it")]
 fn every_pack_mask_reads_as_the_lexicon_parsed_from_one_text() {
-    let r = real();
+    let bad = all_masks(&real());
+    assert!(bad.is_empty(), "{} of 224 comparisons differ:\n{}", bad.len(), bad.join("\n"));
+}
+
+/// docs/spec/lexicon-binary.md §8: the same 32 masks with the core mapped from `lexicon-core.sjlx`, and that core against the one built from the
+/// text (syllables, every reading's entries and scores bit for bit, every word's by_word answer, the manual set).
+#[cfg(unix)]
+#[test]
+#[cfg_attr(debug_assertions, ignore = "builds 64 lexicons of the real data and walks every prediction bucket: far too slow in an opt-level 1 debug build; the release core job and make test-rust run it")]
+fn every_pack_mask_reads_as_the_lexicon_parsed_from_one_text_over_the_mapped_core() {
+    let r = real_with(mapped_core());
+    let dir = root().join("data/lexicon");
+    let always: Vec<(String, OverlayLayer)> = vec![(read(dir.join("overlay-add.tsv")), OverlayLayer::Overlay), (read(dir.join("sandhi-add.tsv")), OverlayLayer::Sandhi), (read(dir.join("names-add.tsv")), OverlayLayer::Names)];
+    let text = Lexicon::parse_layers(&r.base, &always.iter().map(|(t, l)| (t.as_str(), *l)).collect::<Vec<_>>(), Some(&r.variants)).unwrap();
+    assert_eq!((text.core_source(), r.core_lex.core_source()), ("text", "mmap"));
+    if let Err(e) = same_lexicon(&text, &r.core_lex) {
+        panic!("the mapped core differs from the text-built core: {e}");
+    }
+    let bad = all_masks(&r);
+    assert!(bad.is_empty(), "{} of 224 comparisons differ over the mapped core:\n{}", bad.len(), bad.join("\n"));
+}
+
+/// `check_mask` for every pack mask, on up to 8 threads; the differences.
+fn all_masks(r: &Real) -> Vec<String> {
     let next = std::sync::atomic::AtomicU32::new(0);
     let threads = std::thread::available_parallelism().map_or(2, |n| n.get()).min(8);
-    let bad: Vec<String> = std::thread::scope(|s| {
+    std::thread::scope(|s| {
         let workers: Vec<_> = (0..threads)
             .map(|_| {
                 s.spawn(|| {
@@ -474,14 +523,13 @@ fn every_pack_mask_reads_as_the_lexicon_parsed_from_one_text() {
                         if mask > 31 {
                             return bad;
                         }
-                        bad.extend(check_mask(&r, mask));
+                        bad.extend(check_mask(r, mask));
                     }
                 })
             })
             .collect();
         workers.into_iter().flat_map(|w| w.join().unwrap()).collect()
-    });
-    assert!(bad.is_empty(), "{} of 224 comparisons differ:\n{}", bad.len(), bad.join("\n"));
+    })
 }
 
 /// The words of the pack rows `pack_text` that equal a word of a colloquial row of `core` (the one case where the two ways to build the lexicon cap

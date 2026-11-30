@@ -320,7 +320,7 @@ fn assert_same_lexicon(a: &Lexicon, b: &Lexicon, what: &str) {
     assert_eq!(a.max_len, b.max_len, "{what}: max_len");
     assert_eq!(*a.manual, *b.manual, "{what}: manual set");
     assert!(a.layer.is_none() && b.layer.is_none(), "{what}: no layer");
-    let (a, b) = (&*a.core, &*b.core);
+    let (a, b) = (&a.core.to_parts(), &b.core.to_parts());
     assert_eq!(a.syl_ids, b.syl_ids, "{what}: syl_ids");
     assert_eq!(a.syl_names, b.syl_names, "{what}: syl_names");
     assert_eq!(a.key_pool, b.key_pool, "{what}: key_pool");
@@ -428,7 +428,7 @@ fn timing_variant_order_one_pass() {
             let t = std::time::Instant::now();
             let b = Lexicon::parse_with_variants(&base, Some(&overlay), Some(&table)).unwrap();
             new.push(t.elapsed().as_secs_f64() * 1e3);
-            assert_eq!(a.core.ents.len(), b.core.ents.len());
+            assert_eq!(a.core.n_ents(), b.core.n_ents());
         }
         let (o, n) = (spread(old), spread(new));
         println!("pack-switch timing: variant_order mask {mask} old min/median/max {:.0}/{:.0}/{:.0} ms  new min/median/max {:.0}/{:.0}/{:.0} ms  (load {:.0} ms)", o.0, o.1, o.2, n.0, n.1, n.2, load.as_secs_f64() * 1e3);
@@ -660,11 +660,12 @@ fn layered_build_equals_the_joined_text() {
     let joined: String = layers.iter().map(|(t, _)| if t.ends_with('\n') { t.to_string() } else { format!("{t}\n") }).collect();
     let one = Lexicon::parse_with(base, Some(&joined)).unwrap();
     let many = layered(base, &layers).unwrap();
-    assert_eq!(one.core.words, many.core.words);
-    assert_eq!(one.core.by_word, many.core.by_word);
-    assert_eq!(one.core.key_pool, many.core.key_pool);
-    assert_eq!(one.core.main_ents, many.core.main_ents);
-    assert_eq!(one.core.ents.iter().map(|e| (e.off, e.len, e.score.to_bits())).collect::<Vec<_>>(), many.core.ents.iter().map(|e| (e.off, e.len, e.score.to_bits())).collect::<Vec<_>>());
+    let (a, b) = (one.core.to_parts(), many.core.to_parts());
+    assert_eq!(a.words, b.words);
+    assert_eq!(a.by_word, b.by_word);
+    assert_eq!(a.key_pool, b.key_pool);
+    assert_eq!(a.main_ents, b.main_ents);
+    assert_eq!(a.ents.iter().map(|e| (e.off, e.len, e.score.to_bits())).collect::<Vec<_>>(), b.ents.iter().map(|e| (e.off, e.len, e.score.to_bits())).collect::<Vec<_>>());
     assert_eq!(*one.manual(), *many.manual());
 }
 
@@ -923,11 +924,11 @@ impl OracleBuilder {
             ents.push(*ent);
         }
         drop(rows);
-        let mut core = crate::Core { max_len, syl_ids, syl_names, key_pool: fkeys, readings, ents, words, by_word, manual, variants: Vec::new(), colloq, colloq_syls, main_ents, overlay_bits, overlay_extra: overlay_extra.into_boxed_slice(), base_pool: oracle_base_pool };
+        let mut core = crate::CoreParts { max_len, syl_ids, syl_names, key_pool: fkeys, readings, ents, words, by_word, manual, variants: Vec::new(), colloq, colloq_syls, main_ents, overlay_bits, overlay_extra: overlay_extra.into_boxed_slice(), base_pool: oracle_base_pool };
         let found: Vec<(usize, VariantRow)> = variants.map_or(&[][..], |v| &v.rows[..]).iter().filter_map(|(_, v)| Some((core.find(&core.ids(&v.reading))?, v.clone()))).collect();
         core.variants = found;
         core.words.shrink_to_fit();
-        Ok(Lexicon::over(Arc::new(core)))
+        Ok(Lexicon::over(Arc::new(crate::Core::from_parts(core)?)))
     }
 }
 
@@ -989,13 +990,11 @@ fn oracle_and_new(base: &str, layers: &[(&str, OverlayLayer)], variants: Option<
     (o.finish(variants), b.finish(variants, apply_variant_order))
 }
 
-/// The built tables hold no spare room: `ents` (the colloquial rows counted in before it is filled), the key pool and the readings.
+/// The built tables hold no spare room: the core keeps them in one image (docs/spec/lexicon-binary.md) that ends where its last section ends
+/// and is exactly the image of its tables, `ents` (the colloquial rows counted in), the key pool, the readings and `by_word` among them.
 fn assert_allocated_exactly(l: &Lexicon, what: &str) {
     let l = &*l.core;
-    assert_eq!(l.ents.capacity(), l.ents.len(), "{what}: ents capacity");
-    assert_eq!(l.key_pool.capacity(), l.key_pool.len(), "{what}: key_pool capacity");
-    assert_eq!(l.readings.capacity(), l.readings.len(), "{what}: readings capacity");
-    assert_eq!(l.by_word.capacity(), l.by_word.len(), "{what}: by_word capacity");
+    assert_eq!(l.image(), &lexbin::encode_unhashed(l.to_parts(), &l.meta)[..], "{what}: image of the tables");
 }
 
 fn assert_oracle_agrees(base: &str, layers: &[(&str, OverlayLayer)], variants: Option<&VariantOrder>, what: &str) -> Result<Lexicon, Error> {
@@ -1072,7 +1071,7 @@ fn builder_finish_equals_the_c837ac4f_oracle() {
     }
     let old = always.finish(Some(&table)).unwrap().with_protected(&read("rerank-protect.tsv")).unwrap();
     let (new, _) = engine::load_lexicon_packs_detailed(&dir, None).unwrap();
-    assert!(new.core.variants.len() > 10 && new.core.ents.len() > 500_000, "the shipped data");
+    assert!(new.core.variants.len() > 10 && new.core.n_ents() > 500_000, "the shipped data");
     assert_same_lexicon(&new, &old, "shipped data, the loader");
     assert_allocated_exactly(&new, "shipped data, the loader");
     for mask in [0, engine::PACK_ALL] {
@@ -1095,7 +1094,7 @@ fn builder_finish_equals_the_c837ac4f_oracle() {
     let (base, overlay) = synthetic_c();
     let l = assert_oracle_agrees(&base, &[(&overlay, OverlayLayer::Overlay)], None, "c").unwrap();
     // the winner is the first of them in the file: reading r39 (the base text starts with it)
-    let l = &*l.core;
+    let l = &l.core.to_parts();
     let word_of = |p: u32| &l.words[l.ents[p as usize].off as usize..(l.ents[p as usize].off + l.ents[p as usize].len) as usize];
     let pos = l.by_word[l.by_word.binary_search_by(|&p| word_of(p).cmp("共")).unwrap()];
     let ri = l.readings.partition_point(|r| r.start <= pos) - 1;

@@ -249,9 +249,11 @@ shanjie-replay (--rows FILE | --dev N) [--profile chat|formal] [--no-tinylm] [--
                [--colloquial FILE | --no-colloquial] [--no-reading-decode] [--packs LIST]
                [--rerank-level conservative|standard|aggressive]
                [--no-recur] [--no-pool-recur] [--pred] [--rowstats FILE] [--keys FILE] [--key-times FILE] [--firsts FILE] [--sinit-stretches FILE]
+               [--lexicon-bin FILE]
 ```
 
 - 讀列和 `shanjie-eval --lm` 用同一個函式（1.2），列號對得上；`--rows` 與 `--dev` 擇一。
+- `--lexicon-bin FILE`（量測用）：主詞庫改從這個預編譯檔映射，不從 `data/lexicon` 的文字建（重播的詞庫資料夾編譯時寫死成 checkout 的 `data/lexicon`，所以用旗標指定；檔頭記的五個來源檔的 SHA-256 要和那個資料夾的相同，`docs/spec/lexicon-binary.md` §5），輸出不變。`shanjie-eval --lm` 也有同名旗標（和 `--no-names` 不能併用）。兩者每次執行都在 stderr 印一行 `lexicon: source=mmap` 或 `lexicon: source=text`。
 - 整次執行只照 App 的方式建**一個**引擎（4.2），之後每列：
   1. `set_left_context`（列的第一欄），逐鍵打出讀音；
   2. 每一鍵之後依 `--rerank` 的時序處理語意校正的工作（4.4）；

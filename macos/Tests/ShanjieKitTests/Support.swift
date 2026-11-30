@@ -4,7 +4,8 @@ import XCTest
 @testable import ShanjieKit
 
 /// The repository's data, laid out like the app's Resources (docs/spec/macos-shell.md §11):
-/// a temporary directory of symlinks to data/lexicon/*, data/lm/bigram.sjlm, classes.sjc, kn.sjkn, trigram.sjt3, trigram-chat.sjt3, tinylm.sjtl and colloquial.sjlm. Missing files fail
+/// a temporary directory of symlinks to data/lexicon/*, lexicon-core.sjlx (built from data/lexicon by target/release/shanjie-eval, `lexiconBin`),
+/// data/lm/bigram.sjlm, classes.sjc, kn.sjkn, trigram.sjt3, trigram-chat.sjt3, tinylm.sjtl and colloquial.sjlm. Missing files fail
 /// the test with instructions; nothing is skipped for a missing file (the one opt-in benchmark, CandidateCellTests.testBenchmark, is skipped without SHANJIE_BENCH=1).
 enum TestData {
     static let repo = URL(fileURLWithPath: #filePath)
@@ -16,6 +17,8 @@ enum TestData {
         ("overlay-add.tsv", "data/lexicon/overlay-add.tsv"),
         ("sandhi-add.tsv", "data/lexicon/sandhi-add.tsv"),
         ("names-add.tsv", "data/lexicon/names-add.tsv"),  // docs/spec/lexicon-and-packs.md §1.1, §3: the always-on names layer, required by the core
+        // docs/spec/lexicon-binary.md §7: optional for the core like digits.tsv; not in git, built per test run (`lexiconBin`), so the engines map it as the app's do
+        (lexiconBinName, ""),
         ("demote.tsv", "data/lexicon/demote.tsv"),
         ("variant-order.tsv", "data/lexicon/variant-order.tsv"),  // docs/spec/decoder.md §2.3: required by the core like demote.tsv (engine creation and load_lm fail with 3 without it)
         ("std-exempt.tsv", "data/lexicon/std-exempt.tsv"),  // reading-decode-2: load_lm reads it (the decoder's reading term); missing, the load fails
@@ -31,6 +34,28 @@ enum TestData {
         ("tinylm.sjtl", "data/lm/tinylm.sjtl"),
         ("colloquial.sjlm", "data/lm/colloquial.sjlm"),  // docs/spec/semantic-rerank.md §4: the colloquial table the selftest requires
     ]
+
+    static let lexiconBinName = "lexicon-core.sjlx"
+
+    /// lexicon-core.sjlx built once per test process from the repository's texts by the evaluation CLI, as scripts/build-app.sh builds the app's
+    /// (`shanjie-eval lexbin build`); nil when the CLI is not built or fails (the tests that need it then fail with `lexiconBinProblem`). One fixed
+    /// path in the build folder, so runs leave no copies behind: the CLI writes a new file and renames it over the old one, so parallel test
+    /// processes (the same bytes) never see a half-written file, and an engine that mapped the old one keeps reading it.
+    static let lexiconBin: URL? = {
+        let cli = repo.appendingPathComponent("target/release/shanjie-eval")
+        let dir = repo.appendingPathComponent("target/swift-tests", isDirectory: true)
+        let out = dir.appendingPathComponent(lexiconBinName)
+        guard FileManager.default.isExecutableFile(atPath: cli.path),
+              (try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)) != nil else { return nil }
+        let p = Process()
+        p.executableURL = cli
+        p.arguments = ["lexbin", "build", "--lexicon", repo.appendingPathComponent("data/lexicon").path, "--out", out.path]
+        p.standardError = FileHandle.nullDevice
+        guard (try? p.run()) != nil else { return nil }
+        p.waitUntilExit()
+        return p.terminationStatus == 0 ? out : nil
+    }()
+    static let lexiconBinProblem = "target/release/shanjie-eval is missing or could not build lexicon-core.sjlx: run `cargo build --release --locked -p cli --bin shanjie-eval`"
 
     static let itPackRow = "ㄧㄥˊ-ㄇㄨˋ-ㄅㄠˇ-ㄏㄨˋ-ㄑㄧˋ\t螢幕保護器\t-3.17843815\tit\n"
     /// The beauty pack's one row, a made-up word the base lexicon cannot spell (core/tests/engine_pack.rs `BEAUTY_PACK`: first candidate only with the pack, both profiles).
@@ -66,6 +91,14 @@ enum TestData {
             .appendingPathComponent("shanjie-tests-\(UUID().uuidString)", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         for f in files where names?.contains(f.name) ?? true {
+            if f.name == lexiconBinName {
+                guard let bin = lexiconBin else {
+                    XCTFail(lexiconBinProblem, file: file, line: line)
+                    return nil
+                }
+                try? FileManager.default.createSymbolicLink(at: dir.appendingPathComponent(f.name), withDestinationURL: bin)
+                continue
+            }
             let src = repo.appendingPathComponent(f.source)
             guard FileManager.default.fileExists(atPath: src.path) else {
                 XCTFail("""

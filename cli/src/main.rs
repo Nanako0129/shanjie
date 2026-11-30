@@ -224,6 +224,7 @@ fn colloquial_checked(path: Option<String>) -> Result<Option<PathBuf>, String> {
 fn load_with_packs(dir: &Path, packs: u32, pdir: &Path, extra: Option<&Path>, names: bool) -> Result<(std::sync::Arc<Lexicon>, String), String> {
     // The pack rows are read once and reused for the cap; overlay-add.tsv is read again by capping_overlay, as load_lm does.
     let (lex, pack_text) = load_lexicon_extra_detailed(dir, Some((pdir, packs)), extra, names).map_err(|e| e.to_string())?;
+    eprintln!("lexicon: source={}", lex.core_source());
     let overlay = capping_overlay_detailed(dir, &pack_text).map_err(|e| e.to_string())?;
     Ok((lex, overlay))
 }
@@ -416,6 +417,9 @@ fn run_lm(args: &[String], len: &Lenient) -> Result<(), String> {
     // docs/spec/lexicon-and-packs.md §1.1, §3: the names layer is always on; `--no-names` (evaluation only: the per-layer breakdown, and
     // tools/build_names.py, which passes its own candidate list as --extra-overlay) leaves it out.
     let mut names = true;
+    // `--lexicon-bin FILE` (evaluation only, docs/spec/lexicon-binary.md §5): the always-on lexicon mapped from this `.sjlx` instead of built from
+    // the text, its five source files' SHA-256 held against data/lexicon; the output is unchanged, stderr says `lexicon: source=mmap`.
+    let mut lexicon_bin = None::<String>;
     // `--no-recur` (evaluation only): leave the context recurrence term out (docs/spec/decoder.md §4.6); the pool weight goes with it.
     let mut recur = true;
     // `--no-pool-recur` (evaluation only): leave the context recurrence weight on the semantic correction's pool out (docs/spec/semantic-rerank.md §3.1.1).
@@ -508,6 +512,7 @@ fn run_lm(args: &[String], len: &Lenient) -> Result<(), String> {
             "--no-kn" => kn = false,
             "--no-tri" => tri = false,
             "--no-names" => names = false,
+            "--lexicon-bin" => lexicon_bin = Some(val()?),
             "--packs" => packs |= pack_flag(&val()?)?,
             "--packs-dir" => packs_dir = Some(val()?),
             "--extra-overlay" => extra_overlay = Some(val()?),
@@ -579,6 +584,16 @@ fn run_lm(args: &[String], len: &Lenient) -> Result<(), String> {
     }
     // Before the lexicon is loaded: the `colloq` rows' scores move with it.
     core::tone3::set_neutral_delta(neutral_delta);
+    // The file is built with the names layer and one neutral delta (its header says which): another setting is refused here or by the loader.
+    if let Some(p) = &lexicon_bin {
+        if !names {
+            return Err("--lexicon-bin cannot be combined with --no-names (the file holds the names layer)".into());
+        }
+        if !Path::new(p).is_file() {
+            return Err(format!("--lexicon-bin: file not found: {p}"));
+        }
+    }
+    core::engine::set_lexicon_bin(lexicon_bin.map(PathBuf::from));
     // The sound penalty only exists on a fuzzy-sound bit; without one the option would silently change nothing.
     if delta_given && fuzzy.unwrap_or(0) & core::fuzzy::FUZZY_SOUND == 0 {
         return Err("--fuzzy-delta-sound needs --fuzzy with a sound bit (0-3)".into());
@@ -2295,6 +2310,30 @@ fn run_abbr(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// `shanjie-eval lexbin build --out FILE [--lexicon DIR]` (docs/spec/lexicon-binary.md §7): the always-on lexicon of DIR (default data/lexicon)
+/// built from its text by the engine's code, checked like a load, and written to FILE through a new file renamed over it.
+fn run_lexbin(args: &[String]) -> Result<(), String> {
+    const USAGE: &str = "usage: shanjie-eval lexbin build --out FILE [--lexicon DIR]";
+    let mut it = args.iter();
+    if it.next().map(String::as_str) != Some("build") {
+        return Err(USAGE.into());
+    }
+    let (mut out, mut dir) = (None::<PathBuf>, root().join("data/lexicon"));
+    while let Some(a) = it.next() {
+        let mut val = || it.next().map(PathBuf::from).ok_or_else(|| format!("{a}: missing value"));
+        match a.as_str() {
+            "--out" => out = Some(val()?),
+            "--lexicon" => dir = val()?,
+            _ => return Err(format!("unknown argument {a}; {USAGE}")),
+        }
+    }
+    let out = out.ok_or(USAGE)?;
+    let image = core::lexbin::build_image(&dir)?;
+    core::lexbin::write_atomic(&out, &image)?;
+    eprintln!("lexbin: wrote {} ({} bytes)", out.display(), image.len());
+    Ok(())
+}
+
 fn run() -> Result<(), String> {
     let all: Vec<String> = std::env::args().skip(1).collect();
     if all.iter().any(|a| a == "--pred-row-dump") {
@@ -2310,6 +2349,9 @@ fn run() -> Result<(), String> {
     // docs/spec/english-mixed.md §13.3: a subcommand of its own, before anything the evaluation modes read.
     if all.first().map(String::as_str) == Some("english-sim") {
         return english::run(&all[1..], &root());
+    }
+    if all.first().map(String::as_str) == Some("lexbin") {
+        return run_lexbin(&all[1..]);
     }
     // docs/spec/english-mixed.md §13.4: drives the engine with and without the table; reads no lenient table.
     if all.iter().any(|a| a == "--english-next") {

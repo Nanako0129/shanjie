@@ -1268,7 +1268,7 @@ impl CappedCore {
     /// forced, or a generated one (the unseen ceiling); `has_pack` is whether there is any pack word (`pack` bits are kept only then).
     fn capped(base: &Lexicon, lm: &Lm, demote: Option<&Demote>, unseen_ceil: Option<f64>, has_pack: bool, flags: impl Fn(&str) -> WordFlags) -> CappedCore {
         assert!(!base.has_layer(), "the capped core is built on the lexicon's core view");
-        let mut ents = base.core_ent_list().to_vec();
+        let mut ents: Vec<crate::Ent> = (0..base.core_ents()).map(|p| base.core_ent(p)).collect();
         let mut bits = PartBits::new(ents.len(), has_pack, unseen_ceil.is_some());
         // The colloquial rows' words are capped like any other (their ranges follow the readings').
         let ranges = (0..base.n_readings()).map(|r| base.range(r)).chain(base.colloq_ranges());
@@ -1547,16 +1547,19 @@ impl CappedLexicon {
 fn main_list(base: &Lexicon, core: &CappedCore, layer: Option<&CappedLayer>, r: usize, lm: &Lm) -> Vec<crate::Ent> {
     let (range, n) = (base.range(r), core.ents.len());
     // The part the reading's entries are in: its capped entries, its file-score entries, its bit vectors, and where its positions start.
-    let (capped, file, overlay_bits, pack_bits, ceil_bits, shift) = match layer {
-        Some(l) if range.start >= n => (&l.ents[..], base.layer_ents().0, &l.overlay_bits, &l.pack_bits, &l.ceil_bits, n),
-        _ => (&core.ents[..], base.core_ent_list(), &core.overlay_bits, &core.pack_bits, &core.ceil_bits, 0),
+    let in_layer = matches!(layer, Some(_) if range.start >= n);
+    let (capped, overlay_bits, pack_bits, ceil_bits, shift) = match layer {
+        Some(l) if in_layer => (&l.ents[..], &l.overlay_bits, &l.pack_bits, &l.ceil_bits, n),
+        _ => (&core.ents[..], &core.overlay_bits, &core.pack_bits, &core.ceil_bits, 0),
     };
+    // The file-score entry at a position of the part: the layer's own list, or the core's image, one entry at a time.
+    let file = |p: usize| if in_layer { base.layer_ents().0[p] } else { base.core_ent(p) };
     let range = range.start - shift..range.end - shift;
     // The bits are set per position; the capped entries permute positions only within a reading, so `range` covers the same bits.
     let mut list: Vec<crate::Ent> = if !pack_bits.is_empty() && range.clone().any(|p| bit(pack_bits, p)) {
         let mut l: Vec<crate::Ent> = range
             .map(|p| {
-                let b = file[p];
+                let b = file(p);
                 crate::Ent { score: if bit(overlay_bits, p) { capped_score(lm, b.score, base.str_at(b.off, b.len), core.unseen_ceil.filter(|_| bit(ceil_bits, p))) } else { b.score }, ..b }
             })
             .collect();
@@ -3377,7 +3380,7 @@ mod tests {
         let new = CappedLexicon::layered(layered.clone(), Arc::new(capped_core.unwrap()), &lm, None).unwrap();
         assert_same_capped(&old, &new, &lm, "colloquial words, crlf");
         // the cases are in play: the capping changed scores; the forced word is kept apart and the unseen pack word is not capped
-        assert_ne!(old.core.ents.iter().map(|e| e.score.to_bits()).collect::<Vec<_>>(), one.core.ents.iter().map(|e| e.score.to_bits()).collect::<Vec<_>>(), "capped");
+        assert_ne!(old.core.ents.iter().map(|e| e.score.to_bits()).collect::<Vec<_>>(), (0..one.core_ents()).map(|p| one.core_ent(p).score.to_bits()).collect::<Vec<_>>(), "capped");
         // measured: the overlay words at entry positions (the words of the overlay, names and pack files, over every entry that holds one; the colloquial rows included)
         assert!(ones(&old.core.overlay_bits) == 12 && ones(&old.core.pack_bits) == 2, "overlay {} pack {}", ones(&old.core.overlay_bits), ones(&old.core.pack_bits));
         assert!(old.is_pack("占") && !old.is_pack("站") && new.is_pack("占") && !new.is_pack("站"));

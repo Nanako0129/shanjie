@@ -75,7 +75,7 @@ for lp in "zh-Hant|$NAME_ZH" "en|$NAME_EN"; do
     [ "$(pb "$k" "$S")" = "$name" ] || fail "$l InfoPlist.strings: $k"
   done
 done
-for f in mcbpmf-data.txt overlay-add.tsv sandhi-add.tsv names-add.tsv demote.tsv variant-order.tsv std-exempt.tsv rerank-protect.tsv digits.tsv mixed-words.tsv english.tsv models.tsv shanjie.tiff \
+for f in mcbpmf-data.txt overlay-add.tsv sandhi-add.tsv names-add.tsv lexicon-core.sjlx demote.tsv variant-order.tsv std-exempt.tsv rerank-protect.tsv digits.tsv mixed-words.tsv english.tsv models.tsv shanjie.tiff \
          packs/acg-add.tsv packs/acg-sources.tsv packs/acg.json packs/it-add.tsv packs/it-sources.tsv packs/it.json packs/beauty-add.tsv packs/beauty-sources.tsv packs/beauty.json packs/meme-add.tsv packs/meme-sources.tsv packs/meme.json packs/quotes-add.tsv packs/quotes.json LICENSES/LICENSE LICENSES/McBopomofo-MIT.txt LICENSES/data.md LICENSES/CC-BY-SA-4.0-attribution.txt \
          LICENSES/name-suggestion-index-BSD-3-Clause.txt LICENSES/Sparkle-MIT.txt LICENSES/colloquial-attribution.tsv LICENSES/MOE-dict-revised-terms.txt LICENSES/MOE-dict-concised-terms.txt; do
   [ -s "$R/$f" ] || fail "Resources/$f is missing or empty"
@@ -83,6 +83,13 @@ done
 # The models: the bundled models.tsv is the list (docs/spec/models.md §1.3), checked both ways against the files.
 "$(dirname "$0")/check-models.sh" bundle "$R" "$ROOT" || exit 1
 cmp -s "$R/models.tsv" "$(dirname "$0")/../data/models.tsv" || fail "Resources/models.tsv differs from data/models.tsv"
+# lexicon-core.sjlx is optional for the core too (without it the engine builds the lexicon from the texts, and nothing says so; docs/spec/lexicon-binary.md
+# §7): rebuilt here from the repository's texts by the same evaluation CLI in a fresh folder, it must equal the bundle's byte for byte.
+cargo build --release --locked -p cli --bin shanjie-eval --manifest-path "$ROOT/Cargo.toml" >/dev/null 2>&1 || fail "cannot build shanjie-eval (cargo build --release --locked -p cli --bin shanjie-eval)"
+LEXBIN_TMP="$(mktemp -d)"
+trap 'rm -rf "$LEXBIN_TMP"' EXIT
+"$ROOT/target/release/shanjie-eval" lexbin build --lexicon "$ROOT/data/lexicon" --out "$LEXBIN_TMP/lexicon-core.sjlx" 2>/dev/null || fail "shanjie-eval lexbin build failed on data/lexicon"
+cmp -s "$R/lexicon-core.sjlx" "$LEXBIN_TMP/lexicon-core.sjlx" || fail "Resources/lexicon-core.sjlx differs from the one rebuilt from data/lexicon"
 # digits.tsv is optional for the core (a missing table turns the feature off without a word), so the bundle must carry exactly the repo's.
 cmp -s "$R/digits.tsv" "$(dirname "$0")/../data/lexicon/digits.tsv" || fail "Resources/digits.tsv differs from data/lexicon/digits.tsv"
 # So is mixed-words.tsv (a missing or bad table leaves the mixed words out of the candidate list without a word).

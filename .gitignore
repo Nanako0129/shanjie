@@ -14,3 +14,6 @@ data/lm/
 # worktrees .agent-local is a symlink, which a directory-only pattern would not match.
 .agent-local
 CLAUDE.local.md
+
+# docs/spec/lexicon-binary.md §1: built from the text, never tracked.
+data/lexicon/lexicon-core.sjlx
