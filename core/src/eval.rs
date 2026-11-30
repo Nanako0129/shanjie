@@ -442,6 +442,12 @@ pub fn sha256_hex(data: &[u8]) -> String {
 
 /// SHA-256 (FIPS 180-4), the 32 bytes.
 pub fn sha256(data: &[u8]) -> [u8; 32] {
+    sha256_zeroed(data, 0..0)
+}
+
+/// SHA-256 of `data` with the bytes at `zero` read as zeros, without copying `data`: the content hash of a `lexicon-core.sjlx` (its hash
+/// field zeroed; docs/spec/lexicon-binary.md §3).
+pub(crate) fn sha256_zeroed(data: &[u8], zero: std::ops::Range<usize>) -> [u8; 32] {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
         0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
@@ -457,12 +463,25 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
     // Whole blocks are read in place (the language model is 80 MB: no copy); only the padded tail is built.
     let full = data.len() / 64 * 64;
     let mut tail = data[full..].to_vec();
+    if zero.start < data.len() && full < zero.end {
+        tail[zero.start.max(full) - full..zero.end.min(data.len()) - full].fill(0);
+    }
     tail.push(0x80);
     while tail.len() % 64 != 56 {
         tail.push(0);
     }
     tail.extend_from_slice(&((data.len() as u64) * 8).to_be_bytes());
-    for block in data[..full].chunks_exact(64).chain(tail.chunks_exact(64)) {
+    let mut copy = [0u8; 64];
+    for (bi, block) in data[..full].chunks_exact(64).chain(tail.chunks_exact(64)).enumerate() {
+        // A whole block that overlaps `zero` is hashed from a copy with those bytes cleared (the tail's bytes were cleared above).
+        let (at, end) = (bi * 64, bi * 64 + 64);
+        let block = if bi * 64 < full && zero.start < end && at < zero.end {
+            copy.copy_from_slice(block);
+            copy[zero.start.max(at) - at..zero.end.min(end) - at].fill(0);
+            &copy[..]
+        } else {
+            block
+        };
         let mut w = [0u32; 64];
         for (i, c) in block.chunks_exact(4).enumerate() {
             w[i] = u32::from_be_bytes([c[0], c[1], c[2], c[3]]);
