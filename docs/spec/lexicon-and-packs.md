@@ -218,7 +218,7 @@
 | `names-collisions.tsv` | 同音衝突的處置（人工維護的輸入，建置只讀不改） |
 | `names-kept-c.tsv` | 讓名單詞排第一的已出貨名字清單（10 個既出貨 `names` 詞，免於類型 `(c)` 自動剔除；建置輸入，不隨 App 內附，CC BY-SA 4.0，見 §3.4） |
 | `names-creators.tsv`、`names-stores.tsv` | 創作者（226 詞）與店家、企業、軟體名字（238 詞）的來源檔（§3.5） |
-| `names-schools.tsv` | 學校名稱與學校縮寫的來源檔（2 詞；§3.5；標籤 `school-list`） |
+| `names-schools.tsv` | 學校名稱與學校縮寫的來源檔（1 詞；§3.5；標籤 `school-list`） |
 | `names-english.txt` | 名單層的英文寫法：一行一個寫法（`[A-Za-z]{3,32}`、至少一個大寫字母，`#` 開頭的行與空行略過），和 `data/english-extra.txt` 合成一張正式寫法表，小寫不得重複。編進核心，不由 `tools/build_names.py` 產生、不隨資料夾載入、不受 `--no-names` 影響 |
 
 - 引擎一律載入 `names-add.tsv`（缺檔是載入失敗）；評測 CLI 的 `--no-names` 才把它拿掉。名單層的詞照 §1.4 封頂；名單層的分數已含 `NAMES_BONUS`，載入端不另外加。
@@ -260,7 +260,7 @@
 
 ### 3.5 創作者、店家、軟體與學校名字（`--append-creators`，檔尾追加）
 
-- 來源檔 `names-creators.tsv`（實況主、YouTuber、VTuber、節目與頻道名、戲劇與電影作品名與角色、歌曲、新聞與運動人物，含台灣以外中文圈的名人，226 詞；標籤 `creator`）與 `names-stores.tsv`（店家、餐廳、飯店、企業、軟體，238 詞，含前批跨 6 個月熱詞檢出併入之 `凱渥`、`威京集團`；標籤 `store`）與 `names-schools.tsv`（學校名稱與學校縮寫，2 詞；標籤 `school-list`）：欄位為詞、讀音（音節以空白分隔）、備註，可選的第四欄加分；`#` 開頭與空行略過；CRLF 照 LF 讀。
+- 來源檔 `names-creators.tsv`（實況主、YouTuber、VTuber、節目與頻道名、戲劇與電影作品名與角色、歌曲、新聞與運動人物，含台灣以外中文圈的名人，226 詞；標籤 `creator`）與 `names-stores.tsv`（店家、餐廳、飯店、企業、軟體，238 詞，含前批跨 6 個月熱詞檢出併入之 `凱渥`、`威京集團`；標籤 `store`）與 `names-schools.tsv`（學校名稱與學校縮寫，1 詞；標籤 `school-list`）：欄位為詞、讀音（音節以空白分隔）、備註，可選的第四欄加分；`#` 開頭與空行略過；CRLF 照 LF 讀。
 - 追加模式不重建既有名單：`names-add.tsv`／`names-sources.tsv` 去掉 `creator`、`store`、`school-list` 列後逐位元組保留，檔尾依序接 creator、store、school-list 的列（`names` → `creator` → `store` → `school-list`）；重跑換掉的是這三種標籤的列；三個來源檔都不存在或沒有資料列時什麼都不碰；`names.json` 的 `sources` 分別計三種標籤，拿掉 `school-list` 鍵後和沒有 `school-list` 列時相同。完整重建（不帶 `--append-creators`、`--out` 是詞庫資料夾）也會接著追加。追加不連網、不讀快取。
 - 每列要：詞是 2–10 個漢字、字數在分數表裡、不在 `taken`（基底、`overlay-add.tsv`、`sandhi-add.tsv`、名單其他列、全部 5 個詞包詞檔、前面的列）；讀音音節數等於字數，每個音節都是基底裡那個字的讀音（輕聲音節允許該字同音節的任何聲調）；同一個（詞, 讀音）重複中止。同一個詞可以有不同讀音的好幾列（只限同標籤）；店家不能用 creator 已有的詞、`school-list` 不能用 creator 或 store 已有的詞（換讀音也不行）。不符就中止並指出路徑與行號。
 - 被擋掉（印到 stderr、不中止）：詞已在迷因詞包；讀音等於 `names` 既有列的讀音；店家的讀音等於 creator 列的讀音；`school-list` 的讀音等於 creator 或 store 列的讀音。經 §3.2 主流程對 `creator`/`store` 字串與讀音鍵預先讓位保護後，目前的 226 筆 `creator` 與 238 筆 `store` 列追加時零筆被擋（完整重建時的零筆被擋是在 166／231 筆那一批量的）。
