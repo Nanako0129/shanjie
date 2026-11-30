@@ -2198,9 +2198,21 @@ fn t_page_four_geometries_isolation_and_no_reset_over_pipe() {
 
     a.send(&ClientMsg::Release { ctx });
     let until = Instant::now() + Duration::from_secs(10);
-    while !probe::idle() || !probe::pred_idle() {
+    while !probe::idle()
+        || !probe::pred_idle()
+        || probe::FREES.load(Ordering::SeqCst) != probe::TAKES.load(Ordering::SeqCst)
+        || probe::PRED_FREES.load(Ordering::SeqCst) != probe::PRED_TAKES.load(Ordering::SeqCst)
+    {
         if Instant::now() > until {
-            fail("timed out draining background threads after W8 T_PAGE test");
+            fail(&format!(
+                "timed out draining background threads after W8 T_PAGE test (idle={}, pred_idle={}, rr={}/{}, pred={}/{})",
+                probe::idle(),
+                probe::pred_idle(),
+                probe::FREES.load(Ordering::SeqCst),
+                probe::TAKES.load(Ordering::SeqCst),
+                probe::PRED_FREES.load(Ordering::SeqCst),
+                probe::PRED_TAKES.load(Ordering::SeqCst),
+            ));
         }
         std::thread::sleep(Duration::from_millis(5));
     }
