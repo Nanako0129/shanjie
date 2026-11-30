@@ -493,6 +493,29 @@ public final class QueueRerankRunner: RerankRunner {
     }
 }
 
+/// Runs a prediction row job off the main thread (docs/spec/macos-shell.md §14.2): `job.run()` on another thread, then `done` with its code on the main thread.
+/// The app passes `QueuePredRunner`; the tests pass a runner they complete by hand. One job at a time is the shell's rule (`Shell.enqueuePred`), not the runner's.
+@MainActor
+public protocol PredRunner: AnyObject {
+    func run(_ job: PredJob, done: @escaping @MainActor @Sendable (Int32) -> Void)
+}
+
+/// The app's prediction runner: its own serial queue (never behind a rerank job, which takes about 50 ms), `.userInteractive` because the person is looking at
+/// the row they typed for. The closure holds the job wrapper, never its pointer, until run returns; the code comes back through `DispatchQueue.main.async`, which orders the
+/// background run before the main-thread apply (`PredJob` invariant 2).
+public final class QueuePredRunner: PredRunner {
+    private let queue = DispatchQueue(label: "com.nyanako.inputmethod.shanjie.prediction", qos: .userInteractive)
+
+    public init() {}
+
+    public func run(_ job: PredJob, done: @escaping @MainActor @Sendable (Int32) -> Void) {
+        queue.async {
+            let code = job.run()
+            DispatchQueue.main.async { done(code) }
+        }
+    }
+}
+
 /// How the chat or formal profile is chosen (docs/spec/macos-shell.md §5.1): by the app (`chatApps` and the
 /// user's per-app choices), or always one of the two.
 public enum ProfileMode: String, Sendable {
@@ -836,6 +859,59 @@ public final class Shell {
     var enterRerankWaitMS = Shell.ENTER_RERANK_WAIT_MS
     /// The latest job taken while another ran. A newer one replaces it, and the replaced job is freed as it is dropped here.
     private var rerankPending: PendingRerank?
+
+    // MARK: the prediction row in the background (docs/spec/macos-shell.md §14)
+
+    private let predictionAsyncStore: PredictionAsyncStore
+    private let predRunner: PredRunner
+    /// Whether the current engine was told `set_pred_async(true)`: the preference as read when it was built (absent means on).
+    private(set) var predictionAsyncOn = false
+    /// The timing log (off unless the diagnostic preference is set) and its counters.
+    public let predLog = PredTimingLog()
+    /// A job taken for `session` from `engine`, with the key it belongs to. Weak, like `PendingRerank`.
+    private struct PendingPred {
+        let job: PredJob
+        weak var session: Session?
+        weak var engine: CoreEngine?
+        let seq: Int
+    }
+    /// The job with the runner (compared with ===), and the one job that waits: only the latest waits.
+    @MainActor
+    private final class RunningPred {
+        let job: PredJob
+        weak var session: Session?
+        weak var engine: CoreEngine?
+        let seq: Int
+        init(_ p: PendingPred) {
+            job = p.job
+            session = p.session
+            engine = p.engine
+            seq = p.seq
+        }
+    }
+    private var predRunning: RunningPred?
+    private var predQueued: PendingPred?
+    /// Jobs handed to the runner so far (test hook, like `rerankTaken`).
+    private(set) var predTaken = 0
+    /// `CoreEngine.predTake`, `PredJob.apply(on:)` and the free: the tests replace them like `rerankTake`, `rerankApply` and `rerankFree`.
+    var predFree: @Sendable (OpaquePointer) -> Void = { shanjie_pred_free($0) }
+    var predTake: (CoreEngine, @escaping @Sendable (OpaquePointer) -> Void) -> (PredJob?, Int32) = { $0.predTake(free: $1) }
+    var predApply: (PredJob, CoreEngine) -> CoreResult = { $0.apply(on: $1) }
+    /// docs/spec/macos-shell.md §14.3: how long a row waits for its job (ms) before it is hidden, and how the timer is made. The tests replace the second one
+    /// to fire it by hand; a timer that fires after the wait ended (or after another one began) finds `predWaitGen` changed and does nothing.
+    var predWaitMS = 100
+    var predSchedule: (Int, @escaping @MainActor @Sendable () -> Void) -> Void = { ms, fire in
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(ms)) { MainActor.assumeIsolated { fire() } }
+    }
+    /// The waiting state: set when an output took a new job, ended by a row (or window, or hint) in an output, by an output that took none while nothing is owed
+    /// any more, by the timer, and by anything that draws or hides the panel. While it is set the row on screen is the previous one and clicks on it send nothing.
+    private(set) var predWaitGen = 0
+    private(set) var predWaiting = false
+    private var predWaitSeq = 0
+    /// Whether the panel shows a passive prediction row now (no window, no entered row, no hint).
+    private(set) var rowShown = false
+    /// docs/spec/macos-shell.md §14.5: set when an output hid the row while a job was still coming, so that the job's apply that draws it again is counted a flicker.
+    var flickerArmed = false
     /// Jobs taken from the core; the tests compare it with the frees.
     private(set) var rerankTaken = 0
     /// Frees a job; every wrapper calls it once from its deinit. The tests count here.
@@ -1027,6 +1103,9 @@ public final class Shell {
     /// `Shell.shipsAbbreviation`, which the tests read.
     /// `halfPunctStore`: the 部分符號使用半形 switch and its 27-bit symbol mask (docs/spec/keys-and-composition.md §8.1). The default (in
     /// memory, off) is for the tests; the app passes its own.
+    /// `predictionAsyncStore`, `predRunner`: the diagnostic preferences of the prediction row's background mode and the timing log, and the runner of its jobs
+    /// (docs/spec/macos-shell.md §14). The defaults (in memory with the background mode off, so the synchronous behaviour every other test rig expects; the
+    /// app's queue runner) are for the tests; the app passes the `defaults`-backed store (absent means on) and `QueuePredRunner`.
     public init(resources: URL, panel: CandidatePanel, isSecureInput: @escaping () -> Bool,
                 layoutStore: LayoutStore, learningDirectory: URL?, dialogs: LearningDialogs,
                 demoteStore: DemoteStore, predictionStore: PredictionStore, abbreviationStore: AbbreviationStore, englishStore: EnglishStore, acgPackStore: AcgPackStore, quotePackStore: QuotePackStore,
@@ -1048,8 +1127,12 @@ public final class Shell {
                 englishNotice: EnglishNoticePanel? = nil,
                 diagLogStore: DiagLogStore = MemoryDiagLogStore(),
                 flagsCounter: @escaping () -> UInt32 = { 0 },
-                halfPunctStore: HalfPunctStore = MemoryHalfPunctStore()) {
+                halfPunctStore: HalfPunctStore = MemoryHalfPunctStore(),
+                predictionAsyncStore: PredictionAsyncStore = MemoryPredictionAsyncStore(),
+                predRunner: PredRunner = QueuePredRunner()) {
         self.resources = resources
+        self.predictionAsyncStore = predictionAsyncStore
+        self.predRunner = predRunner
         diag = DiagLog(store: diagLogStore)
         self.flagsCounter = flagsCounter
         self.shiftToggleStore = shiftToggleStore
@@ -1525,6 +1608,80 @@ public final class Shell {
         }
     }
 
+    // MARK: the prediction row's jobs (docs/spec/macos-shell.md §14)
+
+    /// A job taken for `session` from `engine` runs now, or waits if another is running (only the latest waits), like `enqueueRerank`.
+    func enqueuePred(_ job: PredJob, session: Session, engine: CoreEngine, seq: Int) {
+        predTaken += 1
+        let pending = PendingPred(job: job, session: session, engine: engine, seq: seq)
+        if predRunning != nil { predQueued = pending } else { startPred(pending) }
+    }
+
+    private func startPred(_ p: PendingPred) {
+        let slot = RunningPred(p)
+        predRunning = slot
+        predRunner.run(slot.job) { [weak self, slot] code in
+            self?.predFinished(slot, code: code)
+        }
+    }
+
+    /// On the main thread once run returned. Applied only while the session still owns the composition and the engine is still the current one (weak references compared
+    /// with ===); the core's generation and owed flag are the second line (code 5).
+    private func predFinished(_ slot: RunningPred, code: Int32) {
+        guard predRunning === slot else { return }
+        defer {
+            predRunning = nil
+            if let next = predQueued {
+                predQueued = nil
+                startPred(next)
+            }
+        }
+        guard code == 0 else {
+            Log.shell.error("shanjie_pred_run failed, code \(code)")
+            return
+        }
+        guard let session = slot.session, session === owner, let engine = slot.engine, engine === self.engine else { return }
+        session.applyPredJob(slot.job, seq: slot.seq, on: engine)
+    }
+
+    /// A rebuilt or swapped engine: the one waiting job is the old engine's and goes; one running is not applied (`predFinished` finds another engine).
+    private func dropPredJobs() {
+        predQueued = nil
+        predWaiting = false
+        predWaitGen += 1
+    }
+
+    /// Whether any job of the prediction row is with the runner or waiting for it (`flicker` is defined on it).
+    var predJobComing: Bool { predRunning != nil || predQueued != nil }
+
+    /// An output took a new job: the wait (re)starts for `seq`, with a timer of `predWaitMS`. The previous row stays drawn meanwhile (`Session.apply`).
+    func beginPredWait(seq: Int) {
+        predWaitGen += 1
+        predWaiting = true
+        predWaitSeq = seq
+        let gen = predWaitGen
+        predSchedule(predWaitMS) { [weak self] in self?.predWaitFired(gen) }
+    }
+
+    func endPredWait() {
+        guard predWaiting else { return }
+        predWaiting = false
+        predWaitGen += 1
+    }
+
+    /// The timer: still the wait it was made for (nothing ended it, no newer job restarted it), so the row is hidden. A later apply that draws it is not a flicker.
+    private func predWaitFired(_ gen: Int) {
+        guard predWaiting, predWaitGen == gen else { return }
+        let hid = rowShown
+        let seq = predWaitSeq
+        predWaiting = false
+        predWaitGen += 1
+        guard hid else { return }
+        hideCandidates()
+        predLog.timeoutHide(seq)
+        predLog.row(seq, drawn: false)
+    }
+
     /// The settings switch (docs/spec/lexicon-and-packs.md §4.2; it is not in the menu): the pack is part of the lexicon, so the engine is built again, in the
     /// background (`packsChanged`); the choice is stored at once, the composition is left alone and the new engine takes over when it ends. Same value: nothing happens.
     func setAcgPack(_ on: Bool) {
@@ -1616,6 +1773,7 @@ public final class Shell {
         if let dropped = rerankPending { Timing.end(dropped.job.timingSeq, 4) }
 #endif
         rerankPending = nil  // the old engine's; one still running is not applied (its engine is gone)
+        dropPredJobs()
         loadedPackMask = 0
         engineRequested = nil
         engineAllLoaded = false
@@ -1662,6 +1820,17 @@ public final class Shell {
         if case .failed(let c) = e.setPrediction(predictionOn) {
             Log.shell.error("shanjie_engine_set_prediction failed, code \(c)")
         }
+        // docs/spec/macos-shell.md §14.1: the row in the background, from the diagnostic preference as it reads now (absent means on), every engine: the core starts
+        // synchronous. The timing log's switch is read here too, and its first line says which of the three ways this engine computes the row.
+        let asyncOn = predictionAsyncStore.predictionAsync ?? true
+        predictionAsyncOn = asyncOn
+        let asyncCode = e.setPredAsync(asyncOn)
+        if asyncCode != 0 {
+            predictionAsyncOn = false
+            Log.shell.error("shanjie_engine_set_pred_async failed, code \(asyncCode)")
+        }
+        predLog.configure(enabled: predictionAsyncStore.predictionTimingLog == true, file: predictionAsyncStore.predictionTimingLogFile)
+        predLog.mode(!predictionOn ? "off" : predictionAsyncOn ? "background" : "sync")
         // A rebuilt engine (layout, word pack) starts with the core's default, so this is sent every time (docs/spec/prediction.md §6).
         if case .failed(let c) = e.setAbbreviation(abbreviationOn) {
             Log.shell.error("shanjie_engine_set_abbreviation failed, code \(c)")
@@ -1808,6 +1977,7 @@ public final class Shell {
 #endif
         rerankLevels = 0
         rerankPending = nil
+        dropPredJobs()
         guard let e = CoreEngine.adopt(result.takeEngine()) else { return }
         setUp(e, result)
         installNanos.append(DispatchTime.now().uptimeNanoseconds - start)
@@ -1844,6 +2014,8 @@ public final class Shell {
         shownVertical = vertical
         candidateSelected = selected
         hintShown = false
+        rowShown = selected < 0 && !list.isEmpty
+        endPredWait()
         panel.show(list, notes: notes, selected: selected, columns: columns, first: first, total: total, vertical: vertical,
                    lineRect: lineRect, appearance: appearance, glassTint: glassTint)
     }
@@ -1857,6 +2029,8 @@ public final class Shell {
         shownVertical = candidateVertical ? VerticalLayout.predictions : 0
         candidateSelected = -1
         hintShown = true
+        rowShown = false
+        endPredWait()
         panel.showHint(Self.englishRunHint, vertical: shownVertical, lineRect: lineRect, appearance: appearance, glassTint: glassTint)
     }
 
@@ -1866,6 +2040,8 @@ public final class Shell {
         hintShown = false
         shownVertical = 0
         candidateSelected = -1
+        rowShown = false
+        endPredWait()
         panel.hide()
     }
 
@@ -2153,6 +2329,8 @@ public final class Session {
     public func candidateSelected(at i: Int) -> Bool {
         // The hint is on the panel, not a list: a click on it picks nothing and never reaches the core.
         guard shell.owner === self, let engine = shell.engine, !shell.hintShown else { return false }
+        // docs/spec/macos-shell.md §14.3: while the row on screen is the previous one, waiting for its job, a click on it picks nothing (the row it shows is not the engine's).
+        if shell.predWaiting && shell.rowShown { return true }
         applyLearningGate(engine)
         switch engine.pick(UInt32(truncatingIfNeeded: i)) {
         case .ok(let o): apply(o)
@@ -2325,6 +2503,39 @@ public final class Session {
         }
     }
 
+    /// docs/spec/macos-shell.md §14.2: a finished job of the prediction row, for the engine it was taken from (the shell checked that it is current). 0 shows the
+    /// snapshot (the row) like any output, for the key `seq` the job belongs to; 5 changes nothing and does not end the wait (what is on screen is decided by the call
+    /// that made the job stale); anything else (4: the engine has reset itself) is handled like a failed key.
+    func applyPredJob(_ job: PredJob, seq: Int, on engine: CoreEngine) {
+        switch shell.predApply(job, engine) {
+        case .ok(let o):
+            apply(o, seq: seq)
+            // The output hid the row while this job was still coming, and the job brings it back: the flicker of docs/spec/macos-shell.md §14.5.
+            if shell.flickerArmed, shell.rowShown {
+                shell.predLog.flicker(seq)
+                shell.flickerArmed = false
+            }
+        case .failed(let c) where c == SHANJIE_NO_CHANGE: break
+        case .failed(let c): _ = fail(c)
+        }
+    }
+
+    private enum PredTake { case none, took, failed }
+
+    /// docs/spec/macos-shell.md §14.2: the job the output just applied left, if any (only with the background mode on), goes to the prediction runner. A non-zero take
+    /// is handled like apply's 4.
+    private func takePred(seq: Int) -> PredTake {
+        guard shell.predictionAsyncOn, let engine = shell.engine else { return .none }
+        let (job, code) = shell.predTake(engine, shell.predFree)
+        if code != 0 {
+            _ = fail(code)
+            return .failed
+        }
+        guard let job else { return .none }
+        shell.enqueuePred(job, session: self, engine: engine, seq: seq)
+        return .took
+    }
+
     /// docs/spec/semantic-rerank.md §8.1: the job the output just applied left, if any, goes to the shell's runner. A non-zero take is handled like
     /// apply's 4: composition and panel cleared, only the code logged.
     private func takeRerank() {
@@ -2375,6 +2586,8 @@ public final class Session {
         defer { Timing.keyEnd(timingKey) }
 #endif
         guard let engine = shell.engine else { return false }
+        let predSeq = shell.predLog.key()  // docs/spec/macos-shell.md §14.5: the key's number and the moment it reached the core
+        shell.flickerArmed = false
         let bundle = client.bundleIdentifier  // a synchronous IPC: read once, for the gate and the left context's terminal check
         self.bundle = bundle
         let paused = applyLearningGate(engine, bundle: bundle)
@@ -2397,7 +2610,8 @@ public final class Session {
             // handled 0 with nothing to commit is a pure pass-through (docs/spec/keys-and-composition.md §4.1 rules 1 and 22): the
             // core's state is unchanged, so the client is not touched either. The app inserts or moves
             // the cursor by itself then, so p is unknown (docs/spec/english-mixed.md §9).
-            if o.handled || !o.commit.isEmpty { apply(o) }
+            if o.handled || !o.commit.isEmpty { apply(o, seq: predSeq) }
+            if shell.predLog.enabled, let n = engine.predCatchUps() { shell.predLog.catchUps(predSeq, n) }
             if !o.handled { spacingPrev = nil }
             return o.handled
         case .failed(let c):
@@ -2418,10 +2632,11 @@ public final class Session {
 
     /// docs/spec/macos-shell.md §4: commit first, then the preedit (single underline with a thick one over the open English run, caret at
     /// cursor_utf16), then the candidates.
-    private func apply(_ o: CoreOutput) {
+    private func apply(_ o: CoreOutput, seq: Int? = nil) {
 #if SHANJIE_TIMING
         Timing.applyHit(0)
 #endif
+        let seq = seq ?? shell.predLog.seq
         shell.composingCursor = Int(o.cursorUTF16)
         if !o.commit.isEmpty {
             var text = o.commit
@@ -2446,10 +2661,27 @@ public final class Session {
             clearMarkedText()
         }
         shell.composing = !o.preedit.isEmpty
+        shell.predLog.marked(seq)
+        // docs/spec/macos-shell.md §14.2: the job this output left (the row is owed: the output carries none) goes to the prediction runner before the panel is
+        // decided, because the decision depends on whether one is coming.
+        let took = takePred(seq: seq)
+        if took == .failed { return }
         // docs/spec/english-mixed.md §4.6: an open English run has no candidates, so the hint takes the window's place.
         let hint = o.candidates.isEmpty && o.englishRunLength > 0
-        if o.candidates.isEmpty && !hint || hidesFirstSyllableRow(o) {
+        // docs/spec/macos-shell.md §14.3: waiting for a row, an output without one leaves the previous row drawn (inert) when it took a new job, and when it took none
+        // but the core still owes the row (a key it ate, a setting that changes the look): the job in hand applies later and draws the row. Anything else decides
+        // the panel as ever (an output with a row, a window or a hint; nothing owed any more).
+        let rowless = o.candidates.isEmpty && !hint
+        let keeps = rowless && (took == .took ? shell.rowShown : shell.predWaiting && shell.engine?.predPending() == true)
+        if keeps {
+            // the row on screen stays
+        } else if rowless || hidesFirstSyllableRow(o) {
+            let hadRow = shell.rowShown, waiting = shell.predWaiting
             shell.hideCandidates()
+            if hadRow {
+                shell.predLog.row(seq, drawn: false)
+                if waiting && shell.predJobComing { shell.flickerArmed = true }
+            }
         } else {
             let cursor = Int(o.cursorUTF16)
             if hint {
@@ -2474,8 +2706,10 @@ public final class Session {
                 }
                 shell.showCandidates(o.candidates, selected: o.selected, columns: o.columns, first: o.first, total: o.total,
                                      vertical: o.vertical, lineRect: rect, appearance: client.appearance)
+                if shell.rowShown { shell.predLog.row(seq, drawn: true) }
             }
         }
+        if took == .took { shell.beginPredWait(seq: seq) }
         takeRerank()
     }
 

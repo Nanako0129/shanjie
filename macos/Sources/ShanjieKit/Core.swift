@@ -75,7 +75,7 @@ final class SharedParts: @unchecked Sendable {
 /// and only the main thread calls it afterwards.
 @MainActor
 final class CoreEngine {
-    /// fileprivate, not private: only `RerankJob.apply(on:)` in this file reads it.
+    /// fileprivate, not private: only `RerankJob.apply(on:)` and `PredJob.apply(on:)` in this file read it.
     fileprivate let handle: OpaquePointer
     private let free: @Sendable (OpaquePointer) -> Void
 
@@ -168,6 +168,34 @@ final class CoreEngine {
         let code = shanjie_engine_rerank_take(handle, &job)
         guard code == 0 else { return (nil, code) }
         return (job.map { RerankJob($0, free: free) }, 0)
+    }
+
+    /// docs/spec/prediction.md §12.2: whether `key`, `pick` and the rerank apply leave the prediction row to a job (the core's default is off, which computes it inside
+    /// the call). Sent to every engine `Shell.setUp` makes, with the value of the preference read when the engine was built. The C code.
+    func setPredAsync(_ on: Bool) -> Int32 { shanjie_engine_set_pred_async(handle, on ? 1 : 0) }
+
+    /// docs/spec/prediction.md §12.3: whether the prediction row is owed (planned, not applied, caught up or cleared). `nil` on a non-zero code (logged; then
+    /// nothing is owed as far as the shell knows).
+    func predPending() -> Bool? {
+        var pending: UInt32 = 0
+        let code = shanjie_engine_pred_pending(handle, &pending)
+        if code != 0 { Log.shell.error("shanjie_engine_pred_pending failed, code \(code)") }
+        return code == 0 ? pending != 0 : nil
+    }
+
+    /// docs/spec/prediction.md §12.4: how many times the core computed an owed row itself since it was made (the timing log records it). `nil` on a non-zero code.
+    func predCatchUps() -> UInt64? {
+        var count: UInt64 = 0
+        return shanjie_engine_pred_catch_ups(handle, &count) == 0 ? count : nil
+    }
+
+    /// docs/spec/prediction.md §12.2: the job of the last plan, once; `(nil, 0)` when there is none, `(nil, code)` on a non-zero code (`*job` is NULL then). The job is
+    /// wrapped at once, like `rerankTake`.
+    func predTake(free: @escaping @Sendable (OpaquePointer) -> Void) -> (PredJob?, Int32) {
+        var job: OpaquePointer?
+        let code = shanjie_engine_pred_take(handle, &job)
+        guard code == 0 else { return (nil, code) }
+        return (job.map { PredJob($0, free: free) }, 0)
     }
 
     /// s3e: replace the punctuation alternatives; 0 on success, 2 on an invalid table (kept as before).
@@ -382,5 +410,31 @@ public final class RerankJob: @unchecked Sendable {
     @MainActor func apply(on engine: CoreEngine) -> CoreResult {
         var out: UnsafeMutablePointer<ShanjieOutput>?
         return CoreEngine.take(shanjie_engine_rerank_apply(engine.handle, job, &out), out)
+    }
+}
+
+/// One job of the prediction row (docs/spec/prediction.md §12.2, docs/spec/c-abi.md §5.5), in the shape of `RerankJob` and under the same three invariants:
+/// one run, on one thread, by the shell's runner; `apply(on:)` only after `run()` returned (the runner hands the code back through
+/// `DispatchQueue.main.async`); freed only in `deinit`, exactly once. It holds the typed text (the keys of the composition), so it is not
+/// `CustomStringConvertible` and is never logged (R2).
+public final class PredJob: @unchecked Sendable {
+    private let job: OpaquePointer
+    private let free: @Sendable (OpaquePointer) -> Void
+
+    fileprivate init(_ job: OpaquePointer, free: @escaping @Sendable (OpaquePointer) -> Void) {
+        self.job = job
+        self.free = free
+    }
+
+    deinit { free(job) }
+
+    /// `shanjie_pred_run`, off the main thread: 0, or 4 (caught panic; nothing touched, no result kept).
+    nonisolated func run() -> Int32 { shanjie_pred_run(job) }
+
+    /// `shanjie_engine_pred_apply` on the main thread: `.ok` with the snapshot that carries the row, `.failed(5)` when the row is not owed for this job any more
+    /// (a key or setting caught it up or cleared it, or it was applied), `.failed(4)` internal (the engine has reset itself).
+    @MainActor func apply(on engine: CoreEngine) -> CoreResult {
+        var out: UnsafeMutablePointer<ShanjieOutput>?
+        return CoreEngine.take(shanjie_engine_pred_apply(engine.handle, job, &out), out)
     }
 }
