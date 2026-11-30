@@ -1043,7 +1043,7 @@ mod tests {
     fn early_inertia_timer_wakeup_returns_remaining_until_deadline() {
         let mut pr: Presentation<u32> = Presentation::default();
         assert_eq!(pr.inertia_check(1000), InertiaCheck::Inactive);
-        assert_eq!(pr.resolve(RowAction::KeepWaitingOrHide, true, 1000), ApplyEffect::RetainInert);
+        assert!(matches!(pr.resolve(RowAction::KeepWaitingOrHide, true, 1000), ApplyEffect::RetainInert));
         // Win32 SetTimer firing 4 ms early must report Remaining(4) and keep the deadline armed.
         assert_eq!(pr.inertia_check(1096), InertiaCheck::Remaining(4));
         assert!(pr.inertia_armed());
