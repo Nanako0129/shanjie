@@ -46,7 +46,7 @@ mod win_tests {
     };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateDirectoryW, CreateFileW, CreateHardLinkW, CreateSymbolicLinkW, FileBasicInfo,
-        GetFileInformationByHandle, ReOpenFile, SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        GetFileInformationByHandle, SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
         FILE_APPEND_DATA, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, FILE_BASIC_INFO,
         FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
         FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA,
@@ -881,17 +881,38 @@ mod win_tests {
         assert!(pin_raw != INVALID_HANDLE_VALUE, "step2 CreateFileW dir pin failed: gle={}", unsafe { GetLastError() });
         let pin = OwnedHandle(pin_raw);
 
-        // Step 3: ReOpenFile on pinned dir handle with WRITE_DAC | WRITE_OWNER | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | READ_CONTROL.
+        // Step 3: while `pin` stays open without FILE_SHARE_DELETE, open write handle via CreateFileW and verify identical NTFS File ID.
+        let mut pin_info: BY_HANDLE_FILE_INFORMATION = unsafe { zeroed() };
+        assert!(
+            unsafe { GetFileInformationByHandle(pin.0, &mut pin_info) } != 0,
+            "step3 GetFileInformationByHandle(pin) failed: gle={}",
+            unsafe { GetLastError() }
+        );
         let write_raw = unsafe {
-            ReOpenFile(
-                pin.0,
+            CreateFileW(
+                dir_w.as_ptr(),
                 WRITE_DAC | WRITE_OWNER | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | READ_CONTROL,
                 FILE_SHARE_READ | FILE_SHARE_WRITE,
+                ptr::null(),
+                OPEN_EXISTING,
                 FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                ptr::null_mut(),
             )
         };
-        assert!(write_raw != INVALID_HANDLE_VALUE, "step3 ReOpenFile dir failed: gle={}", unsafe { GetLastError() });
+        assert!(write_raw != INVALID_HANDLE_VALUE, "step3 CreateFileW write handle failed: gle={}", unsafe { GetLastError() });
         let write_h = OwnedHandle(write_raw);
+        let mut write_info: BY_HANDLE_FILE_INFORMATION = unsafe { zeroed() };
+        assert!(
+            unsafe { GetFileInformationByHandle(write_h.0, &mut write_info) } != 0,
+            "step3 GetFileInformationByHandle(write_h) failed: gle={}",
+            unsafe { GetLastError() }
+        );
+        assert!(
+            pin_info.dwVolumeSerialNumber == write_info.dwVolumeSerialNumber
+                && pin_info.nFileIndexHigh == write_info.nFileIndexHigh
+                && pin_info.nFileIndexLow == write_info.nFileIndexLow,
+            "step3 NTFS File ID mismatch between pinned dir handle and write handle"
+        );
 
         // Step 4: SetSecurityInfo(DACL | PROTECTED_DACL | LABEL) with S:(ML;;NRNW;;;ME).
         let full_sddl = format!("D:P(A;OICI;FA;;;{sid})(A;OICI;FA;;;SY)S:(ML;;NRNW;;;ME)");

@@ -25,7 +25,7 @@
 //! Windows (docs/spec/windows-tip.md §2.5): protected DACL (`TokenUser` + `SYSTEM`), Mandatory
 //! Integrity Label `S:(ML;;NRNW;;;ME)`, `FILE_ATTRIBUTE_NOT_CONTENT_INDEXED`, two-step zero-TOCTOU
 //! directory pinning (`dir_handle` without `FILE_SHARE_DELETE`) and file load/quarantine via
-//! `ReOpenFile` and `SetFileInformationByHandle` (`FileRenameInfoEx` / `FileDispositionInfoEx`).
+//! NTFS File-ID-verified `CreateFileW` and `SetFileInformationByHandle` (`FileRenameInfoEx` / `FileDispositionInfoEx`).
 #![cfg_attr(not(any(unix, windows)), allow(dead_code, unused_imports))]
 
 use crate::learn::{context_key, is_han, is_single, single_key_ok, EN_PREFIX, FINE_SEP, Record, GLOBAL, NEWWORD, NEWWORD_MAX, NEWWORD_MIN, NEXT_PREFIX, SENTINEL};
@@ -401,7 +401,7 @@ mod win {
     };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateDirectoryW, CreateFileW, FileBasicInfo, FileDispositionInfo, FileDispositionInfoEx, FileRenameInfo,
-        FileRenameInfoEx, FlushFileBuffers, GetFileInformationByHandle, GetFileType, ReOpenFile, ReadFile,
+        FileRenameInfoEx, FlushFileBuffers, GetFileInformationByHandle, GetFileType, ReadFile,
         SetFileInformationByHandle, WriteFile, BY_HANDLE_FILE_INFORMATION, CREATE_NEW, DELETE, FILE_APPEND_DATA,
         FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_NOT_CONTENT_INDEXED,
         FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO, FILE_DISPOSITION_FLAG_DELETE,
@@ -823,9 +823,10 @@ mod win {
         }
     }
 
-    fn reopen_handle(h: HANDLE, access: u32, share: u32, flags: u32) -> Result<OwnedHandle, StoreError> {
-        // SAFETY: `h` is an open file/directory handle.
-        OwnedHandle::new(unsafe { ReOpenFile(h, access, share, flags) })
+    fn same_file_id(a: &BY_HANDLE_FILE_INFORMATION, b: &BY_HANDLE_FILE_INFORMATION) -> bool {
+        a.dwVolumeSerialNumber == b.dwVolumeSerialNumber
+            && a.nFileIndexHigh == b.nFileIndexHigh
+            && a.nFileIndexLow == b.nFileIndexLow
     }
 
     fn verify_dir_component(p: &Path) -> Result<bool, StoreError> {
@@ -1025,7 +1026,7 @@ mod win {
     impl LearnStore {
         /// Creates `dir` without traversing reparse points, pins it against rename/delete,
         /// checks ownership (`TokenUser || TokenOwner`), tightens DACL + Mandatory Label +
-        /// `FILE_ATTRIBUTE_NOT_CONTENT_INDEXED` via `ReOpenFile`, then loads `FILE`.
+        /// `FILE_ATTRIBUTE_NOT_CONTENT_INDEXED` via NTFS File-ID-verified `CreateFileW`, then loads `FILE`.
         pub fn open(dir: &Path) -> Result<(LearnStore, Vec<Record>, Opened), StoreError> {
             let abs_dir = absolute_path(dir)?;
             let tok = TokenIdentity::current()?;
@@ -1061,13 +1062,29 @@ mod win {
                 return Err(StoreError::Ownership);
             }
 
-            // Step 2: elevate on the exact same directory object via `ReOpenFile` (zero TOCTOU).
-            let write_handle = reopen_handle(
-                dir_handle.raw(),
+            // Step 2: while `dir_handle` remains open and pinned without `FILE_SHARE_DELETE`, open a
+            // write handle via `CreateFileW` and verify identical NTFS File ID, type, attributes and owner (zero TOCTOU).
+            let write_handle = open_handle_raw(
+                &abs_dir,
                 WRITE_DAC | WRITE_OWNER | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | READ_CONTROL,
                 FILE_SHARE_READ | FILE_SHARE_WRITE,
+                OPEN_EXISTING,
                 FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-            )?;
+                None,
+            )
+            .map_err(|_| StoreError::Io)?;
+            // SAFETY: `write_handle` is a valid open handle.
+            if unsafe { GetFileType(write_handle.raw()) } != FILE_TYPE_DISK {
+                return Err(StoreError::Io);
+            }
+            let write_info = file_info(write_handle.raw())?;
+            if !same_file_id(&info, &write_info)
+                || (write_info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0
+                || (write_info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                || !is_handle_owned_by_us(write_handle.raw(), &tok)?
+            {
+                return Err(StoreError::Io);
+            }
             dir_sd.apply_to_handle(write_handle.raw())?;
             set_not_content_indexed(write_handle.raw())?;
             drop(write_handle);
@@ -1113,7 +1130,7 @@ mod win {
             let bytes = if file_len <= MAX_BYTES { read_capped(h.raw(), MAX_BYTES + 1)? } else { Vec::new() };
             let mut lines = bytes.split(|&b| b == b'\n');
             if file_len > MAX_BYTES || bytes.len() as u64 > MAX_BYTES || lines.next() != Some(HEADER.as_bytes()) {
-                self.quarantine(h, tok)?;
+                self.quarantine(h, &info, tok)?;
                 return Ok((Vec::new(), Opened::Corrupt));
             }
             let (mut records, mut skipped) = (Vec::<Record>::new(), 0);
@@ -1134,16 +1151,33 @@ mod win {
             Ok((records, Opened::Loaded { skipped }))
         }
 
-        /// Step 2 of load: elevates the verified file handle via `ReOpenFile`, tightens its DACL,
-        /// Mandatory Label and `FILE_ATTRIBUTE_NOT_CONTENT_INDEXED`, closes the original read handle,
+        /// Step 2 of load: while `h` remains open, opens a write/delete handle via `CreateFileW`
+        /// and verifies identical NTFS File ID, type, attributes, link count and owner (zero TOCTOU),
+        /// tightens its DACL, Mandatory Label and `FILE_ATTRIBUTE_NOT_CONTENT_INDEXED`, closes `h`,
         /// and atomically renames the file to `CORRUPT` via `FileRenameInfoEx`.
-        fn quarantine(&self, h: OwnedHandle, tok: &TokenIdentity) -> Result<(), StoreError> {
-            let qh = reopen_handle(
-                h.raw(),
+        fn quarantine(&self, h: OwnedHandle, h_info: &BY_HANDLE_FILE_INFORMATION, tok: &TokenIdentity) -> Result<(), StoreError> {
+            let qh = open_handle_raw(
+                &self.abs_dir.join(FILE),
                 DELETE | WRITE_DAC | WRITE_OWNER | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | READ_CONTROL,
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                FILE_FLAG_OPEN_REPARSE_POINT,
-            )?;
+                OPEN_EXISTING,
+                FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+                None,
+            )
+            .map_err(|_| StoreError::Io)?;
+            // SAFETY: `qh` is a valid open handle.
+            if unsafe { GetFileType(qh.raw()) } != FILE_TYPE_DISK {
+                return Err(StoreError::Io);
+            }
+            let q_info = file_info(qh.raw())?;
+            if !same_file_id(h_info, &q_info)
+                || (q_info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0
+                || (q_info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                || q_info.nNumberOfLinks != 1
+                || !is_handle_owned_by_us(qh.raw(), tok)?
+            {
+                return Err(StoreError::Io);
+            }
             let file_sd = SecurityDesc::from_sddl(&tok.file_sddl()?)?;
             file_sd.apply_to_handle(qh.raw())?;
             set_not_content_indexed(qh.raw())?;
