@@ -933,6 +933,10 @@ PROFILES2 = ["chat", "formal"]
 # cell's included, with `+t3` after the reading marks. A version without the key has no mark, and each refuses the other form.
 # A version that also ships colloquial sandhi on the same switch (docs/spec/decoder.md §6.6, §8.7) has `"colloq_sandhi": True` besides `"tone3": True`: the mark
 # is then `+t3c`. `+t3` (a version with `"tone3"` alone) and `+t3c` refuse each other like the rest.
+# A version that ships the word-boost table (docs/spec/decoder.md §4.8; its data/lexicon/word-boost.tsv is in the export) has `"word_boost": True`: the CLI
+# and the replay then mark every tag (the replay-setting cell's included) `+wb:{wb8}` (the first 8 hex of that file) right after the reading marks, before the
+# sandhi mark. A version without the key has no mark, and each refuses the other form; a mark with a value (`+wb:{wb8}:b<V>`, the evaluation-only
+# `--word-boost V`) is no shipping setting and is refused by both.
 # The App also learns locally, re-ranks asynchronously after every key, takes the context from the text field: the CLI does none of that.
 VERSIONS2 = {
     "v0.4.0": {"release": "v0.4.0", "flags": ["--context", "--packs", "acg"], "tinylm": False, "tag": "+ctx+acg"},
@@ -1050,6 +1054,12 @@ def setup_models(ver, spec, td):
         if not os.path.isfile(f):
             die(f"{ver.label}: the export has no data/lexicon/std-exempt.tsv (the version has \"reading\": True)")
         ver.rx8 = sha_file(f)[:8]
+    ver.wb8 = ""
+    if spec.get("word_boost"):
+        f = os.path.join(ver.dir, "data", "lexicon", "word-boost.tsv")
+        if not os.path.isfile(f):
+            die(f"{ver.label}: the export has no data/lexicon/word-boost.tsv (the version has \"word_boost\": True)")
+        ver.wb8 = sha_file(f)[:8]
 
 
 def ship_flags(ver, anchor):
@@ -1079,9 +1089,11 @@ def colloq_tag(ver, prof):
 
 def reading_tag(ver):
     """`+rd+rx:<sha8 of std-exempt.tsv>+rm`, the last marks of every setting's tag of a `"reading"` version (docs/spec/decoder.md §5; `+rm` is the reading-mass rule),
-    then `+rn` for a `"reading_norm"` version (the syllable normalisation), else ""; then the sandhi mark (`tone3_tag`)."""
+    then `+rn` for a `"reading_norm"` version (the syllable normalisation), else ""; then `+wb:<sha8 of word-boost.tsv>` for a `"word_boost"` version
+    (the word-boost table, docs/spec/decoder.md §4.8); then the sandhi mark (`tone3_tag`)."""
     rd = f"+rd+rx:{ver.rx8}+rm" + ("+rn" if ver.spec.get("reading_norm") else "") if getattr(ver, "rx8", "") else ""
-    return rd + tone3_tag(ver.spec)
+    wb = f"+wb:{ver.wb8}" if getattr(ver, "wb8", "") else ""
+    return rd + wb + tone3_tag(ver.spec)
 
 
 def tone3_tag(spec):

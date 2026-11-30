@@ -4,7 +4,7 @@
 //! shanjie-replay (--rows FILE | --dev N) [--profile chat|formal] [--no-tinylm] [--learn off|on] [--rerank each|final]
 //!                [--learn-file FILE] [--learn-guard on|off] [--correct] [--colloquial FILE | --no-colloquial] [--no-reading-decode] [--rowstats FILE] [--keys FILE]
 //!                [--firsts FILE] [--packs LIST] [--rerank-level conservative|standard|aggressive] [--sinit-stretches FILE]
-//!                [--no-recur] [--no-pool-recur] [--no-tone3] [--key-times FILE] [--pred [--pred-async-now | --pred-async-drop]] [--lexicon-bin FILE]
+//!                [--no-recur] [--no-pool-recur] [--no-tone3] [--no-word-boost | --word-boost V] [--key-times FILE] [--pred [--pred-async-now | --pred-async-drop]] [--lexicon-bin FILE]
 //!
 //! `--lexicon-bin FILE` (measurement only, docs/spec/lexicon-binary.md §5) maps the always-on lexicon from that `.sjlx` (its source files' SHA-256 held against
 //! the checkout's data/lexicon, the folder the replay always reads) instead of building it from the text; the output is unchanged. Every run prints
@@ -39,6 +39,10 @@
 //! (`--no-recur` turns both off). `--key-times FILE` writes the microseconds of every `Engine::key` call and of each row's `set_left_context`
 //! (`cli::replay::format_key_times`); the summary line does not change.
 //!
+//! The word boost (docs/spec/decoder.md §4.8) is on when `data/lexicon/word-boost.tsv` is there (the engine reads it, as in the App): the tag then has
+//! `+wb:<first 8 hex of the file's SHA-256>` right after the reading marks. `--no-word-boost` (evaluation only, `Engine::set_word_boost(false, …)`) leaves the
+//! term and the mark out, the output of a data folder without the file; `--word-boost V` (evaluation only, V > 0, not with `--no-word-boost`, needs the
+//! file) replaces `WORD_BOOST` and the mark becomes `+wb:<sha8>:bV` off the default.
 //! Third-tone and colloquial sandhi (docs/spec/decoder.md §6.6) are on, as in the App, and the tag ends `+t3c` after the reading marks; `--no-tone3` (evaluation only,
 //! `Engine::set_tone3(false)`) turns it off and leaves the mark out.
 use cli::common::{dev_rows, format_rowstats, load_lenient, read_rows, root};
@@ -88,6 +92,8 @@ fn run() -> Result<(), String> {
     let (mut sinit_stretches, mut key_times, mut recur) = (None::<String>, None::<String>, true);
     let mut pool_recur = true;
     let mut tone3 = true;
+    // docs/spec/decoder.md §4.8: `--no-word-boost` and `--word-boost V` (both evaluation only).
+    let (mut word_boost, mut word_boost_value) = (true, None::<f64>);
     let mut pred = false;
     let (mut learn_file, mut guard) = (None::<String>, true);
     let (mut colloquial, mut no_colloquial, mut reading_decode) = (None::<String>, false, true);
@@ -130,6 +136,8 @@ fn run() -> Result<(), String> {
             "--no-colloquial" => no_colloquial = true,
             "--no-reading-decode" => reading_decode = false,
             "--no-recur" => recur = false,
+            "--no-word-boost" => word_boost = false,
+            "--word-boost" => word_boost_value = Some(val()?.parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0).ok_or("--word-boost takes a number above 0")?),
             "--no-pool-recur" => pool_recur = false,
             "--no-tone3" => tone3 = false,
             "--pred" => pred = true,
@@ -171,6 +179,9 @@ fn run() -> Result<(), String> {
             }
             _ => return Err("unknown argument".into()),
         }
+    }
+    if word_boost_value.is_some() && !word_boost {
+        return Err("--word-boost cannot be combined with --no-word-boost".into());
     }
     if cfg.pred_async != PredAsync::Off && !pred {
         return Err("--pred-async-now and --pred-async-drop need --pred".into());
@@ -257,6 +268,10 @@ fn run() -> Result<(), String> {
     e.set_learn_guard(guard);
     e.set_reading_decode(reading_decode);
     e.set_recur(recur);
+    if word_boost_value.is_some() && !e.word_boost_loaded() {
+        return Err("--word-boost needs data/lexicon/word-boost.tsv".into());
+    }
+    e.set_word_boost(word_boost, word_boost_value.unwrap_or(core::lm::WORD_BOOST));
     e.set_pool_recur(pool_recur);
     e.set_tone3(tone3).map_err(|_| "set_tone3 failed")?;
     if pred {
@@ -290,7 +305,7 @@ fn run() -> Result<(), String> {
             (true, false) => "+recur",
             (true, true) => "+recur+pr",
         },
-        e.reading_tag(),
+        e.reading_tag() + &e.word_boost_tag(),
         if tone3 { "+t3c" } else { "" },
     );
     let tag = if cfg.strict { format!("{tag}+strict") } else { tag };

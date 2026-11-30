@@ -20,8 +20,9 @@
 | `data/lexicon/demote.tsv` | 本專案自寫的降權表（目前一行），來源是使用者回報與探針 `eval/sw/sensitive-reading.txt`；不含第三方資料，收錄條件寫在檔頭 | **CC BY-SA 4.0**（與專案其他資料一致） | — |
 | `data/lexicon/names-english.txt` | 本專案自寫的名單層英文寫法（名字的英文大小寫）；不含第三方資料，格式寫在檔頭。編進核心，和 `data/english-extra.txt` 合成一張表（`docs/spec/english-mixed.md` §4.4） | **CC0 1.0** | — |
 | `data/english-extra.txt` | 本專案自寫的英文正式寫法表（ChatGPT、GitHub、macOS 等，兩百多行）；不含第三方資料，收錄規則寫在檔頭。編進核心（`docs/spec/english-mixed.md` §4.4） | **CC0 1.0** | — |
-| `data/lexicon/rerank-protect.tsv` | 本專案自寫的重排保護詞表（語意校正不得換掉的常用詞，目前 5 個）；不含第三方資料，收錄規則寫在檔頭。隨 App 內附（`Resources/rerank-protect.tsv`），核心載入詞庫時讀它 | **CC0 1.0** | — |
+| `data/lexicon/rerank-protect.tsv` | 本專案自寫的重排保護詞表（語意校正不得換掉的常用詞，目前 7 個）；不含第三方資料，收錄規則寫在檔頭。隨 App 內附（`Resources/rerank-protect.tsv`），核心載入詞庫時讀它 | **CC0 1.0** | — |
 | `data/lexicon/std-exempt.tsv` | 解碼器讀音項不扣分的 16 對（讀音，字）：詞庫 `mcbpmf-data.txt` 裡該字有兩個以上讀音、教育部《國語辭典簡編本》的第一讀音在詞庫被排在後面的 12 對，加上教育部《重編國語辭典修訂本》只給一個讀音、詞庫卻沒有它的計數的 4 對，由 `tools/std_exempt.py` 產生（只取兩部辭典單字條目的注音，原資料不散布、不在檔案內）；檔頭記詞庫與簡編本的 SHA-256。隨 App 內附（`Resources/std-exempt.tsv`），核心載入模型時讀它 | **CC BY-SA 4.0**；《國語辭典簡編本》為 CC BY-ND 3.0 臺灣（教育部，只用於決定其中 12 對讀音，資料本身不散布）；《重編國語辭典修訂本》為 CC BY-ND 3.0 臺灣（教育部，只用於決定另外 4 對，資料本身不散布） | — |
+| `data/lexicon/word-boost.tsv` | 本專案自寫的指定詞加分表（解碼器加分的學校縮寫，各列是詞、讀音、所在的層與備註）；不含第三方資料，收錄規則寫在檔頭。隨 App 與 Windows 安裝檔內附，核心建立引擎時讀它 | **CC0 1.0** | — |
 | `data/lexicon/mixed-words.tsv`、`mixed-words-sources.tsv` | 本專案自寫的中英混合詞表（CP值、SIM卡等英文接中文的詞，各列是英文、中文部分的讀音、寫法與次數，後面可以多一欄標記）與每列寫法的依據。詞取自台灣公開論壇裡英文詞後面常接的中文詞（只取詞與次數，不含原文），寫法對照中文維基百科的條目標題；單一字母開頭的字母詞（T恤、K書）也取自同一份論壇的計數。`mixed-words.tsv` 隨 App 內附 | **CC0 1.0** | — |
 | `data/lexicon/digits.tsv` | 數字語境的計數表：由 `tools/build_digits.py` 從中文維基百科 2026-10-01 dump 的前 200,000 篇條目（zh-tw 轉換）與口語語料（Mozilla Common Voice、Tatoeba 的句子）數出詞與數字串前後相接的次數；不含合成句、不含私人對話資料。隨 App 內附 | **CC BY-SA 4.0** | Wikipedia contributors、Tatoeba contributors |
 | `data/lexicon/english.tsv` | 「英文或注音」比較用的計數表：由 `tools/build_english.py` 從和通語同一批語料（中文維基百科 2026-10-01 dump 的前 200,000 篇條目、Mozilla Common Voice 與 Tatoeba 的句子、gpt-oss-120b 產生的台灣口語合成句、g0v Slack `#rand0m` 頻道的公開訊息、台灣公開論壇的文章與推文）數出夾在中文旁的英文字串、它前面的詞與英文字串的次數，加上字母三元組與長度的詞型計數；只有字串與次數，不含原文。隨 App 內附 | **CC BY-SA 4.0**（來源同 `data/lm/bigram.sjlm`） | Wikipedia contributors、Tatoeba contributors |
@@ -97,7 +98,7 @@
 | `eval/dev/acg/recent.txt` | 2026 年作品與角色名 23 個的中文維基百科條目，逐一對照條目確認；讀音由 `tools/readings.py` 產生 | **CC BY-SA 4.0** | Wikipedia 貢獻者 |
 | `eval/dev/acg/interpunct.txt` | 動漫詞包的檢查集：從含間隔號、角色列表條目整頁的角色名依作品分層抽 40 個（固定種子 20261010；`tools/readings.py` 標 CHECK、讀音有疑義的詞不抽），加 5 個指定詞共 45 列；名字取自中文維基百科的角色列表條目（revision 記在 `acg-sources.tsv`），讀音由 `tools/readings.py` 產生 | **CC BY-SA 4.0** | Wikipedia 貢獻者 |
 | `eval/dev/names/stores.txt` | 店家檢查集：`names-stores.tsv` 每個收錄的字串與讀音一列（前文空白，共 231 列） | CC BY-SA 4.0，同 `names-add.tsv` | 同 `names-add.tsv` |
-| `eval/dev/names/schools.txt` | 學校檢查集：`names-schools.tsv` 每個收錄的字串與讀音一列（前文空白，共 1 列） | CC BY-SA 4.0，同 `names-add.tsv` | 同 `names-add.tsv` |
+| `eval/dev/names/schools.txt` | 學校檢查集：`names-schools.tsv` 每個收錄的字串與讀音一列，加上重排保護詞與指定詞加分表處理的學校縮寫各一列（基底與疊加層已有的詞；前文空白，共 22 列） | CC BY-SA 4.0，同 `names-add.tsv` | 同 `names-add.tsv` |
 | `eval/dev/names/creators.txt` | 創作者名字檢查集：`names-creators.tsv` 每個收錄的字串與讀音一列（以 \| 分隔前文、詞、讀音，前文空白）；由 `names-creators.tsv` 產生 | CC BY-SA 4.0，同 `names-add.tsv`（隨 `names-add.tsv` 散布的名稱，不是 CC0） | 同 `names-add.tsv` |
 | `eval/dev/names/names.txt` | 專有名詞檢查集：依來源分層抽 60 個名字加「酷澎」（共 61 列），名字取自 `names-add.tsv` 的來源（name-suggestion-index、中文維基、教育部名錄、`names-manual.tsv`），讀音由 `tools/readings.py`、`names-readings.tsv` 與 `names-manual.tsv` 產生 | CC BY-SA 4.0，三方標示同 `names-add.tsv`（不是 CC0） | 同 `names-add.tsv` |
 | `tools/testdata/names/*` | `tools/test_build_names.py` 的夾具：從真實的 name-suggestion-index 台灣品牌資料（`nsi-*.json`，逐筆原樣節錄）、教育部學校名錄（`moe-*.csv`，表頭與少數列原樣節錄）及 26 份政府開放資料集（`tools/testdata/names/opendata/*` 與其 `SHA256SUMS`，逐字原樣裁剪自對應資料集）節錄；測試裡的維基與 Wikidata 回應是手寫的合成資料。只供測試 | NSI 部分 BSD-3-Clause（`LICENSES/name-suggestion-index-BSD-3-Clause.txt`）；教育部名錄與 `opendata/*` 26 份開放資料夾具皆依政府資料開放授權條款第 1 版（https://data.gov.tw/license ），涵蓋 2026 年 10 月取得之教育部統計處（6089、6091）及 2026 年 11 月取得之 21 個提供機關：國營臺灣鐵路股份有限公司（33425）、內政部國土測繪中心（73233）、臺北大眾捷運股份有限公司（131734）、高雄市政府捷運工程局（102184）、衛生福利部中央健康保險署（39281、39282）、金融監督管理委員會（6041）、金融監督管理委員會證券期貨局（18419、28567、11545）、金融監督管理委員會銀行局（28775）、金融監督管理委員會保險局（7186）、文化部影視及流行音樂產業局（22213）、交通部觀光署（7777、38257）、經濟部產業發展署（6848）、臺北市市場處（121594）、臺中市政府經濟發展局（85028）、臺南市政府經濟發展局（53634）、農業部林業及自然保育署（71520）、內政部國家公園署（9963、9968）、臺南市政府（140066）、新北市政府地政局（125432）、桃園市政府地政局（46397）、臺南市政府地政局（53421） | name-suggestion-index、教育部統計處及左側政府資料開放授權條款第 1 版之 21 個提供機關 |
@@ -118,7 +119,7 @@ Windows 安裝程式裝在 `C:\Program Files\Shanjie\`。檔案本身和 macOS A
 |---|---|---|
 | 根 | `shanjie_tip.dll`、`shanjie-host.exe` | 程式碼 Apache-2.0；靜態連結進去的 Rust 標準函式庫與 `windows`、`windows-core`、`windows-sys` 等套件是 MIT 或 Apache-2.0，寫在署名檔（見下） |
 | 根 | `LICENSE` | Apache-2.0 |
-| `data\lexicon\` | `mcbpmf-data.txt`、`overlay-add.tsv`、`sandhi-add.tsv`、`names-add.tsv`、`demote.tsv`、`variant-order.tsv`、`std-exempt.tsv`、`rerank-protect.tsv`、`digits.tsv`、`mixed-words.tsv` | 各檔的列在「詞庫與詞包」 |
+| `data\lexicon\` | `mcbpmf-data.txt`、`overlay-add.tsv`、`sandhi-add.tsv`、`names-add.tsv`、`demote.tsv`、`variant-order.tsv`、`std-exempt.tsv`、`rerank-protect.tsv`、`word-boost.tsv`、`digits.tsv`、`mixed-words.tsv` | 各檔的列在「詞庫與詞包」 |
 | `data\packs\` | `acg-add.tsv`、`acg-sources.tsv`、`acg.json`、`it-add.tsv`、`it-sources.tsv`、`it.json` | 各檔的列在「詞庫與詞包」 |
 | `data\lm\` | `bigram.sjlm`、`classes.sjc`、`kn.sjkn`、`trigram.sjt3`、`trigram-chat.sjt3`、`tinylm.sjtl`、`colloquial.sjlm` | 各檔的列在「模型檔」 |
 | `LICENSES\` | `McBopomofo-MIT.txt`、`data.md`（本檔，原樣）、`name-suggestion-index-BSD-3-Clause.txt`、`colloquial-attribution.tsv`、`MOE-dict-revised-terms.txt`、`MOE-dict-concised-terms.txt`、`CC-BY-SA-4.0-attribution.txt` | 同 macOS App 的 `Resources/LICENSES/` 裡同名的檔 |

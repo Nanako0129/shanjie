@@ -74,6 +74,13 @@
  *  - data_dir must hold rerank-protect.tsv (docs/spec/lexicon-and-packs.md §2.12): `word TAB reading TAB note` rows, words the semantic rerank may not take
  *    out of the n-gram's first choice. No score or entry changes. shanjie_engine_new / _new_packs read it with the lexicon: missing, unreadable,
  *    malformed, or a row whose word is not in the lexicon under that reading fails with 3. shanjie_engine_load_lm does not read it again.
+ *  - data_dir may hold word-boost.tsv (docs/spec/decoder.md §4.8, optional): `word TAB reading TAB layer TAB note` rows (layer `base` or
+ *    `school-list`), words whose term gains one fixed value each time a path of the n-gram decoder uses them under that reading (so the
+ *    display and the n-gram scores of a rerank job hold it; the candidate window and the prediction row do not).
+ *    No entry and no lexicon score changes. Missing: the feature is off and nothing is reported. There but unreadable, malformed, a
+ *    (reading, word) twice, a `base` row that is a row of neither mcbpmf-data.txt nor overlay-add.tsv, or a `school-list` row that is no
+ *    `school-list` row of names-add.tsv: shanjie_engine_new / _new_packs fail with 3. shanjie_engine_load_lm does not read it again. No
+ *    switch, setting or function of its own.
  *  - Load the LM once at startup while the composition is empty: loading does not recompute the
  *    current display; the next change to the composition decodes with the new model.
  *  - shanjie_engine_reset (every mode) and the automatic reset after code 4 clear the composition only;
@@ -687,9 +694,10 @@ int32_t shanjie_engine_share(ShanjieEngine *engine, ShanjieShared **out);
 //   reading them: only the packs' layer over the shared always-on lexicon is built (the layer, its capped entries, its part of the
 //   prediction index and of the digit tables). It reads the enabled pack files (whole, into one temporary text that is freed before the
 //   engine is returned; the layer keeps what the cap and the colloquial term need of its rows, not the text), demote.tsv,
-//   variant-order.tsv, rerank-protect.tsv, std-exempt.tsv and mixed-words.tsv. It does not read mcbpmf-data.txt, overlay-add.tsv,
-//   sandhi-add.tsv or names-add.tsv (a change to them after share is not seen), except mcbpmf-data.txt when the reading table cannot
-//   be reused and is built again (line by line). The prediction index, the digit and word tables are built again for the layer. Every step must
+//   variant-order.tsv, rerank-protect.tsv, std-exempt.tsv, mixed-words.tsv and (when it is there) word-boost.tsv. It does not read
+//   mcbpmf-data.txt, overlay-add.tsv, sandhi-add.tsv or names-add.tsv (a change to them after share is not seen), except mcbpmf-data.txt
+//   when the reading table cannot be reused and is built again (line by line), and mcbpmf-data.txt, overlay-add.tsv and names-add.tsv
+//   (line by line) when word-boost.tsv no longer holds the bytes the source engine read, to check its rows against them again. The prediction index, the digit and word tables are built again for the layer. Every step must
 //   succeed: any failure returns non-zero with *out NULL and no engine (never one without a model). Codes as shanjie_engine_new_packs:
 //   1 shared or out NULL (or packs_dir NULL with a non-zero mask); 2 layout or packs out of range, or packs_dir not UTF-8; 3 a
 //   file cannot be read or parsed; 4 internal. The new engine is in the state new_packs plus the three load calls leave: default

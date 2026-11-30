@@ -853,6 +853,40 @@ class ReplayRunWithColloqSandhi(ReplayRunWithTone3):
             self.replay()                               # the same binary under a version with `"tone3"` alone: refused
 
 
+class ReplayRunWithTheWordBoost(ReplayRunWithColloqSandhi):
+    """A version with `"word_boost": True` (the word-boost table, docs/spec/decoder.md §4.8): its replay tag has `+wb:<sha8 of its word-boost.tsv>` right
+    after the reading marks, before the sandhi mark; the tag without it, with it elsewhere, with another hash or with a value is refused, and a version
+    without the key refuses the mark."""
+    SPEC = dict(ReplayRunWithColloqSandhi.SPEC, word_boost=True)
+
+    def extra_root_files(self):
+        super().extra_root_files()
+        with open(os.path.join(self.root, "data", "lexicon", "word-boost.tsv"), "w", encoding="utf-8") as f:
+            f.write("屏大\tㄆㄧㄥˊ ㄉㄚˋ\tbase\tn\n")
+
+    def wb8(self):
+        return bench.sha_file(os.path.join(self.root, "data", "lexicon", "word-boost.tsv"))[:8]
+
+    def tag_parts(self):
+        return {**super().tag_parts(), "rd": f"+rd+rx:{self.rx8()}+rm+rn+wb:{self.wb8()}+t3c"}
+
+    def test_each_form_passes_the_tag_check_of_its_own_version_only(self):
+        lm8, tl8, co8, rows = self.models["bigram.sjlm"][:8], self.models["tinylm.sjtl"][:8], self.models["colloquial.sjlm"][:8], self.rows["user-reported"][0]
+        own = f"+rm+rn+wb:{self.wb8()}+t3c"
+        for wb in (True, False):
+            for tail in (own, "+rm+rn+t3c", f"+rm+rn+wb:{self.wb8()}:b1.5+t3c", f"+rm+rn+t3c+wb:{self.wb8()}", "+rm+rn+wb:00000000+t3c"):
+                out = f"## r  replay-chat+ctx+acg+nopred+noen+lm:{lm8}+tl:{tl8}+correct+colloq:{co8}+recur+pr+rd+rx:{self.rx8()}{tail}  {{'n': 0}}"
+                with mock.patch.object(kpi.subprocess, "run", return_value=types.SimpleNamespace(returncode=0, stderr=kpi.models_line(self.models), stdout=out)):
+                    with self.assertRaises(RuntimeError) as e:
+                        kpi.replay_cell("b", self.root, rows, self.models, False, os.path.join(self.td, "rs"), "+acg", True, True, True, True, "+t3c", wb)
+                self.assertIn("replay scored" if tail == (own if wb else "+rm+rn+t3c") else "setting tag", str(e.exception), (wb, tail))
+
+    def test_the_run_passes_the_versions_key_on(self):
+        self.replay()                                   # the fake binary prints `+wb:`: accepted with the key
+        with mock.patch.object(self, "SPEC", ReplayRunWithColloqSandhi.SPEC), self.assertRaises(SystemExit):
+            self.replay()                               # the same binary under a version without the key: refused
+
+
 # ---------- run ----------
 CLI = """#!{py}
 import os, sys

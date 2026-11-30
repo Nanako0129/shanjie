@@ -475,7 +475,7 @@ pub unsafe extern "C" fn shanjie_engine_reset(
 /// S2c. Loads the bigram model at `path` (with `classes.sjc` beside it, and a `kn.sjkn` Kneser-Ney side file if one
 /// exists there: a broken or mismatching one fails the load with code 3, a valid one changes the scoring; the app
 /// ships one since model-v6; likewise the two optional trigram tables beside it, `trigram.sjt3` (the formal profile's) and `trigram-chat.sjt3` (the chat
-/// profile's), each a failure with code 3 when broken, both shipped by the app), reading `data_dir/overlay-add.tsv`, `names-add.tsv`, `demote.tsv`, `variant-order.tsv` and `std-exempt.tsv` (the reading term, docs/spec/decoder.md §5) again; any of them missing is code 3 (`rerank-protect.tsv` is read at engine creation only, docs/spec/lexicon-and-packs.md §2.12). Does not
+/// profile's), each a failure with code 3 when broken, both shipped by the app), reading `data_dir/overlay-add.tsv`, `names-add.tsv`, `demote.tsv`, `variant-order.tsv` and `std-exempt.tsv` (the reading term, docs/spec/decoder.md §5) again; any of them missing is code 3 (`rerank-protect.tsv` and the optional `word-boost.tsv`, docs/spec/decoder.md §4.8, are read at engine creation only, docs/spec/lexicon-and-packs.md §2.12). Does not
 /// recompute the composition display. Any failure leaves the previous LM state (none or the old model).
 /// The `.sjlm` model, `classes.sjc`, `kn.sjkn` and the trigram tables are all mapped read-only (no in-place truncation or rewrite while loaded; replace by rename).
 ///
@@ -2177,6 +2177,27 @@ mod tests {
             assert!(unsafe { shanjie_engine_new(dir_c.as_ptr(), 0, &mut e) } == 3 && e.is_null(), "new bad variant-order.tsv");
         }
         std::fs::write(dir.join("variant-order.tsv"), "").unwrap();
+        // docs/spec/decoder.md §4.8: word-boost.tsv is optional (the directory has had none so far), but one that is there must hold: a malformed
+        // row, a layer that is neither name, the same key twice, a `base` row that is no row of the base or the overlay, and a `school-list` row
+        // that is no school-list row of names-add.tsv each fail with 3; a table of right rows loads.
+        for bad in [
+            "\u{597d}\t\u{310f}\u{3120}\u{02c7}\tbase\n",
+            "\u{597d}\t\u{310f}\u{3120}\u{02c7}\tnames\tn\n",
+            "\u{597d}\t\u{310f}\u{3120}\u{02c7}\tbase\tn\n\u{597d}\t\u{310f}\u{3120}\u{02c7}\tbase\tn\n",
+            "\u{58de}\t\u{310f}\u{3120}\u{02c7}\tbase\tn\n",
+            "\u{597d}\t\u{310f}\u{3120}\u{02c7}\tschool-list\tn\n",
+        ] {
+            std::fs::write(dir.join("word-boost.tsv"), bad).unwrap();
+            e = sentinel();
+            assert!(unsafe { shanjie_engine_new(dir_c.as_ptr(), 0, &mut e) } == 3 && e.is_null(), "new bad word-boost.tsv");
+            e = sentinel();
+            assert!(unsafe { shanjie_engine_new_packs(dir_c.as_ptr(), 0, std::ptr::null(), 0, &mut e) } == 3 && e.is_null(), "new_packs bad word-boost.tsv");
+        }
+        std::fs::write(dir.join("word-boost.tsv"), "# a comment\n\u{597d}\t\u{310f}\u{3120}\u{02c7}\tbase\tn\n").unwrap();
+        e = sentinel();
+        assert!(unsafe { shanjie_engine_new(dir_c.as_ptr(), 0, &mut e) } == 0 && !e.is_null(), "new with a word-boost.tsv of right rows");
+        unsafe { shanjie_engine_free(e) };
+        std::fs::remove_file(dir.join("word-boost.tsv")).unwrap();
         let e = new_engine(&dir, 0);
 
         // engine_set_demote (docs/spec/decoder.md §2.4): codes like set_profile.

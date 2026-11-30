@@ -110,10 +110,12 @@ fn tags() {
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
         summary(&String::from_utf8(o.stdout).unwrap()).to_string()
     };
-    assert!(line(&[]).contains("+rm+rn+t3c  {'n': 2, 'top1': 2,"), "{}", line(&[]));
-    assert!(line(&["--neutral-delta", "4"]).contains("+rm+rn+t3c  {"), "the default: no mark");
-    assert!(line(&["--neutral-delta", "1.5"]).contains("+rm+rn+t3c:n1.5  {"));
-    assert!(line(&["--tone3-delta", "2", "--neutral-delta", "1.5"]).contains("+rm+rn+t3c:d2:n1.5  {"));
+    // The sandhi mark follows the reading marks and the word-boost table's mark (docs/spec/decoder.md §4.8).
+    let wb = cli::common::word_boost_mark();
+    assert!(line(&[]).contains(&format!("+rm+rn{wb}+t3c  {{'n': 2, 'top1': 2,")), "{}", line(&[]));
+    assert!(line(&["--neutral-delta", "4"]).contains(&format!("+rm+rn{wb}+t3c  {{")), "the default: no mark");
+    assert!(line(&["--neutral-delta", "1.5"]).contains(&format!("+rm+rn{wb}+t3c:n1.5  {{")));
+    assert!(line(&["--tone3-delta", "2", "--neutral-delta", "1.5"]).contains(&format!("+rm+rn{wb}+t3c:d2:n1.5  {{")));
     assert!(!with(&["--no-tone3", "--neutral-delta", "1.5"]).status.success());
     assert!(!with(&["--neutral-delta", "-1"]).status.success());
     let off = line(&["--no-tone3", "--fuzzy", "0"]);

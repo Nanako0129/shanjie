@@ -1,10 +1,10 @@
 use cli::common::{dev_rows, dev_rows_raw, format_rowstats, levenshtein, load_accept, load_forms, load_forms_v2, load_lenient, read_rows, read_rows_raw, root, three_field_rows};
 use core::colloquial::{self, Colloquial};
-use core::engine::{Engine, Key, KeyKind, Layout, ResetMode, capping_overlay_detailed, load_lexicon_extra_detailed, load_reading_decode, load_lexicon_packs_detailed, read_packs_detailed, PACK_ACG, PACK_BEAUTY, PACK_FILES, PACK_IT, PACK_MEME, PACK_OOV, PACK_QUOTES};
+use core::engine::{Engine, Key, KeyKind, Layout, ResetMode, capping_overlay_detailed, load_lexicon_extra_detailed, load_reading_decode, load_word_boost, load_lexicon_packs_detailed, read_packs_detailed, PACK_ACG, PACK_BEAUTY, PACK_FILES, PACK_IT, PACK_MEME, PACK_OOV, PACK_QUOTES};
 use core::eval::*;
 use core::learn::{context_key, SENTINEL};
 use core::fuzzy::FUZZY_ALL;
-use core::lm::{decode_from_fuzzy_scored, history, pool_order, rerank_pool, CappedLexicon, Demote, Lm, Profile, RecurGrams};
+use core::lm::{decode_from_fuzzy_scored, history, pool_order, rerank_pool, CappedLexicon, Demote, Lm, Profile, RecurGrams, WORD_BOOST};
 use core::tinylm::{manual_mask, KnPairing, RerankLevel, TinyLm, TinyLmError, BATCH, TOPK};
 use core::predict::{parse_units, predict, units_of, units_str, Index, Mode, Unit};
 use core::{decode_beam, Error, Lexicon, NoLearning, Syls, BEAM_S1};
@@ -407,6 +407,11 @@ struct RowOut {
 /// `path_readings` maps a sandhi word to its lexicon reading; the tag ends `+t3c` after the reading marks (`+uc` too). `--no-tone3` (evaluation only) hands the switch off
 /// to the table function and leaves the mark out: the output is byte for byte that of the tree before the feature. `--tone3-delta D` (evaluation only, D >= 0, not with
 /// `--no-tone3`) replaces `DELTA_TONE3`; off the default the mark is `+t3c:dD`.
+/// The word boost (docs/spec/decoder.md §4.8) is on when `data/lexicon/word-boost.tsv` is there, as in the App: the table is read and checked by
+/// `core::engine::load_word_boost` (the engine's own function; a row that breaks a rule stops the run naming the line; with `--no-names` its `school-list`
+/// rows are left out) and the tag gains `+wb:<first 8 hex of the file's SHA-256>` right after the reading marks. `--no-word-boost` (evaluation only) does not
+/// read the file: the output is byte for byte that of a data folder without it, the tag included. `--word-boost V` (evaluation only, V > 0, not with
+/// `--no-word-boost`, needs the file) replaces `WORD_BOOST`; off the default the mark is `+wb:<sha8>:bV`.
 /// Colloquial sandhi (docs/spec/decoder.md §6.6, §8.7) rides the same switch, hence the `c` of the mark: the position table carries the neutral syllables too, and the
 /// `colloq` rows are read. `--neutral-delta D` (evaluation only, D >= 0, not with `--no-tone3`) replaces `DELTA_NEUTRAL`; off the default the mark gets `:nD`.
 fn run_lm(args: &[String], len: &Lenient) -> Result<(), String> {
@@ -460,6 +465,8 @@ fn run_lm(args: &[String], len: &Lenient) -> Result<(), String> {
     // `--unseen-ceiling K` (evaluation only, `CappedLexicon::with_packs_ceil`): a generated overlay word the model never saw is scored at most
     // log10(K / N). The summary line gets `+uc:K`; without the option the output is unchanged.
     let mut unseen_ceil = None::<f64>;
+    // docs/spec/decoder.md §4.8: the word-boost table is read unless `--no-word-boost`; `--word-boost V` (evaluation only, V > 0) replaces `WORD_BOOST`.
+    let (mut word_boost, mut word_boost_value) = (true, None::<f64>);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let mut val = || it.next().cloned().ok_or_else(|| "missing option value".to_string());
@@ -530,6 +537,8 @@ fn run_lm(args: &[String], len: &Lenient) -> Result<(), String> {
             "--no-pool-recur" => pool_recur = false,
             "--pool-mask-diff" => pool_mask_diff = Some(val()?),
             "--no-reading-decode" => reading_decode = false,
+            "--no-word-boost" => word_boost = false,
+            "--word-boost" => word_boost_value = Some(val()?.parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0).ok_or("--word-boost takes a number above 0")?),
             "--no-tone3" => tone3 = false,
             "--tone3-delta" => {
                 delta_t3 = val()?.parse::<f64>().ok().filter(|d| d.is_finite() && *d >= 0.0).ok_or("--tone3-delta takes a number of at least 0")?;
@@ -581,6 +590,10 @@ fn run_lm(args: &[String], len: &Lenient) -> Result<(), String> {
     }
     if neutral_delta.is_some() && !tone3 {
         return Err("--neutral-delta cannot be combined with --no-tone3".into());
+    }
+    // Without the table the value would silently change nothing.
+    if word_boost_value.is_some() && !word_boost {
+        return Err("--word-boost cannot be combined with --no-word-boost".into());
     }
     // Before the lexicon is loaded: the `colloq` rows' scores move with it.
     core::tone3::set_neutral_delta(neutral_delta);
@@ -718,6 +731,20 @@ fn run_lm(args: &[String], len: &Lenient) -> Result<(), String> {
         (capped.with_reading(rd), tag)
     } else {
         (capped, String::new())
+    };
+    // The word-boost table (docs/spec/decoder.md §4.8), the engine's own loader; its mark follows the reading marks.
+    let wb = if word_boost { load_word_boost(&dir, names, None).map_err(|e| e.to_string())? } else { None };
+    if word_boost_value.is_some() && wb.is_none() {
+        return Err("--word-boost needs data/lexicon/word-boost.tsv".into());
+    }
+    let (capped, rd_tag) = match &wb {
+        Some(wb) => {
+            let capped = capped.with_word_boost(wb);
+            capped.set_word_boost(true, word_boost_value.unwrap_or(WORD_BOOST));
+            let tag = rd_tag + &capped.word_boost_tag().unwrap_or_default();
+            (capped, tag)
+        }
+        None => (capped, rd_tag),
     };
 
     // `--accept` ties to the rows' original text; read here, where `dev` and `rows_file` are still whole (the holdout was refused above).

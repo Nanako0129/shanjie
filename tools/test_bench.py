@@ -834,6 +834,51 @@ class SuiteV2(Tmp):
             self.assertEqual("tone3" in bench.VERSIONS2[label], label in ("v0.9.0", "v0.9.1"))
             self.assertEqual("colloq_sandhi" in bench.VERSIONS2[label], label == "v0.9.1")
 
+    def test_word_boost_version_marks_every_tag_after_the_reading_marks_and_the_others_do_not(self):
+        """docs/spec/decoder.md §4.8: a version with `"word_boost": True` ships the word-boost table and marks every tag (the replay-setting cell's too)
+        `+wb:<sha8 of its data/lexicon/word-boost.tsv>` after the reading marks, before the sandhi mark; one without the key has no mark. A cell is scored
+        against its own form only: each refuses the other, and a mark with a value (`:b<V>`, the evaluation-only option) is refused by both."""
+        base = {"release": "vN", "flags": ["--context", "--packs", "acg"], "tinylm": True, "reading": True, "reading_norm": True, "tone3": True, "colloq_sandhi": True,
+                "tag": "+ctx+tl:{tl8}+acg"}
+        table = "屏大\tㄆㄧㄥˊ ㄉㄚˋ\tbase\tn\n"
+        wb8 = hashlib.sha256(table.encode("utf-8")).hexdigest()[:8]
+        for spec, own, others in ((dict(base, word_boost=True), f"+rm+rn+wb:{wb8}+t3c", ("+rm+rn+t3c", f"+rm+rn+wb:{wb8}:b1.5+t3c", f"+rm+rn+t3c+wb:{wb8}", "+rm+rn+wb:00000000+t3c")),
+                                  (base, "+rm+rn+t3c", (f"+rm+rn+wb:{wb8}+t3c", f"+rm+rn+wb:{wb8}:b1.5+t3c"))):
+            label = "vW" + str(int("word_boost" in spec))
+            with self.subTest(own=own), mock.patch.dict(bench.VERSIONS2, {label: spec}):
+                v = self.stage_models(label, HEX)
+                for n in HEX:
+                    self.put_model(n)
+                os.makedirs(os.path.join(v.dir, "data", "lexicon"), exist_ok=True)
+                with open(os.path.join(v.dir, "data", "lexicon", "std-exempt.tsv"), "w", encoding="utf-8") as f:
+                    f.write("ㄅㄛ\t波\n")
+                with open(os.path.join(v.dir, "data", "lexicon", "word-boost.tsv"), "w", encoding="utf-8") as f:
+                    f.write(table)   # in both exports: only the key decides
+                with mock_hash():
+                    bench.setup_models(v, spec, os.path.join(self.td, "mfw" + label))
+                self.assertEqual(v.wb8, wb8 if "word_boost" in spec else "")
+                for prof in ("chat", "formal"):
+                    self.assertEqual(bench.expected_tag(v, prof, False), f"lm-{prof}+ctx+tl:7e73ef67+acg+rd+rx:{v.rx8}{own}")
+                self.assertEqual(bench.expected_tag(v, "chat", True), f"lm-chat+ctx+tl:7e73ef67+rd+rx:{v.rx8}{own}")
+                self.assertEqual(bench.replay_tag(v, "chat"), f"lm-chat+rd+rx:{v.rx8}{own}")
+                self.fake_cli(f"lm-chat+ctx+tl:7e73ef67+acg+rd+rx:{v.rx8}{own}", [True, True], ("你好", "世界"))
+                self.assertTrue(bench.run_cell2(self.ctx, v, "pub", "chat", False)[0]["tag"].endswith(own))
+                for other in others:
+                    self.fake_cli(f"lm-chat+ctx+tl:7e73ef67+acg+rd+rx:{v.rx8}{other}", [True, True], ("你好", "世界"))
+                    with self.assertRaises(RuntimeError, msg=other):
+                        bench.run_cell2(self.ctx, v, "pub", "chat", False)
+        # A version with the key whose export lacks the file stops before anything is measured.
+        spec = dict(base, word_boost=True)
+        with mock.patch.dict(bench.VERSIONS2, {"vW2": spec}):
+            v = self.stage_models("vW2", HEX)
+            os.makedirs(os.path.join(v.dir, "data", "lexicon"), exist_ok=True)
+            with open(os.path.join(v.dir, "data", "lexicon", "std-exempt.tsv"), "w", encoding="utf-8") as f:
+                f.write("ㄅㄛ\t波\n")
+            with mock_hash(), self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                bench.setup_models(v, spec, os.path.join(self.td, "mfw2"))
+        for label in bench.VERSIONS2:   # no released version ships the table yet: the row of the first one gets the key at its release
+            self.assertNotIn("word_boost", bench.VERSIONS2[label])
+
     def test_recur_version_marks_every_context_tag_after_ctx(self):
         """docs/spec/decoder.md §4.6: a version with `"recur": True` ships the context recurrence term. The CLI prints `+recur` right after `+ctx` in every
         cell run with `--context` (chat, formal, the anchor run); the replay-setting cell has no `--context`, so no mark; a version without the key has none."""

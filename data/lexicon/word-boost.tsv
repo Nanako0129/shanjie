@@ -1,0 +1,26 @@
+# Word-boost table (docs/spec/decoder.md §4.8, docs/spec/lexicon-and-packs.md §2.13). CC0.
+# Each time a path of the n-gram decoder uses one of these words under this reading, the word's term gains WORD_BOOST (core/src/lm.rs; log10, one
+# value for every row). No entry is added and no lexicon score changes: the word must already be in the lexicon under this reading. Only school
+# abbreviations that the decoder does not put first although the lexicon has them.
+# Columns: word, reading (syllables separated by one space), layer, note. Layer `base`: the (reading, word) is a row of mcbpmf-data.txt or
+# overlay-add.tsv. Layer `school-list`: it is a `school-list` row of names-add.tsv (left out when the names layer is not loaded). No pack word and no
+# other names-layer row. A row that breaks a rule, or the same (reading, word) twice, fails the load. Without this file the feature is off.
+醫大	ㄧ ㄉㄚˋ	base	school abbreviation; an overlay-add.tsv word the n-gram does not put first
+理大	ㄌㄧˇ ㄉㄚˋ	base	school abbreviation; an overlay-add.tsv word the n-gram does not put first
+城大	ㄔㄥˊ ㄉㄚˋ	base	school abbreviation; an overlay-add.tsv word the n-gram does not put first
+浸大	ㄐㄧㄣˋ ㄉㄚˋ	base	school abbreviation; an overlay-add.tsv word the n-gram does not put first
+都大	ㄉㄨ ㄉㄚˋ	base	school abbreviation; an overlay-add.tsv word the n-gram does not put first
+屏大	ㄆㄧㄥˊ ㄉㄚˋ	base	school abbreviation; a base word the n-gram does not put first
+嘉大	ㄐㄧㄚ ㄉㄚˋ	base	school abbreviation; a base word the n-gram does not put first
+宜大	ㄧˊ ㄉㄚˋ	base	school abbreviation; a base word the n-gram does not put first
+聯大	ㄌㄧㄢˊ ㄉㄚˋ	base	school abbreviation; a base word the n-gram does not put first
+暨大	ㄐㄧˋ ㄉㄚˋ	base	school abbreviation; a base word the n-gram does not put first
+淡大	ㄉㄢˋ ㄉㄚˋ	base	school abbreviation; a base word the n-gram does not put first
+正大	ㄓㄥˋ ㄉㄚˋ	base	school abbreviation; a base word the n-gram does not put first
+高醫	ㄍㄠ ㄧ	base	school abbreviation; a base word the n-gram does not put first
+中國醫	ㄓㄨㄥ ㄍㄨㄛˊ ㄧ	base	school abbreviation; a base word the n-gram does not put first
+世新	ㄕˋ ㄒㄧㄣ	base	school abbreviation; a base word the n-gram does not put first
+大葉	ㄉㄚˋ ㄧㄝˋ	base	school abbreviation; a base word the n-gram does not put first
+醫專	ㄧ ㄓㄨㄢ	base	school abbreviation; a base word the n-gram does not put first
+藥專	ㄧㄠˋ ㄓㄨㄢ	base	school abbreviation; a base word the n-gram does not put first
+藝大	ㄧˋ ㄉㄚˋ	school-list	school abbreviation; a names-layer school-list word the shipping setting does not put first

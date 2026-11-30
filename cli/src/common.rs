@@ -10,6 +10,12 @@ pub fn root() -> PathBuf {
 }
 
 /// S2v lenient table: SHANJIE_VARIANTS if set, else the repo's eval/variants.tsv; missing or bad is an error.
+/// The summary-line mark of the checkout's word-boost table at the default value (`+wb:<first 8 hex of data/lexicon/word-boost.tsv>`,
+/// docs/spec/decoder.md §4.8), "" without the file: the tests that pin a default tag build it with this, so a new row in the table moves no pin.
+pub fn word_boost_mark() -> String {
+    fs::read(root().join("data/lexicon/word-boost.tsv")).map_or(String::new(), |b| format!("+wb:{}", &sha256_hex(&b)[..8]))
+}
+
 pub fn load_lenient() -> Result<Lenient, String> {
     // An empty value counts as unset, same as the Python reference (`os.environ.get(...) or default`).
     let p = std::env::var_os("SHANJIE_VARIANTS")
