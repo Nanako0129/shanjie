@@ -16,9 +16,9 @@ use crate::doc::{self, Comp, CompSlot};
 #[cfg(windows)]
 use crate::guard;
 #[cfg(windows)]
-use crate::guids::{CLSID_SHANJIE, DISPLAY_ATTR_COMPOSING, LANGID_ZH_TW, PROFILE_SHANJIE};
+use crate::guids::{CLSID_SHANJIE, DISPLAY_ATTR_ACTIVE, DISPLAY_ATTR_COMPOSING, LANGID_ZH_TW, PROFILE_SHANJIE};
 #[cfg(windows)]
-use crate::keys::{self, map_key, may_eat, may_eat_either, Mods};
+use crate::keys::{self, map_key, may_eat, may_eat_either, Key, Mods};
 #[cfg(windows)]
 use crate::poll::{self, ApplyEffect, Asked, Poller, Presentation, RowAction, WriteOutcome};
 #[cfg(windows)]
@@ -36,7 +36,7 @@ use std::rc::Rc;
 #[cfg(windows)]
 use std::sync::atomic::Ordering;
 #[cfg(windows)]
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 #[cfg(windows)]
 use std::time::{Duration, Instant};
 #[cfg(windows)]
@@ -64,7 +64,7 @@ use windows::Win32::UI::TextServices::{
     CLSID_TF_CategoryMgr, IEnumTfDisplayAttributeInfo, ITfCategoryMgr, ITfCompartmentMgr, ITfComposition, ITfCompositionSink, ITfCompositionSink_Impl, ITfContext, ITfDisplayAttributeInfo,
     ITfDisplayAttributeProvider, ITfDisplayAttributeProvider_Impl, ITfDocumentMgr, ITfFnConfigure, ITfFnConfigure_Impl, ITfFunction, ITfFunctionProvider, ITfFunctionProvider_Impl,
     ITfFunction_Impl, ITfKeyEventSink, ITfKeyEventSink_Impl, ITfKeystrokeMgr, ITfSource, ITfTextInputProcessorEx, ITfTextInputProcessorEx_Impl, ITfTextInputProcessor_Impl, ITfThreadFocusSink,
-    ITfThreadFocusSink_Impl, ITfThreadMgr, ITfThreadMgrEventSink, ITfThreadMgrEventSink_Impl, GUID_COMPARTMENT_EMPTYCONTEXT, GUID_COMPARTMENT_KEYBOARD_DISABLED,
+    ITfThreadFocusSink_Impl, ITfThreadMgr, ITfThreadMgrEventSink, ITfThreadMgrEventSink_Impl, ITfUIElementMgr, GUID_COMPARTMENT_EMPTYCONTEXT, GUID_COMPARTMENT_KEYBOARD_DISABLED,
     GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, GUID_PROP_ATTRIBUTE, TF_TMAE_SECUREMODE,
 };
 #[cfg(windows)]
@@ -140,8 +140,10 @@ pub struct TextService {
     key_sink_on: Cell<bool>,
     mgr_cookie: Cell<Option<u32>>,
     focus_cookie: Cell<Option<u32>>,
-    /// `TfGuidAtom` of the composition's display attribute.
+    /// `TfGuidAtom` of the composition's dashed underline attribute (`DISPLAY_ATTR_COMPOSING`).
     atom: Cell<u32>,
+    /// `TfGuidAtom` of the active word/span or English-run highlight attribute (`DISPLAY_ATTR_ACTIVE`).
+    atom_active: Cell<u32>,
     /// The composition this instance opened (each instance ends its own, docs/spec/windows-tip.md §3.8).
     comp: CompSlot,
     /// Last applied `(preedit, cursor_utf16)` for distinguishing rerank changes from passive prediction updates.
@@ -283,7 +285,7 @@ impl poll::Port for PollSession<'_> {
         if !changed {
             return WriteOutcome::Unchanged;
         }
-        if doc::apply_snapshot(self.ec, &c, self.svc.atom.get(), out).is_err() {
+        if doc::apply_snapshot(self.ec, &c, self.svc.atoms(), out).is_err() {
             return WriteOutcome::Failed;
         }
         *self.svc.last_preedit.borrow_mut() = (out.preedit.clone(), out.cursor_utf16);
@@ -344,6 +346,7 @@ impl TextService {
             mgr_cookie: Cell::new(None),
             focus_cookie: Cell::new(None),
             atom: Cell::new(0),
+            atom_active: Cell::new(0),
             comp: RefCell::new(None),
             last_preedit: RefCell::new((Vec::new(), 0)),
             page_keys_open: Cell::new(false),
@@ -558,6 +561,14 @@ impl TextService_Impl {
         }
     }
 
+    fn atoms(&self) -> doc::Atoms {
+        doc::Atoms { composing: self.atom.get(), active: self.atom_active.get() }
+    }
+
+    fn ui_elem_mgr(&self) -> Option<ITfUIElementMgr> {
+        self.thread_mgr.borrow().as_ref().and_then(|m| m.cast::<ITfUIElementMgr>().ok())
+    }
+
     fn apply_row_action(&self, action: RowAction<cand::Show>) {
         let effect = match self.presentation.try_borrow_mut() {
             Ok(mut pr) => pr.resolve(action, cand::is_passive_shown(), client::now_ms()),
@@ -567,10 +578,11 @@ impl TextService_Impl {
             ApplyEffect::Show(show) => {
                 self.kill_inertia_timer();
                 let svc = self.to_object();
-                let cb: cand::PickCb = Rc::new(move |idx| {
-                    svc.pick(idx);
+                let cb: cand::ActionCb = Rc::new(move |act| {
+                    svc.handle_cand_action(act);
                 });
-                cand::show_with_pick(show, Some(cb));
+                let mgr = self.ui_elem_mgr();
+                cand::present_ui(mgr.as_ref(), show, Some(cb));
             }
             ApplyEffect::RetainInert => {
                 cand::set_waiting(true);
@@ -703,6 +715,7 @@ impl TextService_Impl {
             self.focus_cookie.set(Some(src.AdviseSink(&ITfThreadFocusSink::IID, &b)?));
             let cats: ITfCategoryMgr = CoCreateInstance(&CLSID_TF_CategoryMgr, None, CLSCTX_INPROC_SERVER)?;
             self.atom.set(cats.RegisterGUID(&DISPLAY_ATTR_COMPOSING)?);
+            self.atom_active.set(cats.RegisterGUID(&DISPLAY_ATTR_ACTIVE)?);
             // The keyboard is "open"; while this compartment reads closed, the key sinks pass keys through.
             Self::set_open(mgr, tid);
         }
@@ -890,7 +903,7 @@ impl TextService_Impl {
         };
         let me = ctx_id(&ctx);
         let tid = self.tid.get();
-        let atom = self.atom.get();
+        let atoms = self.atoms();
         let sink: ITfCompositionSink = self.to_interface();
         let svc = self.to_object();
         let outcome = Rc::new(Cell::new(Outcome::default()));
@@ -929,7 +942,7 @@ impl TextService_Impl {
             if out.core_error {
                 return Ok(());
             }
-            match doc::apply(ec, &ctx2, &svc.comp, &sink, atom, &out) {
+            match doc::apply(ec, &ctx2, &svc.comp, &sink, atoms, &out) {
                 Ok(()) => {
                     if out.preedit.is_empty() && out.candidate_selected < 0 {
                         *svc.last_preedit.borrow_mut() = (Vec::new(), 0);
@@ -990,13 +1003,27 @@ impl TextService_Impl {
         Ok(o.eaten && granted.is_ok())
     }
 
-    /// Mouse click on prediction cell `index` -> synchronous TSF edit session -> `ClientMsg::Pick` (WIN-W2 §1.3).
-    fn pick(&self, index: u32) {
+    /// Mouse click / wheel / footer button action from `cand.rs` (WIN-W2 §1.3, WIN-W8 §1.2, §1.3, W8-01, W8-02).
+    fn handle_cand_action(&self, action: cand::CandAction) {
         guard::run(
             (),
             || {
-                if !self.active.get() || client::blocked() {
+                if !self.active.get() {
                     return;
+                }
+                if matches!(action, cand::CandAction::Settings) {
+                    // Shares the exact single W8-01 `launch_settings()` gate with `ITfFnConfigure::Show`.
+                    let _ = launch_settings();
+                    return;
+                }
+                if client::blocked() {
+                    return;
+                }
+                if let cand::CandAction::Expand { vertical: true } = action {
+                    // Strict §1.2 safety guard: NEVER send Tab to expand vertical window under key_scheme != 1.
+                    if client::config().is_none_or(|c| c.key_scheme != 1) {
+                        return;
+                    }
                 }
                 self.poller.borrow_mut().key();
                 self.invalidate_presentation();
@@ -1007,7 +1034,7 @@ impl TextService_Impl {
                 };
                 let me = ctx_id(&ctx);
                 let tid = self.tid.get();
-                let atom = self.atom.get();
+                let atoms = self.atoms();
                 let sink: ITfCompositionSink = self.to_interface();
                 let svc = self.to_object();
                 let outcome = Rc::new(Cell::new(Outcome::default()));
@@ -1017,7 +1044,15 @@ impl TextService_Impl {
                     if !svc.comp.borrow().as_ref().is_some_and(|c| c.ctx.as_raw() == ctx2.as_raw()) {
                         return Ok(());
                     }
-                    let reply = client::pick(me, index);
+                    let reply = match action {
+                        cand::CandAction::Pick(index) => client::pick(me, index),
+                        cand::CandAction::Page(delta) => client::page(me, delta),
+                        cand::CandAction::Expand { vertical } => {
+                            let kind = if vertical { 13 /* TAB */ } else { 10 /* DOWN */ };
+                            client::key(me, Key { kind, ch: 0, modifiers: 0 }, true)
+                        }
+                        cand::CandAction::Settings => return Ok(()),
+                    };
                     let t_out = timing::now_us();
                     let out = match reply {
                         Reply::Out(o) => o,
@@ -1050,7 +1085,18 @@ impl TextService_Impl {
                         });
                         return Ok(());
                     }
-                    match doc::apply(ec, &ctx2, &svc.comp, &sink, atom, &out) {
+                    if matches!(action, cand::CandAction::Page(_)) && !out.handled {
+                        o2.set(Outcome {
+                            ran: true,
+                            keep_ui: true,
+                            pending: out.pending,
+                            pred_pending: out.pred_pending,
+                            t_out,
+                            ..Default::default()
+                        });
+                        return Ok(());
+                    }
+                    match doc::apply(ec, &ctx2, &svc.comp, &sink, atoms, &out) {
                         Ok(()) => {
                             if out.preedit.is_empty() && out.candidate_selected < 0 {
                                 *svc.last_preedit.borrow_mut() = (Vec::new(), 0);
@@ -1254,11 +1300,18 @@ impl ITfDisplayAttributeProvider_Impl for TextService_Impl {
     }
     fn GetDisplayAttributeInfo(&self, guid: *const GUID) -> Result<ITfDisplayAttributeInfo> {
         guard::com(|| {
-            // SAFETY: TSF passes a valid GUID pointer; null is refused.
-            if guid.is_null() || unsafe { *guid } != DISPLAY_ATTR_COMPOSING {
+            if guid.is_null() {
                 return Err(Error::from_hresult(E_INVALIDARG));
             }
-            Ok(DisplayInfo.into())
+            // SAFETY: checked non-null; TSF passes a valid GUID pointer.
+            let g = unsafe { *guid };
+            if g == DISPLAY_ATTR_COMPOSING {
+                Ok(DisplayInfo::composing().into())
+            } else if g == DISPLAY_ATTR_ACTIVE {
+                Ok(DisplayInfo::active().into())
+            } else {
+                Err(Error::from_hresult(E_INVALIDARG))
+            }
         })
     }
 }
@@ -1272,25 +1325,55 @@ fn configure_display_name() -> &'static str {
     }
 }
 
-/// Launches sibling `shanjie-settings.exe` safely (WIN-W1 §1.5, W1-01).
+/// W1-01 / W8-01 caller token allowlist for launching `shanjie-settings.exe`:
+/// rejects service accounts, session 0, elevated, non-Medium integrity, AppContainer, and restricted tokens.
+/// Packaged Medium callers (e.g. Windows Settings, packaged Notepad) are allowed and broken out via `DESKTOP_APP_POLICY`.
 #[cfg(windows)]
-fn launch_settings() -> Result<()> {
-    // 1. Strict caller token gate: reject service account, session 0, elevated, non-Medium, AppContainer, or restricted.
-    // Packaged Medium callers (such as Windows 11 Settings) are permitted and broken out via DESKTOP_APP_POLICY below.
+pub(crate) fn token_allows_settings(f: &token::Facts) -> bool {
+    !token::is_service_account(&f.user)
+        && f.session != 0
+        && !f.elevated
+        && f.integrity == token::MEDIUM_RID
+        && f.app_container.is_none()
+        && !f.restricted
+}
+
+/// Cached per-process token check used to hide/disable the candidate window settings gear button (W8-01).
+/// `launch_settings()` still re-enforces `token_allows_settings()` unconditionally on every call.
+#[cfg(windows)]
+pub(crate) fn can_launch_settings() -> bool {
+    static ALLOWED: OnceLock<bool> = OnceLock::new();
+    *ALLOWED.get_or_init(|| token::process_facts().is_some_and(|f| token_allows_settings(&f)))
+}
+
+/// 2-second rate limiter shared by `ITfFnConfigure::Show` and the candidate window gear button (W8-01).
+#[cfg(windows)]
+fn rate_limit_allow(last: &mut Option<Instant>, now: Instant) -> bool {
+    if last.is_some_and(|t| now.saturating_duration_since(t) < SHOW_RATE_LIMIT) {
+        return false;
+    }
+    *last = Some(now);
+    true
+}
+
+/// Launches sibling `shanjie-settings.exe` safely (WIN-W1 §1.5, W1-01, WIN-W8 §1.2, W8-01).
+/// Shared single entry point for BOTH `ITfFnConfigure::Show` AND the candidate window settings gear button.
+#[cfg(windows)]
+pub(crate) fn launch_settings() -> Result<()> {
+    // 1. Strict caller token gate (unconditionally enforced even on spoofed clicks).
     let Some(f) = token::process_facts() else {
         return Err(Error::from_hresult(E_ACCESSDENIED));
     };
-    if token::is_service_account(&f.user) || f.session == 0 || f.elevated || f.integrity != token::MEDIUM_RID || f.app_container.is_some() || f.restricted {
+    if !token_allows_settings(&f) {
         return Err(Error::from_hresult(E_ACCESSDENIED));
     }
 
     // 2. 2-second rate limit so repeated clicks/calls cannot spawn a storm of settings processes.
     {
         let mut last = LAST_SHOW.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if last.is_some_and(|t| t.elapsed() < SHOW_RATE_LIMIT) {
+        if !rate_limit_allow(&mut last, Instant::now()) {
             return Ok(());
         }
-        *last = Some(Instant::now());
     }
 
     // 3. Strictly resolve `<dll_dir>\shanjie-settings.exe` from this DLL's own path.
@@ -1501,5 +1584,72 @@ mod tests {
             assert_eq!(settings_launch_fallback_flags(false, err), None, "unpackaged must not retry on error {err}");
             assert_eq!(settings_launch_fallback_flags(true, err), None, "packaged must not retry on error {err}");
         }
+    }
+
+    #[cfg(windows)]
+    fn well_known_sid_bytes(kind: windows::Win32::Security::WELL_KNOWN_SID_TYPE) -> Vec<u8> {
+        use windows::Win32::Security::{CreateWellKnownSid, PSID};
+        let mut buf = vec![0u8; 68];
+        let mut sz = buf.len() as u32;
+        // SAFETY: valid buffer for well-known SID.
+        unsafe { CreateWellKnownSid(kind, None, Some(PSID(buf.as_mut_ptr().cast())), &mut sz) }.expect("CreateWellKnownSid");
+        buf.truncate(sz as usize);
+        buf
+    }
+
+    /// W8-01 / §3.1: verifies all 6 unauthorized caller token classes are rejected by `token_allows_settings`
+    /// and that the shared 2-second rate limiter throttles rapid clicks.
+    #[cfg(windows)]
+    #[test]
+    fn launch_settings_rejects_six_token_classes_and_throttles_2s() {
+        use windows::Win32::Security::WinLocalSystemSid;
+        // Use current user's real non-service SID for baseline facts.
+        let own = token::process_facts().expect("process token facts");
+        let base = token::Facts {
+            user: own.user.clone(),
+            session: 1,
+            integrity: token::MEDIUM_RID,
+            app_container: None,
+            restricted: false,
+            elevated: false,
+        };
+        if !token::is_service_account(&base.user) {
+            assert!(token_allows_settings(&base), "plain Medium interactive token is allowed");
+        }
+
+        // 1. Service account (SYSTEM)
+        let mut svc = token::Facts { user: well_known_sid_bytes(WinLocalSystemSid), ..token::Facts { user: vec![], ..base } };
+        assert!(!token_allows_settings(&svc), "service account rejected");
+        svc.user = own.user.clone();
+
+        // 2. Session 0
+        let s0 = token::Facts { session: 0, ..token::Facts { user: own.user.clone(), ..svc } };
+        assert!(!token_allows_settings(&s0), "session 0 rejected");
+
+        // 3. Elevated
+        let elev = token::Facts { elevated: true, ..token::Facts { user: own.user.clone(), ..s0 } };
+        let elev = token::Facts { session: 1, ..elev };
+        assert!(!token_allows_settings(&elev), "elevated token rejected");
+
+        // 4. Non-Medium integrity (Low 0x1000 and High 0x3000)
+        let low = token::Facts { integrity: 0x1000, elevated: false, ..token::Facts { user: own.user.clone(), ..elev } };
+        assert!(!token_allows_settings(&low), "Low integrity rejected");
+        let high = token::Facts { integrity: 0x3000, ..token::Facts { user: own.user.clone(), ..low } };
+        assert!(!token_allows_settings(&high), "High integrity rejected");
+
+        // 5. AppContainer
+        let ac = token::Facts { integrity: token::MEDIUM_RID, app_container: Some(vec![1, 2, 3]), ..token::Facts { user: own.user.clone(), ..high } };
+        assert!(!token_allows_settings(&ac), "AppContainer token rejected");
+
+        // 6. Restricted token
+        let restr = token::Facts { app_container: None, restricted: true, ..token::Facts { user: own.user.clone(), ..ac } };
+        assert!(!token_allows_settings(&restr), "restricted token rejected");
+
+        // 2-second rate limit throttle check.
+        let t0 = Instant::now();
+        let mut slot = None;
+        assert!(rate_limit_allow(&mut slot, t0), "first call allowed");
+        assert!(!rate_limit_allow(&mut slot, t0 + Duration::from_millis(1999)), "call within 2s throttled");
+        assert!(rate_limit_allow(&mut slot, t0 + Duration::from_secs(2)), "call at >= 2s allowed");
     }
 }

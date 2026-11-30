@@ -24,10 +24,10 @@
 - 模型只在常駐程序裡載一份；DLL 每按一鍵經 named pipe 同步問常駐程序（§5）。
 - 語意校正預設開（標準強度，會意只看組字區裡的字，沒有前文）：按鍵先顯示 n-gram 的字，重排在常駐程序的背景執行緒算，DLL 用計時器來問、算完就換上（§5.2、§5.4）。選字和 Mac 開語意校正、沒有前文時相同；開關與強度可在設定程式調整並熱套用。
 - 即時預測預設開（§3.4、§3.15、§5.2）：按鍵與背景重排後在常駐程序的背景預測執行緒計算預測列，經 `Out` 與 `Poll` 送到 DLL 顯示（被動列首格帶 `⇥`，`Tab`／`→` 進入可 1–9 選，亦支援滑鼠點選，並支援橫排／直排預測列、100 ms 慣性保留、`BrowserFirstSyllable` 瀏覽器首音節隱藏與密碼／PIN 欄抑制）；開關可在設定程式熱套用。
-- 組字中按空白鍵或 ↓ 開出直排候選窗（每頁 9 列、編號 1–9），數字鍵、Enter 選字，Esc 關窗；窗在 DLL 裡畫，所以開始功能表與 Windows 搜尋也看得到（§3.15）。
-- 有設定程式（`shanjie-settings.exe`，6 頁原生 Win32 ComCtl v6，§7），由 MSI 於每機開始功能表建立唯一一份捷徑（`%ProgramData%\Microsoft\Windows\Start Menu\Programs\善解輸入法設定.lnk`，§6.2），並實作 `ITfFnConfigure::Show` 供標準 TSF COM 呼叫端啟動（Windows 11 現代「設定」`SettingsHandlers_Language.dll` 實測寫死微軟內建輸入法 CLSID、不查詢第三方 `IID_ITfFnConfigure`，見 §3.5 與 §7）；常駐程序監視 HKCU 熱重載，其中 `KeyScheme`（預設 1 微軟注音，0 改回 Mac 版規則）、`Layout`（0 標準／1 倚天，預設 0）、`PunctLayout`（0 蘋果／1 小麥，預設 0）、`HalfPunct`＋`HalfPunctMask`（27 位元半形標點自訂）、`FuzzyFlags`（6 位元模糊輸入）、`Tone3Sandhi`（變調與口語讀音）、`Abbreviation`（可省略韻母）、`Prediction`、`DemoteSensitive`、`Rerank`、`RerankLevel`、`Packs`（遮罩 `0x1F`，預設 `29`＝ACG｜IT｜迷因｜美妝，經典台詞預設關）與 `BrowserFirstSyllable` 等客戶端設定均於冷啟動與熱重載即時生效；其餘欄位先保存於 HKCU 供後續階段啟用。中英切換不做（§3.14）。
+- 組字中按空白鍵或 ↓ 開出候選窗，支援直排 1×9、直排 3×9 展開（習慣 1 預設啟用 `set_vertical_expand(1)`，Tab／→ 展開）、橫排 1×9 與橫排 5×9 展開（依 HKCU `CandidateVertical` 熱切換），含底部列（▲▼／◀▶ 翻頁鈕送 `T_PAGE`、展開鈕、與 `ITfFnConfigure::Show` 共用同一權杖白名單與 2 秒節流之設定齒輪鈕）、右側捲動點、滑鼠點選（`T_PICK`）與滾輪翻頁（`T_PAGE`），並實作 `ITfCandidateListUIElement`（UILess 模式）與組字目前詞段／英文 run 反白底色標示（§3.10、§3.15）。
+- 有設定程式（`shanjie-settings.exe`，6 頁原生 Win32 ComCtl v6，§7），由 MSI 於每機開始功能表建立唯一一份捷徑（`%ProgramData%\Microsoft\Windows\Start Menu\Programs\善解輸入法設定.lnk`，§6.2），並實作 `ITfFnConfigure::Show` 供標準 TSF COM 呼叫端或候選窗設定齒輪鈕啟動（Windows 11 現代「設定」`SettingsHandlers_Language.dll` 實測寫死微軟內建輸入法 CLSID、不查詢第三方 `IID_ITfFnConfigure`，見 §3.5 與 §7）；常駐程序監視 HKCU 熱重載，其中 `KeyScheme`（預設 1 微軟注音，0 改回 Mac 版規則）、`Layout`（0 標準／1 倚天，預設 0）、`PunctLayout`（0 蘋果／1 小麥，預設 0）、`HalfPunct`＋`HalfPunctMask`（27 位元半形標點自訂）、`FuzzyFlags`（6 位元模糊輸入）、`Tone3Sandhi`（變調與口語讀音）、`Abbreviation`（可省略韻母）、`Prediction`、`CandidateVertical`、`DemoteSensitive`、`Rerank`、`RerankLevel`、`Packs`（遮罩 `0x1F`，預設 `29`＝ACG｜IT｜迷因｜美妝，經典台詞預設關）與 `BrowserFirstSyllable` 等客戶端設定均於冷啟動與熱重載即時生效；其餘欄位先保存於 HKCU 供後續階段啟用。中英切換不做（§3.14）。
 - 有安裝程式：一份每台機器安裝的 MSI，裝正式版身分（含 `shanjie-settings.exe` 與唯一一份每機開始功能表捷徑），和開發版身分可以並存（§6）。真的 MSI 在測試 VM 驗收過大部分的路（§6 寫「真的 MSI」「測試 VM」的那些）；標「推論」與「待驗收」的還沒在真的 MSI 上量過。
-- 沒有一般候選窗的底部列／捲動點／三欄展開／滑鼠點選、學習檔、自動更新與簽章（§3.14）。
+- 沒有學習檔、自動更新與簽章（§3.14）。
 
 ## 2. 核心在 Windows
 
@@ -138,12 +138,12 @@ Linux `debug` job 在既有步驟之後加三步：
 ### 3.2 COM 進入點與註冊
 
 - 匯出：`DllMain`（只記下模組的 `HINSTANCE`，什麼都不做）、`DllGetClassObject`（只認這個建置的 CLSID，其他回 `CLASS_E_CLASSNOTAVAILABLE`）、`DllCanUnloadNow`、`DllRegisterServer`、`DllUnregisterServer`。`IClassFactory` 不支援聚合（`CLASS_E_NOAGGREGATION`）。
-- GUID 與名稱：值放在 `windows/proto/src/ids.rs` 的名稱表（開發版與正式版各一組，§6.1），`windows/tip/src/guids.rs` 取這個建置的那一組：CLSID、設定檔 GUID、顯示屬性 GUID，設定檔名稱（開發版「善解（開發版）」、正式版「善解」）；語言 0x0404（zh-TW）。
+- GUID 與名稱：值放在 `windows/proto/src/ids.rs` 的名稱表（開發版與正式版各一組，§6.1，兩邊共 10 個 GUID 兩兩零交集），`windows/tip/src/guids.rs` 取這個建置的那一組：CLSID、設定檔 GUID、組字虛線顯示屬性 GUID（`display_attr`）、目前詞段高亮顯示屬性 GUID（`display_attr_active`）、候選清單 UIElement GUID（`ui_element_cand`），以及設定檔名稱（開發版「善解（開發版）」、正式版「善解」）；語言 0x0404（zh-TW）。
 - 註冊（`DllRegisterServer`，需要系統管理員）：
   - `HKLM\SOFTWARE\Classes\CLSID\{CLSID}`：預設值為設定檔名稱；`InprocServer32` 預設值為 DLL 的完整路徑，`ThreadingModel` 為 `Apartment`。
   - `ITfInputProcessorProfileMgr::RegisterProfile`（語言 0x0404，啟用）。
-  - `ITfCategoryMgr::RegisterCategory` 登記四個類別：`GUID_TFCAT_TIP_KEYBOARD`、`GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT`、`GUID_TFCAT_TIPCAP_COMLESS`、`GUID_TFCAT_DISPLAYATTRIBUTEPROVIDER`。
-  - **不**登記 `TIPCAP_UIELEMENTENABLED`：候選窗是 DLL 自己畫的（§3.15），沒有 `ITfCandidateListUIElement`，不能宣稱支援 UILess。也不登記 `TIPCAP_SECUREMODE`（安全桌面）：要登記得先過資安審查。
+  - `ITfCategoryMgr::RegisterCategory` 登記五個類別（註冊與取消註冊共用 `CATEGORIES` 陣列）：`GUID_TFCAT_TIP_KEYBOARD`、`GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT`、`GUID_TFCAT_TIPCAP_COMLESS`、`GUID_TFCAT_DISPLAYATTRIBUTEPROVIDER`、`GUID_TFCAT_TIPCAP_UIELEMENTENABLED`（UILess 候選清單 `ITfCandidateListUIElement`）。
+  - 明確**不**登記 `TIPCAP_SECUREMODE`（安全桌面）。
 - 取消註冊（`DllUnregisterServer`）：逐個 `UnregisterCategory`、`UnregisterProfile`、`ITfInputProcessorProfiles::Unregister`（盡力而為，結果忽略），再 `RegDeleteTree` 刪 CLSID 鍵（鍵不存在不算錯）；回傳值只看登錄刪除的結果。只呼叫前兩個時，`HKLM\SOFTWARE\Microsoft\CTF\TIP\{CLSID}`（含 `Category`、`LanguageProfile` 子鍵）會留下（測試 VM 量到，2026-11-21 第 4 時段）；補上 `Unregister` 之後（MSI 0.0.264，2026-11-21 第 5 時段）：無介面安裝後這個鍵在、無介面解除安裝後不在、重開機後仍不在，和裝之前的乾淨機器相同（U6）；開發版與正式版並存時解除安裝正式版，只拿掉正式版的鍵，開發版的鍵與設定檔照舊（D1）。
 - 驗證：`regsvr32 /s <dll>` 結束碼 0、讀登錄核對 CLSID 與設定檔鍵存在；`regsvr32 /s /u <dll>` 後鍵不在（含 `CTF\TIP\{CLSID}`）、輸入法清單沒有善解。
 
@@ -158,8 +158,8 @@ Linux `debug` job 在既有步驟之後加三步：
 
 - 引擎只在常駐程序裡、只有一個（§5）。DLL 不載入任何模型。
 - 常駐程序先建好 pipe 再載模型（§5.2）。啟動時依 HKCU 的 `Layout`（0 標準／1 倚天）以 `shanjie_engine_new_packs` 建初始引擎並載入全部模型，接著呼叫 `shanjie_engine_share` 抽出共用只讀資產 handle（`ShanjieShared`，由單一設定監視執行緒持有）；日後詞包或鍵盤排列熱重載時在鎖外以 `shanjie_engine_new_shared(<shared>, layout, <data>\packs, packs & 0x1F)` 重建引擎，不必重複載入模型檔。目前引擎設定邊界：
-  1. **已接入冷啟動與熱生效**：`Layout`（0 標準／1 倚天，預設 0，透過 `ShanjieShared` 背景重建與空閒切換）、`set_key_scheme`（`KeyScheme`，0 或 1，預設 1）、`set_demote`（`DemoteSensitive`，預設 1）、`set_rerank`（`Rerank`，預設 1）、`set_rerank_level`（`RerankLevel`，0..=2，預設 1）、`set_prediction`（`Prediction`，0 或 1，預設 1）並固定啟用非同步預測 `set_pred_async(1)`、`set_fuzzy`（`FuzzyFlags` 6 位元 `0..=63`，預設 0）、`set_tone3`（`Tone3Sandhi`，預設 1）、`set_abbreviation`（`Abbreviation`，預設 0）、`set_punct_layout`（`PunctLayout`，0 蘋果／1 小麥，預設 0）、`set_half_punct`（`HalfPunct` 為 1 時送 `HalfPunctMask & 0x07FFFFFF`，否則 `0`）、完整五詞包遮罩 `packs & 0x1F`（`SHANJIE_PACK_ACG` (`1`)、`SHANJIE_PACK_QUOTES` (`2`)、`SHANJIE_PACK_IT` (`4`)、`SHANJIE_PACK_MEME` (`8`)、`SHANJIE_PACK_BEAUTY` (`16`)；預設遮罩 `29` = `1|4|8|16`，動漫、資訊、迷因與美妝預設開，經典台詞預設關，與 Mac 一致）；
-  2. **先存於 HKCU、於引擎暫時固定**：`set_english(0)`、`set_candidate_vertical(1)`（一般候選窗維持直排 1，預測列依設定輸出 `candidate_vertical` 為直排 2 或橫排 0，直／橫排切換待候選窗擴充接入）、`set_learning(0)`、`shanjie_engine_set_punctuation`（寫入 Windows 內建公開標點候選表，見下）、`profile = 0`（聊天）、不呼叫 `set_left_context`、`learning_open`。各 setter 回傳的快照立刻釋放。
+  1. **已接入冷啟動與熱生效**：`Layout`（0 標準／1 倚天，預設 0，透過 `ShanjieShared` 背景重建與空閒切換）、`set_key_scheme`（`KeyScheme`，0 或 1，預設 1）、`set_demote`（`DemoteSensitive`，預設 1）、`set_rerank`（`Rerank`，預設 1）、`set_rerank_level`（`RerankLevel`，0..=2，預設 1）、`set_prediction`（`Prediction`，0 或 1，預設 1）並固定啟用非同步預測 `set_pred_async(1)`、`set_candidate_vertical`（`CandidateVertical`，0 橫排／1 直排，預設 1）並固定啟用直排三欄展開 `set_vertical_expand(1)`、`set_fuzzy`（`FuzzyFlags` 6 位元 `0..=63`，預設 0）、`set_tone3`（`Tone3Sandhi`，預設 1）、`set_abbreviation`（`Abbreviation`，預設 0）、`set_punct_layout`（`PunctLayout`，0 蘋果／1 小麥，預設 0）、`set_half_punct`（`HalfPunct` 為 1 時送 `HalfPunctMask & 0x07FFFFFF`，否則 `0`）、完整五詞包遮罩 `packs & 0x1F`（`SHANJIE_PACK_ACG` (`1`)、`SHANJIE_PACK_QUOTES` (`2`)、`SHANJIE_PACK_IT` (`4`)、`SHANJIE_PACK_MEME` (`8`)、`SHANJIE_PACK_BEAUTY` (`16`)；預設遮罩 `29` = `1|4|8|16`，動漫、資訊、迷因與美妝預設開，經典台詞預設關，與 Mac 一致）；
+  2. **先存於 HKCU、於引擎暫時固定**：`set_english(0)`、`set_learning(0)`、`shanjie_engine_set_punctuation`（寫入 Windows 內建公開標點候選表，見下）、`profile = 0`（聊天）、不呼叫 `set_left_context`、`learning_open`。各 setter 回傳的快照立刻釋放。
 - **內建標點候選表**：常駐程序在 `engine::load_with_settings` 與 `engine::rebuild_from_shared` 初始化新引擎時，皆以 `shanjie_engine_set_punctuation` 寫入內建公開標點表（`WINDOWS_PUNCT_TABLE_CSTR`，UTF-8 以 `\n` 分行、`\t` 分欄；回傳非 `0` 視為載入／重建失敗，依 R2 不記內容）。Mac 殼在啟動時讀本機 macOS 私有框架的標點檔，Windows 沒有該系統檔，因此由常駐程序改以純公開表供應擴充候補：完整保留核心 `DEFAULT_PUNCT`（`docs/spec/keys-and-composition.md` §8.3）全部 10 列（`，`、`。`、`：`、`「`、`」`、`、`、`『`、`』`、`‘`、`“`），並僅從 MIT 授權的小麥注音詞庫 `data/lexicon/mcbpmf-data.txt`（`_punctuation__` 的 `…`、`—`）擴充 `。`（附加 `……` U+2026 U+2026、`⋯⋯` U+22EF U+22EF）、`、`（附加 `——` U+2014 U+2014），以及新增 `～`（`——` U+2014 U+2014），共 11 列、零蘋果資料。核心預設表 `DEFAULT_PUNCT` 與 `set_punct_layout` 不變。
 - **按鍵習慣、鍵盤排列與設定熱重載**：設定存在 `HKCU\<這個建置的設定機碼>`（開發版 `Software\shanjie-dev`、正式版 `Software\Shanjie`，路徑取自名稱表 `ids.rs`，§6.1）。常駐程序啟動時以防 symlink 方式讀入一次（§5.2），`engine::load_with_settings` 本身不讀登錄，所以測試不受跑測試那台機器的登錄影響。背景監視執行緒偵測 HKCU 變更後即時套用：
   - 只需 setter 的欄位直接更新目前引擎 `g.eng` 與待換引擎 `pending_eng`（若正排隊），並在 `pending_eng` 換入 `g.eng` 前重新套用最新非重建 `Settings`，確保切換後不遺失設定。
@@ -231,10 +231,11 @@ Linux `debug` job 在既有步驟之後加三步：
 
 ### 3.10 顯示：組字底線與介面層級
 
-- 組字底線用 TSF 的顯示屬性（`ITfDisplayAttributeProvider`、`IEnumTfDisplayAttributeInfo`、`ITfDisplayAttributeInfo`）：`lsStyle = TF_LS_DASH`（虛線）、文字／背景／線條顏色皆 `TF_CT_NONE`（由 App 照文字顏色畫）、`bAttr = TF_ATTR_INPUT`。虛線與微軟注音的量測一致（§4.4）。
-- 組字底線屬於「系統原生元件」這一級；輸入法清單裡的名稱與切換方式都是系統的。
-- 候選窗屬於「自己做、外觀與行為接近原生」這一級（§3.15）：Windows 沒有讓第三方 TIP 交出候選清單、由系統畫出的元件；XAML 介面自己畫的候選清單只在那個介面裡（UILess），一般 Win32 App 不畫。WinUI 3 控制項要把 .NET 與 Windows App SDK 載進每一個 App，不可行；獨立程序的視窗（WinUI 3 或純 Win32）疊不上開始功能表與 Windows 搜尋的介面，所以用 Win32 popup 加 Direct2D 與 DirectWrite 畫在 DLL 裡，和 App 同一個程序。
-- 組字中「目前詞段」的藍底標示（微軟注音有，§4.4）與像素級的外觀尚未實作。
+- 組字底線與目前詞段標示使用 TSF 原生顯示屬性（`ITfDisplayAttributeProvider`、`IEnumTfDisplayAttributeInfo`、`ITfDisplayAttributeInfo`），提供兩組屬性：
+  - `DISPLAY_ATTR_COMPOSING`（`IDS.display_attr`）：`lsStyle = TF_LS_DASH`（虛線）、顏色皆 `TF_CT_NONE`、`bAttr = TF_ATTR_INPUT`，套於整段組字，與微軟注音量測一致（§4.4）。
+  - `DISPLAY_ATTR_ACTIVE`（`IDS.display_attr_active`）：`lsStyle = TF_LS_SOLID`、系統選取反白色彩（`TF_CT_SYSCOLOR`：`COLOR_HIGHLIGHTTEXT`／`COLOR_HIGHLIGHT`）、`bAttr = TF_ATTR_TARGET_CONVERTED`，套於有效 `[start .. start + len)` 子範圍（`english_run_utf16_*` 或 `active_span_utf16_*`），對齊 §4.4 目前詞段藍底標示；組字結束時清掉整段組字的 `GUID_PROP_ATTRIBUTE`。
+- 組字顯示屬性與 UILess 介面（`ITfCandidateListUIElement`）屬於「系統原生元件」這一級；輸入法清單裡的名稱與切換方式都是系統的。
+- 自繪候選窗屬於「自己做、外觀與行為接近原生」這一級（§3.15）：UILess 宿主自行繪製候選清單時回 `pbShow = FALSE` 由宿主接手，一般 Win32 App 或 fallback 時由 DLL 以 Win32 layered popup 加 Direct2D／DirectWrite 在同程序內繪製。
 
 ### 3.11 計時檔（量測用）
 
@@ -274,47 +275,43 @@ VM 實測（常駐程序加上的步驟見 §5.11；Hyper-V、zh-TW Windows 11 �
 ### 3.14 已知限制與範圍外
 
 - 按鍵行為由核心的按鍵習慣（`set_key_scheme`，§3.4）決定：預設 1（微軟注音的做法，§4.6 的差異表），可在設定程式（§7）或登錄值 `KeyScheme` 設 0 改回 Mac 版的做法並熱生效。單按 Shift 切中英、Ctrl+Space、各視窗各自記中英模式都不做；Caps Lock 開著時打字母，核心照規則 1 直通（§3.6）；測試 VM 量到大寫字母直通（§6.10，E 項）。組字中核心照規則 21 送出組字再直通的鍵（兩種 `scheme` 都有：例如不在 `docs/spec/keys-and-composition.md` §8.1 的 Shift＋數字鍵、Shift+-；`scheme` 0 另有 Shift＋字母、Tab、Shift+Tab），在「執行」對話框這類 IMM32 宿主裡會被吞掉（`OnTestKeyDown` 回 TRUE 而 `OnKeyDown` 放行的鍵會消失，§5.4，已接受的限制）。
-- 即時預測列（直排／橫排外觀、100 ms 慣性、滑鼠點選與 `BrowserFirstSyllable`）已啟用；沒有 UILess（`ITfCandidateListUIElement`）、完整的 UIA 候選清單，一般候選窗仍沒有底部列（▲▼、兩個圖示）、捲動點、展開成三欄與一般候選窗滑鼠點選（§3.15、§4.6）。
+- 即時預測列（直排／橫排外觀、100 ms 慣性、滑鼠點選與 `BrowserFirstSyllable`）與完整候選窗（直排 1×9／3×9 展開、橫排 1×9／5×9 展開、底部列、捲動點、滑鼠點選與滾輪翻頁、`ITfCandidateListUIElement` UILess 與目前詞段藍底標示）已啟用；不做完整 UIA 候選節點樹（仍以 `NotifyWinEvent` `EVENT_OBJECT_IME_*` 搭配 `ITfCandidateListUIElement`，§3.15）。
 - 語意校正只看組字區裡的字：不傳前文（`set_left_context` 不呼叫），開關（`Rerank`）與強度（`RerankLevel` 0..=2，預設 1 標準）可在設定程式熱調整。重排算完之前按 Enter，最多等 100 ms（§5.2），等不到就送出 n-gram 的字。常駐程序的限制與範圍外見 §5.2、§5.12。
-- 沒有學習檔（§2.5，設定程式「選字記憶」頁與 `T_CLEAR_LEARNING` 已就位，回 `ok = false`）、語言列或工作列的模式圖示；設定程式裡其餘尚未接入的功能（中英混打、情境與各 App 例外、其餘詞包與一般候選窗直／橫排切換）先保存於 HKCU（§3.4）。
+- 沒有學習檔（§2.5，設定程式「選字記憶」頁與 `T_CLEAR_LEARNING` 已就位，回 `ok = false`）、語言列或工作列的模式圖示；設定程式裡其餘尚未接入的功能（中英混打、情境與各 App 例外、其餘詞包）先保存於 HKCU（§3.4）。
 - 安裝程式見 §6；沒有自動更新與簽章，DLL、常駐程序與 MSI 都未簽章（建置流程留了簽章步驟的位置，§6.9）。給使用者的建置不能開 `timing`（每個按鍵的時間戳就是打字節奏），要用看得到的方式驗證：feature 開著時多匯出一個符號（`SjMarkTiming`），`check-msi.ps1` 核對 MSI 裡的 DLL 與 exe 沒有它（§6.9），而不是掃原始碼。
 - 只出 x64；x86、ARM64 的 TIP、Chrome、Office、遊戲等其他宿主的相容性尚未驗證；CI 裡沒有離螢幕的 TSF 測試宿主。
-- 組字外觀的像素對照與「目前詞段」標示尚未實作。
 - 候選窗（§3.15）在測試 VM 沒量到的宿主：小算盤（AppContainer，切不到善解）、以系統管理員身分執行的記事本與密碼欄（量測時宿主沒有跑到前景）；密碼欄不開窗是程式的行為，在 VM 裡沒有核對到。
 - 候選窗的其他限制：`GetTextExt` 讀不到組字矩形時（例如 `TS_E_NOLAYOUT`），候選窗是開著的狀態但不顯示，只能盲選；`core_error` 時 DLL 收起窗，核心那邊的窗可能還開著；DPI 不感知的 App 在 150% 時 `GetTextExt` 的座標可能是虛擬化後的邏輯座標，窗會偏位（沒有換算，沒量到）；候選窗開著時，核心不處理但 `OnTestKeyDown` 回 TRUE 的鍵（例如 Ctrl＋字母）在 IMM32 宿主裡會被吞掉，和組字中相同（§5.4）。
 - 有記憶體上限的程序裡配置失敗會直接 abort，crash dump 內會含組字；這是所有輸入法共有的限制。
 - 顯示比例切換之後的慢鍵（原因未查明，候選窗之後那一片待查）：測試 VM 的驗收裡，顯示比例從 100% 切到 150% 再切回之後，記事本第一輪重播有 6 個鍵的 DLL 端事件 3 超過 15 ms（最慢 308.6 ms），記事本三輪合計的 p95 是 17.6 ms；接著量的「執行」對話框 p95 是 2.0 ms。準備完就重播的對照量測（這一版與前一版的建置各兩趟、交替）四趟的 p95 都在 2.5 ms 以內、最慢的鍵 9.3 ms，但沒有重做縮放，所以沒有重現，也沒有排除。
 
-### 3.15 候選窗（`windows/tip/src/cand.rs`、`candlayout.rs`）
+### 3.15 候選窗與 UILess（`windows/tip/src/{cand.rs,candlayout.rs,uielem.rs}`）
 
-DLL 在 App 自己的程序裡畫候選窗與即時預測列：Win32 popup 加 Direct2D 與 DirectWrite。窗**只顯示**：候選字、選取列、第一列在全部清單裡的位置、直／橫排模式都是核心在常駐程序裡算好、經 `Out` 與 `PollResult::Snapshot` 送來的（§5.3）；DLL 不挑字、不改順序、不從 `candidates` 送出任何字。鍵盤選字一律把按鍵送給常駐程序，滑鼠點選（目前僅對非 `waiting` 狀態的預測列啟用；一般候選窗滑鼠點選待後續擴充）只經 `T_PICK` 送出被點格子的索引，由核心決定 `commit` 與新狀態，絕不送字串。
+DLL 在 App 自己的程序裡畫候選窗與即時預測列（Win32 layered popup 加 Direct2D 與 DirectWrite），並透過 `ITfCandidateListUIElement`（`uielem.rs`）支援 UILess 宿主。窗**只顯示**：候選字、選取列、欄數、第一列在全部清單裡的位置、直／橫排模式都是核心在常駐程序裡算好、經 `Out` 與 `PollResult::Snapshot` 送來的（§5.3）；DLL 不挑字、不改順序、不從 `candidates` 送出任何字。鍵盤選字一律把按鍵送給常駐程序；滑鼠點選候選／預測格只經 `T_PICK` 送出索引，翻頁鈕與滾輪一律經 `T_PAGE`（`delta ∈ {-1, 1}`）翻頁（絕不送 `PAGE_UP`/`PAGE_DOWN` 鍵），展開鈕依方向送 `Tab`（直排嚴格限 `key_scheme == 1 && candidate_total > 9`）或 `↓`（橫排），設定齒輪鈕與 `ITfFnConfigure::Show` 共用單一 `launch_settings()`（完整套用權杖白名單與 2 秒節流，資格不符時隱藏）。
 
-- **視窗**：
-  - 每條 UI 執行緒最多一個。狀態放 `thread_local!`（`STATE`），用 `HWND` 比對；不把任何指標放進 `GWLP_USERDATA` 或 `cbWndExtra`（沙箱 App 的 Low 完整性視窗可被別的 Low 程序跨程序改寫）。
-  - 建立時用 `ITfContextView::GetWnd` 取得 owner（取 `GA_ROOT`），**只有**它屬於目前執行緒（`GetWindowThreadProcessId`）才用；否則用 `GetFocus` 的 root（一樣要屬於目前執行緒），再不行就不設 owner。owner 在 `CreateWindowExW` 的 `hWndParent` 給；owner 換了就銷毀重建（owner 不能事後移轉）。對視窗呼叫 API 前先確認 `IsWindow` 而且屬於這條執行緒；`WM_NCDESTROY` 清掉存下的 `HWND` 與點擊回呼（owner 被毀時系統連帶毀掉候選窗）。
-  - `WS_POPUP`；`WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_LAYERED`；類別名稱 `ShanjieDevCandidate`，不設標題。`WM_MOUSEACTIVATE` 回 `MA_NOACTIVATE`；顯示用 `SetWindowPos(HWND_TOPMOST, SWP_SHOWWINDOW | SWP_NOACTIVATE)`（不用 `ShowWindow`：程序第一次的 `ShowWindow` 可能被父程序在 STARTUPINFO 裡給的顯示狀態蓋掉），移動不帶啟用。
-  - 視窗程序整段包 `guard::run`；只處理 `WM_MOUSEACTIVATE`、`WM_NCDESTROY`、`WM_SETTINGCHANGE`（lParam 非 null 才讀、最多讀到名稱加結尾 NUL）、自己的 `WM_TIMER`，以及滑鼠訊息 `WM_LBUTTONDOWN`／`WM_LBUTTONUP`／`WM_CAPTURECHANGED`（以 `candlayout::hit_test` 配對按下與放開是否同格且在預測列未處於 `waiting` 慣性時才觸發 `PickCb`，送出 `T_PICK`），其餘交給 `DefWindowProcW`（`WM_GETOBJECT` 也是）；不處理帶指標的 `WM_USER`／`WM_APP` 自訂訊息、不用 `SetProp`。
-  - 視窗類別在第一次建窗時用 `Once` 註冊（DLL 自己的 `HINSTANCE`、不用 `CS_GLOBALCLASS`），不取消註冊，也不在 `DllMain` 呼叫 user32（§3.2）；註冊過之後 `DllCanUnloadNow` 一律回 `S_FALSE`（視窗程序在這個 DLL 裡）。
-  - 建窗、顯示、`UpdateLayeredWindow` 都在 edit session **之後**做（避免在 edit session 裡處理訊息而重入 TSF）；在 `OnKeyDown`、`Pick` 與背景 `PollSession` 的 edit session 裡完成文件套用、`GetTextExt` 取矩形、密碼／PIN 與 `BrowserFirstSyllable` 判定與 `cand::capture` 複製候選資料。`PollSession` 不在 `DoEditSession` 內動視窗，而是把結果交給 UI 執行緒世代號保護的一次性 `SetTimer(None, ...)`（`PRESENT_TIMER`，在還沒建出 `HWND` 時也適用），任何更新的按鍵、`Pick`、組字結束或停用都遞增世代號使待執行呈現作廢。`OnCompositionTerminated` 在 edit session 裡執行，窗改用計時器在訊息迴圈裡隱藏。
-  - 建窗前後用 `SetThreadDpiAwarenessContext` 切到 Per-Monitor V2、再切回原值，RAII 包住，任何路徑（含 panic）都還原；DLL 本身不宣告 DPI 感知。
-- **畫法**：
-  - `ID2D1DCRenderTarget`，類型 `D2D1_RENDER_TARGET_TYPE_SOFTWARE`（不把 GPU 驅動載進每個 App、沒有裝置遺失），每次更新現建；畫進 32 bpp 的 DIB（預乘 alpha、灰階文字抗鋸齒），用 `UpdateLayeredWindow`（`ULW_ALPHA`）送上去，圓角才有每像素 alpha。render target 建不起來就不開窗，按鍵照常處理。
-  - 文字用 DirectWrite 的系統字型集合，字型 Microsoft JhengHei UI、地區 zh-TW；不用自訂的 font file loader、不從路徑或環境變數載字型。`DWRITE_WORD_WRAPPING_NO_WRAP` 加字元截斷（省略號）；視窗寬度上限是所在螢幕工作區寬度的一半（橫排預測列先給各格適配寬度，總寬逾上限時依整數 water-filling 上限均勻截窄）。
-  - Direct2D factory（multi-threaded、`D2D1_DEBUG_LEVEL_NONE`，所有建置都一樣）與 DirectWrite shared factory 整個程序各一份，由**第一個被吃掉的鍵**在背景執行緒建好，並排版一段固定文字讓系統字型集合與 UI 字型先載入（預熱；每個 GUI 程序都會載 TIP，多數不打字，所以不在 `ActivateEx` 建）。預熱只在連上常駐程序之後才會發生，那時 DLL 已不會卸載（§3.2），所以執行緒不會比模組活得久。候選字與編號的兩個文字格式每條 UI 執行緒建一次、之後每次更新重用（只依字級重建）。
-  - 三種純顯示模式只由核心送來的 `(candidate_vertical, candidate_selected)` 決定（`candlayout::mode_of`）：
-    1. `CandidateWindow`（`candidate_vertical == 1 && candidate_selected >= 0`）：直排一般候選窗，列數以 `MAX_VISIBLE_ROWS = 9` 為上限（多出 9 項時於擷取與排版／繪製安全截斷並將選取索引夾限在 `0..count`），編號只由 `candidate_digit_label(idx)` 為索引 `0..9` 產生 `'1'`–`'9'`、`idx >= 9` 回傳 `None`（絕不溢位成 `':'`..`'K'`）、選取列底色塊與左側選取條；尺寸與顏色照 §4.3（100% 是 142 × 294、150% 是 215 × 442，無底部列／捲動點／三欄）。
-    2. `VerticalPred`（`candidate_vertical == 2`）：直排預測列，列數以 `MAX_VISIBLE_ROWS = 9` 為上限，未進入（`selected == None`）時首格畫 `⇥`（U+21E5）而不畫 1–9 編號與選取底色，已進入（`selected == Some(i)`）時由 `candidate_digit_label(i)` 畫 1–9 編號與選取底色塊／條。
-    3. `HorizontalPred`（`candidate_vertical == 0`，預測列）：橫排單列預測列（`layout_horizontal`），列數以 `MAX_VISIBLE_ROWS = 9` 為上限，未進入時首格畫 `⇥`（U+21E5）且無編號／選取底色，已進入時各格由 `candidate_digit_label(i)` 畫 1–9 編號與選取底色。
-  - 所有尺寸與顏色均放在 `candlayout.rs` 與 `cand.rs` 的具名常數並依螢幕 DPI 縮放。
-- **主題**：讀 `HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize` 的 `AppsUseLightTheme`（讀不到，例如沙箱 App 被拒，就用淺色、不當錯誤），收到 `WM_SETTINGCHANGE`（`ImmersiveColorSet`）時重讀，下一次畫就換色。和微軟注音一樣跟 App 模式（§4.3）。
-- **位置**（`candlayout::place`，純函式、飽和運算，各平台單元測試）：窗的左上角放在組字範圍 `GetTextExt` 矩形的左下角（左緣對齊組字起點）；下方放不下（超出那個螢幕的工作區）就改放在矩形上方（窗的下緣在矩形的上緣）；不超出工作區上緣；左右超出就往內推（窗比工作區寬時左緣優先）。螢幕與工作區用 `MonitorFromRect`、`GetMonitorInfoW`，DPI 用窗在組字位置時的 `GetDpiForWindow`。矩形用 `GetTextExt` 給的座標，不另外換算 DPI 虛擬化。
-- **顯示與隱藏**：
-  - 按鍵 `Out` 與背景 `PollResult::Snapshot` 共用 `(candidates.is_empty(), pred_pending)` 三路顯示規則：有候選時立即繪製更新並結束慣性等待；空候選且 `!pred_pending` 時立即隱藏並取消 100 ms 計時器；空候選且 `pred_pending` 時若畫面正顯示未進入的被動預測列，則保留該畫面並進入不接收點選的 100 ms 慣性等待（`waiting = true`、`INERTIA_TIMER`），100 ms 到期仍無新列才隱藏；畫不出來（factory、建窗、螢幕資訊、排版或 `UpdateLayeredWindow` 任何一步失敗）就隱藏。組字結束、`OnSetFocus` 換文件、`OnKillThreadFocus`、`OnCompositionTerminated`、改文件失敗、panic 之後都隱藏並取消兩個 UI 計時器；`Deactivate` 銷毀。
-  - 顯示、隱藏、內容變更時用 `NotifyWinEvent` 送 `EVENT_OBJECT_IME_SHOW`、`EVENT_OBJECT_IME_HIDE`、`EVENT_OBJECT_IME_CHANGE`（微軟輸入法規範的 light dismiss；窗不收輸入）。完整的 UIA 候選清單不做。
-  - 密碼／PIN 欄：context 的輸入範圍（`GUID_PROP_INPUTSCOPE`）含 `IS_PASSWORD`、`IS_NUMERIC_PASSWORD`、`IS_NUMERIC_PIN`、`IS_ALPHANUMERIC_PIN` 或 `IS_ALPHANUMERIC_PIN_SET` 時不開候選窗也不開預測列（組字與按鍵照常）。
-  - `BrowserFirstSyllable`：程序首次呼叫時透過 `GetModuleFileNameW(None, ...)` 大小寫不敏感比對 8 個瀏覽器執行檔名並以 `OnceLock<bool>` 快取；當 `cfg.browser_first_syllable && !cfg.abbreviation && selected == -1 && english_run_utf16_len == 0` 且組字仍為單一音節或單一未完成符號時（`docs/spec/prediction.md` §9.2），按鍵 `Out` 與背景 `PollResult::Snapshot` 一併抑制顯示未進入的預測列（不進入 100 ms 慣性）。
-  - 私人資料：輸入範圍含 `IS_PRIVATE`（61，Windows 10 起；瀏覽器的私密視窗會設）時照常開窗。這個值要文字服務不學習、不留下紀錄（Firefox 在私密視窗設它，是為了不讓輸入法學到私密視窗裡打的字；Windows 的 Recall 也照它不存紀錄），不是不顯示候選字；候選窗只顯示正在打的字，和組字底線一樣，關掉它私密視窗裡就打不了中文。Windows 版目前完全不學習（§2.5、§3.4），沒有要關的東西；之後 Windows 版開學習時，`IS_PRIVATE` 的 context 不學，寫進那一片的契約。
-- **候選字的保存與清除**：`Out.candidates` 畫進 DIB 後就丟，不留到下一次重畫；DIB 與 DC 在窗收下之後立刻釋放，隱藏時先換上 1 × 1 的透明內容再 `SW_HIDE`；`Show` 不 derive `Debug`。R2：候選字不進任何 log、計時檔、錯誤訊息、視窗標題、視窗屬性、`OutputDebugString`；範圍涵蓋 DIB 與 `NotifyWinEvent`。崩潰傾印裡可能有候選字（和組字同一類，§3.14）。
+- **視窗與安全邊界**：
+  - 每條 UI 執行緒最多一個。狀態放 `thread_local!`（`STATE`），用 `HWND` 比對；守 `GWLP_USERDATA == 0`、`cbWndExtra == 0`、零 `SetPropW`，絕不呼叫 `ChangeWindowMessageFilter(Ex)`，不處理帶指標之 `WM_USER`/`WM_APP`。
+  - 建立時用 `ITfContextView::GetWnd` 取得 owner（取 `GA_ROOT`），**只有**它屬於目前執行緒（`GetWindowThreadProcessId`）才用；否則用 `GetFocus` 的 root（一樣要屬於目前執行緒），再不行就不設 owner。owner 在 `CreateWindowExW` 的 `hWndParent` 給；owner 換了就銷毀重建。對視窗呼叫 API 前先確認 `IsWindow` 而且屬於這條執行緒；`WM_NCDESTROY` 立即歸零快取並清除狀態。
+  - `WS_POPUP`；`WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_LAYERED`；類別名稱 `ShanjieDevCandidate`，不設標題。`WM_MOUSEACTIVATE` 回 `MA_NOACTIVATE`；顯示用 `SetWindowPos(HWND_TOPMOST, SWP_SHOWWINDOW | SWP_NOACTIVATE)`。
+  - 視窗程序整段包 `guard::run`；處理 `WM_MOUSEACTIVATE`、`WM_MOUSEMOVE`（啟動 `TrackMouseEvent(TME_LEAVE)` 更新 hover 高亮）、`WM_MOUSELEAVE`（清 hover）、`WM_LBUTTONDOWN`／`WM_LBUTTONUP`（僅在 `shown && !waiting` 且同格 `HitTarget` 配對時觸發一次）、`WM_MOUSEWHEEL`（有號 `i16 -> i32` 飽和累積，單則訊息至多發射 1 次 `T_PAGE`）、`WM_CANCELMODE`／`WM_CAPTURECHANGED`（清按下／hover／滾輪狀態）、`WM_NCDESTROY`、`WM_SETTINGCHANGE`；派發任何回呼或 `launch_settings()` 前必先釋放 `STATE` `RefCell` 借用並加 `Cell<bool>` 重入防護鎖。
+  - 視窗類別在第一次建窗時用 `Once` 註冊（DLL 自己的 `HINSTANCE`、不用 `CS_GLOBALCLASS`），不取消註冊，也不在 `DllMain` 呼叫 user32（§3.2）；註冊過之後 `DllCanUnloadNow` 一律回 `S_FALSE`。
+  - 所有建窗、顯示、`UpdateLayeredWindow` 以及 `ITfUIElementMgr::BeginUIElement`/`UpdateUIElement`/`EndUIElement` 皆在 edit session **之後**且無任何 `RefCell` 借用下進行；`OnCompositionTerminated` 與 `PollSession::give_up` 呼叫 `cand::hide_later()`：同步立即歸零 UILess 與 D2D 快取，並以無 `HWND` 依賴且帶單調遞增世代計數器之 `SetTimer(None, ...)` 排程於 edit session 外恰呼一次 `EndUIElement`（並視需要隱藏 D2D 窗），任何較新 `show`/`BeginUIElement`/`hide_now`/`destroy` 皆遞增世代並取消舊計時器。
+  - 建窗前後用 `SetThreadDpiAwarenessContext` 切到 Per-Monitor V2、再切回原值，RAII 包住，任何路徑（含 panic）都還原。
+- **畫法與六種顯示模式**：
+  - `ID2D1DCRenderTarget`（`D2D1_RENDER_TARGET_TYPE_SOFTWARE`）畫進 32 bpp DIB（尺寸上限嚴格夾於工作區且 `<= 8192` px），`UpdateLayeredWindow(ULW_ALPHA)` 呈現。所有數字快捷鍵標籤皆經 `candidate_digit_label`（`MAX_VISIBLE_ROWS = 9`）夾限為 `'1'`–`'9'`（超出回 `None`，絕不溢位成 `':'`..`'K'`）；單欄列表亦以 `visible_bounds` 夾限至多 9 列。
+  - 六種模式由 `(candidate_vertical, candidate_columns, candidate_selected)` 決定（`candlayout::mode_of`）：
+    1. `VerticalCand`（`vertical == 1, columns == 0, selected >= 0`）：直排 1×9 含 28/42 px 底部列與 1/2 px 分隔線（淺 `#EFEBEF`／深 `#393C39`），外框對齊 §4.3（100% 142×323、150% 215×486），底部列有 ▲▼ 翻頁鈕、展開鈕（限 `key_scheme == 1 && total > 9`）、設定齒輪鈕（限權杖合規），多頁時右側畫捲動點。
+    2. `VerticalCandExpand`（`vertical == 1, columns == 3, selected >= 0`）：直排 3×9 展開（最多 27 項，100% 306×323、150% 461×486），選取底色僅蓋目前格、目前欄顯示 1–9，底部列翻頁鈕換 ◀▶。
+    3. `HorizontalCand`（`vertical == 0, columns == 0, selected >= 0`）：橫排 1×9 單列，含 1–9 編號、選取底色與右側控制列（多頁 ◀▶、展開 ▼、設定齒輪）。
+    4. `HorizontalCandExpand`（`vertical == 0, columns == 9, selected >= 0`）：橫排 5×9 展開網格（最多 45 項，目前列顯示 1–9）與底部列（◀▶ 與設定齒輪）及右側捲動點。
+    5. `VerticalPred`（`vertical == 2`）：直排預測列（被動首格 `⇥`、已進入 1–9）。
+    6. `HorizontalPred`（`vertical == 0, selected == -1`）：橫排被動預測列（首格 `⇥`）。
+- **UILess（`uielem.rs`）**：
+  - 僅於通過共享密碼／PIN 閘門（`o.show.is_some()`，涵蓋 `IS_PASSWORD`/`IS_NUMERIC_PASSWORD`/`IS_NUMERIC_PIN`/`IS_ALPHANUMERIC_PIN`/`IS_ALPHANUMERIC_PIN_SET`）且 `candidate_selected >= 0` 時觸發（絕不對被動預測列 `candidate_selected == -1` 呼叫 `BeginUIElement`）。
+  - 呼叫 `BeginUIElement` 前預填 `bshow = TRUE`、`elem_id = TF_INVALID_UIELEMENTID`；失敗或回無效 ID 時立即歸零快取、退回 DLL D2D 窗且絕不對無效 ID 呼 `Update`/`End`；`bshow == FALSE` 時隱藏 D2D 窗由宿主繪製；每次更新送 `UpdateUIElement`；每條關閉路徑必送一次 `EndUIElement`。
+  - `GetDescription` 固定回 `"Shanjie Candidates"`；`GetCount` 回可見頁項數；`GetString` 驗界並以安全 `SysAllocStringLen`（OOM 回 `E_OUTOFMEMORY`）；`GetPageIndex` 驗 `pupagecnt`、支援 `pindex == NULL` 查長度、逐格 `.add(i).write(...)` 寫入至多 5 頁起點；`SetPageIndex` 回 `E_NOTIMPL`。所有 COM 方法皆包 `guard::com_with(..., clear_cache)`。
+- **主題與位置**：照 `AppsUseLightTheme` 與 `WM_SETTINGCHANGE` 切換淺／深色；`candlayout::place` 飽和計算組字下方／上方擺位。
+- **候選字的保存與歸零（R2）**：`Show`、D2D hover 重畫快取與 UILess `Cache` 皆禁 derive `Debug`，於 `hide`、`hide_later`（同步立即，不等 timer）、`destroy`、`WM_NCDESTROY`、`Deactivate`、`OnKillThreadFocus`、`OnSetFocus`、`OnCompositionTerminated`、`PollSession::give_up`、`show_inner` 失敗、`Drop` 與 panic 全路徑以 `write_volatile` 逐元覆寫 `0u16` 並釋放；隱藏 D2D 窗時先換上 1×1 透明內容再 `SW_HIDE`。候選字不進任何 log、計時檔、錯誤訊息、視窗標題、視窗屬性、`OutputDebugString` 或 `GetDescription`。
 - **計時事件**（DLL，只有 Medium 程序寫，§3.11）：66 一次候選窗更新（開始＝`Out` 到手，結束＝`UpdateLayeredWindow` 回來）；67 程序裡第一個窗的建立（開始＝取得 Direct2D 與 DirectWrite factory 之前，結束＝`CreateWindowExW` 之後；factory 通常已由預熱建好，所以多半不含建 factory 的時間，和預熱加入前的數字不能直接比）；68 每次顯示的位置，連續六行、兩欄相同、各是一個 `i32` 的 `u32` 表示（負的座標用二補數）：組字矩形的 left、top、right、bottom，然後窗左上角的 x、y（螢幕像素）。只有數字。
 - **驗證**：
   - 單元測試：`candlayout::tests`（尺寸、寬度、擺位與極端值，各平台）；`window_keys_match_the_core`（§3.6）；常駐程序 crate 的 `the_window_the_host_sends_is_the_one_the_core_gives`（對直接呼叫核心）、`a_connection_never_gets_the_candidates_of_a_window_it_does_not_own`（兩條連線）、`replay_keys_vertical`（一串鍵，從開窗、↓、數字選、Enter 選到送出，算出的字等於寫定的預期字；預期字由 `print_replay_keys_vertical` 產生）；R2 子程序（§3.13）。

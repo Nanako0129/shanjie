@@ -346,10 +346,11 @@ pub(crate) fn affects_rebuild(a: &Settings, b: &Settings) -> bool {
     active_packs_mask(a) != active_packs_mask(b) || a.layout.min(1) != b.layout.min(1)
 }
 
-/// Whether `a` and `b` differ in any in-place engine setter active in WIN-W2 / WIN-W7.
+/// Whether `a` and `b` differ in any in-place engine setter active in WIN-W2 / WIN-W7 / WIN-W8.
 pub(crate) fn affects_in_place_setter(a: &Settings, b: &Settings) -> bool {
     a.affects_w1_engine_setter(b)
         || a.prediction != b.prediction
+        || a.candidate_vertical != b.candidate_vertical
         || (a.fuzzy_flags & settings::FUZZY_ALL_MASK) != (b.fuzzy_flags & settings::FUZZY_ALL_MASK)
         || a.tone3_sandhi != b.tone3_sandhi
         || a.abbreviation != b.abbreviation
@@ -357,14 +358,14 @@ pub(crate) fn affects_in_place_setter(a: &Settings, b: &Settings) -> bool {
         || a.effective_half_punct_mask() != b.effective_half_punct_mask()
 }
 
-/// Whether any WIN-W2 / WIN-W7-relevant setting (engine setter, rebuild setting, `ClientConfig`, or diagnostics) changed.
+/// Whether any WIN-W2 / WIN-W7 / WIN-W8-relevant setting (engine setter, rebuild setting, `ClientConfig`, or diagnostics) changed.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn affects_w7_anything(a: &Settings, b: &Settings) -> bool {
     affects_rebuild(a, b) || affects_in_place_setter(a, b) || a.affects_client_config(b) || a.diag_log != b.diag_log
 }
 
-/// Applies all W2 & W7-active in-place setters (`KeyScheme`, `DemoteSensitive`, `Rerank`, `RerankLevel`,
-/// `Prediction`, `FuzzyFlags`, `Tone3Sandhi`, `Abbreviation`, `PunctLayout`, `HalfPunct`/`HalfPunctMask`) to a single engine.
+/// Applies all W2, W7 & W8-active in-place setters (`KeyScheme`, `DemoteSensitive`, `Rerank`, `RerankLevel`,
+/// `Prediction`, `CandidateVertical`, `FuzzyFlags`, `Tone3Sandhi`, `Abbreviation`, `PunctLayout`, `HalfPunct`/`HalfPunctMask`) to a single engine.
 ///
 /// # Safety
 /// `e` is a live engine handle, used exclusively on the calling thread or under `SHARED`.
@@ -374,6 +375,7 @@ unsafe fn apply_w7_setters_raw(e: *mut ShanjieEngine, s: &Settings) -> bool {
     let rerank = u32::from(s.rerank);
     let level = u32::from(s.rerank_level.min(2));
     let pred = u32::from(s.prediction);
+    let vertical = u32::from(s.candidate_vertical);
     let fuzzy = s.fuzzy_flags & settings::FUZZY_ALL_MASK;
     let tone3 = u32::from(s.tone3_sandhi);
     let abbr = u32::from(s.abbreviation);
@@ -386,6 +388,7 @@ unsafe fn apply_w7_setters_raw(e: *mut ShanjieEngine, s: &Settings) -> bool {
             && snap(|o| core_ffi::shanjie_engine_set_rerank(e, rerank, o))
             && snap(|o| core_ffi::shanjie_engine_set_rerank_level(e, level, o))
             && snap(|o| core_ffi::shanjie_engine_set_prediction(e, pred, o))
+            && snap(|o| core_ffi::shanjie_engine_set_candidate_vertical(e, vertical, o))
             && snap(|o| core_ffi::shanjie_engine_set_fuzzy(e, fuzzy, o))
             && snap(|o| core_ffi::shanjie_engine_set_tone3(e, tone3, o))
             && snap(|o| core_ffi::shanjie_engine_set_abbreviation(e, abbr, o))
@@ -468,8 +471,8 @@ pub unsafe fn apply_windows_punctuation_raw(e: *mut ShanjieEngine) -> bool {
     unsafe { core_ffi::shanjie_engine_set_punctuation(e, WINDOWS_PUNCT_TABLE_CSTR.as_ptr()) == 0 }
 }
 
-/// Applies async prediction, fixed engine defaults, active W2/W6/W7 settings, learning off,
-/// and the built-in Windows punctuation candidate table to a newly created engine handle.
+/// Applies async prediction, vertical expand, fixed engine defaults, active W2/W6/W7/W8 settings,
+/// learning off, and the built-in Windows punctuation candidate table to a newly created engine handle.
 ///
 /// # Safety
 /// `e` is a live, uniquely owned `ShanjieEngine` handle not yet installed.
@@ -478,14 +481,14 @@ unsafe fn configure_engine_raw(e: *mut ShanjieEngine, settings: &Settings) -> bo
     unsafe {
         core_ffi::shanjie_engine_set_pred_async(e, 1) == 0
             && snap(|o| core_ffi::shanjie_engine_set_english(e, 0, o))
-            && snap(|o| core_ffi::shanjie_engine_set_candidate_vertical(e, 1, o))
+            && snap(|o| core_ffi::shanjie_engine_set_vertical_expand(e, 1, o))
             && apply_w7_setters_raw(e, settings)
             && core_ffi::shanjie_engine_set_learning(e, 0) == 0
             && apply_windows_punctuation_raw(e)
     }
 }
 
-/// Applies only the W2 & W7-active in-place setters that differ between `old` and `new` to a single live engine.
+/// Applies only the W2, W7 & W8-active in-place setters that differ between `old` and `new` to a single live engine.
 ///
 /// # Safety
 /// `e` is a live engine handle under `SHARED`.
@@ -506,6 +509,9 @@ unsafe fn apply_changed_w7_setters_raw(e: *mut ShanjieEngine, old: &Settings, ne
         }
         if old.prediction != new.prediction {
             let _ = snap(|o| core_ffi::shanjie_engine_set_prediction(e, u32::from(new.prediction), o));
+        }
+        if old.candidate_vertical != new.candidate_vertical {
+            let _ = snap(|o| core_ffi::shanjie_engine_set_candidate_vertical(e, u32::from(new.candidate_vertical), o));
         }
         let old_fuzzy = old.fuzzy_flags & settings::FUZZY_ALL_MASK;
         let new_fuzzy = new.fuzzy_flags & settings::FUZZY_ALL_MASK;
@@ -529,7 +535,7 @@ unsafe fn apply_changed_w7_setters_raw(e: *mut ShanjieEngine, old: &Settings, ne
     }
 }
 
-/// Hot-applies non-rebuild settings changes in place (WIN-W1 §1.3, WIN-W2 §1.1, WIN-W7 §1.1).
+/// Hot-applies non-rebuild settings changes in place (WIN-W1 §1.3, WIN-W2 §1.1, WIN-W7 §1.1, WIN-W8 §1.1).
 /// Starts `rerank_thread` / `pred_thread` lazily via `Once` when `Rerank` / `Prediction` flips `0 -> 1`.
 /// Updates BOTH `g.eng` and `g.pending_eng` (if queued) so a pending swap never reverts settings.
 /// Invariant (b): `ClientConfig.layout` strictly preserves `g.live_layout` (never changes while `pending_eng` is parked).
@@ -606,7 +612,7 @@ pub fn rebuild_from_shared(shared: &SharedHandle, dir: &Path, settings: &Setting
     Some(unsafe { EngineBox::from_raw_layout(e, layout) })
 }
 
-/// Installs a rebuilt engine non-blockingly (WIN-W1 §1.3, WIN-W2 §1.1, WIN-W7 §1.1):
+/// Installs a rebuilt engine non-blockingly (WIN-W1 §1.3, WIN-W2 §1.1, WIN-W7 §1.1, WIN-W8 §1.1):
 /// - If `g.owner.is_none() || !g.composing`, swaps into `g.eng` at once, updates `ClientConfig.layout` and `config_gen` atomically, and discards rerank/pred/snap state.
 /// - If `g.owner.is_some() && g.composing`, parks it in `g.pending_eng` (replacing any earlier parked engine) while keeping `ClientConfig.layout` at `g.live_layout`!
 /// - Old engines (swapped-out `eng` or superseded `pending_eng`) are ALWAYS dropped AFTER releasing `SHARED`.
@@ -774,9 +780,10 @@ unsafe fn snap(f: impl FnOnce(*mut *mut ShanjieOutput) -> i32) -> bool {
     rc == 0
 }
 
-/// Loads the engine of `dir/data` using all WIN-W2, WIN-W6 & WIN-W7 active settings (`Layout`, `KeyScheme`, `DemoteSensitive`,
-/// `Rerank`, `RerankLevel`, `Prediction`, `FuzzyFlags`, `Tone3Sandhi`, `Abbreviation`, `PunctLayout`, `HalfPunct`/`HalfPunctMask`, `Packs & 0x1F`)
-/// with async prediction enabled (`set_pred_async(1)`), while holding W3–W8 settings fixed (`English = 0`, `CandidateVertical = 1`, `Learning = 0`).
+/// Loads the engine of `dir/data` using all WIN-W2, WIN-W6, WIN-W7 & WIN-W8 active settings (`Layout`, `KeyScheme`, `DemoteSensitive`,
+/// `Rerank`, `RerankLevel`, `Prediction`, `CandidateVertical`, `FuzzyFlags`, `Tone3Sandhi`, `Abbreviation`, `PunctLayout`, `HalfPunct`/`HalfPunctMask`, `Packs & 0x1F`)
+/// with async prediction (`set_pred_async(1)`) and vertical 3-column expand (`set_vertical_expand(1)`) enabled,
+/// while holding W3–W5 settings fixed (`English = 0`, `Learning = 0`).
 pub fn load_with_settings(dir: &Path, settings: &Settings) -> Option<*mut ShanjieEngine> {
     fn c(p: PathBuf) -> Option<CString> {
         CString::new(p.to_str()?).ok()
@@ -914,6 +921,10 @@ struct CoreOut {
     candidate_total: u32,
     candidate_vertical: u8,
     candidate_columns: u8,
+    english_run_utf16_start: u32,
+    english_run_utf16_len: u32,
+    active_span_utf16_start: u32,
+    active_span_utf16_len: u32,
     candidates: Vec<String>,
 }
 
@@ -945,6 +956,10 @@ unsafe fn copy_out(o: *mut ShanjieOutput) -> Option<CoreOut> {
             candidate_total: if has_cands { r.candidate_total } else { 0 },
             candidate_vertical: vertical,
             candidate_columns: cols,
+            english_run_utf16_start: r.english_run_utf16_start,
+            english_run_utf16_len: r.english_run_utf16_len,
+            active_span_utf16_start: r.active_span_utf16_start,
+            active_span_utf16_len: r.active_span_utf16_len,
             candidates,
         }
     };
@@ -1021,10 +1036,10 @@ fn wire(config_gen: u64, took_over: bool, out: Option<CoreOut>, pending: bool, p
             candidate_total: o.candidate_total,
             candidate_vertical: o.candidate_vertical,
             candidate_columns: o.candidate_columns,
-            english_run_utf16_start: 0,
-            english_run_utf16_len: 0,
-            active_span_utf16_start: 0,
-            active_span_utf16_len: 0,
+            english_run_utf16_start: o.english_run_utf16_start,
+            english_run_utf16_len: o.english_run_utf16_len,
+            active_span_utf16_start: o.active_span_utf16_start,
+            active_span_utf16_len: o.active_span_utf16_len,
             candidates: o.candidates.iter().map(|c| c.encode_utf16().collect()).collect(),
         },
         None => Out {
@@ -1326,11 +1341,87 @@ pub fn pick(me: Owner, index: u32) -> Answer {
         2 => {
             // No prediction row / window or index out of range: state unchanged, never reset.
             // If `pick` caught up an owed prediction row to empty before returning 2, discard any stale PRED slot.
-            if !unsafe { pred_pending_raw(e) } {
+            let pred_owed = unsafe { pred_pending_raw(e) };
+            if !pred_owed {
                 pred::discard();
             }
             let pending = rr().pending(me);
-            let pred_pending = pred::pending(me);
+            let pred_pending = pred_owed || pred::pending(me);
+            let cfg_gen = g.config_gen;
+            drop(g);
+            Answer::Out(wire(cfg_gen, false, None, pending, pred_pending))
+        }
+        _ => {
+            // Core returned 4 (or unexpected error) and reset itself in discard mode.
+            own(&mut g, None);
+            let old_eng = promote_pending(&mut g);
+            let cfg_gen = g.config_gen;
+            drop(g);
+            drop(old_eng);
+            Answer::Out(wire(cfg_gen, false, None, false, false))
+        }
+    }
+}
+
+/// Candidate page turn (`delta` ∈ {-1, +1}) for `me` (WIN-W8 §1.1, W8-05):
+/// - First verifies `g.owner == Some(me)`: a non-owner touches NOTHING (neither `g.snap`, `RR`, `PRED` nor engine)
+///   and returns the fixed empty `Out { ran: true, core_error: true, took_over: true, handled: false, pending: false, pred_pending: false, candidate_selected: -1, .. }`.
+/// - Defensively verifies `delta ∈ {-1, 1}` (invalid returns `core_error: true, handled: false` without resetting).
+/// - NEVER calls `catch_up()`, NEVER clears in-flight `RR`/`PRED` on valid or `rc == 2` calls.
+/// - `rc == 0`: when `handled`, updates `g.composing`/`g.window` and clears `g.snap = None`; returns `Out` truthfully.
+/// - `rc == 2`: never resets engine; returns `core_error: true, handled: false`.
+/// - `rc == 4` (or other): calls `own(&mut g, None)` (clears `RR`/`PRED`/`g.snap`) and promotes `pending_eng` outside `SHARED`.
+pub fn page(me: Owner, delta: i8) -> Answer {
+    let mut g = match SHARED.try_lock() {
+        Ok(g) => g,
+        Err(TryLockError::WouldBlock) => return Answer::Busy,
+        Err(TryLockError::Poisoned(_)) => exit(EXIT_POISONED),
+    };
+    if g.eng.is_none() {
+        return Answer::NotReady;
+    }
+    if g.owner != Some(me) {
+        let mut o = empty_out(false);
+        o.config_gen = g.config_gen;
+        o.core_error = true;
+        o.took_over = true;
+        return Answer::Out(o);
+    }
+    if delta != -1 && delta != 1 {
+        let mut o = empty_out(false);
+        o.config_gen = g.config_gen;
+        o.core_error = true;
+        return Answer::Out(o);
+    }
+    let Some(e) = g.eng.as_ref().map(EngineBox::as_ptr) else {
+        return Answer::NotReady;
+    };
+    let mut o_ptr: *mut ShanjieOutput = ptr::null_mut();
+    // SAFETY: `e` is the live `g.eng` under `SHARED`; `o_ptr` is a valid out pointer.
+    let rc = unsafe { core_ffi::shanjie_engine_page(e, i32::from(delta), &mut o_ptr) };
+    // SAFETY: output of the call above, copied and freed once.
+    let out = unsafe { copy_out(o_ptr) };
+    match rc {
+        0 => {
+            if let Some(o) = &out {
+                if o.handled {
+                    g.composing = !o.preedit.is_empty() || o.candidate_selected >= 0;
+                    g.window = o.candidate_selected >= 0;
+                    g.snap = None;
+                }
+            }
+            let pending = rr().pending(me);
+            // SAFETY: `e` is still the live `g.eng` under `SHARED`.
+            let pred_pending = (unsafe { pred_pending_raw(e) }) || pred::pending(me);
+            let cfg_gen = g.config_gen;
+            drop(g);
+            Answer::Out(wire(cfg_gen, false, out, pending, pred_pending))
+        }
+        2 => {
+            // Closed window or invalid input: state unchanged, never reset engine or clear RR/PRED.
+            let pending = rr().pending(me);
+            // SAFETY: `e` is still the live `g.eng` under `SHARED`.
+            let pred_pending = (unsafe { pred_pending_raw(e) }) || pred::pending(me);
             let cfg_gen = g.config_gen;
             drop(g);
             Answer::Out(wire(cfg_gen, false, None, pending, pred_pending))

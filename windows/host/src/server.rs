@@ -432,8 +432,19 @@ fn serve(p: &Pipe, conn: u64, sctx: &ServerCtx) {
                 }
                 timing::record(timing::EV_KEY, t0, timing::now_us());
             }
-            Accept::Msg(seq, ClientMsg::SetAscii { .. }) | Accept::Msg(seq, ClientMsg::Page { .. }) => {
-                // W1 stubs (W3/W8 activate these against the core).
+            Accept::Msg(seq, ClientMsg::Page { ctx, delta }) => {
+                let m = match engine::page(Owner { conn, ctx }, delta) {
+                    Answer::Out(o) => ServerMsg::Out(o),
+                    Answer::Busy => ServerMsg::Busy,
+                    Answer::NotReady => ServerMsg::NotReady,
+                };
+                if !send(p, seq, &m) {
+                    return;
+                }
+                timing::record(timing::EV_KEY, t0, timing::now_us());
+            }
+            Accept::Msg(seq, ClientMsg::SetAscii { .. }) => {
+                // W1 stub (W3 activates this against the core).
                 if !send(p, seq, &ServerMsg::Out(engine::empty_out(false))) {
                     return;
                 }

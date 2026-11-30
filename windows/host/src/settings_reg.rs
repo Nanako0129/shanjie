@@ -566,4 +566,41 @@ mod tests {
         let gen2 = engine::config_gen();
         assert!(gen2 > gen1 && !engine::client_config().prediction, "config_gen bumped and client_config.prediction is false");
     }
+
+    /// WIN-W8 §3.1: `ReloadDriver::apply` propagates `CandidateVertical` hot-reload (`1 -> 0 -> 1`) and ignores unchanged writes.
+    #[test]
+    fn reload_driver_propagates_candidate_vertical_toggle() {
+        let _one = crate::testkit::ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::testkit::installed();
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                crate::testkit::restore_test_baseline();
+            }
+        }
+        let _restore = Restore;
+
+        let mut base = Settings::default();
+        base.key_scheme = 0;
+        base.rerank = true;
+        base.prediction = false;
+        base.candidate_vertical = true;
+        let gen0 = engine::apply_settings_in_place(&base);
+        let mut driver = ReloadDriver::new(crate::testkit::repo_root().to_path_buf(), None, base.clone());
+
+        let mut horiz = base.clone();
+        horiz.candidate_vertical = false;
+        assert!(driver.apply(horiz.clone()), "CandidateVertical 1 -> 0 triggers reload");
+        let gen1 = engine::config_gen();
+        assert!(gen1 > gen0 && !engine::client_config().candidate_vertical, "config_gen bumped and client_config.candidate_vertical is false");
+
+        assert!(!driver.apply(horiz.clone()), "unchanged Settings with CandidateVertical=0 does not re-apply");
+        assert_eq!(engine::config_gen(), gen1, "unchanged Settings keeps config_gen steady");
+
+        let mut vert = horiz;
+        vert.candidate_vertical = true;
+        assert!(driver.apply(vert), "CandidateVertical 0 -> 1 triggers reload");
+        let gen2 = engine::config_gen();
+        assert!(gen2 > gen1 && engine::client_config().candidate_vertical, "config_gen bumped and client_config.candidate_vertical is true");
+    }
 }

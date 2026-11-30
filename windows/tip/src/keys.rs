@@ -462,9 +462,23 @@ mod tests {
         assert!(may_eat(&cfg(1), true, true, map_key(0x28, plain(), page_keys_open(&entered_v)).unwrap()));
 
         // Normal vertical candidate window (candidate_vertical == 1, candidate_selected == 0): true!
-        let win = shanjie_win_proto::Out { candidate_vertical: 1, candidate_selected: 0, ..base };
+        let win = shanjie_win_proto::Out { candidate_vertical: 1, candidate_selected: 0, ..base.clone() };
         assert!(page_keys_open(&win));
         assert!(map_key(0x21, plain(), page_keys_open(&win)).is_some());
         assert!(map_key(0x22, plain(), page_keys_open(&win)).is_some());
+
+        // Vertical 3x9 expanded candidate window (candidate_vertical == 1, candidate_columns == 3): true!
+        let win_v3 = shanjie_win_proto::Out { candidate_vertical: 1, candidate_columns: 3, candidate_selected: 0, ..base.clone() };
+        assert!(page_keys_open(&win_v3));
+        assert!(map_key(0x21, plain(), page_keys_open(&win_v3)).is_some());
+        assert!(map_key(0x22, plain(), page_keys_open(&win_v3)).is_some());
+
+        // Horizontal 1x9 and 5x9 candidate windows (candidate_vertical == 0): MUST be false so PageUp/PageDown pass through!
+        for cols in [0u8, 9] {
+            let horiz = shanjie_win_proto::Out { candidate_vertical: 0, candidate_columns: cols, candidate_selected: 0, ..base.clone() };
+            assert!(!page_keys_open(&horiz), "horizontal candidate window (cols={cols}) must not claim page keys");
+            assert!(map_key(0x21, plain(), page_keys_open(&horiz)).is_none(), "VK_PRIOR passes through on horizontal cols={cols}");
+            assert!(map_key(0x22, plain(), page_keys_open(&horiz)).is_none(), "VK_NEXT passes through on horizontal cols={cols}");
+        }
     }
 }

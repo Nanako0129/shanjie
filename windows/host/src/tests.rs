@@ -687,6 +687,17 @@ fn down_at_the_last_row(before: &Snap, after: &Snap) -> bool {
 fn window_stays_on_the_second_row(before: &Snap, after: &Snap) -> bool {
     before.selected == 1 && before.first == 0 && before.total > 9 && after == before
 }
+/// WIN-W8: Tab / Shift+Tab / Right in a scheme-1 vertical window with > 9 items expands to 3×9 columns.
+fn expands_to_three_columns(before: &Snap, after: &Snap) -> bool {
+    before.selected == 0
+        && before.columns == 0
+        && before.total > 9
+        && after.columns == 3
+        && after.first == 0
+        && after.selected == 0
+        && after.candidates.len() == (before.total as usize).min(27)
+        && after.preedit == before.preedit
+}
 /// From the first row: the last row of the last page.
 fn end_goes_to_the_last_row(before: &Snap, after: &Snap) -> bool {
     before.selected == 0 && before.total > 9 && after.first == last_first(before.total) && after.first + after.selected as u32 == before.total - 1
@@ -754,9 +765,9 @@ const REPLAY_KEYS_MS: &[(&str, Want)] = &[
     ("page-up-in-window-at-first-page", Window(page_up_wraps_to_the_last_page)),
     ("down-in-window-across-a-page", Window(down_across_the_page)),
     ("down-in-window-at-the-last-row", Window(down_at_the_last_row)),
-    ("tab-in-window", Window(window_stays)),
-    ("shift-tab-in-window", Window(window_stays)),
-    ("right-in-window", Window(window_stays)),
+    ("tab-in-window", Window(expands_to_three_columns)),
+    ("shift-tab-in-window", Window(expands_to_three_columns)),
+    ("right-in-window", Window(expands_to_three_columns)),
     ("left-in-window", Window(window_stays_on_the_second_row)),
     ("home-in-window", Window(window_stays)),
     ("delete-in-window", Window(window_stays)),
@@ -792,12 +803,12 @@ fn out_of(s: &Snap) -> Out {
         candidate_selected: s.selected,
         candidate_first: if open { s.first } else { 0 },
         candidate_total: if open { s.total } else { 0 },
-        candidate_vertical: if open { 1 } else { 0 },
-        candidate_columns: 0,
+        candidate_vertical: if open { s.vertical } else { 0 },
+        candidate_columns: if open { s.columns } else { 0 },
         english_run_utf16_start: 0,
         english_run_utf16_len: 0,
-        active_span_utf16_start: 0,
-        active_span_utf16_len: 0,
+        active_span_utf16_start: s.active_span_start,
+        active_span_utf16_len: s.active_span_len,
         candidates: if open { s.candidates.clone() } else { Vec::new() },
     }
 }
@@ -1877,4 +1888,322 @@ fn prediction_may_eat_and_page_keys_match_the_core() {
     }
     check(core.key(kind(ESC)).selected == -1, "Esc returns entered row to passive");
     check(may_eat(&cfg, true, false, tab_key) && core.key(tab_key).selected == 0, "Tab enters from passive and may_eat agrees");
+}
+
+/// WIN-W8 §3.1 (W8-05): `T_PAGE` with invalid `delta ∈ {-128, -2, 0, 2, 127}` is dropped by BOTH
+/// `HostSession::accept` AND the real pipe server (disconnecting silently with no answer).
+#[test]
+fn t_page_invalid_deltas_dropped_by_session_and_pipe() {
+    use shanjie_win_proto::{Accept, HostSession};
+
+    let hello_frame = proto::encode_client(1, &ClientMsg::Hello { build_hash: proto::BUILD_HASH, pid: std::process::id(), tid: 0, app_id: vec![] }).need("encode hello");
+    for bad_delta in [-128i8, -2, 0, 2, 127] {
+        // Hand-craft a raw T_PAGE frame with `bad_delta`: header (16) + ctx (8) + delta (1) = 25 bytes.
+        let mut raw = Vec::with_capacity(25);
+        raw.extend_from_slice(&25u32.to_le_bytes());
+        raw.extend_from_slice(&proto::PROTO.to_le_bytes());
+        raw.extend_from_slice(&proto::T_PAGE.to_le_bytes());
+        raw.extend_from_slice(&2u64.to_le_bytes());
+        raw.extend_from_slice(&1u64.to_le_bytes());
+        raw.push(bad_delta as u8);
+
+        // 1. Unit check against `HostSession::accept`.
+        let mut sess = HostSession::default();
+        check(matches!(sess.accept(&hello_frame), Accept::Msg(1, ClientMsg::Hello { .. })), "session accepts Hello");
+        check(matches!(sess.accept(&raw), Accept::Drop), &format!("HostSession::accept drops T_PAGE delta={bad_delta}"));
+
+        // 2. Real pipe check: server drops connection silently without sending a reply.
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut c = Client::welcomed();
+        c.pipe.write_all(&raw, deadline()).need("write invalid T_PAGE frame");
+        check(
+            c.pipe.read_frame(Some(Instant::now() + Duration::from_secs(3))).is_err(),
+            &format!("pipe server disconnects silently on invalid T_PAGE delta={bad_delta}"),
+        );
+        drop(c);
+        quiet();
+    }
+}
+
+/// WIN-W8 §3.1: `CandidateVertical` cold start, hot reload, `ShanjieShared` background rebuild,
+/// and `shanjie_engine_set_vertical_expand(1)` 3-column output (`candidate_columns == 3`).
+#[test]
+fn candidate_vertical_cold_hot_reload_and_shared_rebuild_and_vertical_expand() {
+    use shanjie_win_proto::settings::Settings;
+
+    // 1. Cold start horizontal (`candidate_vertical = false`).
+    let mut s_horiz = Settings::default();
+    s_horiz.key_scheme = 0;
+    s_horiz.rerank = false;
+    s_horiz.prediction = false;
+    s_horiz.candidate_vertical = false;
+    let d_horiz = Direct::with_settings(&s_horiz);
+    for c in ['s', 'u', '3'] {
+        d_horiz.key(chr(c));
+    }
+    let hw = d_horiz.key(kind(DOWN));
+    check(hw.selected == 0 && hw.vertical == 0 && hw.columns == 0 && hw.total > 9, "cold start horizontal opens candidate_vertical == 0");
+
+    // 2. Cold start vertical + key_scheme 1 => Tab expands into 3x9 (`candidate_columns == 3`).
+    let mut s_vert = Settings::default();
+    s_vert.key_scheme = 1;
+    s_vert.rerank = false;
+    s_vert.prediction = false;
+    s_vert.candidate_vertical = true;
+    let d_vert = Direct::with_settings(&s_vert);
+    for c in ['s', 'u', '3'] {
+        d_vert.key(chr(c));
+    }
+    let vw = d_vert.key(kind(DOWN));
+    check(vw.selected == 0 && vw.vertical == 1 && vw.columns == 0 && vw.total > 9, "cold start vertical opens candidate_vertical == 1");
+    let v_exp = d_vert.key(parse_keys("tab")[0]);
+    check(v_exp.selected == 0 && v_exp.vertical == 1 && v_exp.columns == 3 && v_exp.candidates.len() == (vw.total as usize).min(27), "vertical_expand(1) produces 3x9 columns");
+
+    // 3. `ShanjieShared` background rebuild preserves `CandidateVertical` (both 0 and 1) AND `vertical_expand(1)`.
+    // SAFETY: `d_vert.0` is a live engine owned exclusively by this test.
+    let shared = unsafe { engine::share(d_vert.0) }.need("share handle from engine");
+    let rebuilt_h = engine::rebuild_from_shared(&shared, crate::testkit::repo_root(), &s_horiz).need("rebuild horizontal from shared");
+    let rebuilt_v = engine::rebuild_from_shared(&shared, crate::testkit::repo_root(), &s_vert).need("rebuild vertical from shared");
+    // SAFETY: uniquely owned engines wrapped in `Direct` for convenient driving; `EngineBox` raw handle is transferred via `into_raw`-equivalent check below.
+    {
+        let mut o: *mut ShanjieOutput = ptr::null_mut();
+        for k in [chr('s'), chr('u'), chr('3'), kind(DOWN)] {
+            // SAFETY: live rebuilt engine on this thread.
+            let rc = unsafe { core_ffi::shanjie_engine_key(rebuilt_h.as_ptr(), ShanjieKey { kind: k.kind, ch: k.ch, modifiers: k.modifiers }, &mut o) };
+            check(rc == 0 && !o.is_null(), "rebuilt horizontal accepts key");
+            if k.kind == DOWN {
+                // SAFETY: live output before free.
+                let (v, cols) = unsafe { ((*o).candidate_vertical, (*o).candidate_columns) };
+                check(v == 0 && cols == 0, "ShanjieShared rebuild respects candidate_vertical = false");
+            }
+            // SAFETY: freed once.
+            unsafe { core_ffi::shanjie_output_free(o) };
+            o = ptr::null_mut();
+        }
+        for k in [chr('s'), chr('u'), chr('3'), kind(DOWN), parse_keys("tab")[0]] {
+            // SAFETY: live rebuilt engine on this thread.
+            let rc = unsafe { core_ffi::shanjie_engine_key(rebuilt_v.as_ptr(), ShanjieKey { kind: k.kind, ch: k.ch, modifiers: k.modifiers }, &mut o) };
+            check(rc == 0 && !o.is_null(), "rebuilt vertical accepts key");
+            if k.kind == 13 {
+                // SAFETY: live output before free.
+                let (v, cols) = unsafe { ((*o).candidate_vertical, (*o).candidate_columns) };
+                check(v == 1 && cols == 3, "ShanjieShared rebuild enables vertical_expand(1) -> 3 columns");
+            }
+            // SAFETY: freed once.
+            unsafe { core_ffi::shanjie_output_free(o) };
+            o = ptr::null_mut();
+        }
+    }
+    drop(rebuilt_h);
+    drop(rebuilt_v);
+    drop(shared);
+
+    // 4. Hot reload `CandidateVertical` over the live host server.
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    let _restore = RestoreHostBaseline;
+    installed();
+    quiet();
+
+    let mut cfg = Settings::default();
+    cfg.key_scheme = 0;
+    cfg.rerank = true;
+    cfg.prediction = false;
+    cfg.candidate_vertical = false;
+    engine::apply_settings_in_place(&cfg);
+    check(!engine::client_config().candidate_vertical, "ClientConfig reflects CandidateVertical=0");
+
+    let mut a = Client::welcomed();
+    let ctx = 41;
+    for c in ['s', 'u', '3'] {
+        a.key(ctx, c);
+    }
+    let o_h = a.keyk(ctx, kind(DOWN));
+    check(o_h.candidate_selected == 0 && o_h.candidate_vertical == 0, "hot reload CandidateVertical=0 opens horizontal window");
+    a.keyk(ctx, kind(ESC));
+
+    cfg.candidate_vertical = true;
+    engine::apply_settings_in_place(&cfg);
+    check(engine::client_config().candidate_vertical, "ClientConfig reflects CandidateVertical=1");
+    let o_v = a.keyk(ctx, kind(DOWN));
+    check(o_v.candidate_selected == 0 && o_v.candidate_vertical == 1, "hot reload CandidateVertical=1 opens vertical window");
+    a.send(&ClientMsg::Release { ctx });
+}
+
+/// WIN-W8 §3.1: `active_span_utf16_start` and `active_span_utf16_len` are forwarded on key outputs,
+/// follow cursor movement, and are forwarded on rerank `PollResult::Snapshot`.
+#[test]
+fn active_span_utf16_forwarded_on_keys_and_rerank_snapshot() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    let _restore = RestoreHostBaseline;
+    server_name();
+    quiet();
+
+    let mut a = Client::welcomed();
+    let ctx = 42;
+    let shown = parse_keys(RERANK_SENTENCE).into_iter().map(|k| a.keyk(ctx, k)).last().need("keys");
+    check(shown.pending, "rerank sentence leaves pending job");
+    check(
+        shown.active_span_utf16_len > 0 && (shown.active_span_utf16_start as usize + shown.active_span_utf16_len as usize) <= shown.preedit.len(),
+        "key Out forwards valid non-empty active_span_utf16_*",
+    );
+
+    // Wait for rerank snapshot and verify active_span_utf16_* is forwarded on snapshot too.
+    let until = Instant::now() + Duration::from_secs(30);
+    let snap = loop {
+        match a.poll(ctx, 0).1 {
+            Polled { what: PollResult::Snapshot { out, .. }, .. } => break out,
+            Polled { what: PollResult::Running, .. } if Instant::now() < until => std::thread::sleep(Duration::from_millis(5)),
+            _ => fail("poll did not deliver rerank snapshot"),
+        }
+    };
+    check(
+        proto::snapshot_ok(&snap)
+            && snap.active_span_utf16_len > 0
+            && (snap.active_span_utf16_start as usize + snap.active_span_utf16_len as usize) <= snap.preedit.len(),
+        "rerank snapshot forwards valid non-empty active_span_utf16_*",
+    );
+
+    // Moving cursor left moves active_span_utf16_start toward the start of the composition.
+    let start_end = snap.active_span_utf16_start;
+    let left_key = parse_keys("left")[0];
+    let mut moved_span = false;
+    for _ in 0..snap.preedit.len() {
+        let o = a.keyk(ctx, left_key);
+        check(
+            o.active_span_utf16_len > 0 && (o.active_span_utf16_start as usize + o.active_span_utf16_len as usize) <= o.preedit.len(),
+            "active_span stays within preedit while moving cursor",
+        );
+        if o.active_span_utf16_start < start_end {
+            moved_span = true;
+            break;
+        }
+    }
+    check(moved_span, "active_span_utf16_start tracks cursor movement left across words");
+    a.send(&ClientMsg::Release { ctx });
+}
+
+/// WIN-W8 §3.1 (W8-05): `T_PAGE` dispatched via `server.rs` -> `engine::page` across all 4 geometries
+/// (vertical 1x9, vertical 3x9, horizontal 1x9, horizontal 5x9), dual-connection isolation for `T_PICK` and `T_PAGE`,
+/// closed/out-of-range calls never resetting the engine, and `free == take` balance.
+#[test]
+fn t_page_four_geometries_isolation_and_no_reset_over_pipe() {
+    use engine::probe;
+    use shanjie_win_proto::settings::Settings;
+    use std::sync::atomic::Ordering;
+
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    let _restore = RestoreHostBaseline;
+    installed();
+    quiet();
+
+    let mut cfg = Settings::default();
+    cfg.key_scheme = 1;
+    cfg.rerank = true;
+    cfg.prediction = false;
+    cfg.candidate_vertical = true;
+    engine::apply_settings_in_place(&cfg);
+
+    let mut a = Client::welcomed();
+    let mut b = Client::welcomed();
+    let ctx = 43;
+
+    let page_call = |c: &mut Client, ctx: u64, delta: i8| -> Out {
+        match c.call(&ClientMsg::Page { ctx, delta }) {
+            ServerMsg::Out(o) => {
+                check(o.ran && proto::out_ok(&o), "T_PAGE returns valid Out");
+                o
+            }
+            _ => fail("T_PAGE did not return Out"),
+        }
+    };
+
+    // Compose ㄧˋ (236 candidates, > 45 so all 4 geometries have multiple pages) and open vertical 1x9.
+    for c in ['u', '4'] {
+        a.key(ctx, c);
+    }
+    let v1 = a.keyk(ctx, kind(DOWN));
+    check(v1.candidate_vertical == 1 && v1.candidate_columns == 0 && v1.candidate_first == 0 && v1.candidate_total > 45, "vertical 1x9 open with >45 candidates");
+
+    // 1. Vertical 1x9 T_PAGE (+1 -> first 9, -1 -> first 0).
+    let v1_next = page_call(&mut a, ctx, 1);
+    check(!v1_next.core_error && v1_next.handled && v1_next.candidate_vertical == 1 && v1_next.candidate_columns == 0 && v1_next.candidate_first == 9, "vertical 1x9 T_PAGE +1");
+    let v1_prev = page_call(&mut a, ctx, -1);
+    check(!v1_prev.core_error && v1_prev.handled && v1_prev.candidate_first == 0, "vertical 1x9 T_PAGE -1");
+
+    // Dual-connection isolation: non-owner B sends T_PAGE and T_PICK with A's ctx -> fixed empty Out, A untouched!
+    let expected_gen = engine::config_gen();
+    for msg in [ClientMsg::Page { ctx, delta: 1 }, ClientMsg::Page { ctx, delta: -1 }, ClientMsg::Pick { ctx, index: 0 }] {
+        match b.call(&msg) {
+            ServerMsg::Out(o) => check(
+                o.config_gen == expected_gen
+                    && o.ran
+                    && o.core_error
+                    && o.took_over
+                    && !o.handled
+                    && !o.pending
+                    && !o.pred_pending
+                    && o.candidate_selected == -1
+                    && o.commit.is_empty()
+                    && o.preedit.is_empty()
+                    && o.candidates.is_empty(),
+                "non-owner T_PAGE/T_PICK gets fixed empty Out with took_over=true",
+            ),
+            _ => fail("non-owner T_PAGE/T_PICK did not return Out"),
+        }
+    }
+    // Verify A still owns engine at exact same page (first == 0) and composition.
+    let v1_still = page_call(&mut a, ctx, 1);
+    check(!v1_still.took_over && !v1_still.core_error && v1_still.handled && v1_still.candidate_first == 9, "A still owns engine and page state after B's T_PAGE/T_PICK");
+    let _ = page_call(&mut a, ctx, -1);
+
+    // 2. Vertical 3x9 expand (Tab) + T_PAGE (+1 -> first 27, -1 -> first 0).
+    let v3 = a.keyk(ctx, parse_keys("tab")[0]);
+    check(v3.candidate_vertical == 1 && v3.candidate_columns == 3 && v3.candidate_first == 0 && v3.candidates.len() == 27, "vertical 3x9 expanded");
+    let v3_next = page_call(&mut a, ctx, 1);
+    check(!v3_next.core_error && v3_next.handled && v3_next.candidate_columns == 3 && v3_next.candidate_first == 27, "vertical 3x9 T_PAGE +1 -> first 27");
+    let v3_prev = page_call(&mut a, ctx, -1);
+    check(!v3_prev.core_error && v3_prev.handled && v3_prev.candidate_columns == 3 && v3_prev.candidate_first == 0, "vertical 3x9 T_PAGE -1 -> first 0");
+
+    // Out-of-range T_PICK(u32::MAX) while open returns core_error, handled=false and NEVER resets engine.
+    match a.call(&ClientMsg::Pick { ctx, index: u32::MAX }) {
+        ServerMsg::Out(o) => check(o.ran && o.core_error && !o.took_over && !o.handled, "T_PICK(u32::MAX) fails without resetting"),
+        _ => fail("T_PICK(u32::MAX) did not return Out"),
+    }
+    let after_bad_pick = page_call(&mut a, ctx, 1);
+    check(!after_bad_pick.core_error && after_bad_pick.handled && after_bad_pick.candidate_columns == 3 && after_bad_pick.candidate_first == 27, "window still open after T_PICK(u32::MAX)");
+
+    // Close window -> T_PAGE on closed window returns handled=false and NEVER resets composition.
+    let closed = a.keyk(ctx, kind(ESC));
+    check(closed.candidate_selected == -1 && !closed.preedit.is_empty(), "Esc closes window");
+    let page_closed = page_call(&mut a, ctx, 1);
+    check(!page_closed.core_error && !page_closed.handled && page_closed.preedit == closed.preedit, "T_PAGE on closed window leaves composition untouched");
+
+    // 3. Switch to horizontal (`CandidateVertical = 0`), open horizontal 1x9 and expand to 5x9 (Down).
+    cfg.candidate_vertical = false;
+    engine::apply_settings_in_place(&cfg);
+    let h1 = a.keyk(ctx, kind(DOWN));
+    check(h1.candidate_vertical == 0 && h1.candidate_columns == 0 && h1.candidate_first == 0 && h1.candidate_total > 27, "horizontal 1x9 open");
+    let h1_next = page_call(&mut a, ctx, 1);
+    check(!h1_next.core_error && h1_next.handled && h1_next.candidate_vertical == 0 && h1_next.candidate_columns == 0 && h1_next.candidate_first == 9, "horizontal 1x9 T_PAGE +1");
+    let h1_prev = page_call(&mut a, ctx, -1);
+    check(!h1_prev.core_error && h1_prev.handled && h1_prev.candidate_first == 0, "horizontal 1x9 T_PAGE -1");
+
+    // 4. Horizontal 5x9 expand (Down in horizontal 1x9) + T_PAGE (+1 -> first 45, -1 -> first 0).
+    let h5 = a.keyk(ctx, kind(DOWN));
+    check(h5.candidate_vertical == 0 && h5.candidate_columns == 9 && h5.candidate_first == 0 && h5.candidates.len() == 45, "horizontal 5x9 expanded");
+    let h5_next = page_call(&mut a, ctx, 1);
+    check(!h5_next.core_error && h5_next.handled && h5_next.candidate_columns == 9 && h5_next.candidate_first == 45, "horizontal 5x9 T_PAGE +1 -> first 45");
+    let h5_prev = page_call(&mut a, ctx, -1);
+    check(!h5_prev.core_error && h5_prev.handled && h5_prev.candidate_columns == 9 && h5_prev.candidate_first == 0, "horizontal 5x9 T_PAGE -1 -> first 0");
+
+    a.send(&ClientMsg::Release { ctx });
+    let until = Instant::now() + Duration::from_secs(10);
+    while !probe::idle() || !probe::pred_idle() {
+        if Instant::now() > until {
+            fail("timed out draining background threads after W8 T_PAGE test");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    check(probe::FREES.load(Ordering::SeqCst) == probe::TAKES.load(Ordering::SeqCst), "rerank free == take");
+    check(probe::PRED_FREES.load(Ordering::SeqCst) == probe::PRED_TAKES.load(Ordering::SeqCst), "pred free == take");
 }

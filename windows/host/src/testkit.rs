@@ -77,7 +77,7 @@ pub fn installed() {
     ONCE.call_once(|| engine::install(engine::load(repo_root(), 0, true).need("the engine loads from data/ (scripts/fetch-models.sh)"), 0, true));
 }
 
-/// Restores the shared test engine's settings back to the test baseline (scheme 0, rerank on, demote on, level 1, prediction off, default packs 29 = ACG|IT|MEME|BEAUTY).
+/// Restores the shared test engine's settings back to the test baseline (scheme 0, rerank on, demote on, level 1, prediction off, vertical on, default packs 29 = ACG|IT|MEME|BEAUTY).
 pub fn restore_test_baseline() {
     let mut s = shanjie_win_proto::settings::Settings::default();
     s.key_scheme = 0;
@@ -85,6 +85,7 @@ pub fn restore_test_baseline() {
     s.demote_sensitive = true;
     s.rerank_level = 1;
     s.prediction = false;
+    s.candidate_vertical = true;
     engine::apply_settings_in_place(&s);
 }
 
@@ -145,6 +146,9 @@ pub struct Snap {
     pub first: u32,
     pub total: u32,
     pub vertical: u8,
+    pub columns: u8,
+    pub active_span_start: u32,
+    pub active_span_len: u32,
     pub candidates: Vec<Vec<u16>>,
 }
 
@@ -165,6 +169,9 @@ unsafe fn snap_of(o: *mut ShanjieOutput) -> Snap {
             first: r.candidate_first,
             total: r.candidate_total,
             vertical: r.candidate_vertical.clamp(0, 2) as u8,
+            columns: r.candidate_columns.min(9) as u8,
+            active_span_start: r.active_span_utf16_start,
+            active_span_len: r.active_span_utf16_len,
             candidates,
         };
         core_ffi::shanjie_output_free(o);

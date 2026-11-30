@@ -5,17 +5,19 @@
 //! a child with the default hook panics unwrapped (the marker must show on stderr), a child calls `OutputDebugStringW` (the marker must
 //! arrive as a debug event). The marker is ASCII so a debug-output code page cannot hide it.
 use crate::candlayout::Mode;
-use crate::{cand, guard};
+use crate::{cand, guard, uielem};
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::process::Command;
-use windows::core::{PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, DBG_CONTINUE, DBG_EXCEPTION_NOT_HANDLED, E_FAIL, HWND, RECT};
+use windows::core::{BOOL, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, DBG_CONTINUE, DBG_EXCEPTION_NOT_HANDLED, E_FAIL, E_INVALIDARG, E_NOTIMPL, FALSE, HWND, RECT};
 use windows::Win32::System::Diagnostics::Debug::{
     ContinueDebugEvent, OutputDebugStringW, ReadProcessMemory, WaitForDebugEvent, DEBUG_EVENT, EXCEPTION_DEBUG_EVENT, EXIT_PROCESS_DEBUG_EVENT, OUTPUT_DEBUG_STRING_EVENT,
 };
 use windows::Win32::System::Threading::{CreateProcessW, DEBUG_ONLY_THIS_PROCESS, PROCESS_INFORMATION, STARTUPINFOW};
+use windows::Win32::UI::TextServices::{IEnumTfUIElements, ITfCandidateListUIElement, ITfUIElement, ITfUIElementMgr, ITfUIElementMgr_Impl};
 use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, GWL_STYLE, WS_VISIBLE};
-use windows_core::Result;
+use windows_core::{implement, ComObject, Error, Interface, Ref, Result};
 
 const MARKER: &str = "R2MARKER7F3A9C";
 /// Sent to the debugger by the wrapper child first, so the parent can tell the child really ran.
@@ -68,8 +70,47 @@ fn child_debug_string() {
     debug_string(MARKER);
 }
 
-/// Draws the candidate window once, with the marker as both candidates, in this process (a real window, a real Direct2D and DirectWrite drawing). The window
-/// must exist and be visible, and its title must be empty; the parent then looks for the marker where text could leak.
+#[implement(ITfUIElementMgr)]
+struct R2MockMgr {
+    next_id: Cell<u32>,
+    retained: RefCell<Option<ITfCandidateListUIElement>>,
+}
+
+impl R2MockMgr {
+    fn new() -> ComObject<Self> {
+        Self { next_id: Cell::new(1), retained: RefCell::new(None) }.into()
+    }
+}
+
+impl ITfUIElementMgr_Impl for R2MockMgr_Impl {
+    fn BeginUIElement(&self, pelement: Ref<'_, ITfUIElement>, pbshow: *mut BOOL, pdwuielementid: *mut u32) -> Result<()> {
+        let id = self.next_id.get();
+        self.next_id.set(id + 1);
+        let cand: ITfCandidateListUIElement = pelement.ok()?.cast()?;
+        *self.retained.borrow_mut() = Some(cand);
+        // SAFETY: valid test out pointers.
+        unsafe {
+            *pbshow = FALSE;
+            *pdwuielementid = id;
+        }
+        Ok(())
+    }
+    fn UpdateUIElement(&self, _dwuielementid: u32) -> Result<()> {
+        Ok(())
+    }
+    fn EndUIElement(&self, _dwuielementid: u32) -> Result<()> {
+        Ok(())
+    }
+    fn GetUIElement(&self, _dwuielementid: u32) -> Result<ITfUIElement> {
+        Err(Error::from_hresult(E_NOTIMPL))
+    }
+    fn EnumUIElements(&self) -> Result<IEnumTfUIElements> {
+        Err(Error::from_hresult(E_NOTIMPL))
+    }
+}
+
+/// Draws every candidate & prediction mode with `MARKER`, and exercises retained COM references across
+/// `hide`, `hide_later`, `destroy`, and caught panic (W8-04). The parent scans stdout, stderr and debug output.
 #[test]
 fn child_candidate_window() {
     if !is_child("child_candidate_window") {
@@ -78,20 +119,34 @@ fn child_candidate_window() {
     debug_string(RAN);
     let marker: Vec<u16> = MARKER.encode_utf16().collect();
     let rect = RECT { left: 100, top: 100, right: 160, bottom: 124 };
-    for (mode, selected) in [
-        (Mode::CandidateWindow, Some(0)),
-        (Mode::VerticalPred, None),
-        (Mode::VerticalPred, Some(0)),
-        (Mode::HorizontalPred, None),
-        (Mode::HorizontalPred, Some(0)),
+    for (mode, selected, cols) in [
+        (Mode::VerticalCand, Some(0), 0u8),
+        (Mode::VerticalCandExpand, Some(0), 3),
+        (Mode::HorizontalCand, Some(0), 0),
+        (Mode::HorizontalCandExpand, Some(0), 9),
+        (Mode::VerticalPred, None, 0),
+        (Mode::VerticalPred, Some(0), 0),
+        (Mode::HorizontalPred, None, 0),
     ] {
-        cand::show(cand::Show { rect, owner: HWND::default(), items: vec![marker.clone(), marker.clone()], selected, mode, t_out: 0 });
+        cand::show(cand::Show {
+            rect: Some(rect),
+            owner: HWND::default(),
+            doc_mgr: None,
+            items: vec![marker.clone(), marker.clone()],
+            selected,
+            mode,
+            columns: cols,
+            candidate_first: 0,
+            candidate_total: 20,
+            key_scheme: 1,
+            show_settings: false,
+            t_out: 0,
+        });
         let Some((hwnd, shown)) = cand::window_for_test() else {
             eprintln!("check failed: no candidate window was made");
             panic!("check failed");
         };
-        // SAFETY: plain queries on a window of this thread. The window's own WS_VISIBLE bit, not IsWindowVisible: IsWindowVisible also needs the
-        // desktop window to be visible, which it is not in a non-interactive window station (a test run over ssh), whatever this code does.
+        // SAFETY: plain queries on a window of this thread.
         let (visible, title_len, title) = unsafe {
             let mut buf = [0u16; 16];
             (style_visible(hwnd), GetWindowTextLengthW(hwnd), GetWindowTextW(hwnd, &mut buf))
@@ -108,6 +163,62 @@ fn child_candidate_window() {
             panic!("check failed");
         }
     }
+
+    // W8-04: Retained ITfCandidateListUIElement COM reference is zeroed/cleared on hide, hide_later, destroy, and panic.
+    let mgr_obj = R2MockMgr::new();
+    let mgr: ITfUIElementMgr = mgr_obj.to_interface();
+    let make_show = || cand::Show {
+        rect: Some(rect),
+        owner: HWND::default(),
+        doc_mgr: None,
+        items: vec![marker.clone(), marker.clone()],
+        selected: Some(0),
+        mode: Mode::VerticalCand,
+        columns: 0,
+        candidate_first: 0,
+        candidate_total: 20,
+        key_scheme: 1,
+        show_settings: false,
+        t_out: 0,
+    };
+    let assert_cleared = |what: &str| {
+        let retained = mgr_obj.retained.borrow();
+        let c = retained.as_ref().expect("retained COM ref");
+        // SAFETY: querying retained COM ref after clear path.
+        unsafe {
+            let ui: ITfUIElement = c.cast().unwrap();
+            let desc = ui.GetDescription().unwrap().to_string();
+            assert!(!desc.contains(MARKER), "{what}: GetDescription must never contain candidate text");
+            assert_eq!(c.GetCount().unwrap(), 0, "{what}: GetCount must be 0 after clear");
+            assert_eq!(c.GetString(0).unwrap_err().code(), E_INVALIDARG, "{what}: GetString(0) must be E_INVALIDARG after clear");
+        }
+    };
+
+    // Path 1: hide()
+    cand::present_ui(Some(&mgr), make_show(), None);
+    assert!(uielem::active_element_for_test().is_some());
+    cand::hide();
+    assert_cleared("hide");
+
+    // Path 2: hide_later() (synchronous clear BEFORE timer fires!)
+    cand::present_ui(Some(&mgr), make_show(), None);
+    cand::hide_later();
+    assert_cleared("hide_later");
+    cand::hide();
+
+    // Path 3: destroy()
+    cand::present_ui(Some(&mgr), make_show(), None);
+    cand::destroy();
+    assert_cleared("destroy");
+
+    // Path 4: caught panic cleanup
+    cand::present_ui(Some(&mgr), make_show(), None);
+    let r: Result<()> = guard::com_with(|| -> Result<()> { panic!("{MARKER}") }, || {
+        cand::hide();
+    });
+    assert!(r.is_err());
+    assert_cleared("panic");
+
     cand::destroy();
 }
 

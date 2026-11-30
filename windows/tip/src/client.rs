@@ -426,7 +426,7 @@ fn call(link: &mut Link, ctx: u64, k: Key) -> Result<(Out, bool), Step> {
     call_msg(link, &ClientMsg::Key { ctx, key: k, allow_learning: false, left_context: Vec::new() })
 }
 
-/// Mouse pick of candidate/prediction index `index` for `ctx` (WIN-W2 §1.3).
+/// Mouse pick of candidate/prediction index `index` for `ctx` (WIN-W2 §1.3, WIN-W8 §1.3).
 /// Never reconnects or retries on failure: an open composition's host state cannot survive a dropped pipe.
 #[cfg(windows)]
 pub fn pick(ctx: u64, index: u32) -> Reply {
@@ -437,6 +437,35 @@ pub fn pick(ctx: u64, index: u32) -> Reply {
         let Ok(mut slot) = cell.try_borrow_mut() else { return Reply::Pass };
         let Some(link) = slot.as_mut() else { return Reply::Pass };
         match call_msg(link, &ClientMsg::Pick { ctx, index }) {
+            Ok((o, keep)) => {
+                if !keep {
+                    *slot = None;
+                }
+                Reply::Out(o)
+            }
+            Err(step) => {
+                *slot = None;
+                match step {
+                    Step::Write(e) | Step::Read(e) => failed(e),
+                    Step::Answer(m) => refused(&m),
+                }
+                Reply::Pass
+            }
+        }
+    })
+    .unwrap_or(Reply::Pass)
+}
+
+/// Candidate page turn (`delta` ∈ {-1, +1}) for `ctx` (WIN-W8 §1.2, §1.3, W8-05).
+/// Never reconnects or retries on failure; rejects any `delta` outside `{-1, 1}` locally before encoding.
+pub fn page(ctx: u64, delta: i8) -> Reply {
+    if blocked() || (delta != -1 && delta != 1) {
+        return Reply::Pass;
+    }
+    LINK.try_with(|cell| {
+        let Ok(mut slot) = cell.try_borrow_mut() else { return Reply::Pass };
+        let Some(link) = slot.as_mut() else { return Reply::Pass };
+        match call_msg(link, &ClientMsg::Page { ctx, delta }) {
             Ok((o, keep)) => {
                 if !keep {
                     *slot = None;
