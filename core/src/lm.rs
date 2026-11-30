@@ -1079,10 +1079,10 @@ pub struct CappedLexicon {
 }
 
 /// docs/spec/decoder.md §4.8: what one use of a row of `word-boost.tsv` adds to the word's term on a decoder path (log10, the n-gram score's
-/// scale; one value for every row). Placeholder 0.0 (the table is read and checked, the arithmetic is that of a decoder without it): the value is
-/// filled in by the selection of the SCHOOL-1 contract §2.4 (the smallest of the grid {0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0} that puts at least
-/// 90% of the school check set's B rows first in the shipping chat setting), measured with `shanjie-eval --word-boost V`.
-pub const WORD_BOOST: f64 = 0.0;
+/// scale; one value for every row). Selected by the SCHOOL-1 contract §2.4 (revision 8): the value of the grid {0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0}
+/// that puts the most of the school check set's B rows first in the shipping chat setting, measured with `shanjie-eval --word-boost V`
+/// (22 rows: 4 without the table, 10 at 2.0; n-gram alone 17 at 2.0, the rest lost to the rerank and the colloquial term).
+pub const WORD_BOOST: f64 = 2.0;
 
 /// One row of `word-boost.tsv` as `WordBoost::parse_rows` reads it: its line in the file (from 1), the word, the reading's syllables and
 /// whether the layer column says `school-list` (else `base`).

@@ -205,7 +205,9 @@ fn a_missing_file_and_the_switch_off_are_the_engine_without_the_feature() {
     c.set_word_boost(true, V);
     assert_eq!((a.word_boost_tag(), b.word_boost_tag()), (String::new(), String::new()));
     let sha8 = core::eval::sha256_hex(&std::fs::read(lexicon_dir().join(WORD_BOOST_FILE)).unwrap())[..8].to_string();
-    assert_eq!(c.word_boost_tag(), format!("+wb:{sha8}:b{V}"));
+    // The value suffix appears only off the shipped value (`V` may equal `WORD_BOOST`).
+    let want = if V == WORD_BOOST { format!("+wb:{sha8}") } else { format!("+wb:{sha8}:b{V}") };
+    assert_eq!(c.word_boost_tag(), want);
     let down = Key::new(KeyKind::Down);
     for reading in [READING, "ㄨㄛˇ ㄉㄨˊ ㄆㄧㄥˊ ㄉㄚˋ", "ㄕˋ ㄒㄧㄣ ㄉㄚˋ ㄒㄩㄝˊ", "ㄐㄧㄣ ㄊㄧㄢ ㄊㄧㄢ ㄑㄧˋ ㄏㄣˇ ㄏㄠˇ"] {
         let (oa, ob) = (type_all(&mut a, reading), type_all(&mut b, reading));
