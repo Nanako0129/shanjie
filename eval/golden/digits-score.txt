@@ -1,7 +1,7 @@
 # digits-score golden (reference/proto/golden_digits.py). Python is the baseline; Rust must match the scores as f64 bits.
 # digits.tsv sha256=a75a328ba4e30d13d5773cdc6f4c5e61a606bfc35e7459d16114c288dc6a6800
 # models: bigram.sjlm sha256=e3fb60561ea0c9a1908e8c4fc2cd8c28c36ffacd015ba45c17223a046148eb5a classes.sjc sha256=4c1071f2d6fb609c47724ddb1aace69f9b458c2cc69026ea9fe4d4b749a8ff43 kn.sjkn sha256=880ee87c6cbedf4097a8f73540de335a5bfe6abb48413513a83e7f75254e985a
-# lexicon: mcbpmf-data.txt sha256=25b3ecb0033c4177831480971fc26e8f2086ca02bce8615ff28e97ac59639553 overlay-add.tsv sha256=7c58cef73710ab41f4f9620fcb3b0e8e3aa3aea1f992c2df8941292ca171514c sandhi-add.tsv sha256=50855a26f60d3a54b7c91120ab1625b9ab48cf31c58672472687774b1fcb73ee names-add.tsv sha256=f99d875ac33474bb03bf17e3ec99e17a5254b1019c9ae57837172bdd6cb4e5a9 demote.tsv sha256=973cbf433561c20a3c15ef64b1d7cac80828ce469d623a44cfb1c4968c101920 variant-order.tsv sha256=c9ef138e7491bd53a912bcd312b0b533dcff62c5ed3d3fb90348d4bdda6439b3
+# lexicon: mcbpmf-data.txt sha256=25b3ecb0033c4177831480971fc26e8f2086ca02bce8615ff28e97ac59639553 overlay-add.tsv sha256=7c58cef73710ab41f4f9620fcb3b0e8e3aa3aea1f992c2df8941292ca171514c sandhi-add.tsv sha256=50855a26f60d3a54b7c91120ab1625b9ab48cf31c58672472687774b1fcb73ee names-add.tsv sha256=1cbe5d2d36733637b56a250d034d4cd3a452d48b7c3e95141afd27daae537c52 demote.tsv sha256=973cbf433561c20a3c15ef64b1d7cac80828ce469d623a44cfb1c4968c101920 variant-order.tsv sha256=c9ef138e7491bd53a912bcd312b0b533dcff62c5ed3d3fb90348d4bdda6439b3
 # theta=3.0 beta=1.0 gamma=1.0 mode=score max_buffer=4
 # generated on Darwin arm64, python 3.15.2
 # format: see the module docstring of reference/proto/golden_digits.py
@@ -24,7 +24,7 @@
 ## 4	left=下午	keys=32u03⏎	chars=點
 0	3	flush=0	ctx=下午	buf=	splits=	choice=-	cls=D
 1	2	flush=0	ctx=下午	buf=2	splits=1,0,-2.462674817685419;0,1,-2.740442585329237	choice=1,0	cls=DD
-2	u	flush=0	ctx=下午	buf=2	splits=1,1,-8.640535757114847;0,2,-2.74044627188605	choice=0,2	cls=DZZ
+2	u	flush=0	ctx=下午	buf=2	splits=1,1,-8.640535757111198;0,2,-2.74044627188605	choice=0,2	cls=DZZ
 3	0	flush=0	ctx=-	buf=	splits=	choice=-	cls=DZZZ
 4	3	flush=0	ctx=-	buf=	splits=	choice=-	cls=DZZZZ
 5	⏎	flush=0	ctx=-	buf=	splits=	choice=-	cls=DZZZZS
@@ -193,7 +193,7 @@
 5	⏎	flush=0	ctx=-	buf=	splits=	choice=-	cls=DDDDSS
 ## 31	left=比賽用嗎	keys=1ul3⏎	chars=表
 0	1	flush=0	ctx=嗎	buf=1	splits=1,0,-1.9167278944195933;0,1,-2.224210649294407	choice=1,0	cls=D
-1	u	flush=0	ctx=嗎	buf=1	splits=1,1,-4.531701517226915;0,2,-3.1282314038255947	choice=0,2	cls=ZZ
+1	u	flush=0	ctx=嗎	buf=1	splits=1,1,-4.531701517223266;0,2,-3.1282314038255947	choice=0,2	cls=ZZ
 2	l	flush=0	ctx=-	buf=	splits=	choice=-	cls=ZZZ
 3	3	flush=0	ctx=-	buf=	splits=	choice=-	cls=ZZZZ
 4	⏎	flush=0	ctx=-	buf=	splits=	choice=-	cls=ZZZZS

@@ -165,14 +165,14 @@
  },
  "files": {
   "names-add.tsv": {
-   "bytes": 687962,
-   "lines": 8548,
-   "sha256": "f99d875ac33474bb03bf17e3ec99e17a5254b1019c9ae57837172bdd6cb4e5a9"
+   "bytes": 688055,
+   "lines": 8550,
+   "sha256": "1cbe5d2d36733637b56a250d034d4cd3a452d48b7c3e95141afd27daae537c52"
   },
   "names-sources.tsv": {
-   "bytes": 486508,
-   "lines": 9080,
-   "sha256": "7effd912c8ccec61916bc225d070a5ea09cb7ecf033e43d363dabb104b78aaf3"
+   "bytes": 486715,
+   "lines": 9082,
+   "sha256": "6765b4d1fba24f86a906f6e31ad96f50c0aad0823e7be20c54bfbf9c47e0a921"
   }
  },
  "kept_c": 10,
@@ -602,7 +602,7 @@
    "sha256": "ee539b46ad7de069645d977628a92f8bd444a4f9e3ba1b4ba3a59a488f00a16d"
   }
  },
- "rows": 8548,
+ "rows": 8550,
  "skipped_subcategories": [
   "Category:台灣各公司人物"
  ],
@@ -616,14 +616,15 @@
   "opendata": 6259,
   "school": 596,
   "school-abbr": 258,
+  "school-list": 2,
   "store": 238
  },
  "unresolved_collision_readings": 0,
- "version": "nsiac22bfd4-moe115.115-f99d875a",
+ "version": "nsiac22bfd4-moe115.115-1cbe5d2d",
  "wiki_revisions": {
   "max": 95852924,
   "min": 700780,
   "pages": 2058
  },
- "words": 8510
+ "words": 8512
 }
