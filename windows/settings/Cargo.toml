@@ -12,6 +12,8 @@ publish = false
 timing = []
 # The identity of the installer's build (shanjie-win-proto, ids.rs); off: development identity.
 release-ids = ["shanjie-win-proto/release-ids"]
+# Compile-time test override for VM update notification testing (exports SjMarkUpdateTest; strictly forbidden in shipped MSI).
+update-test = []
 
 [dependencies]
 shanjie-win-proto = { path = "../proto" }
@@ -23,6 +25,7 @@ windows = { version = "0.62.2", features = [
     "Win32_Globalization",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
+    "Win32_Networking_WinHttp",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",

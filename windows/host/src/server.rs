@@ -175,6 +175,7 @@ pub fn run(launch: Launch) -> ! {
     let shared = unsafe { engine::share(e) };
     engine::install_with_settings(e, &initial.settings);
     timing::record(timing::EV_LOAD, t0, t1);
+    crate::update_sched::spawn(dir.clone());
     settings_reg::spawn_watcher(dir, shared, initial.settings);
     loop {
         std::thread::park();

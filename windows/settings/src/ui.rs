@@ -15,9 +15,11 @@
 
 use crate::diag_ui;
 use crate::guard;
+use crate::models::{self, ModelRow};
 use crate::pipe;
 use crate::reg;
 use crate::token::Facts;
+use crate::updater::{self, UpdateState, UpdateStatus};
 use shanjie_win_proto::settings::{self, Settings, HALF_PUNCT_DEFAULT_MASK, HALF_PUNCT_ITEMS};
 use shanjie_win_proto::{ClientConfig, LEARNING_STATUS_CANNOT_SAVE, LEARNING_STATUS_UNAVAILABLE};
 use std::cell::RefCell;
@@ -26,7 +28,7 @@ use std::io::Read;
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Once;
+use std::sync::{Mutex, Once};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
@@ -42,12 +44,13 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetDlgCtrlID, GetMessageW, GetScrollInfo, IsWindow, LoadCursorW, MoveWindow, PostQuitMessage,
-    RegisterClassExW, ScrollWindowEx, SendMessageW, SetWindowTextW, ShowWindow, SystemParametersInfoW, TranslateMessage, BM_GETCHECK, BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX, BS_PUSHBUTTON,
-    CBN_SELCHANGE, CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CS_HREDRAW, CS_VREDRAW, ES_AUTOHSCROLL, HMENU, IDC_ARROW, IDYES, LBN_SELCHANGE, LBS_NOTIFY, LB_ADDSTRING,
-    LB_GETCURSEL, LB_GETTEXT, LB_GETTEXTLEN, LB_RESETCONTENT, LB_SETCURSEL, MSG, NONCLIENTMETRICSW, SB_LINEDOWN, SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP, SB_THUMBTRACK, SB_VERT, SCROLLBAR_COMMAND,
-    SCROLLINFO, SIF_ALL, SIF_POS, SPI_GETNONCLIENTMETRICS, SW_HIDE, SW_INVALIDATE, SW_SCROLLCHILDREN, SW_SHOW, SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WINDOW_STYLE, WM_ACTIVATE,
-    WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC, WM_DESTROY, WM_MOUSEWHEEL, WM_NCDESTROY, WM_SETFONT, WM_SIZE, WM_VSCROLL, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetDlgCtrlID, GetMessageW, GetScrollInfo, IsWindow, LoadCursorW, MoveWindow, PostMessageW,
+    PostQuitMessage, RegisterClassExW, ScrollWindowEx, SendMessageW, SetWindowTextW, ShowWindow, SystemParametersInfoW, TranslateMessage, BM_GETCHECK, BM_SETCHECK, BN_CLICKED,
+    BS_AUTOCHECKBOX, BS_PUSHBUTTON, CBN_SELCHANGE, CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CS_HREDRAW, CS_VREDRAW, ES_AUTOHSCROLL, HMENU, IDC_ARROW, IDYES,
+    LBN_SELCHANGE, LBS_NOTIFY, LB_ADDSTRING, LB_GETCURSEL, LB_GETTEXT, LB_GETTEXTLEN, LB_RESETCONTENT, LB_SETCURSEL, MSG, NONCLIENTMETRICSW, SB_LINEDOWN, SB_LINEUP, SB_PAGEDOWN,
+    SB_PAGEUP, SB_THUMBTRACK, SB_VERT, SCROLLBAR_COMMAND, SCROLLINFO, SIF_ALL, SIF_POS, SPI_GETNONCLIENTMETRICS, SW_HIDE, SW_INVALIDATE, SW_SCROLLCHILDREN, SW_SHOW, SW_SHOWNORMAL,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WINDOW_STYLE, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC, WM_DESTROY, WM_MOUSEWHEEL, WM_NCDESTROY, WM_SETFONT, WM_SIZE,
+    WM_VSCROLL, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
     WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
@@ -122,6 +125,16 @@ const ID_DIAG_LOG: usize = 601;
 const ID_DIAG_COPY: usize = 602;
 
 const ID_ABOUT_WEBSITE: usize = 701;
+const ID_ABOUT_AUTO_CHECK: usize = 702;
+const ID_ABOUT_NOTIFY: usize = 703;
+const ID_ABOUT_UPDATE_STATUS: usize = 704;
+const ID_ABOUT_CHECK_NOW: usize = 705;
+const ID_ABOUT_DOWNLOAD: usize = 706;
+
+const WM_APP_UPDATE_DONE: u32 = WM_APP + 10;
+
+/// Result handoff from background manual update-check thread to the UI thread (zero raw pointers).
+static PENDING_UPDATE_RESULT: Mutex<Option<UpdateState>> = Mutex::new(None);
 
 struct AppState {
     me: Rc<Facts>,
@@ -133,6 +146,9 @@ struct AppState {
     dark: bool,
     page: usize,
     settings: Settings,
+    update_state: UpdateState,
+    checking_update: bool,
+    models: Vec<ModelRow>,
     host_cfg: Option<ClientConfig>,
     diag_empty: bool,
     acg_data_date: Option<String>,
@@ -575,6 +591,29 @@ fn parse_acg_data_date_from_json(text: &str) -> Option<String> {
     found.flatten()
 }
 
+fn update_status_text(st: &UpdateState, checking: bool) -> String {
+    if checking {
+        return "更新狀態：正在檢查更新…".to_owned();
+    }
+    match st.status {
+        UpdateStatus::Never => "更新狀態：尚未檢查更新。".to_owned(),
+        UpdateStatus::UpToDate => "更新狀態：目前已是最新版本。".to_owned(),
+        UpdateStatus::Available => match st.available_version {
+            Some((ma, mi, pa)) => format!("更新狀態：有新版本可用（{ma}.{mi}.{pa}）。"),
+            None => "更新狀態：尚未檢查更新。".to_owned(),
+        },
+        UpdateStatus::Error => "更新狀態：檢查更新失敗，請稍後再試。".to_owned(),
+    }
+}
+
+fn download_button_text(st: &UpdateState) -> Option<String> {
+    if st.status == UpdateStatus::Available {
+        st.available_version.map(|(ma, mi, pa)| format!("前往下載 {ma}.{mi}.{pa}"))
+    } else {
+        None
+    }
+}
+
 // ---- Pure child-control builders (called with ZERO `APP` borrow held) ----
 
 struct PaneBuilder {
@@ -795,9 +834,22 @@ fn update_dynamic_controls() {
         let mem_label = st.pane_children.iter().find(|(cid, _)| *cid == ID_MEMORY_STATUS).map(|(_, h)| (*h, memory_status_text(st.host_cfg)));
         // Page 4: Diagnostics
         push(ID_DIAG_COPY, s.diag_log && !st.diag_empty);
-        Some((enables, mem_label, eten_note))
+        // Page 5: About / Updates
+        push(ID_ABOUT_NOTIFY, st.update_state.auto_check);
+        push(ID_ABOUT_CHECK_NOW, !st.checking_update);
+        let upd_label = st
+            .pane_children
+            .iter()
+            .find(|(cid, _)| *cid == ID_ABOUT_UPDATE_STATUS)
+            .map(|(_, h)| (*h, update_status_text(&st.update_state, st.checking_update)));
+        let dl_btn = st
+            .pane_children
+            .iter()
+            .find(|(cid, _)| *cid == ID_ABOUT_DOWNLOAD)
+            .map(|(_, h)| (*h, download_button_text(&st.update_state)));
+        Some((enables, mem_label, eten_note, upd_label, dl_btn))
     });
-    let Some((enables, mem_label, eten_note)) = plan else { return };
+    let Some((enables, mem_label, eten_note, upd_label, dl_btn)) = plan else { return };
     // SAFETY: live child controls; zero `APP` borrow held.
     unsafe {
         for (h, on) in enables {
@@ -809,6 +861,24 @@ fn update_dynamic_controls() {
         if let Some((h, text)) = mem_label {
             let w = wide_nul(text);
             let _ = SetWindowTextW(h, PCWSTR(w.as_ptr()));
+        }
+        if let Some((h, text)) = upd_label {
+            let w = wide_nul(&text);
+            let _ = SetWindowTextW(h, PCWSTR(w.as_ptr()));
+        }
+        if let Some((h, maybe_label)) = dl_btn {
+            match maybe_label {
+                Some(label) => {
+                    let w = wide_nul(&label);
+                    let _ = SetWindowTextW(h, PCWSTR(w.as_ptr()));
+                    let _ = ShowWindow(h, SW_SHOW);
+                    let _ = EnableWindow(h, true);
+                }
+                None => {
+                    let _ = ShowWindow(h, SW_HIDE);
+                    let _ = EnableWindow(h, false);
+                }
+            }
         }
     }
 }
@@ -822,10 +892,14 @@ fn refresh_external() {
         Some(s) => s.empty,
         None => true,
     };
+    let update_state = reg::read_update_state();
     APP.with(|cell| {
         if let Some(s) = cell.borrow_mut().as_mut() {
             s.host_cfg = host_cfg;
             s.diag_empty = diag_empty;
+            if !s.checking_update {
+                s.update_state = update_state;
+            }
         }
     });
     update_dynamic_controls();
@@ -906,7 +980,7 @@ fn scroll_pane_to(new_pos: i32) {
 }
 
 fn rebuild_pane() {
-    let Some((hwnd, pane, hinst, font, page, s, host_cfg, acg_data_date, old_children)) = APP.with(|cell| {
+    let Some((hwnd, pane, hinst, font, page, s, update_state, checking_update, models_list, host_cfg, acg_data_date, old_children)) = APP.with(|cell| {
         let mut g = cell.borrow_mut();
         let st = g.as_mut()?;
         if st.hwnd.0.is_null() || st.pane.0.is_null() {
@@ -914,7 +988,20 @@ fn rebuild_pane() {
         }
         st.scroll_y = 0;
         let old = std::mem::take(&mut st.pane_children);
-        Some((st.hwnd, st.pane, st.hinst, st.font, st.page, st.settings.clone(), st.host_cfg, st.acg_data_date.clone(), old))
+        Some((
+            st.hwnd,
+            st.pane,
+            st.hinst,
+            st.font,
+            st.page,
+            st.settings.clone(),
+            st.update_state.clone(),
+            st.checking_update,
+            st.models.clone(),
+            st.host_cfg,
+            st.acg_data_date.clone(),
+            old,
+        ))
     }) else {
         return;
     };
@@ -1149,12 +1236,43 @@ fn rebuild_pane() {
             y += scale(40, dpi);
         }
         _ => {
-            // 關於頁
+            // 關於頁 (WIN-W9 §1.6)
             b.add_label(product_name(), pad, y, full_w, chk_h, 0);
             y += row;
-            let ver = option_env!("SHANJIE_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"));
+            let ver = shanjie_win_proto::APP_VERSION_STR;
             b.add_label(&format!("版本：{ver}"), pad, y, full_w, chk_h, 0);
             y += row + scale(8, dpi);
+
+            // 更新區塊
+            b.add_label("更新", pad, y, full_w, chk_h, 0);
+            y += row;
+            b.add_checkbox("自動檢查更新", pad, y, full_w, chk_h, ID_ABOUT_AUTO_CHECK, update_state.auto_check);
+            y += row;
+            b.add_checkbox("有新版本時顯示系統通知", pad + scale(16, dpi), y, full_w, chk_h, ID_ABOUT_NOTIFY, update_state.notify);
+            y += row + scale(4, dpi);
+            b.add_label(&update_status_text(&update_state, checking_update), pad, y, full_w, chk_h, ID_ABOUT_UPDATE_STATUS);
+            y += row + scale(4, dpi);
+            b.add_button("立即檢查更新", pad, y, scale(140, dpi), scale(30, dpi), ID_ABOUT_CHECK_NOW);
+            let dl_text = download_button_text(&update_state).unwrap_or_else(|| "前往下載".to_owned());
+            b.add_button(&dl_text, pad + scale(152, dpi), y, scale(160, dpi), scale(30, dpi), ID_ABOUT_DOWNLOAD);
+            y += scale(42, dpi);
+
+            // 模型表（models.tsv）
+            b.add_label("語言模型（data\\models.tsv）", pad, y, full_w, chk_h, 0);
+            y += row;
+            if models_list.is_empty() {
+                b.add_label("未找到 data\\models.tsv。", pad, y, full_w, chk_h, 0);
+                y += row;
+            } else {
+                for m in &models_list {
+                    let short_hash = &m.sha256[..8.min(m.sha256.len())];
+                    let line = format!("{}  {}  {}  ({})", m.code, m.role, m.file, short_hash);
+                    b.add_label(&line, pad + scale(8, dpi), y, full_w, scale(22, dpi), 0);
+                    y += scale(24, dpi);
+                }
+            }
+            y += scale(10, dpi);
+
             b.add_label("程式以 Apache-2.0 授權釋出；詞庫與模型的授權與出處位於安裝資料夾的 LICENSES。", pad, y, full_w, scale(48, dpi), 0);
             y += scale(56, dpi);
             b.add_button("開啟網站（bopomola.nyanako.com）", pad, y, scale(240, dpi), scale(30, dpi), ID_ABOUT_WEBSITE);
@@ -1473,6 +1591,64 @@ fn handle_pane_command(id: usize, code: u32) {
                 refresh_external();
             }
         }
+        ID_ABOUT_AUTO_CHECK => {
+            let on = is_checked(id);
+            APP.with(|cell| {
+                if let Some(st) = cell.borrow_mut().as_mut() {
+                    st.update_state.auto_check = on;
+                }
+            });
+            let _ = reg::write_update_auto_check(on);
+        }
+        ID_ABOUT_NOTIFY => {
+            let on = is_checked(id);
+            APP.with(|cell| {
+                if let Some(st) = cell.borrow_mut().as_mut() {
+                    st.update_state.notify = on;
+                }
+            });
+            let _ = reg::write_update_notify(on);
+        }
+        ID_ABOUT_CHECK_NOW => {
+            let target_hwnd = APP.with(|cell| {
+                let mut g = cell.borrow_mut();
+                let st = g.as_mut()?;
+                if st.checking_update || st.hwnd.0.is_null() {
+                    return None;
+                }
+                st.checking_update = true;
+                Some(st.hwnd.0 as usize)
+            });
+            if let Some(raw_hwnd) = target_hwnd {
+                let _ = std::thread::Builder::new().spawn(move || {
+                    guard::run((), || {
+                        let res = updater::check_now();
+                        {
+                            let mut slot = PENDING_UPDATE_RESULT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                            *slot = Some(res);
+                        }
+                        // SAFETY: posting custom message to main settings HWND; if window already closed, OS ignores it safely.
+                        unsafe {
+                            let _ = PostMessageW(Some(HWND(raw_hwnd as *mut c_void)), WM_APP_UPDATE_DONE, WPARAM(0), LPARAM(0));
+                        }
+                    });
+                });
+            }
+        }
+        ID_ABOUT_DOWNLOAD => {
+            let target = APP.with(|cell| {
+                let g = cell.borrow();
+                let st = g.as_ref()?;
+                (st.update_state.status == UpdateStatus::Available)
+                    .then_some(st.update_state.available_version)
+                    .flatten()
+                    .map(|v| (st.hwnd, v))
+            });
+            if let Some((hwnd, ver)) = target {
+                // Zero `APP` borrow held across `ShellExecuteW`.
+                updater::open_download_page(Some(hwnd), ver);
+            }
+        }
         ID_ABOUT_WEBSITE => {
             let Some(hwnd) = APP.with(|cell| cell.borrow().as_ref().map(|s| s.hwnd)) else {
                 return;
@@ -1587,6 +1763,22 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                 if (wparam.0 & 0xFFFF) != 0 {
                     refresh_external();
                 }
+                LRESULT(0)
+            }
+            WM_APP_UPDATE_DONE => {
+                let res = PENDING_UPDATE_RESULT
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                APP.with(|cell| {
+                    if let Some(st) = cell.borrow_mut().as_mut().filter(|s| s.hwnd == hwnd) {
+                        st.checking_update = false;
+                        if let Some(u) = res {
+                            st.update_state = u;
+                        }
+                    }
+                });
+                update_dynamic_controls();
                 LRESULT(0)
             }
             WM_COMMAND => {
@@ -1746,6 +1938,9 @@ pub fn run(me: &Facts) {
                 dark,
                 page: 0,
                 settings: reg::read_settings(),
+                update_state: reg::read_update_state(),
+                checking_update: false,
+                models: models::load_installed_models(),
                 host_cfg: None,
                 diag_empty: true,
                 acg_data_date,
@@ -1812,6 +2007,9 @@ mod tests {
                     dark: false,
                     page: 0,
                     settings: Settings::default(),
+                    update_state: UpdateState::default(),
+                    checking_update: false,
+                    models: Vec::new(),
                     host_cfg: None,
                     diag_empty: true,
                     acg_data_date: None,
@@ -1989,6 +2187,9 @@ mod tests {
                     dark: false,
                     page: 0,
                     settings: s,
+                    update_state: UpdateState::default(),
+                    checking_update: false,
+                    models: Vec::new(),
                     host_cfg: None,
                     diag_empty: true,
                     acg_data_date: None,

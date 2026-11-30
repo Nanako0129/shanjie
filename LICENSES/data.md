@@ -118,12 +118,13 @@ Windows 安裝程式裝在 `C:\Program Files\Shanjie\`。檔案本身和 macOS A
 
 | 位置（相對於安裝資料夾） | 檔案 | 授權與署名 |
 |---|---|---|
-| 根 | `shanjie_tip.dll`、`shanjie-host.exe` | 程式碼 Apache-2.0；靜態連結進去的 Rust 標準函式庫與 `windows`、`windows-core`、`windows-sys` 等套件是 MIT 或 Apache-2.0，寫在署名檔（見下） |
+| 根 | `shanjie_tip.dll`、`shanjie-host.exe`、`shanjie-settings.exe` | 程式碼 Apache-2.0；靜態連結進去的 Rust 標準函式庫與 `windows`、`windows-core`、`windows-sys` 等套件是 MIT 或 Apache-2.0，寫在署名檔（見下） |
 | 根 | `LICENSE` | Apache-2.0 |
-| `data\lexicon\` | `mcbpmf-data.txt`、`overlay-add.tsv`、`sandhi-add.tsv`、`names-add.tsv`、`demote.tsv`、`variant-order.tsv`、`std-exempt.tsv`、`rerank-protect.tsv`、`word-boost.tsv`、`digits.tsv`、`mixed-words.tsv` | 各檔的列在「詞庫與詞包」 |
+| `data\` | `models.tsv` | Apache-2.0（模型檔案名稱、雜湊與版本編號對照表，同 macOS App） |
+| `data\lexicon\` | `mcbpmf-data.txt`、`overlay-add.tsv`、`sandhi-add.tsv`、`names-add.tsv`、`lexicon-core.sjlx`、`demote.tsv`、`variant-order.tsv`、`std-exempt.tsv`、`rerank-protect.tsv`、`word-boost.tsv`、`digits.tsv`、`mixed-words.tsv` | 各檔的列在「詞庫與詞包」 |
 | `data\packs\` | `acg-add.tsv`、`acg-sources.tsv`、`acg.json`、`quotes-add.tsv`、`quotes.json`、`it-add.tsv`、`it-sources.tsv`、`it.json`、`meme-add.tsv`、`meme-sources.tsv`、`meme.json`、`beauty-add.tsv`、`beauty-sources.tsv`、`beauty.json` | 各檔的列在「詞庫與詞包」 |
 | `data\lm\` | `bigram.sjlm`、`classes.sjc`、`kn.sjkn`、`trigram.sjt3`、`trigram-chat.sjt3`、`tinylm.sjtl`、`colloquial.sjlm` | 各檔的列在「模型檔」 |
 | `LICENSES\` | `McBopomofo-MIT.txt`、`data.md`（本檔，原樣）、`name-suggestion-index-BSD-3-Clause.txt`、`colloquial-attribution.tsv`、`MOE-dict-revised-terms.txt`、`MOE-dict-concised-terms.txt`、`CC-BY-SA-4.0-attribution.txt` | 同 macOS App 的 `Resources/LICENSES/` 裡同名的檔 |
 
 - `LICENSES\CC-BY-SA-4.0-attribution.txt` 在建置時產生（`scripts/windows/build-msi.ps1`）：內容是 `scripts/build-app.sh` 寫同名檔的那一段，保留迷因詞包的三個檔名與 `packs/meme-add.tsv:` 署名段落，只拿掉 Windows 版未帶的 `english.tsv`，其餘的檔案清單與各來源的署名和 macOS App 相同；另加一段，點名靜態連結進 DLL 與 exe 的 Rust 套件（`windows`、`windows-core`、`windows-sys` 與它們用到的其他 `windows-*` 套件、標準函式庫，MIT 或 Apache-2.0）；最後接 name-suggestion-index 的聲明全文。
-- 和 macOS App 的差別：五個詞包完整與 macOS App 相同；沒有 `english.tsv`（Windows 版的常駐程序不開英文比較）、沒有 Sparkle 的授權檔（Windows 版沒有 Sparkle）、沒有 `models.tsv`。
+- 和 macOS App 的差別：五個詞包完整與 macOS App 相同；沒有 `english.tsv`（Windows 版的常駐程序不開英文比較）、沒有 Sparkle 的授權檔（Windows 版沒有 Sparkle）。

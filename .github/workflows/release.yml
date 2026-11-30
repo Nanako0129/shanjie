@@ -20,12 +20,17 @@ permissions: {}
 # secrets:
 #   secrets    DEVELOPER_ID_P12_BASE64, DEVELOPER_ID_P12_PASSWORD, NOTARY_KEY_P8,
 #              SPARKLE_PRIVATE_KEY (the EdDSA seed of the update feed, docs/spec/install-and-update.md),
-#              HOMEBREW_TAP_DEPLOY_KEY (write deploy key of Nanako0129/homebrew-tap)
-#   variables  NOTARY_KEY_ID, NOTARY_ISSUER_ID, APPLE_TEAM_ID
-# `sign` and `publish` enter it. An Environment secret reaches a job only where the job references
-# it: `sign` references only the signing material and the Sparkle key, `publish` only the tap key.
-# `build` runs the Rust and Swift toolchains, so it holds no secret. The login keychain of any
-# machine is never involved.
+#              HOMEBREW_TAP_DEPLOY_KEY (write deploy key of Nanako0129/homebrew-tap),
+#              SIGNPATH_API_TOKEN (SignPath Foundation REST API token for Windows signing; optional until enabled)
+#   variables  NOTARY_KEY_ID, NOTARY_ISSUER_ID, APPLE_TEAM_ID,
+#              SIGNPATH_ORGANIZATION_ID, SIGNPATH_PROJECT_SLUG,
+#              SIGNPATH_SIGNING_POLICY_SLUG_BINARIES, SIGNPATH_SIGNING_POLICY_SLUG_MSI
+# `sign`, `publish`, `sign-windows-binaries`, and `sign-windows-msi` enter it. An Environment secret
+# reaches a job only where the job references it: `sign` references only the macOS signing material and
+# the Sparkle key, `publish` only the tap key, and the Windows signing jobs only `SIGNPATH_API_TOKEN`
+# (with zero `actions/checkout` and zero repository scripts). `build`, `build-windows`, and
+# `pack-windows-msi` run the toolchains with zero secrets. Windows signing jobs are NOT in `publish`'s
+# `needs:`, so they never block macOS releases. The login keychain of any machine is never involved.
 #
 # Trust model (docs/spec/install-and-update.md §1.3): with
 # SUVerifyUpdateBeforeExtraction, Sparkle (read in 2.9.3's source; SUUpdateValidator.m differs in
@@ -760,3 +765,579 @@ jobs:
           git -c user.name="github-actions[bot]" -c user.email="github-actions[bot]@users.noreply.github.com" \
             commit -q -m "bopomola $VERSION"
           git push -q origin HEAD
+
+  # ---- Windows SignPath Foundation 4-job isolated pipeline (WIN-W9 §1.7, W9-SP-01..04) ----
+  # SignPath Foundation only; never added to macOS `publish.needs:` so it never blocks macOS releases.
+  # Protected `environment: release` jobs (`sign-windows-binaries`, `sign-windows-msi`) have ZERO
+  # `actions/checkout`, ZERO repo scripts, ZERO macOS secrets, 40-hex SHA-pinned actions, cross-hop
+  # SHA-256 binding, and inline pre/post `Get-AuthenticodeSignature` verification.
+
+  # Stage 1: build strictly the 4 self-built PEs with zero secrets and run the pre-sign binary gate.
+  build-windows:
+    needs: gate
+    runs-on: windows-2025
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: pwsh
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      binaries-artifact-id: ${{ steps.upload-binaries.outputs.artifact-id }}
+      sha256-tip: ${{ steps.precheck.outputs.sha256-tip }}
+      sha256-host: ${{ steps.precheck.outputs.sha256-host }}
+      sha256-settings: ${{ steps.precheck.outputs.sha256-settings }}
+      sha256-ca: ${{ steps.precheck.outputs.sha256-ca }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067 # master
+        with:
+          toolchain: 1.97.1
+
+      - name: Version
+        id: version
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          if ($env:GITHUB_EVENT_NAME -eq 'push') {
+            $ver = $env:GITHUB_REF_NAME -replace '^v', ''
+          } else {
+            $ver = '0.0.0'
+          }
+          if ($ver -cnotmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') {
+            throw "error: tag $($env:GITHUB_REF_NAME) is not vMAJOR.MINOR.PATCH"
+          }
+          if ([int]$Matches[1] -gt 255 -or [int]$Matches[2] -gt 255 -or [int]$Matches[3] -gt 65535) {
+            throw "error: version $ver exceeds MSI limits 255.255.65535"
+          }
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Build the four unsigned Windows PEs
+        env:
+          SHANJIE_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          cargo build --release --locked --target-dir build/win/cargo `
+            -p shanjie-tip -p shanjie-host -p shanjie-settings -p shanjie-installer-ca `
+            --features release-ids
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $out = 'build/win/unsigned-pe'
+          if (Test-Path -LiteralPath $out) { Remove-Item -LiteralPath $out -Recurse -Force }
+          New-Item -ItemType Directory -Force $out | Out-Null
+          $rel = 'build/win/cargo/release'
+          foreach ($pair in @(
+            @('shanjie_tip.dll', 'shanjie_tip.dll'),
+            @('shanjie-host.exe', 'shanjie-host.exe'),
+            @('shanjie-settings.exe', 'shanjie-settings.exe'),
+            @('installer_ca.dll', 'installer-ca.dll')
+          )) {
+            Copy-Item -LiteralPath (Join-Path $rel $pair[0]) -Destination (Join-Path $out $pair[1]) -Force
+          }
+
+      - name: Pre-sign binary gate and SHA-256
+        id: precheck
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $dir = 'build/win/unsigned-pe'
+          $expected = @('installer-ca.dll', 'shanjie-host.exe', 'shanjie-settings.exe', 'shanjie_tip.dll')
+          $actual = @(Get-ChildItem -LiteralPath $dir -Recurse | ForEach-Object { $_.Name } | Sort-Object)
+          if (($actual -join ',') -cne ($expected -join ',')) {
+            throw "unexpected unsigned-pe directory contents: $($actual -join ', ')"
+          }
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $dumpbin = @(& $vswhere -latest -products '*' -find 'VC/Tools/MSVC/**/bin/Hostx64/x64/dumpbin.exe') | Select-Object -First 1
+          if (-not $dumpbin) { throw 'dumpbin.exe not found' }
+          function Dump([string]$Opt, [string]$P) {
+            $o = & $dumpbin -nologo $Opt $P
+            if ($LASTEXITCODE -ne 0) { throw "dumpbin $Opt $P exited with $LASTEXITCODE" }
+            @($o | ForEach-Object { $_.TrimEnd("`r") })
+          }
+          $forbiddenNet = @(
+            'winhttp.dll', 'wininet.dll', 'ws2_32.dll', 'wsock32.dll', 'dnsapi.dll', 'urlmon.dll',
+            'iphlpapi.dll', 'mswsock.dll', 'cryptnet.dll', 'httpapi.dll', 'webservices.dll',
+            'secur32.dll', 'schannel.dll', 'wintrust.dll'
+          )
+          $caAllowed = @('msi.dll', 'kernel32.dll', 'user32.dll', 'advapi32.dll', 'imm32.dll', 'ntdll.dll')
+          $wantProduct = '善解輸入法'
+
+          foreach ($name in $expected) {
+            $p = Join-Path $dir $name
+            $deps = Dump '/dependents' $p
+            $imports = Dump '/imports' $p
+            $exports = Dump '/exports' $p
+            if ($deps -match '(?i)vcruntime|msvcp|ucrtbase|api-ms-win-crt') { throw "$name imports CRT DLL" }
+            if ($deps -match '(?i)delay load' -or $imports -match '(?i)delay load') { throw "$name has delay-load imports" }
+            if ($exports -match '\sSjMarkTiming$') { throw "$name exports SjMarkTiming" }
+            if ($exports -match '\sSjMarkUpdateTest$') { throw "$name exports SjMarkUpdateTest" }
+            $dlls = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+            foreach ($line in @($deps) + @($imports)) {
+              if ($line -match '(?i)^\s+(\S+\.dll)$') { $null = $dlls.Add($Matches[1].Trim().ToLowerInvariant()) }
+            }
+            if ($dlls.Count -eq 0) { throw "$($name): no import list read" }
+            foreach ($d in $dlls) {
+              if ($name -ceq 'shanjie-settings.exe' -and $d -eq 'winhttp.dll') { continue }
+              if ($forbiddenNet -contains $d -or $d -match '^api-ms-win-.*winhttp' -or $d -match '^api-ms-win-net-') {
+                throw "$name imports forbidden network DLL $d"
+              }
+            }
+            if ($name -ceq 'installer-ca.dll') {
+              foreach ($d in $dlls) {
+                if ($caAllowed -notcontains $d -and $d -notmatch '^api-ms-win-') { throw "installer-ca.dll imports disallowed DLL $d" }
+              }
+              foreach ($sym in 'AskKeep', 'KillHost', 'DeleteSettings') {
+                if (-not ($exports -match "\s$sym$")) { throw "installer-ca.dll missing export $sym" }
+              }
+            } else {
+              if (-not ($exports -match '\sSjMarkReleaseIds$')) { throw "$name missing SjMarkReleaseIds export" }
+            }
+            if ($name -ceq 'shanjie-host.exe' -or $name -ceq 'shanjie-settings.exe') {
+              $hdrs = Dump '/headers' $p
+              if (-not ($hdrs -match 'subsystem \(Windows GUI\)')) { throw "$name is not Windows GUI subsystem" }
+            }
+            $vi = [Diagnostics.FileVersionInfo]::GetVersionInfo($p)
+            $numF = "$($vi.FileMajorPart).$($vi.FileMinorPart).$($vi.FileBuildPart)"
+            $numP = "$($vi.ProductMajorPart).$($vi.ProductMinorPart).$($vi.ProductBuildPart)"
+            if ($vi.ProductName -cne $wantProduct) { throw "$name ProductName is '$($vi.ProductName)', expected '$wantProduct'" }
+            if ($vi.ProductVersion -cne $env:VERSION -or $vi.FileVersion -cne $env:VERSION -or $numF -cne $env:VERSION -or $numP -cne $env:VERSION) {
+              throw "$name version mismatch: PV='$($vi.ProductVersion)' FV='$($vi.FileVersion)' NumF=$numF NumP=$numP want=$($env:VERSION)"
+            }
+          }
+
+          # Verify shanjie-settings.exe embedded RT_MANIFEST ID 1 (asInvoker, uiAccess=false, ComCtl v6).
+          Add-Type -TypeDefinition @'
+          using System;
+          using System.Runtime.InteropServices;
+          public static class RelManifestReader {
+              [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr LoadLibraryExW(string p, IntPtr h, uint f);
+              [DllImport("kernel32.dll")] private static extern bool FreeLibrary(IntPtr m);
+              [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr FindResourceW(IntPtr m, IntPtr n, IntPtr t);
+              [DllImport("kernel32.dll")] private static extern uint SizeofResource(IntPtr m, IntPtr r);
+              [DllImport("kernel32.dll")] private static extern IntPtr LoadResource(IntPtr m, IntPtr r);
+              [DllImport("kernel32.dll")] private static extern IntPtr LockResource(IntPtr d);
+              public static byte[] Read(string p) {
+                  IntPtr m = LoadLibraryExW(p, IntPtr.Zero, 2);
+                  if (m == IntPtr.Zero) return null;
+                  try {
+                      IntPtr r = FindResourceW(m, new IntPtr(1), new IntPtr(24));
+                      if (r == IntPtr.Zero) return null;
+                      uint sz = SizeofResource(m, r);
+                      if (sz == 0) return null;
+                      IntPtr d = LoadResource(m, r);
+                      if (d == IntPtr.Zero) return null;
+                      IntPtr ptr = LockResource(d);
+                      if (ptr == IntPtr.Zero) return null;
+                      byte[] b = new byte[sz];
+                      Marshal.Copy(ptr, b, 0, (int)sz);
+                      return b;
+                  } finally { FreeLibrary(m); }
+              }
+          }
+          '@
+          $mb = [RelManifestReader]::Read((Join-Path $dir 'shanjie-settings.exe'))
+          if (-not $mb) { throw 'shanjie-settings.exe missing RT_MANIFEST ID 1' }
+          [xml]$mx = [Text.Encoding]::UTF8.GetString($mb).TrimStart([char]0xFEFF)
+          $exec = @($mx.SelectNodes("//*[local-name()='requestedExecutionLevel']"))
+          if ($exec.Count -ne 1 -or $exec[0].GetAttribute('level') -cne 'asInvoker' -or $exec[0].GetAttribute('uiAccess') -cne 'false') {
+            throw 'shanjie-settings.exe manifest does not specify asInvoker/false'
+          }
+          if (@($mx.SelectNodes("//*[local-name()='assemblyIdentity' and @name='Microsoft.Windows.Common-Controls' and @version='6.0.0.0']")).Count -lt 1) {
+            throw 'shanjie-settings.exe manifest missing Common-Controls 6.0.0.0'
+          }
+
+          $map = @{
+            'sha256-tip'      = 'shanjie_tip.dll'
+            'sha256-host'     = 'shanjie-host.exe'
+            'sha256-settings' = 'shanjie-settings.exe'
+            'sha256-ca'       = 'installer-ca.dll'
+          }
+          foreach ($k in $map.Keys) {
+            $h = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $dir $map[$k])).Hash.ToLowerInvariant()
+            Write-Host "$h  $($map[$k])"
+            "$k=$h" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          }
+
+      - name: Upload unsigned Windows binaries
+        id: upload-binaries
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: windows-unsigned-binaries
+          path: build/win/unsigned-pe
+          if-no-files-found: error
+          retention-days: 1
+
+  # Stage 2: protected SignPath signing of the 4 PEs. ZERO actions/checkout, ZERO repo scripts, ZERO macOS secrets.
+  sign-windows-binaries:
+    needs: build-windows
+    environment: release
+    runs-on: windows-2025
+    timeout-minutes: 90
+    permissions:
+      actions: read
+    defaults:
+      run:
+        shell: pwsh
+    outputs:
+      signed: ${{ steps.verify-signed.outputs.signed == 'true' && 'true' || 'false' }}
+      sha256-tip: ${{ steps.verify-signed.outputs.sha256-tip }}
+      sha256-host: ${{ steps.verify-signed.outputs.sha256-host }}
+      sha256-settings: ${{ steps.verify-signed.outputs.sha256-settings }}
+      sha256-ca: ${{ steps.verify-signed.outputs.sha256-ca }}
+    steps:
+      - name: Require a release ref
+        id: ref-gate
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          if ($env:GITHUB_EVENT_NAME -ceq 'push' -and $env:GITHUB_REF -clike 'refs/tags/v*') {
+            'active=true' | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          } else {
+            Write-Host "Skipping Windows signing for $($env:GITHUB_EVENT_NAME) on $($env:GITHUB_REF) (tags v* only)."
+            'active=false' | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          }
+
+      - name: Check SignPath configuration (fail-closed)
+        id: cfg
+        if: steps.ref-gate.outputs.active == 'true'
+        env:
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+          SIGNPATH_ORGANIZATION_ID: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          SIGNPATH_PROJECT_SLUG: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          SIGNPATH_SIGNING_POLICY_SLUG_BINARIES: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG_BINARIES }}
+          SIGNPATH_SIGNING_POLICY_SLUG_MSI: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG_MSI }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $names = @(
+            'SIGNPATH_API_TOKEN',
+            'SIGNPATH_ORGANIZATION_ID',
+            'SIGNPATH_PROJECT_SLUG',
+            'SIGNPATH_SIGNING_POLICY_SLUG_BINARIES',
+            'SIGNPATH_SIGNING_POLICY_SLUG_MSI'
+          )
+          $present = @($names | Where-Object { -not [string]::IsNullOrWhiteSpace((Get-Item "Env:$_" -ErrorAction SilentlyContinue).Value) })
+          $missing = @($names | Where-Object { [string]::IsNullOrWhiteSpace((Get-Item "Env:$_" -ErrorAction SilentlyContinue).Value) })
+          if ($present.Count -eq 0) {
+            Write-Host 'SignPath secrets/variables are not configured in the release Environment; skipping Windows signing without blocking macOS release.'
+            'enabled=false' | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            exit 0
+          }
+          if ($missing.Count -gt 0) {
+            Write-Error "Incomplete SignPath configuration in release Environment; missing: $($missing -join ', ')"
+            exit 1
+          }
+          'enabled=true' | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Download unsigned binaries
+        if: steps.ref-gate.outputs.active == 'true' && steps.cfg.outputs.enabled == 'true'
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: windows-unsigned-binaries
+          path: ${{ runner.temp }}/unsigned-pe
+
+      - name: Pre-sign inline verification
+        if: steps.ref-gate.outputs.active == 'true' && steps.cfg.outputs.enabled == 'true'
+        env:
+          VERSION: ${{ needs.build-windows.outputs.version }}
+          SHA_TIP: ${{ needs.build-windows.outputs.sha256-tip }}
+          SHA_HOST: ${{ needs.build-windows.outputs.sha256-host }}
+          SHA_SETTINGS: ${{ needs.build-windows.outputs.sha256-settings }}
+          SHA_CA: ${{ needs.build-windows.outputs.sha256-ca }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $dir = Join-Path $env:RUNNER_TEMP 'unsigned-pe'
+          $want = [ordered]@{
+            'installer-ca.dll'     = $env:SHA_CA
+            'shanjie-host.exe'     = $env:SHA_HOST
+            'shanjie-settings.exe' = $env:SHA_SETTINGS
+            'shanjie_tip.dll'      = $env:SHA_TIP
+          }
+          $files = @(Get-ChildItem -LiteralPath $dir -Recurse | ForEach-Object { $_.Name } | Sort-Object)
+          if (($files -join ',') -cne (($want.Keys | Sort-Object) -join ',')) {
+            throw "unexpected unsigned-pe contents: $($files -join ', ')"
+          }
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $dumpbin = @(& $vswhere -latest -products '*' -find 'VC/Tools/MSVC/**/bin/Hostx64/x64/dumpbin.exe') | Select-Object -First 1
+          if (-not $dumpbin) { throw 'dumpbin.exe not found' }
+          foreach ($name in $want.Keys) {
+            $p = Join-Path $dir $name
+            $got = (Get-FileHash -Algorithm SHA256 -LiteralPath $p).Hash.ToLowerInvariant()
+            if ($got -cne $want[$name]) { throw "$name SHA-256 mismatch: got $got, expected $($want[$name])" }
+            $vi = [Diagnostics.FileVersionInfo]::GetVersionInfo($p)
+            $numF = "$($vi.FileMajorPart).$($vi.FileMinorPart).$($vi.FileBuildPart)"
+            if ($vi.ProductName -cne '善解輸入法' -or $vi.ProductVersion -cne $env:VERSION -or $vi.FileVersion -cne $env:VERSION -or $numF -cne $env:VERSION) {
+              throw "$name VERSIONINFO mismatch before signing"
+            }
+            $exports = @(& $dumpbin -nologo /exports $p | ForEach-Object { $_.TrimEnd("`r") })
+            if ($LASTEXITCODE -ne 0) { throw "dumpbin /exports failed for $name" }
+            if ($exports -match '\sSjMarkTiming$') { throw "$name exports SjMarkTiming" }
+            if ($exports -match '\sSjMarkUpdateTest$') { throw "$name exports SjMarkUpdateTest" }
+            if ($name -ceq 'installer-ca.dll') {
+              foreach ($sym in 'AskKeep', 'KillHost', 'DeleteSettings') {
+                if (-not ($exports -match "\s$sym$")) { throw "installer-ca.dll missing $sym" }
+              }
+            } elseif (-not ($exports -match '\sSjMarkReleaseIds$')) {
+              throw "$name missing SjMarkReleaseIds"
+            }
+          }
+
+      - name: Submit binary signing request to SignPath
+        if: steps.ref-gate.outputs.active == 'true' && steps.cfg.outputs.enabled == 'true'
+        uses: signpath/github-action-submit-signing-request@c92b958760219087e01f8d67a1669ed57afe2627 # v2
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG_BINARIES }}
+          github-artifact-id: ${{ needs.build-windows.outputs.binaries-artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 3600
+          output-artifact-directory: ${{ runner.temp }}/signed-pe
+
+      - name: Post-sign inline verification
+        id: verify-signed
+        if: steps.ref-gate.outputs.active == 'true' && steps.cfg.outputs.enabled == 'true'
+        env:
+          VERSION: ${{ needs.build-windows.outputs.version }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $dir = Join-Path $env:RUNNER_TEMP 'signed-pe'
+          $expected = @('installer-ca.dll', 'shanjie-host.exe', 'shanjie-settings.exe', 'shanjie_tip.dll')
+          $actual = @(Get-ChildItem -LiteralPath $dir -Recurse | ForEach-Object { $_.Name } | Sort-Object)
+          if (($actual -join ',') -cne ($expected -join ',')) {
+            throw "unexpected signed-pe contents: $($actual -join ', ')"
+          }
+          foreach ($name in $expected) {
+            $p = Join-Path $dir $name
+            $sig = Get-AuthenticodeSignature -LiteralPath $p
+            if ($sig.Status -ne 'Valid') { throw "$name Authenticode status is $($sig.Status)" }
+            if ($null -eq $sig.TimeStamperCertificate) { throw "$name has no RFC3161 timestamp certificate" }
+            if ($null -eq $sig.SignerCertificate -or $sig.SignerCertificate.Subject -notmatch 'SignPath Foundation') {
+              throw "$name signer subject mismatch: $($sig.SignerCertificate.Subject)"
+            }
+            $vi = [Diagnostics.FileVersionInfo]::GetVersionInfo($p)
+            if ($vi.ProductName -cne '善解輸入法' -or $vi.ProductVersion -cne $env:VERSION) {
+              throw "$name VERSIONINFO changed after signing"
+            }
+          }
+          $map = @{
+            'sha256-tip'      = 'shanjie_tip.dll'
+            'sha256-host'     = 'shanjie-host.exe'
+            'sha256-settings' = 'shanjie-settings.exe'
+            'sha256-ca'       = 'installer-ca.dll'
+          }
+          foreach ($k in $map.Keys) {
+            $h = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $dir $map[$k])).Hash.ToLowerInvariant()
+            Write-Host "$h  $($map[$k]) (signed)"
+            "$k=$h" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          }
+          'signed=true' | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Upload signed Windows binaries
+        if: steps.verify-signed.outputs.signed == 'true'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: windows-signed-binaries
+          path: ${{ runner.temp }}/signed-pe
+          if-no-files-found: error
+          retention-days: 1
+
+  # Stage 3: pack MSI from ONLY windows-signed-binaries (zero secrets; never downloads unsigned binaries).
+  pack-windows-msi:
+    needs: [build-windows, sign-windows-binaries]
+    if: needs.sign-windows-binaries.outputs.signed == 'true'
+    runs-on: windows-2025
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: pwsh
+    outputs:
+      msi-artifact-id: ${{ steps.upload-msi.outputs.artifact-id }}
+      msi-sha256: ${{ steps.pack.outputs.msi-sha256 }}
+      msi-name: ${{ steps.pack.outputs.msi-name }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067 # master
+        with:
+          toolchain: 1.97.1
+
+      - name: Fetch the language model
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/fetch-models.sh
+
+      - name: Download signed binaries
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: windows-signed-binaries
+          path: build/win/signed-bin
+
+      - name: Verify signed binaries, rebuild lexicon-core.sjlx, pack and check MSI
+        id: pack
+        env:
+          SHANJIE_VERSION: ${{ needs.build-windows.outputs.version }}
+          SHA_TIP: ${{ needs.sign-windows-binaries.outputs.sha256-tip }}
+          SHA_HOST: ${{ needs.sign-windows-binaries.outputs.sha256-host }}
+          SHA_SETTINGS: ${{ needs.sign-windows-binaries.outputs.sha256-settings }}
+          SHA_CA: ${{ needs.sign-windows-binaries.outputs.sha256-ca }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $binDir = 'build/win/signed-bin'
+          $want = [ordered]@{
+            'installer-ca.dll'     = $env:SHA_CA
+            'shanjie-host.exe'     = $env:SHA_HOST
+            'shanjie-settings.exe' = $env:SHA_SETTINGS
+            'shanjie_tip.dll'      = $env:SHA_TIP
+          }
+          $files = @(Get-ChildItem -LiteralPath $binDir -Recurse | ForEach-Object { $_.Name } | Sort-Object)
+          if (($files -join ',') -cne (($want.Keys | Sort-Object) -join ',')) {
+            throw "unexpected signed-bin contents: $($files -join ', ')"
+          }
+          foreach ($name in $want.Keys) {
+            $p = Join-Path $binDir $name
+            $got = (Get-FileHash -Algorithm SHA256 -LiteralPath $p).Hash.ToLowerInvariant()
+            if ($got -cne $want[$name]) { throw "$name signed SHA-256 mismatch: got $got, expected $($want[$name])" }
+            $sig = Get-AuthenticodeSignature -LiteralPath $p
+            if ($sig.Status -ne 'Valid' -or $null -eq $sig.TimeStamperCertificate -or $sig.SignerCertificate.Subject -notmatch 'SignPath Foundation') {
+              throw "$name failed Authenticode verification before MSI packing"
+            }
+          }
+          cargo build --release --locked -p cli --bin shanjie-eval
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { 'target' }
+          & (Join-Path $target 'release\shanjie-eval.exe') lexbin build --lexicon 'data\lexicon' --out (Join-Path $binDir 'lexicon-core.sjlx')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $msiName = "bopomola-$($env:SHANJIE_VERSION)-x64.msi"
+          $msiPath = Join-Path 'build/win/unsigned-msi' $msiName
+          ./scripts/windows/build-msi.ps1 msi -Bin $binDir -Variant A -Out $msiPath
+          ./scripts/windows/check-msi.ps1 -Msi $msiPath
+          $msiSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $msiPath).Hash.ToLowerInvariant()
+          Write-Host "$msiSha  $msiName (unsigned MSI)"
+          "msi-name=$msiName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "msi-sha256=$msiSha" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Upload unsigned MSI
+        id: upload-msi
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: windows-unsigned-msi
+          path: build/win/unsigned-msi/${{ steps.pack.outputs.msi-name }}
+          if-no-files-found: error
+          retention-days: 1
+
+  # Stage 4: protected SignPath signing of the MSI. ZERO actions/checkout, ZERO repo scripts, ZERO macOS secrets.
+  sign-windows-msi:
+    needs: [build-windows, sign-windows-binaries, pack-windows-msi]
+    if: needs.sign-windows-binaries.outputs.signed == 'true'
+    environment: release
+    runs-on: windows-2025
+    timeout-minutes: 90
+    permissions:
+      actions: read
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Require a release ref
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          if (-not ($env:GITHUB_EVENT_NAME -ceq 'push' -and $env:GITHUB_REF -clike 'refs/tags/v*')) {
+            throw "error: MSI signing refused for $($env:GITHUB_EVENT_NAME) on $($env:GITHUB_REF)"
+          }
+
+      - name: Require SignPath MSI configuration
+        env:
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+          SIGNPATH_ORGANIZATION_ID: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          SIGNPATH_PROJECT_SLUG: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          SIGNPATH_SIGNING_POLICY_SLUG_MSI: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG_MSI }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          foreach ($n in 'SIGNPATH_API_TOKEN', 'SIGNPATH_ORGANIZATION_ID', 'SIGNPATH_PROJECT_SLUG', 'SIGNPATH_SIGNING_POLICY_SLUG_MSI') {
+            if ([string]::IsNullOrWhiteSpace((Get-Item "Env:$n" -ErrorAction SilentlyContinue).Value)) {
+              throw "error: $n is empty in the release Environment"
+            }
+          }
+
+      - name: Download unsigned MSI
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: windows-unsigned-msi
+          path: ${{ runner.temp }}/unsigned-msi
+
+      - name: Pre-sign inline MSI verification
+        env:
+          MSI_NAME: ${{ needs.pack-windows-msi.outputs.msi-name }}
+          MSI_SHA: ${{ needs.pack-windows-msi.outputs.msi-sha256 }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $dir = Join-Path $env:RUNNER_TEMP 'unsigned-msi'
+          $items = @(Get-ChildItem -LiteralPath $dir -Recurse)
+          if ($items.Count -ne 1 -or $items[0].Name -cne $env:MSI_NAME) {
+            throw "unexpected unsigned-msi contents: $(($items | ForEach-Object Name) -join ', ')"
+          }
+          $got = (Get-FileHash -Algorithm SHA256 -LiteralPath $items[0].FullName).Hash.ToLowerInvariant()
+          if ($got -cne $env:MSI_SHA) { throw "MSI SHA-256 mismatch before signing: got $got, expected $($env:MSI_SHA)" }
+
+      - name: Submit MSI signing request to SignPath
+        uses: signpath/github-action-submit-signing-request@c92b958760219087e01f8d67a1669ed57afe2627 # v2
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG_MSI }}
+          github-artifact-id: ${{ needs.pack-windows-msi.outputs.msi-artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 3600
+          output-artifact-directory: ${{ runner.temp }}/signed-msi
+
+      - name: Post-sign inline MSI verification and SHA-256
+        env:
+          MSI_NAME: ${{ needs.pack-windows-msi.outputs.msi-name }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $dir = Join-Path $env:RUNNER_TEMP 'signed-msi'
+          $items = @(Get-ChildItem -LiteralPath $dir -Recurse)
+          if ($items.Count -ne 1 -or $items[0].Name -cne $env:MSI_NAME) {
+            throw "unexpected signed-msi contents: $(($items | ForEach-Object Name) -join ', ')"
+          }
+          $p = $items[0].FullName
+          $sig = Get-AuthenticodeSignature -LiteralPath $p
+          if ($sig.Status -ne 'Valid') { throw "MSI Authenticode status is $($sig.Status)" }
+          if ($null -eq $sig.TimeStamperCertificate) { throw 'MSI has no RFC3161 timestamp certificate' }
+          if ($null -eq $sig.SignerCertificate -or $sig.SignerCertificate.Subject -notmatch 'SignPath Foundation') {
+            throw "MSI signer subject mismatch: $($sig.SignerCertificate.Subject)"
+          }
+          $sha = (Get-FileHash -Algorithm SHA256 -LiteralPath $p).Hash.ToLowerInvariant()
+          $line = "$sha  $($env:MSI_NAME)"
+          Write-Host "$line (signed MSI)"
+          [IO.File]::WriteAllText((Join-Path $dir "$($env:MSI_NAME).sha256"), "$line`n", [Text.UTF8Encoding]::new($false))
+
+      - name: Upload signed Windows MSI
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: windows-signed-msi
+          path: ${{ runner.temp }}/signed-msi
+          if-no-files-found: error
+          retention-days: 1

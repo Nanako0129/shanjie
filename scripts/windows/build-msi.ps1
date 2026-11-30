@@ -41,6 +41,17 @@ function Invoke-Checked([string]$Exe, [string[]]$Arguments) {
 
 function Get-Sha256([string]$Path) { (Get-FileHash -Algorithm SHA256 -LiteralPath $Path).Hash.ToLowerInvariant() }
 
+function Get-ValidatedVersion() {
+    $v = $env:SHANJIE_VERSION
+    if (-not $v -or $v -cnotmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') {
+        throw "SHANJIE_VERSION must be MAJOR.MINOR.PATCH with no leading zeros (got '$v')"
+    }
+    if ([int]$Matches[1] -gt 255 -or [int]$Matches[2] -gt 255 -or [int]$Matches[3] -gt 65535) {
+        throw "SHANJIE_VERSION $v is beyond the MSI limits 255.255.65535"
+    }
+    $v
+}
+
 # The evaluation CLI cargo builds in the repository's target folder (CARGO_TARGET_DIR when set); check-msi.ps1 has the same function.
 function Get-EvalCli([string]$Root) {
     $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $Root 'target' }
@@ -48,9 +59,10 @@ function Get-EvalCli([string]$Root) {
 }
 
 if ($Stage -eq 'binaries') {
+    $version = Get-ValidatedVersion
     $outDir = [IO.Path]::GetFullPath($Out, (Get-Location).Path)
     $features = if ($Timing) { 'release-ids,timing' } else { 'release-ids' }
-    Write-Host "SHANJIE_BUILD_ID=$($env:SHANJIE_BUILD_ID) features=$features target-dir=$outDir\cargo"
+    Write-Host "SHANJIE_VERSION=$version SHANJIE_BUILD_ID=$($env:SHANJIE_BUILD_ID) features=$features target-dir=$outDir\cargo"
     # One cargo call: the features apply to shanjie-tip, shanjie-host and shanjie-settings (shanjie-installer-ca has none and always uses the release identity's table).
     Invoke-Checked 'cargo' @('build', '--release', '--locked', '--target-dir', "$outDir\cargo", '-p', 'shanjie-tip', '-p', 'shanjie-host', '-p', 'shanjie-settings', '-p', 'shanjie-installer-ca', '--features', $features)
     $binDir = Join-Path $outDir 'bin'
@@ -76,9 +88,7 @@ foreach ($f in 'shanjie_tip.dll', 'shanjie-host.exe', 'shanjie-settings.exe', 'i
 if (-not $Source) { $Source = Join-Path $Repo 'windows\installer\shanjie.wxs' }
 $Source = (Resolve-Path $Source).Path
 
-$version = $env:SHANJIE_VERSION
-if (-not $version -or $version -notmatch '^(\d{1,5})\.(\d{1,5})\.(\d{1,5})$') { throw "SHANJIE_VERSION must be MAJOR.MINOR.PATCH (got '$version')" }
-if ([int]$Matches[1] -gt 255 -or [int]$Matches[2] -gt 255 -or [int]$Matches[3] -gt 65535) { throw "SHANJIE_VERSION $version is beyond the MSI limits 255.255.65535" }
+$version = Get-ValidatedVersion
 
 if (-not $env:WIX) { throw 'WIX is not set (the runner image sets it to the WiX 3 folder)' }
 $wixBin = Join-Path $env:WIX 'bin'

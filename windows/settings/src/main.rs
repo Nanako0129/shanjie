@@ -26,12 +26,18 @@ mod token;
 
 #[cfg(windows)]
 mod diag_ui;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod ed25519;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod models;
 #[cfg(windows)]
 mod pipe;
 #[cfg(windows)]
 mod reg;
 #[cfg(windows)]
 mod ui;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod updater;
 
 use shanjie_win_proto::ids::IDS;
 
@@ -48,9 +54,19 @@ pub fn self_check_ok(integrity: u32, is_app_container: bool, restricted: bool, e
     integrity == MEDIUM_RID && !is_app_container && !restricted && !elevated && session != 0 && !is_service && !has_package
 }
 
-/// Single-instance mutex name scoped to build identity, user SID and logon session.
+/// Single-instance mutex name scoped to build identity, user SID and logon session (settings GUI).
 pub fn mutex_name(user_sid: &str, session: u32) -> String {
     format!(r"Local\{}settings-{user_sid}-{session}", IDS.pipe_prefix)
+}
+
+/// Independent single-instance mutex name for `--check-update` (never blocks or wakes settings GUI, W9-04).
+pub fn updater_mutex_name(user_sid: &str, session: u32) -> String {
+    format!(r"Local\{}updater-{user_sid}-{session}", IDS.pipe_prefix)
+}
+
+/// Returns `true` only for the exact literal single-argument `--check-update` mode.
+pub fn is_check_update_mode(args: &[String]) -> bool {
+    args.len() == 1 && args[0] == "--check-update"
 }
 
 /// CI marker exports (`build.rs` passes `/EXPORT:*` when the corresponding feature is enabled).
@@ -61,6 +77,10 @@ pub extern "C" fn SjMarkReleaseIds() {}
 #[cfg(all(windows, feature = "timing"))]
 #[no_mangle]
 pub extern "C" fn SjMarkTiming() {}
+
+#[cfg(all(windows, feature = "update-test"))]
+#[no_mangle]
+pub extern "C" fn SjMarkUpdateTest() {}
 
 #[cfg(windows)]
 fn self_check(f: &token::Facts) -> bool {
@@ -93,8 +113,26 @@ fn main() {
     // SAFETY: constant Win32 flag.
     unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) }.unwrap_or_else(|_| std::process::exit(EXIT_SETUP));
 
-    // 4. Single-instance mutex per user + session + build identity.
+    // 4. Dispatch `--check-update` on its own independent Mutex (never wakes settings GUI, never connects to host pipe).
     let sid = token::sid_string(&me.user).unwrap_or_else(|| std::process::exit(EXIT_SETUP));
+    let args: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
+    if is_check_update_mode(&args) {
+        let mname: Vec<u16> = updater_mutex_name(&sid, me.session).encode_utf16().chain([0]).collect();
+        // SAFETY: NUL-terminated mutex name; closed before exit.
+        let mutex = unsafe { CreateMutexW(None, false, PCWSTR(mname.as_ptr())) }.unwrap_or_else(|_| std::process::exit(EXIT_SETUP));
+        // SAFETY: reads Win32 last error immediately after `CreateMutexW`.
+        let already = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+        if !already {
+            guard::run((), updater::run_background_check);
+        }
+        // SAFETY: handle created above.
+        unsafe {
+            let _ = CloseHandle(mutex);
+        }
+        std::process::exit(0);
+    }
+
+    // 5. Single-instance mutex per user + session + build identity for the settings GUI.
     let mname: Vec<u16> = mutex_name(&sid, me.session).encode_utf16().chain([0]).collect();
     // SAFETY: NUL-terminated mutex name; closed before exit.
     let mutex = unsafe { CreateMutexW(None, false, PCWSTR(mname.as_ptr())) }.unwrap_or_else(|_| std::process::exit(EXIT_SETUP));
@@ -145,6 +183,16 @@ mod tests {
     fn mutex_name_tracks_build_identity() {
         let prefix = if cfg!(feature = "release-ids") { "shanjie-" } else { "shanjie-dev-" };
         assert_eq!(mutex_name("S-1-5-21-1-2-3-1001", 2), format!(r"Local\{prefix}settings-S-1-5-21-1-2-3-1001-2"));
+        assert_eq!(updater_mutex_name("S-1-5-21-1-2-3-1001", 2), format!(r"Local\{prefix}updater-S-1-5-21-1-2-3-1001-2"));
+        assert_ne!(mutex_name("S-1-5-21-1-2-3-1001", 2), updater_mutex_name("S-1-5-21-1-2-3-1001", 2));
+    }
+
+    #[test]
+    fn check_update_mode_requires_exact_single_flag() {
+        assert!(is_check_update_mode(&["--check-update".to_owned()]));
+        assert!(!is_check_update_mode(&[]));
+        assert!(!is_check_update_mode(&["--check-update".to_owned(), "--extra".to_owned()]));
+        assert!(!is_check_update_mode(&["--other".to_owned()]));
     }
 }
 
