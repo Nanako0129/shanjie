@@ -1051,7 +1051,7 @@ mod win {
             // Step 2: elevate on the exact same directory object via `ReOpenFile` (zero TOCTOU).
             let write_handle = reopen_handle(
                 dir_handle.raw(),
-                WRITE_DAC | WRITE_OWNER | FILE_WRITE_ATTRIBUTES | READ_CONTROL,
+                WRITE_DAC | WRITE_OWNER | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | READ_CONTROL,
                 FILE_SHARE_READ | FILE_SHARE_WRITE,
                 FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
             )?;
@@ -1127,7 +1127,7 @@ mod win {
         fn quarantine(&self, h: OwnedHandle, tok: &TokenIdentity) -> Result<(), StoreError> {
             let qh = reopen_handle(
                 h.raw(),
-                DELETE | WRITE_DAC | WRITE_OWNER | FILE_WRITE_ATTRIBUTES | READ_CONTROL,
+                DELETE | WRITE_DAC | WRITE_OWNER | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | READ_CONTROL,
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                 FILE_FLAG_OPEN_REPARSE_POINT,
             )?;
@@ -1164,7 +1164,7 @@ mod win {
             };
             let h = open_handle_raw(
                 &tmp,
-                DELETE | GENERIC_WRITE | READ_CONTROL | WRITE_DAC | WRITE_OWNER | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE,
+                DELETE | GENERIC_WRITE | READ_CONTROL | WRITE_DAC | WRITE_OWNER | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE,
                 0,
                 CREATE_NEW,
                 FILE_ATTRIBUTE_NOT_CONTENT_INDEXED | FILE_FLAG_OPEN_REPARSE_POINT,
