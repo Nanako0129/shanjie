@@ -996,11 +996,11 @@ fn async_prediction_triggers_poll_order_zero_cand_and_no_change() {
     pred_idle();
 
     // 4. `pred_apply` rc == 0 with 0 candidates still delivers `PollResult::Snapshot`.
-    let mut abbrev_cfg = cfg.clone();
-    abbrev_cfg.abbreviation = true;
-    abbrev_cfg.rerank = false;
-    engine::apply_settings_in_place(&abbrev_cfg);
-    let o_empty_pred = type_keys(a, "t z t z");
+    //    `ㄅㄥˇ` ("1 / 3") is a valid single syllable with zero multi-syllable continuations in lexicon or packs.
+    let mut no_rr_cfg = cfg.clone();
+    no_rr_cfg.rerank = false;
+    engine::apply_settings_in_place(&no_rr_cfg);
+    let o_empty_pred = type_keys(a, "1 / 3");
     let empty_snap = if o_empty_pred.pred_pending { wait_pred_snapshot(a, 0).1 } else { o_empty_pred };
     check(empty_snap.candidates.is_empty() && empty_snap.candidate_selected == -1 && !empty_snap.pred_pending, "0-candidate pred_apply delivers Snapshot");
     engine::release(a);
