@@ -539,7 +539,7 @@ fn catch_up_and_concurrent_shanjie_shared_swap_never_deadlocks_or_uafs() {
     s.end(&[a]);
 }
 
-/// WIN-W1 §1.3 / §3.1: hot-reloading `KeyScheme`, `Rerank` (`0 -> 1` lazy thread), `Packs (0x5)` via
+/// WIN-W1 §1.3 / §3.1 + WIN-W6: hot-reloading `KeyScheme`, `Rerank` (`0 -> 1` lazy thread), `Packs (29 -> 0)` via
 /// `ShanjieShared` (including promotion after composition commit), and keeping the live engine on rebuild failure.
 #[test]
 fn hot_reload_key_scheme_rerank_packs_and_rebuild_failure() {
@@ -682,12 +682,12 @@ fn all_five_packs_default_mask_29_and_hot_switch_via_shared() {
     let (p, c) = type_and_commit(BEAUTY_KEYS);
     check(p == w("眉彩膏") && c == w("眉彩膏"), "meme off keeps beauty word working");
 
-    // 4. Hot-switch beauty OFF (mask 13): beauty fails.
+    // 4. Hot-switch beauty OFF (mask 5 = ACG | IT): beauty fails.
     let mut beauty_off = meme_off.clone();
     beauty_off.pack_beauty = false;
-    check(engine::active_packs_mask(&beauty_off) == 13, "meme+beauty off mask is 13");
-    let eng_13 = engine::rebuild_from_shared(&shared, root, &beauty_off).need("rebuild mask 13");
-    engine::install_rebuilt(eng_13, &beauty_off);
+    check(engine::active_packs_mask(&beauty_off) == 5, "meme+beauty off mask is 5 (ACG|IT)");
+    let eng_5 = engine::rebuild_from_shared(&shared, root, &beauty_off).need("rebuild mask 5");
+    engine::install_rebuilt(eng_5, &beauty_off);
     let (p, c) = type_and_commit(BEAUTY_KEYS);
     check(p != w("眉彩膏") && c != w("眉彩膏"), "beauty off no longer decodes beauty word");
 

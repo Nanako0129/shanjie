@@ -1772,7 +1772,14 @@ mod tests {
                 rebuild_pane();
             }
 
-            // When acg_data_date is None, ID_PACK_ACG_DATE is hidden on page 1.
+            // When acg_data_date is None, ID_PACK_ACG_DATE is hidden on page 1 (while ID_PACK_ACG is present).
+            APP.with(|cell| {
+                if let Some(st) = cell.borrow_mut().as_mut() {
+                    st.page = 1;
+                }
+            });
+            rebuild_pane();
+            assert!(find_ctrl(ID_PACK_ACG).is_some(), "PackAcg checkbox exists on page 1");
             assert!(find_ctrl(ID_PACK_ACG_DATE).is_none(), "ACG date label hidden when acg_data_date is None");
 
             // When acg_data_date is Some AND pack_acg is unchecked, ID_PACK_ACG_DATE is still shown and GWLP_USERDATA stays 0.
