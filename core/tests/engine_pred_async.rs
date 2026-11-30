@@ -6,9 +6,11 @@
 //! rerank; fails loudly without them, never skips.
 use core::engine::*;
 use core::eval::{parse_rows, usable};
-use core::lm::Profile;
+use core::lm::{CappedLexicon, Lm, Profile};
+use core::Lexicon;
 use core::Syls;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
 #[path = "common/toy.rs"]
 mod toy;
@@ -555,19 +557,28 @@ fn only_the_latest_job_takes_effect() {
 /// One row typed on a synchronous and on an async engine with the toy model, the rerank result applied to both: the answers agree whichever of the two
 /// jobs (the rerank's, the row's) is applied first, and when the row's is never applied, the key that reads the row next (Tab) agrees too.
 /// `old_row_empty`: the row of the n-gram path is empty, so the apply of the rerank leaves the row empty and plans nothing (the synchronous engine recomputes only
-/// a row that is showing).
-fn rerank_case(model: &Path, syls: &[String], pending: &str, old_row_empty: bool) {
-    let mut s = rerank_engine(model, false);
-    type_syls(&mut s, syls);
-    let typed = pend_keys(pending).into_iter().map(|key| s.key(key).unwrap()).last();
+/// a row that is showing). `new_row_shows`: a recompute on the new path (`set_prediction(true)` right after the apply, on both engines) shows a row, so a row
+/// that was planned from the new path (what an engine that treated its owed, empty row as "no row" might do) would differ from the synchronous engine's empty one.
+fn rerank_case(make: &dyn Fn(bool) -> Engine, syls: &[String], pending: &str, old_row_empty: bool, new_row_shows: bool) {
+    let mut s = make(false);
+    let mut typed = type_syls(&mut s, syls);
+    for key in pend_keys(pending) {
+        typed = s.key(key).unwrap();
+    }
     if old_row_empty {
-        assert!(typed.expect("pending symbols").candidates.is_empty(), "premise: the row of the n-gram path is empty");
+        assert!(typed.candidates.is_empty(), "premise: the row of the n-gram path is empty");
     }
     let rjob = s.take_rerank_job().expect("a rerank job");
     let so = s.apply_rerank(rjob.run()).unwrap().expect("the rerank changes the display");
+    if old_row_empty {
+        // docs/spec/prediction.md §12.5: `apply_rerank` recomputes only a row that is showing, so the synchronous engine's output has no row here whatever the new path would show.
+        assert!(so.candidates.is_empty(), "the synchronous engine does not recompute an empty row");
+    }
+    let sp = s.set_prediction(true).unwrap();
+    assert!(!new_row_shows || !sp.candidates.is_empty(), "premise: a recompute on the new path shows a row");
     let tab_s = s.key(k(KeyKind::Tab)).unwrap();
     for order in ["the row first", "the rerank first", "the row never"] {
-        let mut a = rerank_engine(model, true);
+        let mut a = make(true);
         type_syls(&mut a, syls);
         pend_keys(pending).into_iter().for_each(|key| drop(a.key(key).unwrap()));
         if old_row_empty {
@@ -597,6 +608,8 @@ fn rerank_case(model: &Path, syls: &[String], pending: &str, old_row_empty: bool
             let ao = settle_now(&mut a, ao);
             assert!(row_of(&ao) == row_of(&so), "{order}: the row after the rerank is the synchronous engine's");
         }
+        let ap = a.set_prediction(true).unwrap();
+        assert!(fields(&ap) == fields(&sp) && row_of(&ap) == row_of(&sp), "{order}: a recompute on the new path");
         let t = a.key(k(KeyKind::Tab)).unwrap();
         assert!(fields(&t) == fields(&tab_s) && row_of(&t) == row_of(&tab_s), "{order}: the next key that reads the row");
     }
@@ -607,7 +620,7 @@ fn rerank_case(model: &Path, syls: &[String], pending: &str, old_row_empty: bool
 fn the_rerank_and_the_row_agree_in_every_order() {
     let model = rerank_model();
     let syls = dev302().swap_remove(11).1;
-    rerank_case(&model, &syls, "", false);
+    rerank_case(&|a| rerank_engine(&model, a), &syls, "", false, false);
 }
 
 /// The case docs/contracts/pred-latency-2.md §1.5 names: the n-gram path's row is empty and the rerank changes the path. The synchronous engine recomputes
@@ -622,6 +635,64 @@ fn a_rerank_that_changes_a_path_whose_row_was_empty_leaves_the_row_empty_in_ever
     let model = rerank_model();
     for n in [12, 27] {
         let syls = dev302().swap_remove(n - 1).1;
-        rerank_case(&model, &syls, "ㄅㄩ", true);
+        rerank_case(&|a| rerank_engine(&model, a), &syls, "ㄅㄩ", true, false);
     }
+}
+
+/// The tiny world of eval/golden/kn-tiny (its n-gram model, no side file; the toy small model records its hash) with a lexicon written here, so the row can be
+/// made empty on the n-gram path and non-empty on the path the rerank takes. Two syllables ㄑㄧˇ ㄔㄨㄤˊ:
+///   path A  起床 (one word, ㄑㄧˇ-ㄔㄨㄤˊ), the n-gram's first;   path B  `c`床 (two words), `c` a character the toy model's vocabulary knows.
+/// Row of A: the start of 起床 asks for words that begin with ㄑㄧˇ ㄔㄨㄤˊ and finds only 起床, which is what the display shows (the shown filter drops it); the
+/// position inside the word asks for ㄔㄨㄤˊ and finds only 床, which is what the display shows there: empty. Row of B: the display is `c`床, so 起床 is
+/// no longer "what is shown" and the first start gives it as a prediction: non-empty. `c` is searched among the toy vocabulary until the toy rerank prefers B.
+fn tiny_lm() -> Arc<Lm> {
+    static L: OnceLock<Arc<Lm>> = OnceLock::new();
+    L.get_or_init(|| {
+        let dir = root().join("eval/golden/kn-tiny");
+        Arc::new(Lm::parse_with_classes(&std::fs::read(dir.join("bigram.sjlm")).unwrap(), &std::fs::read(dir.join("classes.sjc")).unwrap()).unwrap())
+    })
+    .clone()
+}
+fn tiny_engine(lexicon: &str, model: &Path, async_on: bool) -> Engine {
+    let lex = Arc::new(Lexicon::parse_with(lexicon, None).unwrap());
+    let lm = tiny_lm();
+    let capped = Arc::new(CappedLexicon::new(lex.clone(), "", &lm, None).unwrap());
+    let mut e = Engine::with_lexicon(lex, Layout::Standard);
+    e.set_lm(lm, capped);
+    e.set_today(Some(DAY));
+    e.load_tinylm(model).unwrap();
+    e.set_rerank(true).unwrap();
+    e.set_pred_async(async_on);
+    e
+}
+fn tiny_lexicon(c: char) -> String {
+    format!("ㄑㄧˇ-ㄔㄨㄤˊ 起床 -4.9\nㄑㄧˇ {c} -3.0\nㄔㄨㄤˊ 床 -3.0\n")
+}
+/// The characters of the toy small model's vocabulary (tools/gen_tinylm_tiny.py): the u32 code points after the 100-byte header.
+fn toy_vocab(model: &Path) -> Vec<char> {
+    let b = std::fs::read(model).unwrap();
+    let v = u32::from_le_bytes(b[32..36].try_into().unwrap()) as usize - 3;
+    (0..v).filter_map(|i| char::from_u32(u32::from_le_bytes(b[100 + 4 * i..104 + 4 * i].try_into().unwrap()))).collect()
+}
+
+/// docs/contracts/pred-latency-2.md §3 item 4: the n-gram path's row is empty and the rerank's new path has a row. The synchronous engine leaves the row empty after the
+/// apply (it recomputes only a showing row) and shows the new path's row at the next recompute; the async engine, whichever job is applied first and with the row's
+/// job never applied, gives the same outputs and the same row, and plans nothing after the apply.
+#[test]
+fn a_rerank_from_a_path_with_no_row_to_a_path_with_a_row_agrees_in_every_order() {
+    let model = sjtl_for(100.0, f64::INFINITY, None); // the hash recorded in the toy file is kn-tiny's
+    let syls: Vec<String> = ["ㄑㄧˇ", "ㄔㄨㄤˊ"].iter().map(|x| x.to_string()).collect();
+    let mut found = None;
+    for c in toy_vocab(&model).into_iter().filter(|c| !"起床".contains(*c)) {
+        let lexicon = tiny_lexicon(c);
+        let mut e = tiny_engine(&lexicon, &model, false);
+        let typed = type_syls(&mut e, &syls);
+        let Some(job) = e.take_rerank_job() else { continue };
+        if typed.preedit == "起床" && typed.candidates.is_empty() && job.run().picks().iter().any(|&p| p != 0) {
+            found = Some(lexicon);
+            break;
+        }
+    }
+    let lexicon = found.expect("premise: some character c makes the toy rerank take c床 over 起床 (a row-less first path)");
+    rerank_case(&|a| tiny_engine(&lexicon, &model, a), &syls, "", true, true);
 }
