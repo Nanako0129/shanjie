@@ -1121,6 +1121,8 @@ unsafe fn apply_pred(g: &mut Shared, e: *mut ShanjieEngine, job: PredJob) -> (Op
 unsafe fn take_pred_only(g: &mut Shared, e: *mut ShanjieEngine, me: Owner, ended: bool) -> (bool, Option<EngineBox>) {
     let mut pj: *mut ShanjiePredJob = ptr::null_mut();
     // SAFETY: `e` is live under `SHARED`.
+    #[cfg(test)]
+    probe::PRED_TAKE_CALLS.fetch_add(1, Ordering::SeqCst);
     let rc = unsafe { core_ffi::shanjie_engine_pred_take(e, &mut pj) };
     if !pj.is_null() {
         #[cfg(test)]
@@ -1502,6 +1504,7 @@ pub mod probe {
     pub static ENGINE_FREES: AtomicU64 = AtomicU64::new(0);
     pub static RERANK_THREAD_STARTS: AtomicU64 = AtomicU64::new(0);
     pub static PRED_TAKES: AtomicU64 = AtomicU64::new(0);
+    pub static PRED_TAKE_CALLS: AtomicU64 = AtomicU64::new(0);
     pub static PRED_FREES: AtomicU64 = AtomicU64::new(0);
     pub static PRED_RUNNING: AtomicU64 = AtomicU64::new(0);
     pub static PRED_RUNS: AtomicU64 = AtomicU64::new(0);
