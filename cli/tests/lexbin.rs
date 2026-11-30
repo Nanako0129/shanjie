@@ -1,6 +1,6 @@
 //! docs/spec/lexicon-binary.md §5, §7, §8: `shanjie-eval lexbin build` builds the same file twice; `--lexicon-bin` maps it and changes no
 //! output (the summary line, `--rowstats` and `--picks` byte for byte, with the shipping flags), says `lexicon: source=mmap` on stderr where the
-//! run without it says `source=text`, and is refused with `--no-names` or another neutral delta.
+//! run without it says `source=text`, and is refused with `--no-names` or another neutral delta; a damaged file's reason is named by the replay too.
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -81,5 +81,23 @@ fn the_mapped_lexicon_is_refused_with_other_settings() {
     }
     let o = eval(&["--lm", lm.to_str().unwrap(), "--profile", "formal", "--dev", "302", "--limit", "1", "--lexicon-bin", d.join("missing.sjlx").to_str().unwrap()]);
     assert!(!o.status.success() && text(&o.stderr).contains("--lexicon-bin: file not found"), "{}", text(&o.stderr));
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+/// A damaged file is refused by name of the check in both tools: `shanjie-replay --lexicon-bin` says why, like `shanjie-eval`.
+#[test]
+fn a_damaged_file_names_its_reason_in_the_eval_and_the_replay() {
+    let d = scratch("damaged");
+    let a = d.join("a.sjlx");
+    build(&a);
+    let mut b = std::fs::read(&a).unwrap();
+    let last = b.len() - 1;
+    b[last] ^= 1;
+    std::fs::write(&a, &b).unwrap();
+    let lm = root().join("data/lm/bigram.sjlm");
+    let o = eval(&["--lm", lm.to_str().unwrap(), "--profile", "formal", "--dev", "302", "--limit", "1", "--lexicon-bin", a.to_str().unwrap()]);
+    assert!(!o.status.success() && text(&o.stderr).contains("bad lexicon-core.sjlx (Hash)"), "eval: {}", text(&o.stderr));
+    let o = Command::new(env!("CARGO_BIN_EXE_shanjie-replay")).args(["--dev", "302", "--no-tinylm", "--lexicon-bin", a.to_str().unwrap()]).output().unwrap();
+    assert!(!o.status.success() && text(&o.stderr).contains("bad lexicon-core.sjlx (Hash)"), "replay: {}", text(&o.stderr));
     std::fs::remove_dir_all(&d).unwrap();
 }

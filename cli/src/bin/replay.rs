@@ -245,7 +245,14 @@ fn run() -> Result<(), String> {
         return Err("--lexicon-bin: file not found".into());
     }
     core::engine::set_lexicon_bin(lexicon_bin);
-    let mut e = build_engine_packs(&root, &lm_path, tl.then_some(tl_path.as_path()), colloquial.as_deref(), profile, learn, false, packs_mask)?;
+    // The engine's error carries no reason; on a failure the lexicon is loaded once more on its own to name it (`bad lexicon-core.sjlx (Hash)`,
+    // a stale or other source file), as shanjie-eval does.
+    let mut e = build_engine_packs(&root, &lm_path, tl.then_some(tl_path.as_path()), colloquial.as_deref(), profile, learn, false, packs_mask).map_err(|err| {
+        match core::engine::load_lexicon_packs_detailed(&root.join("data/lexicon"), None) {
+            Err(why) => format!("{err}: {why}"),
+            Ok(_) => err,
+        }
+    })?;
     eprintln!("lexicon: source={}", e.lexicon_source());
     e.set_learn_guard(guard);
     e.set_reading_decode(reading_decode);

@@ -137,4 +137,4 @@
   - 過期與設定、壞掉的符號連結（`a_stale_file_or_other_settings_are_refused`）、原子改名（`the_build_replaces_the_file_by_rename`：目標的 inode 改變，舊的映射照讀舊位元組；暫存名已有別的檔時寫入失敗、那個檔留著）。
   - 出貨資料（release）：從文字建的主詞庫與映射的主詞庫逐欄位相同（分數按位元）、表的位元組相同、建兩次相同、往返成立、文字主詞庫過 `validate`（`the_shipped_core_mapped_equals_the_core_built_from_the_text`）。
 - `core/tests/pack_layer.rs`：32 種遮罩的結構比對另跑一份「主詞庫來自映射」（`every_pack_mask_reads_as_the_lexicon_parsed_from_one_text_over_the_mapped_core`），並以 `same_lexicon` 比映射的主詞庫與文字建的主詞庫；文字那一邊斷言來源是 `text`。
-- `cli/tests/lexbin.rs`：`lexbin build` 的檔可重現、`--lexicon-bin` 對不帶的摘要行與 `--rowstats` 逐位元組相同且 stderr 是 `source=mmap`、`--no-names` 與不同的 `--neutral-delta` 被拒絕。
+- `cli/tests/lexbin.rs`：`lexbin build` 的檔可重現、`--lexicon-bin` 對不帶的摘要行與 `--rowstats` 逐位元組相同且 stderr 是 `source=mmap`、`--no-names` 與不同的 `--neutral-delta` 被拒絕；壞掉的檔在評測 CLI 與 `shanjie-replay` 都印出是哪一條（`bad lexicon-core.sjlx (Hash)`）。
