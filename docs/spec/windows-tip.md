@@ -57,7 +57,7 @@
 
 - `core/src/learn_store.rs` 的 `#[cfg(windows)]` 模組實作完整的 `LearnStore`，檔名（`learning.tsv`、`learning.tsv.tmp`、`learning.tsv.corrupt`）、標頭（`#shanjie-learning v1`）與上限（`MAX_BYTES = 16 MiB`）與 Unix 相同，目錄內不建立鎖檔；`LearnStore` 不 `derive(Debug)` 且模組內零日誌（R2）。
 - **權杖身分與安全屬性**：
-  - DACL 主體一律用目前權杖的 `TokenUser`：受保護 DACL `D:P(A;;FA;;;<TokenUser>)(A;;FA;;;SY)`（目錄帶 `OICI`，檔案顯式設定）；`append` 的允許 ACE 白名單僅限 `{TokenUser, SYSTEM}`。
+  - DACL 主體一律用目前權杖的 `TokenUser`：目錄與檔案皆使用不帶 `OICI` 的受保護 DACL `D:P(A;;FA;;;<TokenUser>)(A;;FA;;;SY)`（每個檔案各自顯式設定，避免 `SetSecurityInfo` 透過繼承改寫目錄內既有硬連結的 DACL）；`append` 的允許 ACE 白名單僅限 `{TokenUser, SYSTEM}`。
   - 所有權核對接受 `Owner SID == TokenUser || Owner SID == TokenOwner`（Medium IL 下 `TokenOwner == TokenUser`，不放寬；Elevated CI 允許自建 `BUILTIN\Administrators` 物件，同時 `C:\Windows`（`TrustedInstaller`）仍回 `StoreError::Ownership`）。
   - 完整性標籤 `S:(ML;;NRNW;;;ME)`（`NO_READ_UP | NO_WRITE_UP`，擋住 Low IL 讀寫）；目錄與檔案皆設 `FILE_ATTRIBUTE_NOT_CONTENT_INDEXED`。
 - **兩段式零 TOCTOU 開啟與原子寫入**：

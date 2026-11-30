@@ -571,12 +571,15 @@ mod win {
 
         fn dir_dacl_sddl(&self) -> Result<String, StoreError> {
             let sid = self.user_sid_string()?;
-            Ok(format!("D:P(A;OICI;FA;;;{sid})(A;OICI;FA;;;SY)"))
+            // No `OICI`: every store file sets its own explicit protected DACL, and omitting inheritance
+            // prevents `SetSecurityInfo` on the directory from propagating ACL edits onto any pre-existing
+            // hardlink peer inside the directory.
+            Ok(format!("D:P(A;;FA;;;{sid})(A;;FA;;;SY)"))
         }
 
         fn dir_sddl(&self) -> Result<String, StoreError> {
             let sid = self.user_sid_string()?;
-            Ok(format!("D:P(A;OICI;FA;;;{sid})(A;OICI;FA;;;SY)S:(ML;;NRNW;;;ME)"))
+            Ok(format!("D:P(A;;FA;;;{sid})(A;;FA;;;SY)S:(ML;;NRNW;;;ME)"))
         }
 
         fn file_dacl_sddl(&self) -> Result<String, StoreError> {

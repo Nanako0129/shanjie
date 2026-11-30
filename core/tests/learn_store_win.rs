@@ -43,6 +43,7 @@ mod win_tests {
         PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, SE_DACL_PROTECTED, SID_AND_ATTRIBUTES,
         SYSTEM_MANDATORY_LABEL_ACE, TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY,
         TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_MANDATORY_LABEL, TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER,
+        UNPROTECTED_DACL_SECURITY_INFORMATION,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateDirectoryW, CreateFileW, CreateHardLinkW, CreateSymbolicLinkW, FileBasicInfo,
@@ -367,6 +368,8 @@ mod win_tests {
             info |= DACL_SECURITY_INFORMATION;
             if protect_dacl {
                 info |= PROTECTED_DACL_SECURITY_INFORMATION;
+            } else {
+                info |= UNPROTECTED_DACL_SECURITY_INFORMATION;
             }
         }
         if set_label {
