@@ -90,7 +90,7 @@ for a in 1 2 3; do for p in chat formal; do for s in on off; do $B run --arm $a 
 $B report $OUT      # 各類鍵的 p50／p95（開、關、差）、停下的數、各種起點的佔比、各呼叫點的時間、最慢 20 鍵
 ```
 
-`report` 另印數字層的表（SLOWKEY-0，契約 `slowkey-0.md`）：音節中間鍵按「數字鍵開頭／字母鍵開頭 × 單位長」的 p50／p95／最慢（預測列開、關各一份）、數字鍵開頭鍵的拆分（預測列、`decide` 裡的 `lp_d`、`tail_units`、`lp_z` 兩支各自的掃桶與逐詞取分、其他）與掃過的桶條目數、相容詞數的中位數、最慢 20 鍵的拆分與尾段，最後是第 1 臂 4 個程序各一個的停止統計量（任何一個 > 0.5 或沒有符合的鍵就印 STOP）。
+`report` 另印數字層的表（SLOWKEY-0，契約 `slowkey-0.md`）：音節中間鍵按「數字鍵開頭／字母鍵開頭 × 單位長」的 p50／p95／最慢（預測列開、關各一份）、數字鍵開頭鍵的拆分（預測列、`decide` 裡的 `lp_d`、`tail_units`、`lp_z` 兩支各自的「找看過的詞與查表」與「逐詞打分」、其他）與桶條目數、逐詞打分的詞數的中位數（單一未完成單位的尾段只對前文看過的詞逐詞打分，SLOWKEY-1）、最慢 20 鍵的拆分與尾段，最後是第 1 臂 4 個程序各一個的停止統計量（任何一個 > 0.5 或沒有符合的鍵就印 STOP）。
 
 **探針的背景臂**（預測列在背景算，`docs/spec/prediction.md` §12）：`run` 加 `--pred-async now|drop`（要帶 `--pred on`）打開 `Engine::set_pred_async`，同一個程序、同一個按鍵序列。`now`：每個可能產生工作的呼叫（`key`、`pick`、`apply_rerank`）之後、記錄之前，取工作、算、套用，三段各自計時（紀錄裡的事件 `k` 只計 `Engine::key` 本身，`j` 是 `PredJob::run`，`u` 是 `apply_pred_job`），等於背景工作永遠來得及；`drop`：工作取走後丟掉，等於永遠來不及，只剩讀列的按鍵自己同步補算。背景臂寫 `arm<N>-<檔位>-now.*`、`arm<N>-<檔位>-drop.*`（`rows.tsv`、`pred.txt`、`sent.txt`），同步臂另寫 `arm<N>-<檔位>.sent.txt`（每次送出的字與位置）。引擎的探針紀錄在背景臂只含規劃那一段與補算（呼叫點 `catch_up`），`predict_*_capped` 的查詢在 `PredJob::run` 裡，所以背景臂不印覆蓋表。
 
