@@ -10,9 +10,9 @@ public enum SidebarLinks {
     }
 
     public static let all: [Item] = [
-        Item(name: "網站", symbol: "globe", url: "https://shanjie.nyanako.com"),
+        Item(name: "網站", symbol: "globe", url: "https://bopomola.nyanako.com"),
         // The system has no GitHub mark; Syrtis uses the same symbol (TokenBar SettingsWindowView.swift).
-        Item(name: "GitHub", symbol: "chevron.left.forwardslash.chevron.right", url: "https://github.com/Nanako0129/shanjie"),
+        Item(name: "GitHub", symbol: "chevron.left.forwardslash.chevron.right", url: "https://github.com/Nanako0129/BopoMola"),
         Item(name: "贊助", symbol: "heart", url: "https://www.patreon.com/cw/Nanako0129/membership"),
     ]
 }

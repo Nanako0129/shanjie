@@ -5,8 +5,8 @@ import XCTest
 final class SidebarLinksTests: XCTestCase {
     func testLinksAreTheWebsiteGitHubAndSponsorInOrder() {
         XCTAssertEqual(SidebarLinks.all, [
-            .init(name: "網站", symbol: "globe", url: "https://shanjie.nyanako.com"),
-            .init(name: "GitHub", symbol: "chevron.left.forwardslash.chevron.right", url: "https://github.com/Nanako0129/shanjie"),
+            .init(name: "網站", symbol: "globe", url: "https://bopomola.nyanako.com"),
+            .init(name: "GitHub", symbol: "chevron.left.forwardslash.chevron.right", url: "https://github.com/Nanako0129/BopoMola"),
             .init(name: "贊助", symbol: "heart", url: "https://www.patreon.com/cw/Nanako0129/membership"),
         ])
     }
