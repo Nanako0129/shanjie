@@ -717,7 +717,7 @@ fn all_five_packs_default_mask_29_and_hot_switch_via_shared() {
     let (p, c) = type_and_commit(BEAUTY_KEYS);
     check(p == w("眉彩膏") && c == w("眉彩膏"), "mask 31 decodes beauty word");
     let (p, c) = type_and_commit(ACG_KEYS);
-    check(p == w("榊遊矢") && c == w("榊遊矢"), "mask 31 decodes ACG word");
+    check(p == w("螺旋手裡劍") && c == w("螺旋手裡劍"), "mask 31 decodes ACG word");
     let (p, c) = type_and_commit(IT_KEYS);
     check(p == w("螢幕保護器") && c == w("螢幕保護器"), "mask 31 decodes IT word");
 
