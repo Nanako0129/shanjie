@@ -369,7 +369,7 @@ fn syls_of(r: &str, err: LexbinError) -> R<Vec<String>> {
 
 /// The core of an image: the header and the layout checked (`container`), the heap tables decoded, the large tables located. Neither the hash nor
 /// `Core::validate` is run here (`parse` runs both). Nothing here panics on any bytes, and what it allocates is bounded by the caps counted
-/// here (`MAX_SYLS`, the row caps of invariants 25-27, the character and syllable counts of manual rows, `MAX_WORD_BYTES` for variant words): a small constant
+/// here (`MAX_SYLS`, the row caps of invariants 25-27, the character counts of manual words and the syllable counts of manual and variant readings, `MAX_WORD_BYTES` for variant words): a small constant
 /// multiple of the sections' length, never a count read in the image.
 pub(crate) fn decode(bytes: CoreBytes) -> R<Core> {
     let segs = {

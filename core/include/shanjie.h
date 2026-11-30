@@ -59,8 +59,9 @@
  *    shanjie_engine_new / _new_packs map it read-only instead of building the lexicon from mcbpmf-data.txt, overlay-add.tsv,
  *    sandhi-add.tsv and names-add.tsv; a file that fails a check, was built with other settings, or whose header records a size
  *    of one of those texts or variant-order.tsv that differs from the file in data_dir fails with 3 (never the texts instead).
- *    The texts must stay: their sizes are compared, and shanjie_engine_load_lm and the reading table read them. While an engine
- *    has it mapped it must not be truncated or rewritten in place; replace it by rename. No function or parameter changes.
+ *    The texts must stay: their sizes are compared, and shanjie_engine_load_lm and the reading table read them. While an engine,
+ *    or a prediction job taken from it (ShanjiePredJob), still holds the mapping, it must not be truncated or rewritten in place;
+ *    replace it by rename. No function or parameter changes.
  *  - data_dir must hold variant-order.tsv (docs/spec/decoder.md §2.3): `reading TAB less-typed spelling TAB more-typed spelling TAB source` rows that keep the
  *    less-typed spelling's lexicon score below the more-typed one's (the candidate window and the decoder both follow; in the window a less-typed spelling
  *    the user taught keeps its learned place). shanjie_engine_new / _new_packs read it into the lexicon: missing, unreadable, malformed, or a row naming a
