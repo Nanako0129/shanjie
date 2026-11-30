@@ -1068,7 +1068,7 @@ mod tests {
             }
         });
         let t0 = std::time::Instant::now();
-        let res = fetch_https_manifest_with_timeouts(
+        let res = win_impl::fetch_https_manifest_with_timeouts(
             &format!("https://127.0.0.1:{silent_port}/windows-update.txt"),
             300,
             300,

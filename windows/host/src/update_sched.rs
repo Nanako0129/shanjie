@@ -75,7 +75,7 @@ mod win_impl {
         let subkey = format!(r"{}\Update", IDS.settings_key);
         let key = match settings_reg::open_path_nolink(hkcu.0, &subkey, KEY_READ) {
             Ok(k) => k,
-            Err(rc) if rc == ERROR_FILE_NOT_FOUND || rc == ERROR_PATH_NOT_FOUND => return (true, 0),
+            Err(rc) if rc == ERROR_FILE_NOT_FOUND.0 || rc == ERROR_PATH_NOT_FOUND.0 => return (true, 0),
             Err(_) => return (false, 0),
         };
         let auto_check = query_dword(key.0, w!("UpdateAutoCheck")).map_or(true, |v| v != 0);
