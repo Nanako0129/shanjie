@@ -877,9 +877,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: scripts/fetch-models.sh
 
-      # `make rust`: the static library macos/Package.swift links.
+      # `make rust`: the static library macos/Package.swift links. The evaluation CLI too: the Swift tests' Resources carry lexicon-core.sjlx,
+      # which it builds from data/lexicon (macos/Tests/ShanjieKitTests/Support.swift, docs/spec/lexicon-binary.md §7).
       - name: Core static library
-        run: cargo build --release --locked -p core
+        run: |
+          cargo build --release --locked -p core
+          cargo build --release --locked -p cli --bin shanjie-eval
 
       # docs/spec/release-and-ci.md §3.5: the core still compiles for iOS (device and Apple-silicon simulator), lib, tests and
       # examples. `check` only: nothing is linked or run; the iOS tests run in a local simulator (docs/spec/release-and-ci.md §3.1).
