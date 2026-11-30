@@ -104,12 +104,14 @@ typedef struct {
   uint32_t candidate_count;   // candidates in this output: collapsed one page (0-9), expanded the visible rows (up to 5 x candidate_columns); also the prediction row (1-9, see candidate_selected)
   const char *const *candidates; // NULL when candidate_count is 0
   int32_t candidate_selected; // selection within this output's candidates; -1 when candidates are closed. -1 with candidate_count > 0 is the V3 prediction row, not entered (no highlight; the shell numbers only the first cell, with the Tab glyph, docs/spec/prediction.md §8; columns 0, first 0, total = count); >= 0 is the candidate window or the entered prediction row
-  uint32_t candidate_columns; // 0 = collapsed single row; > 0 = expanded, always 9 (one row = one page, the selected page on top; s3b2 9)
+  uint32_t candidate_columns; // 0 = collapsed single row; > 0 = expanded, 9 (horizontal 5x9 grid) or 3 (vertical 3x9 expanded window)
   uint32_t candidate_first;   // position of candidates[0] in the whole list; 0 when closed (and for the prediction row)
   uint32_t candidate_total;   // length of the whole list; 0 when closed (the prediction row: its length)
-  uint32_t candidate_vertical; // 0 = horizontal, or no candidates; 1 = vertical candidate window (candidate_columns is then 0; up to 9 rows from candidate_first; fixed when the window opened); 2 = vertical prediction row, entered or not (follows the current setting on every output; candidate_columns 0, first 0). Appended last.
+  uint32_t candidate_vertical; // 0 = horizontal, or no candidates; 1 = vertical candidate window (candidate_columns is 0 when collapsed, 3 when 3-column expanded; up to 9 or 27 items from candidate_first; fixed when the window opened); 2 = vertical prediction row, entered or not (follows the current setting on every output; candidate_columns 0, first 0). Appended last.
   uint32_t english_run_utf16_start; // UTF-16 offset in preedit where the open English run starts (docs/spec/english-mixed.md §4.6); 0 when no run is open. Appended last.
   uint32_t english_run_utf16_len;   // UTF-16 length of the open English run in preedit; 0 when no run is open. Appended last.
+  uint32_t active_span_utf16_start; // UTF-16 offset in preedit of the active word/span (docs/spec/windows-tip.md §3.10, §4.4); 0 when preedit is empty. Appended last.
+  uint32_t active_span_utf16_len;   // UTF-16 length of the active word/span in preedit; 0 when preedit is empty. Appended last.
 } ShanjieOutput;
 typedef struct ShanjieEngine ShanjieEngine;
 
@@ -212,6 +214,16 @@ int32_t shanjie_engine_set_candidate_vertical(ShanjieEngine *engine, uint32_t en
 //   Shift+letter, Tab, Space ...); a setting changed with a window open reaches the next key after the window closed. Call it after every engine
 //   creation, like set_candidate_vertical.
 int32_t shanjie_engine_set_key_scheme(ShanjieEngine *engine, uint32_t scheme, ShanjieOutput **out); // 0 or 1; returns a snapshot
+// vertical-expand (docs/spec/keys-and-composition.md §4.1.1, §4.3): set_vertical_expand 0 (default) or 1 (2 otherwise, state
+//   unchanged; 1 when engine or out is NULL). Latched on window open: when 1 and the window opened under key_scheme 1 and
+//   candidate_vertical 1 with candidate_total > 9, Tab, Shift+Tab or Right expands into 3x9 columns (candidate_columns = 3,
+//   candidate_count <= 27). An already-open window keeps the setting it opened with.
+int32_t shanjie_engine_set_vertical_expand(ShanjieEngine *engine, int32_t on, ShanjieOutput **out); // 0 or 1; returns a snapshot
+// cross-orientation page turn (docs/spec/keys-and-composition.md §4.3): delta -1 (previous page) or 1 (next page), 2 otherwise
+//   (state unchanged); 1 when engine or out is NULL. When no candidate window is open (including passive/entered prediction row),
+//   state is unchanged and handled = 0. When a candidate window is open, turns the page according to the window's orientation,
+//   expansion state and latched key scheme, and returns handled = 1.
+int32_t shanjie_engine_page(ShanjieEngine *engine, int32_t delta, ShanjieOutput **out); // -1 or 1; returns a snapshot
 // punctuation layout (docs/spec/keys-and-composition.md §8.1): set_punct_layout 0 or 1 (2 otherwise, state unchanged), default 0, like
 //   set_candidate_vertical in its codes and its snapshot (handled 1, commit ""; nothing shown changes); 1 when engine or out is NULL. 0 is
 //   Apple Zhuyin's punctuation keys. 1 is McBopomofo's, from its lexicon data/lexicon/mcbpmf-data.txt: ten cells differ and every other key

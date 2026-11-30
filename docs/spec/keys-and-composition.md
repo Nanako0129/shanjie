@@ -180,7 +180,7 @@
 | 5m | S3，直排窗 | End | 跳到最後一頁、選最後一項 |
 | 6m | S3，直排窗 | Enter | 選目前選取的，窗關閉（同規則 6）；Shift+Enter：關窗，組字區留著、不選 |
 | 7m | S3，直排窗 | Esc | 關閉候選，組字區不變（同規則 7） |
-| 8m | S3，直排窗 | 其他到得了第 9 步的鍵（Backspace、Tab、Shift+Tab、←、→、Home、Delete、注音鍵、Shift＋字母） | 吃掉、不動作，窗開著、選取與組字不變；第 9 步沒有任何鍵關窗後再往下走（取代規則 8）。例外是第 7 步的 `half_punct_of`（§8.1，命中時關窗並插入半形標點，含勾選的 Shift+2～8、Shift+- 與勾選 bit 18／19 時的 Shift+, 、Shift+.）與規則 2 標點鍵（`[`、`]`、`\`、`'`、`=`、`` ` ``、Shift+/、Shift+1、Shift+;、Shift+[、Shift+]、Shift+9、Shift+0、`` Shift+` ``、Shift+\、Shift+'、Shift+=、Ctrl+\；Shift+, 、Shift+. 在未由 `half_punct_of` 覆寫時見 2m）：兩種習慣下都照規則 2，關窗並把標點插進組字區。標點排列 1（§8.1）新增的鍵（Shift+2～8）在兩種按鍵習慣下也都照規則 2。微軟注音對這些鍵沒有量 |
+| 8m | S3，直排窗 | 其他到得了第 9 步的鍵（Backspace、Tab、Shift+Tab、←、→、Home、Delete、注音鍵、Shift＋字母） | 吃掉、不動作，窗開著、選取與組字不變；第 9 步沒有任何鍵關窗後再往下走（取代規則 8）。**例外（直排三欄展開）**：開窗時鎖存之 `set_vertical_expand` 為 `1` 且 `total > 9` 時，未展開下按 `Tab`、`Shift+Tab` 或 `→` 展開為三欄 3×9（`candidate_columns = 3`、`candidate_first = (sel / 27) * 27`、`sel` 不變，`total <= 9` 仍維持未展開吃掉）；已展開下 `↓`/`↑` 循環整份清單並對齊 27 項頁界、`→`/`←` 在三欄間移動並跨頁繞回（保留列位夾至目標頁長度）、`Space`/`PageDown`/`PageUp` 以 27 項為一頁循環翻頁、`End` 跳到最後一頁最後一項、`1`–`9` 依目前所在欄選取該欄第 `1`–`9` 項（超出本頁項數則吃掉）、`Enter` 選取並關窗、`Esc`/`Shift+Enter` 關窗留組字、`Tab`/`Shift+Tab` 吃掉不動。另第 7 步的 `half_punct_of`（§8.1，命中時關窗並插入半形標點，含勾選的 Shift+2～8、Shift+- 與勾選 bit 18／19 時的 Shift+, 、Shift+.）與規則 2 標點鍵（`[`、`]`、`\`、`'`、`=`、`` ` ``、Shift+/、Shift+1、Shift+;、Shift+[、Shift+]、Shift+9、Shift+0、`` Shift+` ``、Shift+\、Shift+'、Shift+=、Ctrl+\；Shift+, 、Shift+. 在未由 `half_punct_of` 覆寫時見 2m）：兩種習慣下都照規則 2，關窗並把標點插進組字區。標點排列 1（§8.1）新增的鍵（Shift+2～8）在兩種按鍵習慣下也都照規則 2。微軟注音對這些鍵沒有量 |
 | 12m | S1 | Enter、Shift+Enter | 吃掉、不動作 |
 | 15m | S2 | 空白鍵 | 在游標處插入一個半形空白單位（同規則 16a），之後 ↓、選字、送出都留著；只有 ↓ 開候選窗 |
 | 16m | S2 | 聲調鍵（空白鍵以外） | 在游標處插入聲調符號單位（同規則 22a） |
@@ -216,11 +216,13 @@
 - **橫排收合**：一列，每頁 9 個（`PAGE_SIZE`）；輸出的 `candidates` 是目前這一頁。
 - **展開的網格**：一律 9 欄，一排就是收合時的一頁；可見最多 5 排（`GRID_ROWS`），選取離開可見範圍時捲動；`candidate_columns` 為 9。
 - **直排**：可見範圍固定 9 列（不足 9 個就是全部）；狀態是「整份清單、可見範圍的第一個、選取」，開窗時從 0 開始、選取 0；`candidates` 是可見範圍、`candidate_selected` 是在可見範圍裡的位置、`candidate_columns` 一律 0。
-- **整頁的直排**（`scheme` 1 之下開的直排窗，§4.1.1）：可見範圍以整頁（9 個）為單位，`candidate_first` 一律是 9 的倍數，窗裡的編號 1–9 對整頁；選取永遠在可見的那一頁裡。翻頁、↑、↓ 都在這個模型上（規則 4m、5m），沒有任何規則讓 `candidate_first` 不是 9 的倍數（`candidate_first` 沿用 `scheme` 0 的欄位意義：`candidates[0]` 在整份清單的位置）。
-- 方向由 `shanjie_engine_set_candidate_vertical` 設定（預設橫排），**在開窗時固定**：設定只影響下一次開窗，開著的窗（含網格）照開啟時的方向。預測列沒有開窗的時間點，每個輸出都照引擎當下的設定。
+- **整頁的直排**（`scheme` 1 之下開的直排窗，§4.1.1）：可見範圍以整頁（9 個）為單位，`candidate_first` 一律是 9 的倍數，窗裡的編號 1–9 對整頁；選取永遠在可見的那一頁裡。翻頁、↑、↓ 都在這個模型上（規則 4m、5m），沒有任何規則讓 `candidate_first` 不是 9 的倍數（`candidate_first` 沿用 `scheme` 0 的欄位意義：`candidates[0]` 在整份清單的位置）。當 `shanjie_engine_set_vertical_expand(engine, 1, out)` 開啟（預設 0 關閉，開窗時鎖存為 `win_expand`）且 `total > 9` 時，按 `Tab`、`Shift+Tab` 或 `→` 展開為三欄 3×9（`candidate_columns = 3`，每頁最多 27 項，`candidate_first` 為 27 的倍數），若 ⌘⌫ 刪除後 `total <= 9` 則自動收回未展開（`candidate_columns = 0`、`candidate_first = 0`）。
+- **跨方向翻頁介面**（`shanjie_engine_page(engine, delta, out)`，`delta` 只接受 `-1` 或 `1`，其他回 2）：候選窗未開時（含預測列）不改狀態並回 `handled = 0`；候選窗開著時依開窗形態與鎖存之 `ms` 翻頁並回 `handled = 1`：橫排單列以 9 項夾邊不循環（`cur_first = sel / 9 * 9`）、橫排 5×9 網格以 5 列（45 項）夾邊不循環、直排單欄在 `ms == true` 下以 9 項循環而在 `ms == false` 下依規則 5p 夾邊不倒退、直排三欄以 27 項循環。按鍵規則 `5q`（橫排 `PAGE_UP`／`PAGE_DOWN` 不處理）維持不變。
+- 方向由 `shanjie_engine_set_candidate_vertical` 設定（預設橫排），**在開窗時固定**：設定只影響下一次開窗，開著的窗（含網格與三欄展開）照開啟時的方向與展開開關。預測列沒有開窗的時間點，每個輸出都照引擎當下的設定。
 - 輸出欄位 `candidate_vertical`：0 橫排或沒有候選；1 直排候選窗；2 直排預測列（進入或未進入）。
 - 選字、滑鼠點選都走同一個 `choose`；滑鼠點選的 `index` 是這次輸出 `candidates` 裡的位置，核心選 `candidate_first + index`（候選窗關閉但有預測列時，選預測列的第 index 項）。
-- 驗證：`core/tests/engine_vertical.rs`（`opens_vertical_with_the_first_rows_and_zero_selected`、`down_right_space_select_next_and_scroll_one_row_at_the_bottom`、`switching_while_a_horizontal_window_is_open_changes_nothing_until_it_reopens` 等）；`core/tests/engine.rs` 的 `grid_expanded_keys`、`grid_scrolls_to_keep_the_selected_row_visible`、`pick_follows_candidate_first`。
+- 目前作用詞段（`active_span_utf16_start`、`active_span_utf16_len`）：由 `Engine::view()` 統一計算，依序對應空組字、開著的候選窗（預測帶入項、數字替代項、一般候選項）、英文段、未完成音節、數字串 `drun`、以及已解碼詞段（LM 用 `path`、無 LM 用 `unigram_spans`），以 UTF-16 code unit 計量（SMP 字元計 2 單位）。
+- 驗證：`core/tests/engine_vertical.rs`（`opens_vertical_with_the_first_rows_and_zero_selected`、`down_right_space_select_next_and_scroll_one_row_at_the_bottom`、`switching_while_a_horizontal_window_is_open_changes_nothing_until_it_reopens` 等）；`core/tests/engine.rs` 的 `grid_expanded_keys`、`grid_scrolls_to_keep_the_selected_row_visible`、`pick_follows_candidate_first`；`core/tests/engine_w8_core.rs`（`active_span_*`、`vertical_expand_*`、`page_*`）。
 
 ### 4.4 其他細則
 
