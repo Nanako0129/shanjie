@@ -43,11 +43,18 @@ impl Dirs {
 /// of a key (the rerank on).
 fn build_files(d: &Dirs, mask: u32) -> Engine {
     let mut e = Engine::new_with_packs(&d.lex, L, d.packs_arg(mask)).expect("new_with_packs");
+    source_line(&e);
     e.load_lm(&d.lm.join("bigram.sjlm")).expect("load_lm");
     e.load_tinylm(&d.lm.join("tinylm.sjtl")).expect("load_tinylm");
     e.load_colloquial(&d.lm.join("colloquial.sjlm")).expect("load_colloquial");
     e.set_rerank(true).expect("set_rerank");
     e
+}
+
+/// `lexicon: source=mmap|text` on stderr, once per process (docs/spec/lexicon-binary.md §5): a measurement of the mapped arm without `mmap` here is void.
+fn source_line(e: &Engine) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| eprintln!("lexicon: source={}", e.lexicon_source()));
 }
 
 fn build_shared(shared: &Shared, d: &Dirs, mask: u32) -> Engine {
@@ -297,6 +304,7 @@ fn phases(d: &Dirs, mask: u32, rounds: usize) {
         let i = Instant::now();
         let mut e = Engine::new_with_packs(&d.lex, L, d.packs_arg(mask)).expect("new_with_packs");
         t[0].push(ms(i));
+        source_line(&e);
         #[cfg(feature = "phase-timing")]
         eprintln!("laps new_with_packs {}", core::phase::laps());
         let i = Instant::now();

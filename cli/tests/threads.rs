@@ -111,7 +111,8 @@ fn the_first_error_in_row_order_wins_with_the_same_partial_files() {
             "--threads", threads, "--lm", &lm, "--profile", "chat", "--context", "--tinylm", &tl, "--rows", rows_path.to_str().unwrap(),
             "--dump", &dump, "--dump-words", &words, "--tinylm-scores", &sc,
         ]);
-        let stderr: Vec<String> = String::from_utf8_lossy(&out.stderr).lines().filter(|l| !l.starts_with("tinylm:")).map(String::from).collect();
+        // The `tinylm:` timing lines and the lexicon source line (docs/spec/lexicon-binary.md §5) are not the error being compared.
+        let stderr: Vec<String> = String::from_utf8_lossy(&out.stderr).lines().filter(|l| !l.starts_with("tinylm:") && !l.starts_with("lexicon: source=")).map(String::from).collect();
         let files: Vec<String> = [&dump, &words, &sc].iter().map(|p| std::fs::read_to_string(p).unwrap()).collect();
         (out.status.code(), out.stdout, stderr, files)
     };
