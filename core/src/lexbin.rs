@@ -319,13 +319,7 @@ pub(crate) fn decode(bytes: CoreBytes) -> R<Core> {
     let colloq_names = strings(sec(SEG_COLLOQ_NAMES), LexbinError::ColloqSyls, usize::MAX)?;
     let syl_ids: HashMap<String, u32> = syl_names.iter().enumerate().map(|(i, n)| (n.clone(), i as u32)).collect();
     let colloq_syls: HashMap<String, u32> = colloq_names.iter().enumerate().map(|(i, n)| (n.clone(), (syl_names.len() + i) as u32)).collect();
-    // A repeated name would vanish from the map unseen (invariants 5, 6).
-    if syl_ids.len() != syl_names.len() {
-        return Err(LexbinError::SylNames);
-    }
-    if colloq_syls.len() != colloq_names.len() {
-        return Err(LexbinError::ColloqSyls);
-    }
+    // A repeated name leaves the map shorter than the list: `Core::validate` refuses it (invariants 5, 6).
     let key_pool: Box<[u32]> = sec(SEG_KEY_POOL).chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
     let readings = tab(SEG_READINGS);
     let max_len = (0..readings.n).map(|i| le32(b, readings.off + i * 12 + 4) as usize).max().unwrap_or(0);
@@ -411,6 +405,8 @@ impl Core {
         if s == 0 || !self.syl_names.iter().all(|n| name_ok(n)) || self.syl_ids.len() != s {
             return Err(E::SylNames);
         }
+        // A repeated colloquial name makes the map shorter than the section, and the last name's number (S + its index) is then S + c or
+        // more: the range check below refuses it.
         let c = self.colloq_syls.len();
         if !self.colloq_syls.keys().all(|n| name_ok(n) && !self.syl_ids.contains_key(n)) || !self.colloq_syls.values().all(|&i| (i as usize) >= s && (i as usize) < s + c) {
             return Err(E::ColloqSyls);
