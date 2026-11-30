@@ -1,0 +1,367 @@
+//! Anti-symlink HKCU settings reader and `RegNotifyChangeKeyValue` hot-reload watcher (WIN-W1 §1.3, W1-03, W1-04).
+//!
+//! Security invariants:
+//! - Uses `RegOpenCurrentUser` + layer-by-layer `RegOpenKeyExW(..., REG_OPTION_OPEN_LINK, ...)` and rejects any
+//!   layer whose `SymbolicLinkValue` has type `REG_LINK`.
+//! - Never creates the settings key when absent: instead watches `HKCU\Software` non-recursively (`bWatchSubtree = false`)
+//!   with `REG_NOTIFY_CHANGE_NAME`.
+//! - Handles `ERROR_KEY_DELETED` by closing the key handle, falling back to `Settings::default()`, and switching back to
+//!   watching `HKCU\Software`. Unexpected errors sleep 500 ms and never busy-spin.
+//! - Coalesces burst writes with a 200 ms debounce, diffs against active `Settings` (ignoring unrelated subkeys like `Update\*`),
+//!   and enforces a 500 ms minimum cooldown between `ShanjieShared` background rebuilds.
+//! - Holds the process's sole `SharedHandle` on the single watcher thread so `shanjie_engine_new_shared` runs one call at a
+//!   time strictly OUTSIDE `SHARED`; rebuild failure keeps the live engine running.
+
+use crate::diag;
+use crate::engine::{self, SharedHandle};
+use crate::guard;
+use crate::startup;
+use shanjie_win_proto::settings::{self, Settings};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+use windows::core::{w, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_KEY_DELETED, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, ERROR_UNSUPPORTED_TYPE, HANDLE,
+    WAIT_OBJECT_0,
+};
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegEnumValueW, RegNotifyChangeKeyValue, RegOpenCurrentUser, RegOpenKeyExW, RegQueryValueExW, HKEY, KEY_NOTIFY, KEY_QUERY_VALUE, KEY_READ, REG_DWORD, REG_LINK,
+    REG_NOTIFY_CHANGE_LAST_SET, REG_NOTIFY_CHANGE_NAME, REG_OPTION_OPEN_LINK, REG_SAM_FLAGS, REG_VALUE_TYPE,
+};
+use windows::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject, INFINITE};
+
+pub const DEBOUNCE: Duration = Duration::from_millis(200);
+pub const REBUILD_COOLDOWN: Duration = Duration::from_millis(500);
+const ERROR_BACKOFF: Duration = Duration::from_millis(500);
+/// Hard cap on values enumerated under `AppProfiles` to bound work even if an attacker floods the key.
+const MAX_ENUM_VALUES: u32 = 2048;
+
+/// RAII wrapper around an opened `HKEY`.
+pub struct RegKey(pub HKEY);
+
+impl Drop for RegKey {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: handle opened by this module, closed once.
+            unsafe {
+                let _ = RegCloseKey(self.0);
+            }
+        }
+    }
+}
+
+struct EventHandle(HANDLE);
+
+impl Drop for EventHandle {
+    fn drop(&mut self) {
+        // SAFETY: event created by `CreateEventW`, closed once.
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+fn wide_nul(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+}
+
+/// Opens the current user's HKCU root via `RegOpenCurrentUser`.
+pub fn open_hkcu(sam: REG_SAM_FLAGS) -> Result<RegKey, u32> {
+    let mut h = HKEY::default();
+    // SAFETY: valid out pointer; closed by `RegKey`.
+    let rc = unsafe { RegOpenCurrentUser(sam.0, &mut h) };
+    if rc == ERROR_SUCCESS {
+        Ok(RegKey(h))
+    } else {
+        Err(rc.0)
+    }
+}
+
+/// Returns `true` if `h` is a registry symbolic link (`SymbolicLinkValue` of type `REG_LINK`).
+pub fn is_symlink(h: HKEY) -> bool {
+    let mut ty = REG_VALUE_TYPE::default();
+    let mut cb = 0u32;
+    // SAFETY: `h` was opened with `KEY_QUERY_VALUE`; querying only type and size.
+    let rc = unsafe { RegQueryValueExW(h, w!("SymbolicLinkValue"), None, Some(&mut ty), None, Some(&mut cb)) };
+    (rc == ERROR_SUCCESS || rc == ERROR_MORE_DATA) && ty == REG_LINK
+}
+
+/// Opens one single subkey layer using `REG_OPTION_OPEN_LINK` and rejects it if it is a `REG_LINK`.
+pub fn open_layer_nolink(parent: HKEY, layer: &str, sam: REG_SAM_FLAGS) -> Result<RegKey, u32> {
+    let wname = wide_nul(layer);
+    let mut h = HKEY::default();
+    // SAFETY: `wname` is NUL-terminated; `REG_OPTION_OPEN_LINK` opens a link key as itself rather than following it.
+    let rc = unsafe { RegOpenKeyExW(parent, PCWSTR(wname.as_ptr()), Some(REG_OPTION_OPEN_LINK.0), sam | KEY_QUERY_VALUE, &mut h) };
+    if rc != ERROR_SUCCESS {
+        return Err(rc.0);
+    }
+    let key = RegKey(h);
+    if is_symlink(key.0) {
+        return Err(ERROR_ACCESS_DENIED.0);
+    }
+    Ok(key)
+}
+
+/// Opens a `\`-separated subkey path under `root` layer by layer, rejecting any `REG_LINK` along the way.
+pub fn open_path_nolink(root: HKEY, subkey_path: &str, final_sam: REG_SAM_FLAGS) -> Result<RegKey, u32> {
+    let layers: Vec<&str> = subkey_path.split('\\').collect();
+    if layers.is_empty() || layers.iter().any(|s| s.is_empty()) {
+        return Err(ERROR_PATH_NOT_FOUND.0);
+    }
+    let mut cur: Option<RegKey> = None;
+    let last = layers.len() - 1;
+    for (i, layer) in layers.iter().enumerate() {
+        let parent = cur.as_ref().map_or(root, |k| k.0);
+        let sam = if i == last { final_sam } else { KEY_QUERY_VALUE };
+        cur = Some(open_layer_nolink(parent, layer, sam)?);
+    }
+    cur.ok_or(ERROR_PATH_NOT_FOUND.0)
+}
+
+/// Reads a single `REG_DWORD` value directly from an already-verified non-link key handle.
+/// Returns `(win32_rc, data)`. Wrong type or wrong byte count returns `ERROR_UNSUPPORTED_TYPE`.
+pub fn query_dword(key: HKEY, name: &str) -> (u32, u32) {
+    let wname = wide_nul(name);
+    let mut ty = REG_VALUE_TYPE::default();
+    let mut data = 0u32;
+    let mut cb = std::mem::size_of::<u32>() as u32;
+    // SAFETY: `data` is 4 bytes, `cb` is 4, `wname` is NUL-terminated.
+    let rc = unsafe { RegQueryValueExW(key, PCWSTR(wname.as_ptr()), None, Some(&mut ty), Some((&mut data as *mut u32).cast::<u8>()), Some(&mut cb)) };
+    if rc != ERROR_SUCCESS {
+        return (rc.0, 0);
+    }
+    if ty != REG_DWORD || cb != 4 {
+        return (ERROR_UNSUPPORTED_TYPE.0, 0);
+    }
+    (ERROR_SUCCESS.0, data)
+}
+
+/// Enumerates `(name, dword)` pairs under `AppProfiles` (bounded to `MAX_ENUM_VALUES`, skipping non-DWORD values).
+fn read_app_profiles(settings_key: HKEY) -> Vec<(String, u32)> {
+    let Ok(sub) = open_layer_nolink(settings_key, settings::SUBKEY_APP_PROFILES, KEY_READ) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut name_buf = vec![0u16; 256];
+    for idx in 0..MAX_ENUM_VALUES {
+        let mut name_len = name_buf.len() as u32;
+        let mut ty = 0u32;
+        let mut data = 0u32;
+        let mut data_len = std::mem::size_of::<u32>() as u32;
+        // SAFETY: valid buffers and out pointers; `sub.0` is an opened non-link key handle.
+        let rc = unsafe {
+            RegEnumValueW(
+                sub.0,
+                idx,
+                Some(PWSTR(name_buf.as_mut_ptr())),
+                &mut name_len,
+                None,
+                Some(&mut ty),
+                Some((&mut data as *mut u32).cast::<u8>()),
+                Some(&mut data_len),
+            )
+        };
+        if rc == ERROR_NO_MORE_ITEMS {
+            break;
+        }
+        if rc == ERROR_SUCCESS && ty == REG_DWORD.0 && data_len == 4 {
+            let name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+            out.push((name, data));
+        }
+    }
+    out
+}
+
+/// Startup read result: validated `Settings` plus timing event 71/76 source codes (0 missing, 1 valid, 2 invalid).
+pub struct InitialSettings {
+    pub settings: Settings,
+    pub key_scheme_source: u64,
+    pub rerank_source: u64,
+}
+
+/// Reads and clamps all settings under `root\subkey_path` without following `REG_LINK`s.
+/// Missing keys, symlinks or read errors fall back safely to `Settings::default()`.
+pub fn read_settings_from_key(root: HKEY, subkey_path: &str) -> InitialSettings {
+    let key = match open_path_nolink(root, subkey_path, KEY_READ) {
+        Ok(k) => k,
+        Err(rc) => {
+            let src = if rc == ERROR_FILE_NOT_FOUND.0 || rc == ERROR_PATH_NOT_FOUND.0 { 0 } else { 2 };
+            return InitialSettings { settings: Settings::default(), key_scheme_source: src, rerank_source: src };
+        }
+    };
+    let (ks_rc, ks_data) = query_dword(key.0, settings::VAL_KEY_SCHEME);
+    let (_, key_scheme_source) = crate::server::key_scheme_from(ks_rc, ks_data);
+    let (rr_rc, rr_data) = query_dword(key.0, settings::VAL_RERANK);
+    let (_, rerank_source) = startup::rerank_from(rr_rc, rr_data);
+
+    let profiles = read_app_profiles(key.0);
+    let parsed = Settings::from_lookup(
+        |name| {
+            let (rc, data) = query_dword(key.0, name);
+            (rc == ERROR_SUCCESS.0).then_some(data)
+        },
+        profiles,
+    );
+    InitialSettings { settings: parsed, key_scheme_source, rerank_source }
+}
+
+/// Reads initial settings from `HKCU\<IDS.settings_key>`.
+pub fn read_initial_settings() -> InitialSettings {
+    match open_hkcu(KEY_READ) {
+        Ok(hkcu) => read_settings_from_key(hkcu.0, startup::settings_subkey()),
+        Err(_) => InitialSettings { settings: Settings::default(), key_scheme_source: 2, rerank_source: 2 },
+    }
+}
+
+/// Stateful reload driver: applies diffed settings with 500 ms rebuild cooldown, outside `SHARED`.
+/// Separated from the OS event loop so unit tests can drive reload transitions directly.
+pub struct ReloadDriver {
+    dir: PathBuf,
+    shared: Option<SharedHandle>,
+    current: Settings,
+    last_rebuild: Option<Instant>,
+}
+
+impl ReloadDriver {
+    pub fn new(dir: PathBuf, shared: Option<SharedHandle>, initial: Settings) -> Self {
+        Self { dir, shared, current: initial, last_rebuild: None }
+    }
+
+    /// Processes a freshly read `Settings` snapshot. Returns `true` if any W1-relevant state changed.
+    pub fn apply(&mut self, next: Settings) -> bool {
+        if !self.current.affects_w1_anything(&next) {
+            // Unrelated change (e.g. `Update\*` subkey or unchanged values): do not touch engine or bump config_gen.
+            self.current = next;
+            return false;
+        }
+        if self.current.diag_log != next.diag_log {
+            diag::set_enabled(next.diag_log);
+        }
+        let packs_changed = self.current.affects_w1_packs(&next);
+        if packs_changed {
+            if let Some(prev) = self.last_rebuild {
+                let elapsed = prev.elapsed();
+                if elapsed < REBUILD_COOLDOWN {
+                    std::thread::sleep(REBUILD_COOLDOWN - elapsed);
+                }
+            }
+            self.last_rebuild = Some(Instant::now());
+            let rebuilt = self.shared.as_ref().and_then(|s| engine::rebuild_from_shared(s, &self.dir, &next));
+            if let Some(new_eng) = rebuilt {
+                let gen = engine::install_rebuilt(new_eng, &next);
+                diag::record_settings_reload(gen, next.key_scheme, next.rerank, next.w1_packs_mask(), true);
+                self.current = next;
+                return true;
+            }
+            // Rebuild failed: preserve existing live engine (never exit the host), keep old pack bits,
+            // and still apply non-pack settings / ClientConfig updates.
+            let mut kept = next;
+            kept.pack_acg = self.current.pack_acg;
+            kept.pack_it = self.current.pack_it;
+            let gen = engine::apply_settings_in_place(&kept);
+            diag::record_settings_reload(gen, kept.key_scheme, kept.rerank, kept.w1_packs_mask(), false);
+            self.current = kept;
+            return true;
+        }
+        let gen = engine::apply_settings_in_place(&next);
+        diag::record_settings_reload(gen, next.key_scheme, next.rerank, next.w1_packs_mask(), true);
+        self.current = next;
+        true
+    }
+}
+
+/// Spawns the single settings watcher thread (owns the process's sole `SharedHandle`).
+pub fn spawn_watcher(dir: PathBuf, shared: Option<SharedHandle>, initial: Settings) {
+    let _ = std::thread::Builder::new().spawn(move || {
+        guard::run((), || watcher_loop(dir, shared, initial));
+    });
+}
+
+fn create_event() -> Option<EventHandle> {
+    // SAFETY: unnamed manual-reset event, closed on drop.
+    unsafe { CreateEventW(None, true, false, None) }.ok().map(EventHandle)
+}
+
+/// Watches `HKCU\<IDS.settings_key>` (or non-recursively `HKCU\Software` while absent) forever.
+fn watcher_loop(dir: PathBuf, shared: Option<SharedHandle>, initial: Settings) {
+    let Some(ev) = create_event() else { return };
+    let mut driver = ReloadDriver::new(dir, shared, initial);
+    let subkey = startup::settings_subkey();
+
+    loop {
+        let Ok(hkcu) = open_hkcu(KEY_READ) else {
+            std::thread::sleep(ERROR_BACKOFF);
+            continue;
+        };
+        match open_path_nolink(hkcu.0, subkey, KEY_READ | KEY_NOTIFY) {
+            Ok(key) => {
+                loop {
+                    // SAFETY: valid event handle.
+                    unsafe {
+                        let _ = ResetEvent(ev.0);
+                    }
+                    // Arm BEFORE reading so any write concurrent with the read signals `ev` for the next pass.
+                    // Watch subtree (for `AppProfiles`); `Update\*` writes are filtered out by diff.
+                    // SAFETY: `key.0` is an opened non-link key handle, `ev.0` is a valid event.
+                    let rc = unsafe { RegNotifyChangeKeyValue(key.0, true, REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET, Some(ev.0), true) };
+                    if rc == ERROR_KEY_DELETED {
+                        // Key was deleted: close handle (by breaking), fall back to defaults, return to watching HKCU\Software.
+                        driver.apply(Settings::default());
+                        break;
+                    }
+                    if rc != ERROR_SUCCESS {
+                        std::thread::sleep(ERROR_BACKOFF);
+                        break;
+                    }
+                    // Re-verify no symlink was introduced and read fresh settings.
+                    let fresh = read_settings_from_key(hkcu.0, subkey).settings;
+                    driver.apply(fresh);
+                    if open_path_nolink(hkcu.0, subkey, KEY_QUERY_VALUE).is_err() {
+                        driver.apply(Settings::default());
+                        break;
+                    }
+                    // SAFETY: waiting on our own event handle.
+                    if unsafe { WaitForSingleObject(ev.0, INFINITE) } != WAIT_OBJECT_0 {
+                        std::thread::sleep(ERROR_BACKOFF);
+                        break;
+                    }
+                    // Coalesce burst writes (200 ms debounce).
+                    std::thread::sleep(DEBOUNCE);
+                }
+            }
+            Err(rc) if rc == ERROR_FILE_NOT_FOUND.0 || rc == ERROR_PATH_NOT_FOUND.0 => {
+                // Key does not exist: NEVER create it; watch HKCU\Software non-recursively for subkey creation.
+                driver.apply(Settings::default());
+                let Ok(sw) = open_layer_nolink(hkcu.0, "Software", KEY_READ | KEY_NOTIFY) else {
+                    std::thread::sleep(ERROR_BACKOFF);
+                    continue;
+                };
+                // SAFETY: valid event handle.
+                unsafe {
+                    let _ = ResetEvent(ev.0);
+                }
+                // SAFETY: non-recursive (`bWatchSubtree = false`) watch on `HKCU\Software` for child key creation.
+                let rc = unsafe { RegNotifyChangeKeyValue(sw.0, false, REG_NOTIFY_CHANGE_NAME, Some(ev.0), true) };
+                if rc != ERROR_SUCCESS {
+                    std::thread::sleep(ERROR_BACKOFF);
+                    continue;
+                }
+                // Re-check once after arming so a key created right before `RegNotifyChangeKeyValue` is not missed.
+                if open_path_nolink(hkcu.0, subkey, KEY_QUERY_VALUE).is_ok() {
+                    continue;
+                }
+                // SAFETY: waiting on our own event handle.
+                if unsafe { WaitForSingleObject(ev.0, INFINITE) } != WAIT_OBJECT_0 {
+                    std::thread::sleep(ERROR_BACKOFF);
+                    continue;
+                }
+                std::thread::sleep(DEBOUNCE);
+            }
+            Err(_) => {
+                // Symlink (`ERROR_ACCESS_DENIED`) or unexpected failure: fall back to defaults and back off.
+                driver.apply(Settings::default());
+                std::thread::sleep(ERROR_BACKOFF);
+            }
+        }
+    }
+}

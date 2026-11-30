@@ -1,0 +1,263 @@
+//! Verified named-pipe client for `shanjie-settings.exe` -> `shanjie-host.exe` (WIN-W1 §1.4, W1-02).
+//!
+//! Opens the pipe strictly with `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION` and performs the full
+//! `server_ok` verification (same session, pipe owner SID == current user, server token Medium/non-AC/non-restricted,
+//! and server image == `<install_dir>\shanjie-host.exe`) before sending any message.
+//!
+//! R2: `DiagSnapshot` carries diagnostic text and intentionally does not derive `Debug`.
+
+use crate::pipeio::Pipe;
+use crate::token::{self, Facts};
+use shanjie_win_proto::{self as proto, ClientConfig, ClientMsg, ServerMsg};
+use std::ffi::OsString;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+use windows::core::{PCWSTR, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, LocalFree, ERROR_SUCCESS, HANDLE, HLOCAL};
+use windows::Win32::Globalization::{CompareStringOrdinal, CSTR_EQUAL};
+use windows::Win32::Security::Authorization::{GetSecurityInfo, SE_KERNEL_OBJECT};
+use windows::Win32::Security::{OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, TOKEN_QUERY};
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_OVERLAPPED, FILE_SHARE_MODE, OPEN_EXISTING, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
+};
+use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
+use windows::Win32::System::Pipes::{GetNamedPipeServerProcessId, GetNamedPipeServerSessionId};
+use windows::Win32::System::Threading::{
+    GetCurrentProcessId, GetCurrentThreadId, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+};
+
+pub const PIPE_ACCESS: u32 = 0x0000_0001 | 0x0000_0002 | 0x0010_0000 | 0x0002_0000;
+pub const PIPE_FLAGS: FILE_FLAGS_AND_ATTRIBUTES = FILE_FLAGS_AND_ATTRIBUTES(FILE_FLAG_OVERLAPPED.0 | SECURITY_SQOS_PRESENT.0 | SECURITY_IDENTIFICATION.0);
+const TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Diagnostic snapshot returned by `T_DIAG` (no `Debug` derive per R2).
+pub struct DiagSnapshot {
+    pub clear_gen: u64,
+    pub empty: bool,
+    pub text: Vec<u16>,
+}
+
+fn exe_path() -> Option<PathBuf> {
+    let mut cap = 512usize;
+    loop {
+        let mut buf = vec![0u16; cap];
+        // SAFETY: `buf` holds `cap` units.
+        let n = unsafe { GetModuleFileNameW(None, &mut buf) } as usize;
+        if n == 0 {
+            return None;
+        }
+        if n < cap {
+            return Some(PathBuf::from(OsString::from_wide(&buf[..n])));
+        }
+        if cap >= 65536 {
+            return None;
+        }
+        cap *= 2;
+    }
+}
+
+fn expected_host_exe() -> Option<PathBuf> {
+    Some(exe_path()?.parent()?.join("shanjie-host.exe"))
+}
+
+fn pipe_owner(h: HANDLE) -> Option<Vec<u8>> {
+    let mut owner = PSID::default();
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    // SAFETY: valid out pointers; LocalAlloc SD freed after copying SID bytes.
+    unsafe {
+        if GetSecurityInfo(h, SE_KERNEL_OBJECT, OWNER_SECURITY_INFORMATION, Some(&mut owner), None, None, None, Some(&mut sd)) != ERROR_SUCCESS {
+            return None;
+        }
+        let b = token::sid_bytes(owner);
+        let _ = LocalFree(Some(HLOCAL(sd.0)));
+        b
+    }
+}
+
+fn server_token_ok(me: &Facts, p: HANDLE) -> bool {
+    let mut t = HANDLE::default();
+    // SAFETY: valid out pointer; closed below.
+    if unsafe { OpenProcessToken(p, TOKEN_QUERY, &mut t) }.is_err() {
+        return false;
+    }
+    let f = token::facts(t);
+    // SAFETY: opened above.
+    unsafe {
+        let _ = CloseHandle(t);
+    }
+    f.is_some_and(|f| f.user == me.user && f.integrity == token::MEDIUM_RID && f.app_container.is_none() && !f.restricted)
+}
+
+fn image_ok(expected_host: &Path, p: HANDLE) -> bool {
+    let mut buf = vec![0u16; 32_768];
+    let mut n = buf.len() as u32;
+    // SAFETY: `buf` holds `n` UTF-16 units.
+    if unsafe { QueryFullProcessImageNameW(p, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut n) }.is_err() {
+        return false;
+    }
+    let want: Vec<u16> = expected_host.as_os_str().encode_wide().collect();
+    // SAFETY: two live slices.
+    unsafe { CompareStringOrdinal(&buf[..n as usize], &want, true) == CSTR_EQUAL }
+}
+
+/// Full `server_ok` verification (W1-02): same session, pipe owner == current user,
+/// server token == same user + Medium + non-AC + non-restricted, and image == `expected_host`.
+pub fn server_ok(me: &Facts, h: HANDLE, expected_host: &Path) -> bool {
+    let mut session = u32::MAX;
+    // SAFETY: valid out pointer.
+    let same_session = unsafe { GetNamedPipeServerSessionId(h, &mut session) }.is_ok() && session == me.session;
+    if !same_session || pipe_owner(h).as_deref() != Some(me.user.as_slice()) {
+        return false;
+    }
+    let mut pid = 0u32;
+    // SAFETY: valid out pointer.
+    if unsafe { GetNamedPipeServerProcessId(h, &mut pid) }.is_err() || pid == 0 {
+        return false;
+    }
+    // SAFETY: query-only process handle, closed below.
+    let Ok(p) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else {
+        return false;
+    };
+    let ok = server_token_ok(me, p) && image_ok(expected_host, p);
+    // SAFETY: opened above.
+    unsafe {
+        let _ = CloseHandle(p);
+    }
+    ok
+}
+
+fn open_verified(me: &Facts, pipe_name: &[u16], expected_host: &Path) -> Option<Pipe> {
+    // SAFETY: NUL-terminated pipe name; `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`.
+    let h = unsafe { CreateFileW(PCWSTR(pipe_name.as_ptr()), PIPE_ACCESS, FILE_SHARE_MODE(0), None, OPEN_EXISTING, PIPE_FLAGS, None) }.ok()?;
+    let pipe = Pipe::new(h)?;
+    if !server_ok(me, pipe.handle(), expected_host) {
+        return None;
+    }
+    Some(pipe)
+}
+
+fn connect_and_hello(me: &Facts) -> Option<(Pipe, u64, ClientConfig)> {
+    let sid = token::sid_string(&me.user)?;
+    let pipe_name: Vec<u16> = proto::pipe_name(&sid, me.session).encode_utf16().chain([0]).collect();
+    let host_exe = expected_host_exe()?;
+    let pipe = open_verified(me, &pipe_name, &host_exe)?;
+    let deadline = Some(Instant::now() + TIMEOUT);
+    // SAFETY: plain queries.
+    let (pid, tid) = unsafe { (GetCurrentProcessId(), GetCurrentThreadId()) };
+    let seq = 1u64;
+    let hello = proto::encode_client(seq, &ClientMsg::Hello { build_hash: proto::BUILD_HASH, pid, tid, app_id: Vec::new() })?;
+    pipe.write_all(&hello, deadline).ok()?;
+    let frame = pipe.read_frame(deadline).ok()?;
+    match proto::decode_server(&frame)? {
+        (s, ServerMsg::Welcome { config, .. }) if s == seq => Some((pipe, seq, config)),
+        _ => None,
+    }
+}
+
+/// Fetches the host's current `ClientConfig` (or `None` if host is not running / verification fails).
+pub fn get_config(me: &Facts) -> Option<ClientConfig> {
+    let (_, _, cfg) = connect_and_hello(me)?;
+    Some(cfg)
+}
+
+/// Fetches the host's current diagnostic snapshot via `T_GET_DIAG`.
+pub fn get_diag(me: &Facts) -> Option<DiagSnapshot> {
+    let (pipe, mut seq, _) = connect_and_hello(me)?;
+    let deadline = Some(Instant::now() + TIMEOUT);
+    seq += 1;
+    let req = proto::encode_client(seq, &ClientMsg::GetDiag)?;
+    pipe.write_all(&req, deadline).ok()?;
+    let frame = pipe.read_frame(deadline).ok()?;
+    match proto::decode_server(&frame)? {
+        (s, ServerMsg::Diag { clear_gen, empty, text }) if s == seq => Some(DiagSnapshot { clear_gen, empty, text }),
+        _ => None,
+    }
+}
+
+/// Sends `T_CLEAR_LEARNING` to the host and returns `Some(ok)` on `T_CLEARED`.
+pub fn clear_learning(me: &Facts) -> Option<bool> {
+    let (pipe, mut seq, _) = connect_and_hello(me)?;
+    let deadline = Some(Instant::now() + TIMEOUT);
+    seq += 1;
+    let req = proto::encode_client(seq, &ClientMsg::ClearLearning)?;
+    pipe.write_all(&req, deadline).ok()?;
+    let frame = pipe.read_frame(deadline).ok()?;
+    match proto::decode_server(&frame)? {
+        (s, ServerMsg::Cleared { ok }) if s == seq => Some(ok),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Foundation::{ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, INVALID_HANDLE_VALUE};
+    use windows::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
+    use windows::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
+    use windows::Win32::System::Pipes::{ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT};
+
+    /// WIN-W1 §3.1 (W1-02): connecting to a pipe hosted by a process whose image is NOT `shanjie-host.exe`
+    /// must be rejected by `server_ok` / `open_verified`.
+    #[test]
+    fn server_ok_rejects_mismatched_server_image() {
+        let me = token::process_facts().expect("own token");
+        let name: Vec<u16> = format!(r"\\.\pipe\shanjie-settings-test-srv-{}", std::process::id()).encode_utf16().chain([0]).collect();
+        // SAFETY: test pipe owned by `Pipe`.
+        let server = unsafe {
+            let h = CreateNamedPipeW(
+                PCWSTR(name.as_ptr()),
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                1,
+                4096,
+                4096,
+                0,
+                None,
+            );
+            assert!(h != INVALID_HANDLE_VALUE, "test pipe created");
+            Pipe::new(h).expect("event")
+        };
+        let mut ov = OVERLAPPED { hEvent: server.event(), ..Default::default() };
+        // SAFETY: `ov` stays alive across connect.
+        let pending = unsafe { ConnectNamedPipe(server.handle(), Some(&mut ov)) };
+
+        // Expecting `C:\NonExistent\shanjie-host.exe` must REJECT this test binary as server.
+        let bogus_host = PathBuf::from(r"C:\NonExistent\shanjie-host.exe");
+        assert!(open_verified(&me, &name, &bogus_host).is_none(), "mismatched server image must be refused");
+
+        // Positive control: expecting this test binary's own path succeeds on a fresh pipe instance.
+        if let Err(e) = pending {
+            if crate::pipeio::win32(&e) == ERROR_IO_PENDING.0 {
+                let mut n = 0u32;
+                // SAFETY: `ov` is live.
+                let _ = unsafe { GetOverlappedResult(server.handle(), &ov, &mut n, true) };
+            } else {
+                assert!(crate::pipeio::win32(&e) == ERROR_PIPE_CONNECTED.0);
+            }
+        }
+        drop(server);
+
+        let name2: Vec<u16> = format!(r"\\.\pipe\shanjie-settings-test-srv-ok-{}", std::process::id()).encode_utf16().chain([0]).collect();
+        // SAFETY: test pipe owned by `Pipe`.
+        let server2 = unsafe {
+            let h = CreateNamedPipeW(
+                PCWSTR(name2.as_ptr()),
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                1,
+                4096,
+                4096,
+                0,
+                None,
+            );
+            assert!(h != INVALID_HANDLE_VALUE);
+            Pipe::new(h).expect("event")
+        };
+        let mut ov2 = OVERLAPPED { hEvent: server2.event(), ..Default::default() };
+        // SAFETY: `ov2` stays alive.
+        let _ = unsafe { ConnectNamedPipe(server2.handle(), Some(&mut ov2)) };
+        let own_exe = exe_path().expect("own exe path");
+        assert!(open_verified(&me, &name2, &own_exe).is_some(), "matching own exe passes server_ok");
+    }
+}

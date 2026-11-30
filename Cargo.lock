@@ -53,6 +53,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "shanjie-settings"
+version = "0.0.0"
+dependencies = [
+ "shanjie-win-proto",
+ "windows",
+ "windows-core",
+]
+
+[[package]]
 name = "shanjie-tip"
 version = "0.0.0"
 dependencies = [

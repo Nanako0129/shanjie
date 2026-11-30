@@ -1,24 +1,26 @@
-//! The host's one engine (docs/spec/windows-tip.md §5.2 and §5.3; the scheme of the in-DLL engine of docs/spec/windows-tip.md §3.4). One engine behind
-//! one lock; its owner is assigned by the host as (connection id, ctx), so a client's `ctx` means nothing on any other connection.
-//! A key from another owner first discards the old owner's state (reset mode 1, never mode 0). Only the core's C ABI is used.
+//! The host's one engine (docs/spec/windows-tip.md §5.2 and §5.3; WIN-W1 §1.3). One engine behind
+//! one lock (`SHARED`); its owner is assigned by the host as `(connection id, ctx)`, so a client's `ctx`
+//! means nothing on any other connection. Only the core's C ABI is used.
 //!
-//! Locking: a key takes the lock with `try_lock` only and answers `Busy` when it is taken, so no client waits on another; the lock
-//! covers "call the core, copy the output", and the answer is written after it is released (the caller writes). `Release`, `Reset` and
-//! a closed connection have no one waiting for an answer and must not be skipped (a stale owner would keep its composition), so they
-//! wait for the lock. A poisoned lock ends the process (the next client starts a new host).
-//!
-//! The semantic rerank (docs/spec/windows-tip.md §5.2, docs/spec/semantic-rerank.md §8.5). After every key the job the core left is taken under the engine lock and
-//! handed to the one rerank thread, which only calls `shanjie_rerank_run`: it never touches the engine and never takes the engine lock. Nothing is pushed: the
-//! result waits until its owner asks (`poll`), and is applied then, under the engine lock; an Enter first catches up with the job of its composition (`catch_up`).
-//! Two locks, always in this order: the engine lock (`SHARED`), then the rerank lock (`RR`); `SHARED` is never taken while `RR` is held. The jobs (`rerank::Slots`),
-//! the applied snapshot and the owner are single slots for the whole process. Compiled on every platform for its tests; only the thread priority is Windows code.
+//! Non-blocking hot-swap and UAF safety (WIN-W1 §1.3, W1-04):
+//! - Background pack rebuilds run `shanjie_engine_new_shared` completely OUTSIDE `SHARED`.
+//! - Installing a rebuilt engine takes `SHARED` briefly and NEVER waits for an active composition:
+//!   if `g.owner.is_none()` it swaps into `g.eng` immediately; otherwise it parks the rebuilt engine in
+//!   `g.pending_eng` to be promoted at the next idle boundary (`release`, `drop_connection`, composition end,
+//!   or error reset).
+//! - Old engines (`EngineBox`) are ALWAYS dropped AFTER releasing `SHARED`.
+//! - `catch_up()` and `key()` NEVER hold a raw `*mut ShanjieEngine` across `drop(g)`: after re-acquiring
+//!   `SHARED`, they check `g.eng_gen` and re-read `g.eng`.
+//! - Lock order is always `SHARED` -> `RR`; `SHARED` is never taken while `RR` is held.
+
 use crate::guard;
 pub use crate::rerank::Owner;
 use crate::rerank::Slots;
 use crate::startup::{exit, EXIT_POISONED, EXIT_RERANK};
 use crate::timing;
-use shanjie_core::ffi::{self as core_ffi, ShanjieEngine, ShanjieKey, ShanjieOutput, ShanjieRerankJob};
-use shanjie_win_proto::{Key, Out, PollResult, Polled};
+use shanjie_core::ffi::{self as core_ffi, ShanjieEngine, ShanjieKey, ShanjieOutput, ShanjieRerankJob, ShanjieShared};
+use shanjie_win_proto::settings::Settings;
+use shanjie_win_proto::{ClientConfig, Key, Out, PollResult, Polled, LEARNING_STATUS_UNAVAILABLE};
 use std::ffi::{CStr, CString};
 use std::path::{Path, PathBuf};
 use std::ptr;
@@ -26,9 +28,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
 
-/// The engine handle crosses threads under the mutex. The assertion below is the precondition for the `unsafe impl`: the core's engine
-/// type is itself `Send`, so the pointer may move between the host's connection threads.
-struct EnginePtr(*mut ShanjieEngine);
+/// Owned engine handle; freed on drop (ALWAYS outside the `SHARED` lock).
+pub struct EngineBox(*mut ShanjieEngine);
 const _: () = {
     fn assert_send<T: Send>() {}
     #[allow(dead_code)]
@@ -36,25 +37,67 @@ const _: () = {
         assert_send::<ShanjieEngine>();
     }
 };
-// SAFETY: see the assertion above; every use is under the `SHARED` mutex, one call at a time.
-unsafe impl Send for EnginePtr {}
+// SAFETY: `ShanjieEngine` is `Send` (asserted above); every call uses the engine exclusively under `SHARED`
+// or while unshared before install / after swap-out.
+unsafe impl Send for EngineBox {}
 
-/// One rerank job of the core. Dropping it frees it, and a job is in one place at a time (`rerank::Slots`, or the rerank thread's hands while it runs), so
-/// every job the core hands out is freed exactly once on every path, and never while it runs.
+impl EngineBox {
+    /// Wraps a raw handle returned by `load` / `warmed` / `rebuild_from_shared`.
+    ///
+    /// # Safety
+    /// `p` must be a live, uniquely owned `ShanjieEngine` handle from the core C ABI.
+    pub unsafe fn from_raw(p: *mut ShanjieEngine) -> Self {
+        Self(p)
+    }
+
+    pub fn as_ptr(&self) -> *mut ShanjieEngine {
+        self.0
+    }
+}
+
+impl Drop for EngineBox {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: uniquely owned handle, freed once outside `SHARED`.
+            unsafe { core_ffi::shanjie_engine_free(self.0) };
+            self.0 = ptr::null_mut();
+            #[cfg(test)]
+            probe::ENGINE_FREES.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Owned `ShanjieShared` handle held exclusively by the single settings watcher thread (or test caller).
+pub struct SharedHandle(*mut ShanjieShared);
+// SAFETY: `shanjie.h`: `shanjie_engine_new_shared` and `shanjie_shared_free` may run on any thread,
+// one call at a time on a given handle; `SharedHandle` is not `Sync` and is held by a single thread.
+unsafe impl Send for SharedHandle {}
+
+impl Drop for SharedHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: uniquely owned `ShanjieShared` from `shanjie_engine_share`, freed once after all `new_shared` calls return.
+            unsafe { core_ffi::shanjie_shared_free(self.0) };
+            self.0 = ptr::null_mut();
+        }
+    }
+}
+
+/// One rerank job of the core. Dropping it frees it, and a job is in one place at a time.
 struct Job(*mut ShanjieRerankJob);
-// SAFETY: `shanjie.h`: run and free take no engine and may be called on any thread, and a job is `Send` in the core (docs/spec/semantic-rerank.md §6.3); one thread at a time holds a `Job`.
+// SAFETY: `shanjie.h`: run and free take no engine and may be called on any thread.
 unsafe impl Send for Job {}
 
 impl Drop for Job {
     fn drop(&mut self) {
-        // SAFETY: a job `shanjie_engine_rerank_take` handed out, not running (the rerank thread owns a job for the whole run), freed here and nowhere else.
+        // SAFETY: a job `shanjie_engine_rerank_take` handed out, not running, freed once.
         unsafe { core_ffi::shanjie_rerank_free(self.0) };
         #[cfg(test)]
         probe::FREES.fetch_add(1, Ordering::SeqCst);
     }
 }
 
-/// The composition as the last applied rerank left it, kept until its owner confirms it wrote it (`poll`) or anything else happens to the engine.
+/// The composition as the last applied rerank left it, kept until its owner confirms it wrote it (`poll`) or anything else happens.
 struct Snapshot {
     owner: Owner,
     id: u64,
@@ -62,36 +105,80 @@ struct Snapshot {
 }
 
 pub struct Shared {
-    eng: Option<EnginePtr>,
+    eng: Option<EngineBox>,
+    /// Rebuilt engine parked while an active composition owns `eng`; promoted at the next idle boundary.
+    pending_eng: Option<EngineBox>,
+    /// Monotonic counter incremented every time `eng` is replaced, so `catch_up()` detects swaps across `drop(g)`.
+    eng_gen: u64,
     owner: Option<Owner>,
     /// The owner's last output had the candidate window open: an Enter then picks a row and does not wait for the rerank.
     window: bool,
     /// The one applied snapshot of the process; stored and cleared only under this lock.
     snap: Option<Snapshot>,
-    /// The number of the last snapshot: counts up for the life of the process, so a number a client hands back never names a later snapshot.
+    /// The number of the last snapshot: counts up for the life of the process.
     snaps: u64,
+    /// Current validated HKCU settings.
+    settings: Option<Settings>,
+    /// Supported rerank strengths bitmask reported by the loaded small model (`0..=7`).
+    rerank_levels_mask: u8,
+    /// Monotonic configuration generation; incremented only when `ClientConfig` or W1 engine state changes.
+    config_gen: u64,
+    /// Latest wire `ClientConfig` served in `Welcome` and `T_CONFIG`.
+    client_config: ClientConfig,
 }
 
-static SHARED: Mutex<Shared> = Mutex::new(Shared { eng: None, owner: None, window: false, snap: None, snaps: 0 });
+const DEFAULT_CLIENT_CONFIG: ClientConfig = ClientConfig {
+    config_gen: 0,
+    key_scheme: 1,
+    layout: 0,
+    punct_layout: 0,
+    half_punct_mask: 0,
+    english: true,
+    shift_toggle: false,
+    shift_side: 0,
+    cjk_spacing: false,
+    prediction: true,
+    browser_first_syllable: false,
+    abbreviation: false,
+    candidate_vertical: true,
+    profile_mode: 0,
+    diag_log: true,
+    rerank_levels_mask: 0,
+    learning_status_flags: LEARNING_STATUS_UNAVAILABLE,
+};
+
+static SHARED: Mutex<Shared> = Mutex::new(Shared {
+    eng: None,
+    pending_eng: None,
+    eng_gen: 0,
+    owner: None,
+    window: false,
+    snap: None,
+    snaps: 0,
+    settings: None,
+    rerank_levels_mask: 0,
+    config_gen: 0,
+    client_config: DEFAULT_CLIENT_CONFIG,
+});
 /// The rerank lock: taken after `SHARED` or alone, never before it.
 static RR: Mutex<Slots<Job>> = Mutex::new(Slots::new());
 /// Signalled when a job is queued (the rerank thread waits on it) and when a run returns (an Enter waits on it).
 static RR_CHANGED: Condvar = Condvar::new();
-/// A copy of `Shared.owner` for the question "is the asker the owner?" without any lock (`poll`): written only under `SHARED`, conn 0 for no owner (connection
-/// ids start at 1). A reader racing a writer may see half of a change; the answer is then "no" or is checked again under the lock, and the two cannot differ
-/// for a connection that owns the engine before and after, because only its own thread, the one asking, changes that.
+/// Lock-free copy of `Shared.owner` for `poll`.
 static OWNER_CONN: AtomicU64 = AtomicU64::new(0);
 static OWNER_CTX: AtomicU64 = AtomicU64::new(0);
-/// The engine was loaded with the rerank on (`load`), so jobs exist.
+/// Lock-free mirror of `Shared.config_gen` for non-owner `poll` and `empty_out`.
+static CONFIG_GEN: AtomicU64 = AtomicU64::new(0);
+/// Whether rerank is currently enabled on the engine.
 static RERANK: AtomicBool = AtomicBool::new(false);
-/// How long an Enter waits for the rerank of its composition (`ENTER_RERANK_WAIT_MS` of the macOS shell, docs/spec/semantic-rerank.md §8.1).
+/// How long an Enter waits for the rerank of its composition (`ENTER_RERANK_WAIT_MS`).
 const ENTER_WAIT: Duration = Duration::from_millis(100);
 /// `ShanjieKey.kind` of Enter (shanjie.h).
 const KIND_ENTER: u32 = 3;
 /// The model is loaded (the pipe exists before it is: until then every `Hello` and `Key` gets `NotReady`).
 static READY: AtomicBool = AtomicBool::new(false);
-/// The key scheme of the installed engine (0 or 1): what every `Welcome` tells the client (docs/spec/windows-tip.md §5.3). Set by `install`, before `READY`.
-static KEY_SCHEME: AtomicU8 = AtomicU8::new(0);
+/// Lock-free copy of the active `key_scheme` (0 or 1).
+static KEY_SCHEME: AtomicU8 = AtomicU8::new(1);
 
 pub fn ready() -> bool {
     READY.load(Ordering::Acquire)
@@ -101,37 +188,254 @@ fn lock_wait() -> MutexGuard<'static, Shared> {
     SHARED.lock().unwrap_or_else(|_| exit(EXIT_POISONED))
 }
 
-/// The rerank lock; poisoned ends the process, like the engine lock.
 fn rr() -> MutexGuard<'static, Slots<Job>> {
     RR.lock().unwrap_or_else(|_| exit(EXIT_POISONED))
 }
 
-/// The key scheme the installed engine was loaded with (`Welcome.key_scheme`).
+/// The active key scheme (0 or 1).
 pub fn key_scheme() -> u8 {
     KEY_SCHEME.load(Ordering::Acquire)
 }
 
-/// Puts a loaded engine in place; from now on clients are welcome. `scheme` and `rerank` are the ones `load` gave the engine. With the rerank on, the one
-/// rerank thread of the process starts here; when it cannot be started the process ends (keys would leave jobs nobody runs).
-pub fn install(e: *mut ShanjieEngine, scheme: u32, rerank: bool) {
-    KEY_SCHEME.store(scheme as u8, Ordering::Release);
-    RERANK.store(rerank, Ordering::Release);
-    if rerank {
-        static STARTED: std::sync::Once = std::sync::Once::new();
-        STARTED.call_once(|| {
-            // The thread never returns: coming back from the guard means it panicked. Without it the flag of every answer would stay set and every
-            // Enter would wait its 100 ms for nothing, so the process ends and the next client starts a new host.
-            let spawned = std::thread::Builder::new().spawn(|| {
-                guard::run((), || rerank_thread());
-                exit(EXIT_RERANK)
-            });
-            if spawned.is_err() {
-                exit(EXIT_RERANK);
-            }
+/// Current monotonic configuration generation.
+pub fn config_gen() -> u64 {
+    CONFIG_GEN.load(Ordering::Acquire)
+}
+
+/// Current wire `ClientConfig` snapshot (for `Welcome` and `T_CONFIG`).
+pub fn client_config() -> ClientConfig {
+    lock_wait().client_config
+}
+
+/// Lazy one-time spawn of the background rerank thread (called at initial install when `rerank` is on,
+/// or on hot-reload when `Rerank` transitions `0 -> 1`).
+pub fn ensure_rerank_thread() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        #[cfg(test)]
+        probe::RERANK_THREAD_STARTS.fetch_add(1, Ordering::SeqCst);
+        let spawned = std::thread::Builder::new().spawn(|| {
+            guard::run((), || rerank_thread());
+            exit(EXIT_RERANK)
         });
+        if spawned.is_err() {
+            exit(EXIT_RERANK);
+        }
+    });
+}
+
+/// Queries the loaded small model's supported rerank strengths bitmask (`0..=7`).
+///
+/// # Safety
+/// `e` is a live engine handle used exclusively on the calling thread or under `SHARED`.
+unsafe fn query_rerank_levels(e: *mut ShanjieEngine) -> u8 {
+    let mut mask = 0u32;
+    // SAFETY: caller contract; `mask` is a valid out pointer.
+    let rc = unsafe { core_ffi::shanjie_engine_rerank_levels(e, &mut mask) };
+    if rc == 0 {
+        (mask & 0x07) as u8
+    } else {
+        0
     }
-    lock_wait().eng = Some(EnginePtr(e));
+}
+
+/// Extracts a `ShanjieShared` handle from a freshly loaded engine (before `install`).
+///
+/// # Safety
+/// `e` is a live engine handle with a loaded n-gram model, used exclusively on this thread.
+pub unsafe fn share(e: *mut ShanjieEngine) -> Option<SharedHandle> {
+    let mut s: *mut ShanjieShared = ptr::null_mut();
+    // SAFETY: caller contract; `s` is a valid out pointer.
+    let rc = unsafe { core_ffi::shanjie_engine_share(e, &mut s) };
+    if rc == 0 && !s.is_null() {
+        Some(SharedHandle(s))
+    } else {
+        None
+    }
+}
+
+/// Puts a loaded engine in place with `settings`; from now on clients are welcome.
+pub fn install_with_settings(e: *mut ShanjieEngine, settings: &Settings) {
+    if settings.rerank {
+        ensure_rerank_thread();
+    }
+    // SAFETY: `e` is not yet shared with any other thread.
+    let levels_mask = unsafe { query_rerank_levels(e) };
+    // SAFETY: uniquely owned handle from `load_with_settings` / `warmed_with_settings`.
+    let eng_box = unsafe { EngineBox::from_raw(e) };
+    let old = {
+        let mut g = lock_wait();
+        g.rerank_levels_mask = levels_mask;
+        g.config_gen = g.config_gen.wrapping_add(1).max(1);
+        g.client_config = settings.to_client_config(g.config_gen, levels_mask, LEARNING_STATUS_UNAVAILABLE);
+        g.settings = Some(settings.clone());
+        CONFIG_GEN.store(g.config_gen, Ordering::Release);
+        KEY_SCHEME.store(g.client_config.key_scheme, Ordering::Release);
+        RERANK.store(settings.rerank, Ordering::Release);
+        g.eng_gen = g.eng_gen.wrapping_add(1);
+        g.eng.replace(eng_box)
+    };
+    // Old engine (if any, e.g. in tests) dropped strictly OUTSIDE `SHARED`.
+    drop(old);
     READY.store(true, Ordering::Release);
+}
+
+/// Compatibility wrapper for existing tests (`scheme`, `rerank`, W1 default settings).
+pub fn install(e: *mut ShanjieEngine, scheme: u32, rerank: bool) {
+    let s = Settings { key_scheme: (scheme as u8).min(1), rerank, ..Settings::default() };
+    install_with_settings(e, &s);
+}
+
+/// Applies W1-active in-place setters (`KeyScheme`, `DemoteSensitive`, `Rerank`, `RerankLevel`) to a single engine.
+///
+/// # Safety
+/// `e` is a live engine handle, used exclusively on the calling thread or under `SHARED`.
+unsafe fn apply_w1_setters_raw(e: *mut ShanjieEngine, s: &Settings) -> bool {
+    let scheme = u32::from(s.key_scheme.min(1));
+    let demote = u32::from(s.demote_sensitive);
+    let rerank = u32::from(s.rerank);
+    let level = u32::from(s.rerank_level.min(2));
+    // SAFETY: caller contract; snapshots returned by setters are freed immediately by `snap`.
+    unsafe {
+        snap(|o| core_ffi::shanjie_engine_set_demote(e, demote, o))
+            && snap(|o| core_ffi::shanjie_engine_set_key_scheme(e, scheme, o))
+            && snap(|o| core_ffi::shanjie_engine_set_rerank(e, rerank, o))
+            && snap(|o| core_ffi::shanjie_engine_set_rerank_level(e, level, o))
+    }
+}
+
+/// Hot-applies non-pack settings changes in place (WIN-W1 §1.3).
+/// Starts `rerank_thread` lazily via `Once` when `Rerank` flips `0 -> 1`.
+/// Updates BOTH `g.eng` and `g.pending_eng` (if queued) so a pending swap never reverts settings.
+/// Increments `config_gen` only when `ClientConfig` or W1 engine setters changed.
+pub fn apply_settings_in_place(new: &Settings) -> u64 {
+    if new.rerank {
+        ensure_rerank_thread();
+    }
+    let mut g = lock_wait();
+    let old = g.settings.clone().unwrap_or_default();
+    let setters_changed = old.affects_w1_engine_setter(new);
+    let cfg_changed = old.affects_client_config(new);
+    if !setters_changed && !cfg_changed {
+        return g.config_gen;
+    }
+    if setters_changed {
+        let mut apply_changed = |e: *mut ShanjieEngine| {
+            // SAFETY: live engine under `SHARED`.
+            unsafe {
+                if old.demote_sensitive != new.demote_sensitive {
+                    let _ = snap(|o| core_ffi::shanjie_engine_set_demote(e, u32::from(new.demote_sensitive), o));
+                }
+                if old.key_scheme != new.key_scheme {
+                    let _ = snap(|o| core_ffi::shanjie_engine_set_key_scheme(e, u32::from(new.key_scheme.min(1)), o));
+                }
+                if old.rerank != new.rerank {
+                    let _ = snap(|o| core_ffi::shanjie_engine_set_rerank(e, u32::from(new.rerank), o));
+                }
+                if old.rerank_level != new.rerank_level {
+                    let _ = snap(|o| core_ffi::shanjie_engine_set_rerank_level(e, u32::from(new.rerank_level.min(2)), o));
+                }
+            }
+        };
+        if let Some(eng) = g.eng.as_ref() {
+            apply_changed(eng.as_ptr());
+        }
+        if let Some(pending) = g.pending_eng.as_ref() {
+            apply_changed(pending.as_ptr());
+        }
+        if !new.rerank {
+            drop(rr().discard());
+            RR_CHANGED.notify_all();
+        }
+    }
+    g.config_gen = g.config_gen.wrapping_add(1).max(1);
+    g.client_config = new.to_client_config(g.config_gen, g.rerank_levels_mask, LEARNING_STATUS_UNAVAILABLE);
+    g.settings = Some(new.clone());
+    CONFIG_GEN.store(g.config_gen, Ordering::Release);
+    KEY_SCHEME.store(g.client_config.key_scheme, Ordering::Release);
+    RERANK.store(new.rerank, Ordering::Release);
+    g.config_gen
+}
+
+/// Builds a replacement engine from `shared` OUTSIDE the `SHARED` lock (WIN-W1 §1.3, W1-04).
+/// Uses W1's fixed layout (`0`) and masked W1 packs (`s.w1_packs_mask() & 0x5`), then applies all W1 settings.
+/// Returns `None` on any failure without affecting the live engine.
+pub fn rebuild_from_shared(shared: &SharedHandle, dir: &Path, settings: &Settings) -> Option<EngineBox> {
+    let packs_dir = CString::new(dir.join("data").join("packs").to_str()?).ok()?;
+    let packs = settings.w1_packs_mask();
+    let mut e: *mut ShanjieEngine = ptr::null_mut();
+    // SAFETY: `shared.0` is a valid `ShanjieShared` used on one thread at a time; `packs_dir` is NUL-terminated.
+    let rc = unsafe { core_ffi::shanjie_engine_new_shared(shared.0, 0, packs_dir.as_ptr(), packs, &mut e) };
+    if rc != 0 || e.is_null() {
+        return None;
+    }
+    // SAFETY: uniquely owned fresh engine, not yet installed.
+    let ok = unsafe {
+        snap(|o| core_ffi::shanjie_engine_set_prediction(e, 0, o))
+            && snap(|o| core_ffi::shanjie_engine_set_abbreviation(e, 0, o))
+            && snap(|o| core_ffi::shanjie_engine_set_english(e, 0, o))
+            && snap(|o| core_ffi::shanjie_engine_set_candidate_vertical(e, 1, o))
+            && apply_w1_setters_raw(e, settings)
+            && core_ffi::shanjie_engine_set_learning(e, 0) == 0
+    };
+    if !ok {
+        // SAFETY: failed fresh engine, freed once outside `SHARED`.
+        unsafe { core_ffi::shanjie_engine_free(e) };
+        return None;
+    }
+    // SAFETY: live, uniquely owned engine handle.
+    Some(unsafe { EngineBox::from_raw(e) })
+}
+
+/// Installs a rebuilt engine non-blockingly (WIN-W1 §1.3, W1-04):
+/// - If `g.owner.is_none()`, swaps into `g.eng` at once and discards rerank/snap state.
+/// - If `g.owner.is_some()`, parks it in `g.pending_eng` (replacing any earlier parked engine).
+/// - Old engine (swapped-out `eng` or superseded `pending_eng`) is ALWAYS dropped AFTER releasing `SHARED`.
+pub fn install_rebuilt(new_eng: EngineBox, settings: &Settings) -> u64 {
+    if settings.rerank {
+        ensure_rerank_thread();
+    }
+    // SAFETY: `new_eng` is uniquely owned before entering `SHARED`.
+    let levels_mask = unsafe { query_rerank_levels(new_eng.as_ptr()) };
+    let (config_gen, old_to_drop) = {
+        let mut g = lock_wait();
+        let old = if g.owner.is_none() {
+            g.window = false;
+            g.snap = None;
+            drop(rr().discard());
+            RR_CHANGED.notify_all();
+            g.eng_gen = g.eng_gen.wrapping_add(1);
+            g.eng.replace(new_eng)
+        } else {
+            g.pending_eng.replace(new_eng)
+        };
+        g.rerank_levels_mask = levels_mask;
+        g.config_gen = g.config_gen.wrapping_add(1).max(1);
+        g.client_config = settings.to_client_config(g.config_gen, levels_mask, LEARNING_STATUS_UNAVAILABLE);
+        g.settings = Some(settings.clone());
+        CONFIG_GEN.store(g.config_gen, Ordering::Release);
+        KEY_SCHEME.store(g.client_config.key_scheme, Ordering::Release);
+        RERANK.store(settings.rerank, Ordering::Release);
+        (g.config_gen, old)
+    };
+    // Drop old engine strictly OUTSIDE `SHARED`.
+    drop(old_to_drop);
+    config_gen
+}
+
+/// Promotes `g.pending_eng` into `g.eng` when no owner holds an active composition.
+/// Returns the displaced old engine so the caller drops it strictly AFTER releasing `SHARED`.
+fn promote_pending(g: &mut Shared) -> Option<EngineBox> {
+    if g.owner.is_some() {
+        return None;
+    }
+    let new_eng = g.pending_eng.take()?;
+    g.window = false;
+    g.snap = None;
+    drop(rr().discard());
+    RR_CHANGED.notify_all();
+    g.eng_gen = g.eng_gen.wrapping_add(1);
+    g.eng.replace(new_eng)
 }
 
 // ---- the rerank thread ----
@@ -147,8 +451,7 @@ fn below_normal() {
 #[cfg(not(windows))]
 fn below_normal() {}
 
-/// The one rerank thread: takes the waiting job, runs it with no lock held, and puts it back as finished, or frees it itself when nobody wants it any more
-/// (checked under the rerank lock: the owner and the job's number). It calls only `shanjie_rerank_run` and `shanjie_rerank_free`: no engine, no `SHARED`.
+/// The one rerank thread: takes the waiting job, runs it with no lock held, and puts it back as finished, or frees it when unwanted.
 fn rerank_thread() -> ! {
     below_normal();
     loop {
@@ -164,23 +467,19 @@ fn rerank_thread() -> ! {
         #[cfg(test)]
         let _running = probe::Running::enter();
         let t0 = timing::now_us();
-        // SAFETY: a live job that only this thread holds. A non-zero return (4: a caught panic) keeps no result: the apply then changes nothing.
+        // SAFETY: a live job that only this thread holds.
         let _ = unsafe { core_ffi::shanjie_rerank_run(job.0) };
         timing::record(timing::EV_RERANK_RUN, t0, timing::now_us());
         #[cfg(test)]
         drop(_running);
         let mut s = rr();
-        // An unwanted job comes back and is freed here, by this thread, under the rerank lock.
         drop(s.finish(token, job));
         drop(s);
         RR_CHANGED.notify_all();
     }
 }
 
-// ---- loading (docs/spec/windows-tip.md §3.4: the call list of cli/src/replay.rs `build_engine_packs`; set_rerank from the `Rerank` setting) ----
-
-/// `SHANJIE_PACK_ACG | SHANJIE_PACK_IT`: `cli::replay::PACKS` (29) without the meme (8) and beauty (16) packs, which the Windows build does not ship (docs/spec/windows-tip.md §3.4).
-const PACKS: u32 = 1 | 4;
+// ---- loading ----
 
 /// Calls a setter that returns a snapshot; the snapshot is freed at once.
 ///
@@ -196,33 +495,30 @@ unsafe fn snap(f: impl FnOnce(*mut *mut ShanjieOutput) -> i32) -> bool {
     rc == 0
 }
 
-/// The engine of `dir/data` (the folder of this exe, §5.1), with key scheme `scheme` (0 or 1) and the semantic rerank on or off (`server::run` reads the registry and
-/// passes both values, this function never reads it, so a test's engine does not depend on the machine it runs on). The rerank strength is the core's default (standard).
-/// `None` when any call fails (the engine built so far is freed).
-/// Done without the lock, so a load never holds it.
-pub fn load(dir: &Path, scheme: u32, rerank: bool) -> Option<*mut ShanjieEngine> {
+/// Loads the engine of `dir/data` using W1's active settings (`KeyScheme`, `DemoteSensitive`, `Rerank`, `RerankLevel`, `Packs & 0x5`)
+/// while holding W2–W8 settings fixed (`Layout = 0`, `Prediction = 0`, `Abbreviation = 0`, `English = 0`, `CandidateVertical = 1`, `Learning = 0`).
+pub fn load_with_settings(dir: &Path, settings: &Settings) -> Option<*mut ShanjieEngine> {
     fn c(p: PathBuf) -> Option<CString> {
         CString::new(p.to_str()?).ok()
     }
     let data = dir.join("data");
-    let (lexicon, packs) = (c(data.join("lexicon"))?, c(data.join("packs"))?);
+    let (lexicon, packs_dir) = (c(data.join("lexicon"))?, c(data.join("packs"))?);
     let (lm, tiny, colloquial) = (c(data.join("lm").join("bigram.sjlm"))?, c(data.join("lm").join("tinylm.sjtl"))?, c(data.join("lm").join("colloquial.sjlm"))?);
+    let packs = settings.w1_packs_mask();
     let mut e: *mut ShanjieEngine = ptr::null_mut();
-    // SAFETY: valid NUL-terminated strings and a live handle; the engine is freed on the first failing call.
+    // SAFETY: valid NUL-terminated strings and a live handle; freed on the first failing call.
     unsafe {
-        if core_ffi::shanjie_engine_new_packs(lexicon.as_ptr(), 0, packs.as_ptr(), PACKS, &mut e) != 0 || e.is_null() {
+        if core_ffi::shanjie_engine_new_packs(lexicon.as_ptr(), 0, packs_dir.as_ptr(), packs, &mut e) != 0 || e.is_null() {
             return None;
         }
         let ok = core_ffi::shanjie_engine_load_lm(e, lm.as_ptr()) == 0
             && core_ffi::shanjie_engine_load_tinylm(e, tiny.as_ptr()) == 0
             && core_ffi::shanjie_engine_load_colloquial(e, colloquial.as_ptr()) == 0
-            && snap(|o| core_ffi::shanjie_engine_set_demote(e, 1, o))
             && snap(|o| core_ffi::shanjie_engine_set_prediction(e, 0, o))
             && snap(|o| core_ffi::shanjie_engine_set_abbreviation(e, 0, o))
             && snap(|o| core_ffi::shanjie_engine_set_english(e, 0, o))
             && snap(|o| core_ffi::shanjie_engine_set_candidate_vertical(e, 1, o))
-            && snap(|o| core_ffi::shanjie_engine_set_key_scheme(e, scheme, o))
-            && snap(|o| core_ffi::shanjie_engine_set_rerank(e, u32::from(rerank), o))
+            && apply_w1_setters_raw(e, settings)
             && core_ffi::shanjie_engine_set_learning(e, 0) == 0;
         if !ok {
             core_ffi::shanjie_engine_free(e);
@@ -232,13 +528,18 @@ pub fn load(dir: &Path, scheme: u32, rerank: bool) -> Option<*mut ShanjieEngine>
     Some(e)
 }
 
-// ---- warm-up (docs/spec/windows-tip.md §5.2) ----
+/// Compatibility wrapper used by existing tests (`scheme`, `rerank`, default W1 packs `ACG | IT`).
+pub fn load(dir: &Path, scheme: u32, rerank: bool) -> Option<*mut ShanjieEngine> {
+    let s = Settings { key_scheme: (scheme as u8).min(1), rerank, ..Settings::default() };
+    load_with_settings(dir, &s)
+}
+
+// ---- warm-up ----
 
 const fn chr(c: char) -> Key {
     Key { kind: 1, ch: c as u32, modifiers: 0 }
 }
 
-/// The first four syllables of `REPLAY_KEYS_VERTICAL` (tests.rs): `a u / 6 w u 0 space y l 3 g ; 4`, ㄇㄧㄥˊ ㄊㄧㄢ ㄗㄠˇ ㄕㄤˋ. No Down, no window, no commit.
 pub(crate) const WARM_KEYS: [Key; 14] = [
     chr('a'),
     chr('u'),
@@ -256,7 +557,6 @@ pub(crate) const WARM_KEYS: [Key; 14] = [
     chr('4'),
 ];
 
-/// `SHANJIE_HOST_NO_WARM=1` skips the warm-up, for the measurements only: a build without the `timing` feature never reads the environment (§5.5 item 7).
 #[cfg(feature = "timing")]
 fn warm_disabled() -> bool {
     std::env::var_os("SHANJIE_HOST_NO_WARM").is_some_and(|v| v == "1")
@@ -266,8 +566,7 @@ fn warm_disabled() -> bool {
     false
 }
 
-/// Feeds `keys` to `e`, then always discards the state (reset mode 1). A key the core refuses stops the feed and is recorded as event 70
-/// (its position in `keys`, the return code). False when the reset itself failed.
+/// Feeds `keys` to `e`, then discards state (reset mode 1).
 ///
 /// # Safety
 /// `e` is a live engine handle that no other thread uses.
@@ -287,7 +586,6 @@ pub unsafe fn warm_with(e: *mut ShanjieEngine, keys: &[Key]) -> bool {
             break;
         }
     }
-    // The warm-up's keys leave a rerank job when the rerank is on: taken and freed here, never run (the reset below makes it stale anyway).
     let mut j: *mut ShanjieRerankJob = ptr::null_mut();
     // SAFETY: caller contract; a job handed out is freed once, by `Job`.
     if unsafe { core_ffi::shanjie_engine_rerank_take(e, &mut j) } == 0 && !j.is_null() {
@@ -299,15 +597,12 @@ pub unsafe fn warm_with(e: *mut ShanjieEngine, keys: &[Key]) -> bool {
     unsafe { reset(e) }
 }
 
-/// Decodes a fixed fake composition once on the freshly loaded `e` so the first real key does not meet cold model pages, then discards it:
-/// no composition, no context, no learning (it is off). `e` is not installed yet, so `ready()` is still false. If the reset fails the engine
-/// is freed and `dir` is loaded once more (with `scheme`), without a warm-up; `None` when that load fails too.
-pub fn warmed(dir: &Path, scheme: u32, rerank: bool, e: *mut ShanjieEngine) -> Option<*mut ShanjieEngine> {
+pub fn warmed_with_settings(dir: &Path, settings: &Settings, e: *mut ShanjieEngine) -> Option<*mut ShanjieEngine> {
     if warm_disabled() {
         return Some(e);
     }
     let t0 = timing::now_us();
-    // SAFETY: `e` is the engine `load` just made; nothing else holds it.
+    // SAFETY: `e` is the engine `load_with_settings` just made; nothing else holds it.
     let clean = unsafe { warm_with(e, &WARM_KEYS) };
     timing::record(timing::EV_WARM, t0, timing::now_us());
     if clean {
@@ -315,14 +610,17 @@ pub fn warmed(dir: &Path, scheme: u32, rerank: bool, e: *mut ShanjieEngine) -> O
     }
     // SAFETY: freed once, never installed.
     unsafe { core_ffi::shanjie_engine_free(e) };
-    load(dir, scheme, rerank)
+    load_with_settings(dir, settings)
+}
+
+#[allow(dead_code)]
+pub fn warmed(dir: &Path, scheme: u32, rerank: bool, e: *mut ShanjieEngine) -> Option<*mut ShanjieEngine> {
+    let s = Settings { key_scheme: (scheme as u8).min(1), rerank, ..Settings::default() };
+    warmed_with_settings(dir, &s, e)
 }
 
 // ---- keys ----
 
-/// What is kept of a `ShanjieOutput`: copied and freed inside one call (the header's rule). The candidates are copied only with a window open
-/// (`candidate_selected >= 0`): `-1` with a count above 0 is the prediction row, which the Windows build keeps off; a closed window has
-/// first and total 0 (`shanjie.h`).
 struct CoreOut {
     handled: bool,
     commit: String,
@@ -331,6 +629,8 @@ struct CoreOut {
     candidate_selected: i32,
     candidate_first: u32,
     candidate_total: u32,
+    candidate_vertical: u8,
+    candidate_columns: u8,
     candidates: Vec<String>,
 }
 
@@ -348,6 +648,8 @@ unsafe fn copy_out(o: *mut ShanjieOutput) -> Option<CoreOut> {
         let s = |p: *const std::os::raw::c_char| CStr::from_ptr(p).to_string_lossy().into_owned();
         let open = r.candidate_selected >= 0 && !r.candidates.is_null();
         let candidates = if open { (0..r.candidate_count as usize).map(|i| s(*r.candidates.add(i))).collect() } else { Vec::new() };
+        let vertical = if open { (r.candidate_vertical.min(2)) as u8 } else { 0 };
+        let cols = if open && matches!(r.candidate_columns, 0 | 3 | 9) { r.candidate_columns as u8 } else { 0 };
         CoreOut {
             handled: r.handled != 0,
             commit: s(r.commit),
@@ -356,6 +658,8 @@ unsafe fn copy_out(o: *mut ShanjieOutput) -> Option<CoreOut> {
             candidate_selected: r.candidate_selected,
             candidate_first: if open { r.candidate_first } else { 0 },
             candidate_total: if open { r.candidate_total } else { 0 },
+            candidate_vertical: vertical,
+            candidate_columns: cols,
             candidates,
         }
     };
@@ -365,19 +669,18 @@ unsafe fn copy_out(o: *mut ShanjieOutput) -> Option<CoreOut> {
 }
 
 /// # Safety
-/// `e` is a live engine handle, used under the mutex.
+/// `e` is a live engine handle, used under `SHARED`.
 unsafe fn send(e: *mut ShanjieEngine, k: Key) -> Option<CoreOut> {
     let mut o: *mut ShanjieOutput = ptr::null_mut();
     // SAFETY: caller contract; `o` is a valid out pointer.
     let rc = unsafe { core_ffi::shanjie_engine_key(e, ShanjieKey { kind: k.kind, ch: k.ch, modifiers: k.modifiers }, &mut o) };
     // SAFETY: the output of the call above.
     let out = unsafe { copy_out(o) };
-    // A non-zero return means "not handled, do not record" (shanjie.h): no output.
     out.filter(|_| rc == 0)
 }
 
 /// # Safety
-/// `e` is a live engine handle, used under the mutex. False when the core refused the reset.
+/// `e` is a live engine handle, used under `SHARED`.
 unsafe fn reset(e: *mut ShanjieEngine) -> bool {
     // SAFETY: caller contract.
     unsafe { snap(|o| core_ffi::shanjie_engine_reset(e, 1, o)) }
@@ -389,42 +692,82 @@ pub enum Answer {
     Out(Out),
 }
 
-fn wire(took_over: bool, out: Option<CoreOut>, pending: bool) -> Out {
+/// Empty valid PROTO 5 `Out` for W1 stubs (`T_PICK`, `T_SET_ASCII`, `T_PAGE`).
+pub fn empty_out(handled: bool) -> Out {
+    Out {
+        config_gen: config_gen(),
+        ran: true,
+        core_error: false,
+        took_over: false,
+        handled,
+        pending: false,
+        pred_pending: false,
+        commit: Vec::new(),
+        preedit: Vec::new(),
+        cursor_utf16: 0,
+        candidate_selected: -1,
+        candidate_first: 0,
+        candidate_total: 0,
+        candidate_vertical: 0,
+        candidate_columns: 0,
+        english_run_utf16_start: 0,
+        english_run_utf16_len: 0,
+        active_span_utf16_start: 0,
+        active_span_utf16_len: 0,
+        candidates: Vec::new(),
+    }
+}
+
+fn wire(config_gen: u64, took_over: bool, out: Option<CoreOut>, pending: bool) -> Out {
     match out {
         Some(o) => Out {
+            config_gen,
             ran: true,
             core_error: false,
             took_over,
             handled: o.handled,
             pending,
+            pred_pending: false,
             commit: o.commit.encode_utf16().collect(),
             preedit: o.preedit.encode_utf16().collect(),
             cursor_utf16: o.cursor,
             candidate_selected: o.candidate_selected,
             candidate_first: o.candidate_first,
             candidate_total: o.candidate_total,
+            candidate_vertical: o.candidate_vertical,
+            candidate_columns: o.candidate_columns,
+            english_run_utf16_start: 0,
+            english_run_utf16_len: 0,
+            active_span_utf16_start: 0,
+            active_span_utf16_len: 0,
             candidates: o.candidates.iter().map(|c| c.encode_utf16().collect()).collect(),
         },
-        // The core returned non-zero: the client edits nothing and lets the key go (the in-DLL engine's `out: None`, docs/spec/windows-tip.md §3.4).
         None => Out {
+            config_gen,
             ran: true,
             core_error: true,
             took_over,
             handled: false,
             pending,
+            pred_pending: false,
             commit: Vec::new(),
             preedit: Vec::new(),
             cursor_utf16: 0,
             candidate_selected: -1,
             candidate_first: 0,
             candidate_total: 0,
+            candidate_vertical: 0,
+            candidate_columns: 0,
+            english_run_utf16_start: 0,
+            english_run_utf16_len: 0,
+            active_span_utf16_start: 0,
+            active_span_utf16_len: 0,
             candidates: Vec::new(),
         },
     }
 }
 
-/// Changes the owner (to `me`, or to nobody) under the lock: the copy for `poll` follows, and everything that belonged to the old owner goes, its candidate
-/// window flag, the applied snapshot and its rerank jobs (the one that is running is only marked unwanted; the rerank thread frees it).
+/// Changes the owner under `SHARED`.
 fn own(g: &mut Shared, owner: Option<Owner>) {
     g.owner = owner;
     OWNER_CTX.store(owner.map_or(0, |o| o.ctx), Ordering::SeqCst);
@@ -432,46 +775,51 @@ fn own(g: &mut Shared, owner: Option<Owner>) {
     g.window = false;
     g.snap = None;
     drop(rr().discard());
-    // An Enter of the old owner that waits for its job (`catch_up`) has nothing left to wait for.
     RR_CHANGED.notify_all();
 }
 
-/// Applies a finished job and frees it. `Some`: the composition changed, this is all of it. `None`: nothing changed (stale, a window open, every stretch kept
-/// its first). A code other than 0 and 5 means the core reset the engine in discard mode: nobody owns it then, so the client's next key takes it over and
-/// ends the composition the engine no longer has (the text stays in the document).
+/// Applies a finished job and frees it. Returns `(changed_out, displaced_old_engine)` — if a core error
+/// cleared the owner and promoted `pending_eng`, the caller MUST drop `displaced_old_engine` AFTER releasing `SHARED`.
 ///
 /// # Safety
-/// `e` is the live engine and `g` is the guard of its lock.
-unsafe fn apply(g: &mut Shared, e: *mut ShanjieEngine, job: Job) -> Option<CoreOut> {
+/// `e` is `g.eng`'s current live handle and `g` is the guard of `SHARED`.
+unsafe fn apply(g: &mut Shared, e: *mut ShanjieEngine, job: Job) -> (Option<CoreOut>, Option<EngineBox>) {
     let mut o: *mut ShanjieOutput = ptr::null_mut();
-    // SAFETY: caller contract; the job's run has returned (it is a finished job) and it is freed below, after the apply.
+    // SAFETY: caller contract; the job's run has returned and it is freed right after apply.
     let (rc, out) = unsafe { (core_ffi::shanjie_engine_rerank_apply(e, job.0, &mut o), copy_out(o)) };
     drop(job);
     match rc {
-        0 => out,
-        core_ffi::SHANJIE_NO_CHANGE => None,
+        0 => (out, None),
+        core_ffi::SHANJIE_NO_CHANGE => (None, None),
         _ => {
             own(g, None);
-            None
+            (None, promote_pending(g))
         }
     }
 }
 
-/// An Enter of the owner with no candidate window (the macOS shell's `waitForRerank`): the composition catches up with its rerank before the Enter reaches the
-/// core. A job that has run is applied at once. A job that is waiting or running is waited for, at most `ENTER_WAIT`, with `SHARED` released so every other
-/// connection goes on; then `SHARED` is taken again (waiting for it: this key was already accepted), and the job is applied only if `me` still owns the engine.
-/// The caller looks at the owner again afterwards. The rerank lock is never held while `SHARED` is taken.
-fn catch_up(mut g: MutexGuard<'static, Shared>, e: *mut ShanjieEngine, me: Owner) -> MutexGuard<'static, Shared> {
+/// Waits for an in-flight rerank job before Enter, releasing `SHARED` during the wait.
+/// NEVER holds a raw `*mut ShanjieEngine` across `drop(g)`: after re-locking `SHARED`,
+/// checks `g.owner == Some(me) && g.eng_gen == eng_gen` and re-reads `g.eng`.
+/// Any displaced engine from an error-induced pending promotion is returned for the caller to drop AFTER `drop(g)`.
+fn catch_up(mut g: MutexGuard<'static, Shared>, me: Owner) -> (MutexGuard<'static, Shared>, Option<EngineBox>) {
+    let eng_gen = g.eng_gen;
     let mut s = rr();
     if let Some(job) = s.take_done(me) {
         drop(s);
-        // SAFETY: the live engine, its lock held.
-        unsafe { apply(&mut g, e, job) };
-        return g;
+        let old = if let Some(e) = g.eng.as_ref().map(EngineBox::as_ptr) {
+            // SAFETY: live engine read under `SHARED`.
+            unsafe { apply(&mut g, e, job) }.1
+        } else {
+            drop(job);
+            None
+        };
+        return (g, old);
     }
     if !s.in_flight(me) {
-        return g;
+        return (g, None);
     }
+    // Release `SHARED` while waiting for the rerank job; no raw engine pointer is carried across this line.
     drop(g);
     #[cfg(test)]
     probe::ENTER_WAITS.fetch_add(1, Ordering::SeqCst);
@@ -485,32 +833,48 @@ fn catch_up(mut g: MutexGuard<'static, Shared>, e: *mut ShanjieEngine, me: Owner
     }
     drop(s);
     let mut g = lock_wait();
-    if g.owner == Some(me) {
+    let mut old = None;
+    // Re-check owner AND engine generation, and re-read `g.eng` fresh under `SHARED` (UAF-free).
+    if g.owner == Some(me) && g.eng_gen == eng_gen {
         let done = rr().take_done(me);
         if let Some(job) = done {
-            // SAFETY: the live engine, its lock held.
-            unsafe { apply(&mut g, e, job) };
+            if let Some(e) = g.eng.as_ref().map(EngineBox::as_ptr) {
+                // SAFETY: freshly read live engine under `SHARED`, same generation as the job.
+                old = unsafe { apply(&mut g, e, job) }.1;
+            } else {
+                drop(job);
+            }
         }
     }
-    g
+    (g, old)
 }
 
-/// One key for `me`: take ownership (discarding another owner's state with mode 1), call the core, copy, take the rerank job the key left, unlock. The candidate
-/// window is the core's vertical window (set in `load`); its rows, selection, first and total go to the client, which draws it (docs/spec/windows-tip.md §3.7, §5.3).
+/// One key for `me`. Never holds a raw `*mut ShanjieEngine` across `drop(g)` and drops any displaced
+/// engine strictly AFTER releasing `SHARED`.
 pub fn key(me: Owner, k: Key) -> Answer {
     let mut g = match SHARED.try_lock() {
         Ok(g) => g,
         Err(TryLockError::WouldBlock) => return Answer::Busy,
         Err(TryLockError::Poisoned(_)) => exit(EXIT_POISONED),
     };
-    let Some(EnginePtr(e)) = g.eng else { return Answer::NotReady };
-    // The answer to a key carries the whole composition, so a snapshot nobody confirmed is not needed any more; another owner's must go in any case.
-    g.snap = None;
-    if g.owner == Some(me) && k.kind == KIND_ENTER && !g.window {
-        g = catch_up(g, e, me);
+    if g.eng.is_none() {
+        return Answer::NotReady;
     }
+    g.snap = None;
+    let mut old_a: Option<EngineBox> = None;
+    if g.owner == Some(me) && k.kind == KIND_ENTER && !g.window {
+        let (g2, old) = catch_up(g, me);
+        g = g2;
+        old_a = old;
+    }
+    // Always re-read `g.eng` fresh after `catch_up` (which may have released `SHARED`).
+    let Some(e) = g.eng.as_ref().map(EngineBox::as_ptr) else {
+        drop(g);
+        drop(old_a);
+        return Answer::NotReady;
+    };
     let took_over = g.owner != Some(me);
-    // SAFETY: `e` is the live engine and the lock is held.
+    // SAFETY: `e` was just read from `g.eng` under `SHARED`.
     let out = unsafe {
         if took_over {
             if g.owner.is_some() {
@@ -523,118 +887,146 @@ pub fn key(me: Owner, k: Key) -> Answer {
     if let Some(o) = &out {
         g.window = o.candidate_selected >= 0;
     }
+    let mut old_b: Option<EngineBox> = None;
     let mut j: *mut ShanjieRerankJob = ptr::null_mut();
-    // SAFETY: the live engine, the lock held; `j` is a valid out pointer.
+    // SAFETY: `e` is still the live `g.eng` under `SHARED`.
     let rc = unsafe { core_ffi::shanjie_engine_rerank_take(e, &mut j) };
     if !j.is_null() {
         #[cfg(test)]
         probe::TAKES.fetch_add(1, Ordering::SeqCst);
-        // A new job: the waiting one and a finished one nobody asked for are freed here, the running one is left to the rerank thread.
         drop(rr().put(me, Job(j)));
         RR_CHANGED.notify_all();
     } else if rc != 0 {
-        // The core reset the engine (code 4): as in `apply`.
         own(&mut g, None);
-    } else if out.as_ref().is_some_and(|o| o.preedit.is_empty()) {
-        // The composition ended (sent or emptied): what is left of its jobs is stale.
+        old_b = promote_pending(&mut g);
+    } else if out.as_ref().is_some_and(|o| o.preedit.is_empty() && o.candidate_selected < 0) {
         drop(rr().discard());
+        // Composition ended cleanly: if a rebuilt engine is waiting, swap at this idle boundary.
+        if g.pending_eng.is_some() {
+            own(&mut g, None);
+            old_b = promote_pending(&mut g);
+        }
     }
     let pending = rr().pending(me);
+    let cfg_gen = g.config_gen;
     drop(g);
-    Answer::Out(wire(took_over, out, pending))
+    // Old engines dropped strictly OUTSIDE `SHARED`.
+    drop(old_a);
+    drop(old_b);
+    Answer::Out(wire(cfg_gen, took_over, out, pending))
 }
 
-/// The fixed answer to a `Poll` of anyone who is not the owner: nothing of the owner's state is in it, and it is built without any lock.
-const NOT_YOURS: Polled = Polled { pending: false, what: PollResult::Idle };
+fn not_yours(config_gen: u64) -> Polled {
+    Polled { config_gen, pending: false, pred_pending: false, what: PollResult::Idle }
+}
 
-/// `Poll { ctx, snap }` of `me`; `acked` is the number of the last snapshot the client wrote. Never waits: the engine lock is tried, and a busy engine is
-/// "still running". Only the owner gets anything, and only under the lock is anything applied:
-/// - not the owner by the lock-free copy: `NOT_YOURS`, no lock touched; the owner by the copy: the lock is tried and the real owner checked again;
-/// - a snapshot applied earlier that the client has not confirmed is sent again, the same one, until `acked` names it (then it is cleared);
-/// - a finished job is applied: a change becomes the snapshot (numbered, kept) and is sent; no change is "idle";
-/// - a job waiting or running is "running".
+/// `Poll { ctx, snap }` of `me`. Never waits for `SHARED`.
 pub fn poll(me: Owner, acked: u64) -> Polled {
     if OWNER_CONN.load(Ordering::SeqCst) != me.conn || OWNER_CTX.load(Ordering::SeqCst) != me.ctx {
-        return NOT_YOURS;
+        return not_yours(CONFIG_GEN.load(Ordering::Acquire));
     }
     let mut g = match SHARED.try_lock() {
         Ok(g) => g,
-        Err(TryLockError::WouldBlock) => return Polled { pending: true, what: PollResult::Running },
+        Err(TryLockError::WouldBlock) => {
+            return Polled { config_gen: CONFIG_GEN.load(Ordering::Acquire), pending: true, pred_pending: false, what: PollResult::Running };
+        }
         Err(TryLockError::Poisoned(_)) => exit(EXIT_POISONED),
     };
-    let Some(EnginePtr(e)) = g.eng else { return NOT_YOURS };
+    let cfg_gen = g.config_gen;
+    let Some(e) = g.eng.as_ref().map(EngineBox::as_ptr) else { return not_yours(cfg_gen) };
     if g.owner != Some(me) {
-        return NOT_YOURS;
+        return not_yours(cfg_gen);
     }
     match &g.snap {
-        Some(s) if s.owner == me && s.id != acked => return Polled { pending: true, what: PollResult::Snapshot { snap: s.id, out: s.out.clone() } },
-        // Confirmed, or (never, `own` clears it) someone else's.
+        Some(s) if s.owner == me && s.id != acked => {
+            return Polled { config_gen: cfg_gen, pending: true, pred_pending: false, what: PollResult::Snapshot { snap: s.id, out: s.out.clone() } };
+        }
         Some(_) => g.snap = None,
         None => {}
     }
     let done = rr().take_done(me);
+    let mut old_eng: Option<EngineBox> = None;
     if let Some(job) = done {
-        // SAFETY: the live engine, its lock held.
-        if let Some(o) = unsafe { apply(&mut g, e, job) } {
+        // SAFETY: `e` is the live `g.eng` under `SHARED`.
+        let (applied, displaced) = unsafe { apply(&mut g, e, job) };
+        old_eng = displaced;
+        if let Some(o) = applied {
             g.snaps += 1;
-            let (id, out) = (g.snaps, wire(false, Some(o), true));
+            let (id, out) = (g.snaps, wire(cfg_gen, false, Some(o), true));
             g.snap = Some(Snapshot { owner: me, id, out: out.clone() });
-            return Polled { pending: true, what: PollResult::Snapshot { snap: id, out } };
+            drop(g);
+            drop(old_eng);
+            return Polled { config_gen: cfg_gen, pending: true, pred_pending: false, what: PollResult::Snapshot { snap: id, out } };
         }
         if g.owner != Some(me) {
-            return NOT_YOURS;
+            drop(g);
+            drop(old_eng);
+            return not_yours(cfg_gen);
         }
     }
-    if rr().in_flight(me) {
-        Polled { pending: true, what: PollResult::Running }
+    let res = if rr().in_flight(me) {
+        Polled { config_gen: cfg_gen, pending: true, pred_pending: false, what: PollResult::Running }
     } else {
-        NOT_YOURS
-    }
+        not_yours(cfg_gen)
+    };
+    drop(g);
+    drop(old_eng);
+    res
 }
 
-/// `Release { ctx }`: the composition of exactly this owner ended in the app; discard the engine's state if it is still theirs. The applied snapshot is
-/// cleared whoever sent this.
+/// `Release { ctx }`: discards the owner's state and promotes any parked rebuilt engine at this idle boundary.
 pub fn release(me: Owner) {
-    let mut g = lock_wait();
-    g.snap = None;
-    if g.owner == Some(me) {
-        if let Some(EnginePtr(e)) = g.eng {
-            // SAFETY: live engine, lock held.
-            unsafe { reset(e) };
+    let old = {
+        let mut g = lock_wait();
+        g.snap = None;
+        if g.owner == Some(me) {
+            if let Some(e) = g.eng.as_ref().map(EngineBox::as_ptr) {
+                // SAFETY: live engine, lock held.
+                unsafe { reset(e) };
+            }
+            own(&mut g, None);
+            promote_pending(&mut g)
+        } else {
+            None
         }
-        own(&mut g, None);
-    }
+    };
+    // Dropped strictly OUTSIDE `SHARED`.
+    drop(old);
 }
 
-/// `Reset` (after the client caught a panic) or the connection closed: discard the engine's state if this connection owns it, any ctx. The applied snapshot
-/// is cleared whoever it was.
+/// `Reset` or connection close: discards this connection's state and promotes any parked rebuilt engine.
 pub fn drop_connection(conn: u64) {
-    let mut g = lock_wait();
-    g.snap = None;
-    if g.owner.is_some_and(|o| o.conn == conn) {
-        if let Some(EnginePtr(e)) = g.eng {
-            // SAFETY: live engine, lock held.
-            unsafe { reset(e) };
+    let old = {
+        let mut g = lock_wait();
+        g.snap = None;
+        if g.owner.is_some_and(|o| o.conn == conn) {
+            if let Some(e) = g.eng.as_ref().map(EngineBox::as_ptr) {
+                // SAFETY: live engine, lock held.
+                unsafe { reset(e) };
+            }
+            own(&mut g, None);
+            promote_pending(&mut g)
+        } else {
+            None
         }
-        own(&mut g, None);
-    }
+    };
+    // Dropped strictly OUTSIDE `SHARED`.
+    drop(old);
 }
 
-/// What the tests look at and hold (docs/spec/windows-tip.md §5.11): counters of the jobs, a gate that keeps a job "running", and the engine lock itself.
+/// Test probes (docs/spec/windows-tip.md §5.11, WIN-W1 §3.1).
 #[cfg(test)]
 pub mod probe {
     use super::*;
 
-    /// Jobs the core handed out, and jobs freed.
     pub static TAKES: AtomicU64 = AtomicU64::new(0);
     pub static FREES: AtomicU64 = AtomicU64::new(0);
-    /// Runs in progress right now, the most there ever were at once, and runs finished.
     pub static RUNNING: AtomicU64 = AtomicU64::new(0);
     pub static RUNNING_MAX: AtomicU64 = AtomicU64::new(0);
     pub static RUNS: AtomicU64 = AtomicU64::new(0);
-    /// Enters that released the engine lock to wait for a job.
     pub static ENTER_WAITS: AtomicU64 = AtomicU64::new(0);
-    /// Held by a test: the rerank thread stops with its job in hand, just before the run, until the test lets go.
+    pub static ENGINE_FREES: AtomicU64 = AtomicU64::new(0);
+    pub static RERANK_THREAD_STARTS: AtomicU64 = AtomicU64::new(0);
     pub static GATE: Mutex<()> = Mutex::new(());
 
     pub struct Running;
@@ -653,7 +1045,6 @@ pub mod probe {
         }
     }
 
-    /// The engine lock, held: a key then gets `Busy` and the owner's `poll` "running".
     pub fn hold() -> MutexGuard<'static, Shared> {
         lock_wait()
     }
@@ -666,11 +1057,16 @@ pub mod probe {
     pub fn queued() -> bool {
         rr().has_queued()
     }
-    /// No job waits and the rerank thread holds none: every job it had to free is freed.
     pub fn idle() -> bool {
         rr().is_idle()
     }
     pub fn owner() -> Option<Owner> {
         lock_wait().owner
+    }
+    pub fn eng_gen() -> u64 {
+        lock_wait().eng_gen
+    }
+    pub fn has_pending_eng() -> bool {
+        lock_wait().pending_eng.is_some()
     }
 }

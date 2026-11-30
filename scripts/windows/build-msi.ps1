@@ -50,12 +50,12 @@ if ($Stage -eq 'binaries') {
     $outDir = [IO.Path]::GetFullPath($Out, (Get-Location).Path)
     $features = if ($Timing) { 'release-ids,timing' } else { 'release-ids' }
     Write-Host "SHANJIE_BUILD_ID=$($env:SHANJIE_BUILD_ID) features=$features target-dir=$outDir\cargo"
-    # One cargo call: the features apply to shanjie-tip and shanjie-host (shanjie-installer-ca has none and always uses the release identity's table).
-    Invoke-Checked 'cargo' @('build', '--release', '--locked', '--target-dir', "$outDir\cargo", '-p', 'shanjie-tip', '-p', 'shanjie-host', '-p', 'shanjie-installer-ca', '--features', $features)
+    # One cargo call: the features apply to shanjie-tip, shanjie-host and shanjie-settings (shanjie-installer-ca has none and always uses the release identity's table).
+    Invoke-Checked 'cargo' @('build', '--release', '--locked', '--target-dir', "$outDir\cargo", '-p', 'shanjie-tip', '-p', 'shanjie-host', '-p', 'shanjie-settings', '-p', 'shanjie-installer-ca', '--features', $features)
     $binDir = Join-Path $outDir 'bin'
     New-Item -ItemType Directory -Force $binDir | Out-Null
     $release = Join-Path $outDir 'cargo\release'
-    foreach ($pair in @(@('shanjie_tip.dll', 'shanjie_tip.dll'), @('shanjie-host.exe', 'shanjie-host.exe'), @('installer_ca.dll', 'installer-ca.dll'))) {
+    foreach ($pair in @(@('shanjie_tip.dll', 'shanjie_tip.dll'), @('shanjie-host.exe', 'shanjie-host.exe'), @('shanjie-settings.exe', 'shanjie-settings.exe'), @('installer_ca.dll', 'installer-ca.dll'))) {
         Copy-Item -LiteralPath (Join-Path $release $pair[0]) -Destination (Join-Path $binDir $pair[1]) -Force
         '{0}  {1}' -f (Get-Sha256 (Join-Path $binDir $pair[1])), $pair[1]
     }
@@ -69,7 +69,7 @@ if ($Stage -eq 'binaries') {
 # ---- msi ----
 if (-not $Bin) { throw '-Bin is required for the msi stage' }
 $binDir = (Resolve-Path $Bin).Path
-foreach ($f in 'shanjie_tip.dll', 'shanjie-host.exe', 'installer-ca.dll', 'lexicon-core.sjlx') {
+foreach ($f in 'shanjie_tip.dll', 'shanjie-host.exe', 'shanjie-settings.exe', 'installer-ca.dll', 'lexicon-core.sjlx') {
     if (-not (Test-Path -LiteralPath (Join-Path $binDir $f) -PathType Leaf)) { throw "missing $f in $binDir" }
 }
 if (-not $Source) { $Source = Join-Path $Repo 'windows\installer\shanjie.wxs' }
@@ -109,7 +109,7 @@ foreach ($line in $buildApp[($starts[0] + 1)..($end - 1)]) {
     $body.Add($line)
     if ($line.EndsWith('Details: data.md.')) {
         $body.Add('')
-        $body.Add('The Windows programs (shanjie_tip.dll, shanjie-host.exe) and the installer''s installer-ca.dll statically link the Rust standard')
+        $body.Add('The Windows programs (shanjie_tip.dll, shanjie-host.exe, shanjie-settings.exe) and the installer''s installer-ca.dll statically link the Rust standard')
         $body.Add('library and the Rust crates windows, windows-core and windows-sys with the other windows-* crates they use, each under the')
         $body.Add('MIT license or the Apache License 2.0.')
     }

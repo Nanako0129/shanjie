@@ -8,7 +8,7 @@
                    scheduled before DeleteSettings.
        Version  MAJOR.MINOR.PATCH, from SHANJIE_VERSION.
        Repo     the repository root (data files and licences).
-       Bin      the folder of shanjie_tip.dll, shanjie-host.exe and installer-ca.dll (release identity, signed there when signing exists).
+       Bin      the folder of shanjie_tip.dll, shanjie-host.exe, shanjie-settings.exe and installer-ca.dll (release identity, signed there when signing exists).
        Gen      the folder of the file build-msi.ps1 writes: CC-BY-SA-4.0-attribution.txt. -->
 <?if $(var.Variant) != "A" AND $(var.Variant) != "T" ?>
 <?error Variant must be A or T ?>
@@ -53,6 +53,7 @@
     <Feature Id="Main" Title="善解" Level="1" Absent="disallow" AllowAdvertise="no">
       <Component Id="CTipDll" Directory="InstallDir" Guid="*"><File Id="FTipDll" Source="$(var.Bin)\shanjie_tip.dll" KeyPath="yes" /></Component>
       <Component Id="CHost" Directory="InstallDir" Guid="*"><File Id="FHost" Source="$(var.Bin)\shanjie-host.exe" KeyPath="yes" /></Component>
+      <Component Id="CSettings" Directory="InstallDir" Guid="*"><File Id="FSettings" Source="$(var.Bin)\shanjie-settings.exe" KeyPath="yes" /></Component>
       <Component Id="CLicense" Directory="InstallDir" Guid="*"><File Id="FLicense" Source="$(var.Repo)\LICENSE" KeyPath="yes" /></Component>
 
       <Component Id="CLexMcbpmf" Directory="LexiconDir" Guid="*"><File Id="FLexMcbpmf" Source="$(var.Repo)\data\lexicon\mcbpmf-data.txt" KeyPath="yes" /></Component>

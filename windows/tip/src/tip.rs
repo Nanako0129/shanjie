@@ -10,30 +10,55 @@ use crate::client::{self, Reply};
 use crate::display::{DisplayEnum, DisplayInfo};
 use crate::doc::{self, Comp, CompSlot};
 use crate::guard;
-use crate::guids::DISPLAY_ATTR_COMPOSING;
+use crate::guids::{CLSID_SHANJIE, DISPLAY_ATTR_COMPOSING, LANGID_ZH_TW, PROFILE_SHANJIE};
 use crate::keys::{map_key, may_eat, may_eat_either, Mods};
 use crate::poll::{self, Asked, Poller};
 use crate::timing;
+use crate::token;
 use shanjie_win_proto::Out;
 use std::cell::{Cell, RefCell};
+use std::os::windows::ffi::OsStrExt;
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
-use windows::Win32::Foundation::{E_INVALIDARG, FALSE, HWND, LPARAM, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
-use windows::core::BOOL;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+use windows::core::{BOOL, BSTR, PCWSTR};
+use windows::Win32::Foundation::{CloseHandle, E_ACCESSDENIED, E_INVALIDARG, E_NOINTERFACE, FALSE, HANDLE, HWND, LPARAM, WPARAM};
+use windows::Win32::Security::{TOKEN_DUPLICATE, TOKEN_QUERY};
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
-use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
+use windows::Win32::System::Threading::{
+    CreateProcessW, DeleteProcThreadAttributeList, GetCurrentProcess, GetCurrentThreadId, InitializeProcThreadAttributeList, OpenProcessToken, UpdateProcThreadAttribute,
+    CREATE_BREAKAWAY_FROM_JOB, CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT, LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_DESKTOP_APP_POLICY,
+    STARTUPINFOEXW, STARTUPINFOW,
+};
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState;
 use windows::Win32::UI::TextServices::{
-    CLSID_TF_CategoryMgr, IEnumTfDisplayAttributeInfo, ITfCategoryMgr, ITfComposition, ITfCompositionSink, ITfCompositionSink_Impl, ITfCompartmentMgr, ITfContext, ITfDisplayAttributeInfo,
-    ITfDisplayAttributeProvider, ITfDisplayAttributeProvider_Impl, ITfDocumentMgr, ITfKeyEventSink, ITfKeyEventSink_Impl, ITfKeystrokeMgr, ITfSource, ITfTextInputProcessorEx,
-    ITfTextInputProcessorEx_Impl, ITfTextInputProcessor_Impl, ITfThreadFocusSink, ITfThreadFocusSink_Impl, ITfThreadMgr, ITfThreadMgrEventSink, ITfThreadMgrEventSink_Impl,
-    GUID_COMPARTMENT_EMPTYCONTEXT, GUID_COMPARTMENT_KEYBOARD_DISABLED, GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, GUID_PROP_ATTRIBUTE, TF_TMAE_SECUREMODE,
+    CLSID_TF_CategoryMgr, IEnumTfDisplayAttributeInfo, ITfCategoryMgr, ITfCompartmentMgr, ITfComposition, ITfCompositionSink, ITfCompositionSink_Impl, ITfContext, ITfDisplayAttributeInfo,
+    ITfDisplayAttributeProvider, ITfDisplayAttributeProvider_Impl, ITfDocumentMgr, ITfFnConfigure, ITfFnConfigure_Impl, ITfFunction, ITfFunctionProvider, ITfFunctionProvider_Impl,
+    ITfFunction_Impl, ITfKeyEventSink, ITfKeyEventSink_Impl, ITfKeystrokeMgr, ITfSource, ITfTextInputProcessorEx, ITfTextInputProcessorEx_Impl, ITfTextInputProcessor_Impl, ITfThreadFocusSink,
+    ITfThreadFocusSink_Impl, ITfThreadMgr, ITfThreadMgrEventSink, ITfThreadMgrEventSink_Impl, GUID_COMPARTMENT_EMPTYCONTEXT, GUID_COMPARTMENT_KEYBOARD_DISABLED,
+    GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, GUID_PROP_ATTRIBUTE, TF_TMAE_SECUREMODE,
 };
+use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
 use windows_core::{implement, ComObject, Error, IUnknown, IUnknownImpl, Interface, Ref, Result, GUID};
 
-#[implement(ITfTextInputProcessorEx, ITfThreadMgrEventSink, ITfThreadFocusSink, ITfKeyEventSink, ITfCompositionSink, ITfDisplayAttributeProvider)]
+/// `PROCESS_CREATION_DESKTOP_APP_BREAKAWAY_OVERRIDE` (`WinBase.h`): breaks a packaged Medium caller's child out of the MSIX container.
+const PROCESS_CREATION_DESKTOP_APP_BREAKAWAY_OVERRIDE: u32 = 4;
+const SHOW_RATE_LIMIT: Duration = Duration::from_secs(2);
+static LAST_SHOW: Mutex<Option<Instant>> = Mutex::new(None);
+
+#[implement(
+    ITfTextInputProcessorEx,
+    ITfThreadMgrEventSink,
+    ITfThreadFocusSink,
+    ITfKeyEventSink,
+    ITfCompositionSink,
+    ITfDisplayAttributeProvider,
+    ITfFunctionProvider,
+    ITfFnConfigure
+)]
 pub struct TextService {
     tid: Cell<u32>,
     thread_mgr: RefCell<Option<ITfThreadMgr>>,
@@ -698,6 +723,9 @@ impl ITfThreadMgrEventSink_Impl for TextService_Impl {
             if let Ok(d) = pdimfocus.ok() {
                 self.open_if_new(Some(d));
             }
+            if self.active.get() && self.comp.borrow().is_none() {
+                client::get_config();
+            }
             Ok(())
         })
     }
@@ -713,6 +741,9 @@ impl ITfThreadFocusSink_Impl for TextService_Impl {
     fn OnSetThreadFocus(&self) -> Result<()> {
         self.guarded(|| {
             self.open_if_new(None);
+            if self.active.get() && self.comp.borrow().is_none() {
+                client::get_config();
+            }
             Ok(())
         })
     }
@@ -736,6 +767,174 @@ impl ITfDisplayAttributeProvider_Impl for TextService_Impl {
                 return Err(Error::from_hresult(E_INVALIDARG));
             }
             Ok(DisplayInfo.into())
+        })
+    }
+}
+
+fn configure_display_name() -> &'static str {
+    if cfg!(feature = "release-ids") {
+        "善解輸入法設定"
+    } else {
+        "善解輸入法（開發版）設定"
+    }
+}
+
+/// Launches sibling `shanjie-settings.exe` safely (WIN-W1 §1.5, W1-01).
+fn launch_settings() -> Result<()> {
+    // 1. Strict caller token gate: reject service account, session 0, elevated, non-Medium, AppContainer, or restricted.
+    // Packaged Medium callers (such as Windows 11 Settings) are permitted and broken out via DESKTOP_APP_POLICY below.
+    let Some(f) = token::process_facts() else {
+        return Err(Error::from_hresult(E_ACCESSDENIED));
+    };
+    if token::is_service_account(&f.user) || f.session == 0 || f.elevated || f.integrity != token::MEDIUM_RID || f.app_container.is_some() || f.restricted {
+        return Err(Error::from_hresult(E_ACCESSDENIED));
+    }
+
+    // 2. 2-second rate limit so repeated clicks/calls cannot spawn a storm of settings processes.
+    {
+        let mut last = LAST_SHOW.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if last.is_some_and(|t| t.elapsed() < SHOW_RATE_LIMIT) {
+            return Ok(());
+        }
+        *last = Some(Instant::now());
+    }
+
+    // 3. Strictly resolve `<dll_dir>\shanjie-settings.exe` from this DLL's own path.
+    let dir = crate::dll::module_path().and_then(|p| p.parent().map(|d| d.to_path_buf())).ok_or_else(guard::fail)?;
+    let exe = dir.join("shanjie-settings.exe");
+    let app_w: Vec<u16> = exe.as_os_str().encode_wide().chain([0]).collect();
+    let dir_w: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+
+    // 4. Build a clean user environment block (no host app env vars inherited).
+    let mut htok = HANDLE::default();
+    // SAFETY: pseudo handle of current process; closed below.
+    unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &mut htok) }.map_err(|_| guard::fail())?;
+    let mut env_block: *mut std::ffi::c_void = std::ptr::null_mut();
+    // SAFETY: `htok` has TOKEN_QUERY | TOKEN_DUPLICATE; `bInherit = false`; freed with `DestroyEnvironmentBlock`.
+    let env_ok = unsafe { CreateEnvironmentBlock(&mut env_block, Some(htok), false) };
+    // SAFETY: token opened above.
+    unsafe {
+        let _ = CloseHandle(htok);
+    }
+    if env_ok.is_err() || env_block.is_null() {
+        return Err(guard::fail());
+    }
+
+    let packaged = token::has_package();
+    let mut pi = PROCESS_INFORMATION::default();
+    let base_flags = CREATE_UNICODE_ENVIRONMENT | CREATE_BREAKAWAY_FROM_JOB;
+
+    // SAFETY: NUL-terminated paths, live environment block (freed below), bInheritHandles = FALSE, no untrusted arguments.
+    let started = unsafe {
+        if packaged {
+            let mut size = 0usize;
+            let _ = InitializeProcThreadAttributeList(None, 1, None, &mut size);
+            let mut list_buf = vec![0usize; size.div_ceil(std::mem::size_of::<usize>()).max(1)];
+            let list = LPPROC_THREAD_ATTRIBUTE_LIST(list_buf.as_mut_ptr().cast());
+            let mut policy = PROCESS_CREATION_DESKTOP_APP_BREAKAWAY_OVERRIDE;
+            if InitializeProcThreadAttributeList(Some(list), 1, None, &mut size).is_ok() {
+                let ok = UpdateProcThreadAttribute(
+                    list,
+                    0,
+                    PROC_THREAD_ATTRIBUTE_DESKTOP_APP_POLICY as usize,
+                    Some((&mut policy as *mut u32).cast()),
+                    std::mem::size_of::<u32>(),
+                    None,
+                    None,
+                )
+                .is_ok()
+                    && {
+                        let si = STARTUPINFOEXW {
+                            StartupInfo: STARTUPINFOW { cb: std::mem::size_of::<STARTUPINFOEXW>() as u32, ..Default::default() },
+                            lpAttributeList: list,
+                        };
+                        CreateProcessW(
+                            PCWSTR(app_w.as_ptr()),
+                            None,
+                            None,
+                            None,
+                            false,
+                            base_flags | EXTENDED_STARTUPINFO_PRESENT,
+                            Some(env_block),
+                            PCWSTR(dir_w.as_ptr()),
+                            &si.StartupInfo,
+                            &mut pi,
+                        )
+                        .is_ok()
+                    };
+                DeleteProcThreadAttributeList(list);
+                ok
+            } else {
+                false
+            }
+        } else {
+            let si = STARTUPINFOW { cb: std::mem::size_of::<STARTUPINFOW>() as u32, ..Default::default() };
+            CreateProcessW(PCWSTR(app_w.as_ptr()), None, None, None, false, base_flags, Some(env_block), PCWSTR(dir_w.as_ptr()), &si, &mut pi).is_ok()
+        }
+    };
+
+    // SAFETY: allocated by `CreateEnvironmentBlock` above.
+    unsafe {
+        let _ = DestroyEnvironmentBlock(env_block);
+    }
+
+    if !started {
+        return Err(guard::fail());
+    }
+    // SAFETY: process/thread handles returned by `CreateProcessW`.
+    unsafe {
+        let _ = CloseHandle(pi.hThread);
+        let _ = CloseHandle(pi.hProcess);
+    }
+    Ok(())
+}
+
+impl ITfFunctionProvider_Impl for TextService_Impl {
+    fn GetType(&self) -> Result<GUID> {
+        guard::com(|| Ok(CLSID_SHANJIE))
+    }
+
+    fn GetDescription(&self) -> Result<BSTR> {
+        guard::com(|| Ok(BSTR::from(configure_display_name())))
+    }
+
+    fn GetFunction(&self, rguid: *const GUID, riid: *const GUID) -> Result<IUnknown> {
+        guard::com(|| {
+            if rguid.is_null() || riid.is_null() {
+                return Err(Error::from_hresult(E_INVALIDARG));
+            }
+            // SAFETY: checked non-null; TSF passes valid GUID pointers.
+            let (g, iid) = unsafe { (*rguid, *riid) };
+            if g != GUID::zeroed() && g != CLSID_SHANJIE {
+                return Err(Error::from_hresult(E_INVALIDARG));
+            }
+            if iid != ITfFnConfigure::IID && iid != ITfFunction::IID && iid != IUnknown::IID {
+                return Err(Error::from_hresult(E_NOINTERFACE));
+            }
+            let cfg: ITfFnConfigure = self.to_interface();
+            Ok(cfg.into())
+        })
+    }
+}
+
+impl ITfFunction_Impl for TextService_Impl {
+    fn GetDisplayName(&self) -> Result<BSTR> {
+        guard::com(|| Ok(BSTR::from(configure_display_name())))
+    }
+}
+
+impl ITfFnConfigure_Impl for TextService_Impl {
+    fn Show(&self, _hwndparent: HWND, langid: u16, rguidprofile: *const GUID) -> Result<()> {
+        guard::com(|| {
+            if langid != LANGID_ZH_TW || rguidprofile.is_null() {
+                return Err(Error::from_hresult(E_INVALIDARG));
+            }
+            // SAFETY: checked non-null; TSF passes a valid GUID pointer.
+            let profile = unsafe { *rguidprofile };
+            if profile != PROFILE_SHANJIE && profile != GUID::zeroed() {
+                return Err(Error::from_hresult(E_INVALIDARG));
+            }
+            launch_settings()
         })
     }
 }

@@ -20,7 +20,7 @@ use crate::pipeio::{self, Pipe, ERR_BAD_DATA, ERR_TIMEOUT};
 use crate::poll::{Asked, Late, Seq, POLL_MS};
 use crate::timing::{self, pass};
 use crate::token::{self, Facts};
-use shanjie_win_proto::{self as proto, ClientMsg, Key, Out, PollResult, ServerMsg};
+use shanjie_win_proto::{self as proto, ClientConfig, ClientMsg, Key, Out, PollResult, ServerMsg};
 use std::cell::RefCell;
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
@@ -180,9 +180,9 @@ struct Link {
     composing: bool,
     /// The thread timer of the idle check (0: none).
     timer: usize,
-    /// The host engine's key scheme (0 or 1), from this connection's `Welcome`; the only place the text service learns it (docs/spec/windows-tip.md §3.6).
-    scheme: u8,
-    /// The polls of this connection whose answers are still to come after a timeout; gone with the connection.
+    /// The host's latest `ClientConfig` snapshot (from `Welcome` or `T_CONFIG`; WIN-W1 §1.2, W1-05).
+    config: ClientConfig,
+    /// The polls and config refreshes of this connection whose answers are still to come after a timeout; gone with the connection.
     late: Late,
 }
 
@@ -246,9 +246,39 @@ enum Step {
     Answer(ServerMsg),
 }
 
-fn call(link: &mut Link, ctx: u64, k: Key) -> Result<Out, Step> {
+/// Sends `T_GET_CONFIG` on `link` with a 40 ms deadline (`POLL_MS`). Never trips the key circuit breaker.
+/// Returns `true` if the connection remains usable (updated or timed out cleanly before any byte arrived),
+/// or `false` if the stream was cut / malformed / broken and the connection must close.
+fn get_config_on(link: &mut Link) -> bool {
+    let deadline = Instant::now() + Duration::from_millis(POLL_MS);
+    let note = |code: u32| timing::diag_value(timing::EV_IO_FAILED, u64::from(code));
+    let seq = match link.send(&ClientMsg::GetConfig, deadline) {
+        Ok(seq) => seq,
+        Err(e) => {
+            note(e);
+            return false;
+        }
+    };
+    match link.answer_counted(seq, deadline) {
+        Ok(ServerMsg::Config(cfg)) => {
+            link.config = cfg;
+            link.last = Instant::now();
+            true
+        }
+        Ok(m) => {
+            refused(&m);
+            false
+        }
+        Err((code, read)) => {
+            note(code);
+            code == ERR_TIMEOUT && link.late.timed_out(seq, read)
+        }
+    }
+}
+
+fn call(link: &mut Link, ctx: u64, k: Key) -> Result<(Out, bool), Step> {
     let deadline = Instant::now() + REPLY;
-    let seq = link.send(&ClientMsg::Key { ctx, key: k }, deadline).map_err(Step::Write)?;
+    let seq = link.send(&ClientMsg::Key { ctx, key: k, allow_learning: false, left_context: Vec::new() }, deadline).map_err(Step::Write)?;
     let t0 = timing::now_us();
     match link.answer(seq, deadline) {
         Ok(ServerMsg::Out(o)) => {
@@ -256,7 +286,8 @@ fn call(link: &mut Link, ctx: u64, k: Key) -> Result<Out, Step> {
             TIMEOUTS.store(0, Ordering::Release);
             link.last = Instant::now();
             link.composing = !o.preedit.is_empty();
-            Ok(o)
+            let keep = if o.config_gen != link.config.config_gen { get_config_on(link) } else { true };
+            Ok((o, keep))
         }
         Ok(m) => Err(Step::Answer(m)),
         Err(e) => Err(Step::Read(e)),
@@ -278,7 +309,12 @@ pub fn key(ctx: u64, k: Key, composing: bool) -> Reply {
             }
             let Some(link) = slot.as_mut() else { return Reply::Pass };
             match call(link, ctx, k) {
-                Ok(o) => return Reply::Out(o),
+                Ok((o, keep)) => {
+                    if !keep {
+                        *slot = None;
+                    }
+                    return Reply::Out(o);
+                }
                 Err(step) => {
                     *slot = None;
                     match step {
@@ -303,6 +339,22 @@ pub fn key(ctx: u64, k: Key, composing: bool) -> Reply {
         Reply::Pass
     })
     .unwrap_or(Reply::Pass)
+}
+
+/// Refreshes this thread's cached `ClientConfig` from the host if already connected (WIN-W1 §1.2, W1-05).
+/// Called from `OnSetThreadFocus` and `OnSetFocus` when no composition is open. 40 ms timeout; never opens
+/// a new connection, never starts the host, and never trips the key circuit breaker.
+pub fn get_config() {
+    if blocked() {
+        return;
+    }
+    let _ = LINK.try_with(|cell| {
+        let Ok(mut slot) = cell.try_borrow_mut() else { return };
+        let Some(link) = slot.as_mut() else { return };
+        if !get_config_on(link) {
+            *slot = None;
+        }
+    });
 }
 
 /// One poll for the rerank of the composition in `ctx` (docs/spec/windows-tip.md §5.4), from an asynchronous edit session: `acked` is the number of the last snapshot written.
@@ -339,11 +391,16 @@ fn poll_on(link: &mut Link, ctx: u64, acked: u64) -> Asked {
         }
     };
     match link.answer_counted(seq, deadline) {
-        Ok(ServerMsg::Polled(p)) => match p.what {
-            PollResult::Snapshot { snap, out } => Asked::Snapshot { snap, out, pending: p.pending },
-            PollResult::Idle => Asked::Idle { pending: p.pending },
-            PollResult::Running => Asked::Running,
-        },
+        Ok(ServerMsg::Polled(p)) => {
+            if p.config_gen != link.config.config_gen && !get_config_on(link) {
+                return Asked::Failed;
+            }
+            match p.what {
+                PollResult::Snapshot { snap, out } => Asked::Snapshot { snap, out, pending: p.pending },
+                PollResult::Idle => Asked::Idle { pending: p.pending },
+                PollResult::Running => Asked::Running,
+            }
+        }
         Ok(m) => {
             refused(&m);
             Asked::Failed
@@ -384,10 +441,15 @@ pub fn ready() -> bool {
     .unwrap_or(false)
 }
 
-/// The key scheme of this thread's live connection (from its `Welcome`), or `None` when the thread has none (not connected yet, or the link is in use).
-/// Never connects: `OnTestKeyDown` asks this first, and connects only for a key the answer cannot decide (docs/spec/windows-tip.md §3.6).
+/// The key scheme of this thread's live connection (from its `Welcome` or latest `T_CONFIG`), or `None` when not connected.
 pub fn scheme() -> Option<u8> {
-    LINK.try_with(|cell| cell.try_borrow().ok().and_then(|slot| slot.as_ref().map(|l| l.scheme))).ok().flatten()
+    LINK.try_with(|cell| cell.try_borrow().ok().and_then(|slot| slot.as_ref().map(|l| l.config.key_scheme))).ok().flatten()
+}
+
+/// The latest `ClientConfig` cached on this thread's live connection (for W2–W8 consumers).
+#[allow(dead_code)]
+pub fn config() -> Option<ClientConfig> {
+    LINK.try_with(|cell| cell.try_borrow().ok().and_then(|slot| slot.as_ref().map(|l| l.config))).ok().flatten()
 }
 
 /// A message without an answer (`Release`, `Reset`); a failed write closes the connection.
@@ -493,15 +555,15 @@ fn connect(me: &Me) -> Option<Link> {
         passed(pass::SERVER_CHECK);
         return None;
     }
-    let mut link = Link { pipe, seq: 0, last: Instant::now(), composing: false, timer: 0, scheme: 0, late: Late::default() };
+    let mut link = Link { pipe, seq: 0, last: Instant::now(), composing: false, timer: 0, config: ClientConfig::default(), late: Late::default() };
     let deadline = Instant::now() + REPLY;
     // SAFETY: plain queries.
     let (pid, tid) = unsafe { (GetCurrentProcessId(), GetCurrentThreadId()) };
-    let hello = ClientMsg::Hello { build_hash: proto::BUILD_HASH, pid, tid };
+    let hello = ClientMsg::Hello { build_hash: proto::BUILD_HASH, pid, tid, app_id: Vec::new() };
     match link.send(&hello, deadline).and_then(|seq| link.answer(seq, deadline)) {
         // A build hash that differs is allowed (a development build); the timing file has no event for it (numbers only, §5.8).
-        Ok(ServerMsg::Welcome { key_scheme, .. }) => {
-            link.scheme = key_scheme;
+        Ok(ServerMsg::Welcome { config, .. }) => {
+            link.config = config;
             TIMEOUTS.store(0, Ordering::Release);
             ATTEMPTED.store(true, Ordering::Release);
             // SAFETY: a thread timer; its procedure is guarded and this DLL never unloads once `attempted`.
@@ -805,28 +867,35 @@ mod tests {
     fn composition(text: &str, pending: bool) -> super::Out {
         let preedit: Vec<u16> = text.encode_utf16().collect();
         super::Out {
+            config_gen: 0,
             ran: true,
             core_error: false,
             took_over: false,
             handled: true,
             pending,
+            pred_pending: false,
             commit: vec![],
             cursor_utf16: preedit.len() as u32,
             preedit,
             candidate_selected: -1,
             candidate_first: 0,
             candidate_total: 0,
+            candidate_vertical: 0,
+            candidate_columns: 0,
+            english_run_utf16_start: 0,
+            english_run_utf16_len: 0,
+            active_span_utf16_start: 0,
+            active_span_utf16_len: 0,
             candidates: vec![],
         }
     }
 
     fn link(pipe: Pipe) -> super::Link {
-        super::Link { pipe, seq: 0, last: Instant::now(), composing: true, timer: 0, scheme: 0, late: super::Late::default() }
+        super::Link { pipe, seq: 0, last: Instant::now(), composing: true, timer: 0, config: super::ClientConfig::default(), late: super::Late::default() }
     }
 
     /// docs/spec/windows-tip.md §5.6: a poll whose answer has not begun to arrive in 40 ms keeps the connection and is not counted by the circuit breaker; its late answer is
-    /// dropped in front of the next key's answer, whose composition is then the right one. The test server never reads: a new connection numbers its messages
-    /// from 1, so the answers are written ahead with the seqs the client will use.
+    /// dropped in front of the next key's answer, whose composition is then the right one.
     #[test]
     fn a_poll_that_times_out_with_nothing_read_keeps_the_connection_and_its_late_answer_is_dropped() {
         use super::{proto, Asked, ClientMsg, Key, PollResult, ServerMsg};
@@ -838,35 +907,29 @@ mod tests {
         let took = t0.elapsed();
         assert!(took >= Duration::from_millis(35) && took < Duration::from_millis(1000), "the poll has its own short deadline (40 ms)");
         assert!(super::TIMEOUTS.load(std::sync::atomic::Ordering::Acquire) == before, "the circuit breaker does not count a poll");
-        // The host answers the poll (seq 1) late (it had applied a rerank: a snapshot), then the key (seq 2).
-        let late = proto::encode_server(1, &ServerMsg::Polled(proto::Polled { pending: true, what: PollResult::Snapshot { snap: 1, out: composition("我再", true) } })).unwrap();
+        let late = proto::encode_server(1, &ServerMsg::Polled(proto::Polled { config_gen: 0, pending: true, pred_pending: false, what: PollResult::Snapshot { snap: 1, out: composition("我再", true) } })).unwrap();
         server.write_all(&late, soon()).expect("late answer written");
         server.write_all(&proto::encode_server(2, &ServerMsg::Out(composition("我再ㄋ", true))).unwrap(), soon()).expect("key answer written");
         match super::call(&mut l, 7, Key { kind: 1, ch: 's' as u32, modifiers: 0 }) {
-            Ok(o) => assert!(o.preedit == "我再ㄋ".encode_utf16().collect::<Vec<u16>>(), "the key's own answer is taken, the late one dropped"),
-            Err(_) => panic!("the key after a timed-out poll failed"),
+            Ok((o, true)) => assert!(o.preedit == "我再ㄋ".encode_utf16().collect::<Vec<u16>>(), "the key's own answer is taken, the late one dropped"),
+            _ => panic!("the key after a timed-out poll failed"),
         }
-        // The record is used up: one more answer with the old seq is malformed.
         let seq = l.send(&ClientMsg::Release { ctx: 7 }, Instant::now() + Duration::from_secs(1)).expect("write");
         assert!(seq == 3);
         server.write_all(&late, soon()).expect("written");
         assert!(l.answer(seq, Instant::now() + Duration::from_secs(1)).is_err(), "an old seq with nothing owed is malformed");
-        // A new connection starts with no record.
         let (_server2, client2) = pair("late2");
         assert!(matches!(link(client2).late.judge(1, 2), super::Seq::Bad), "the record of late answers does not outlive its connection");
     }
 
-    /// An answer cut off part-way (bytes already taken off the pipe when the deadline passes) closes the connection: the stream no longer stands at a message boundary.
     #[test]
     fn a_poll_whose_answer_is_cut_off_part_way_fails_and_the_connection_is_closed() {
         use super::{proto, Asked, PollResult, ServerMsg, LINK};
-        for cut in [1usize, 4, 17] {
+        for cut in [1usize, 4, 26] {
             let (server, client) = pair(&format!("cut{cut}"));
-            // The first bytes of the answer to the poll (seq 1) are there before it is sent; the rest never comes.
-            let f = proto::encode_server(1, &ServerMsg::Polled(proto::Polled { pending: true, what: PollResult::Running })).unwrap();
-            assert!(f.len() == 18);
+            let f = proto::encode_server(1, &ServerMsg::Polled(proto::Polled { config_gen: 0, pending: true, pred_pending: false, what: PollResult::Running })).unwrap();
+            assert!(f.len() == 27);
             server.write_all(&f[..cut], soon()).expect("part of an answer written");
-            // Through the thread's connection slot, as `tip.rs` asks.
             LINK.with(|cell| *cell.borrow_mut() = Some(link(client)));
             assert!(matches!(super::poll(7, 0), Asked::Failed), "{cut} bytes read, then the deadline: a failure");
             assert!(LINK.with(|cell| cell.borrow().is_none()), "the connection is closed");
@@ -874,16 +937,14 @@ mod tests {
         }
     }
 
-    /// The answers of a poll, and a message of the reserved pushed type.
     #[test]
     fn a_poll_reads_polled_and_nothing_else() {
         use super::{proto, Asked, PollResult, ServerMsg};
         let (server, client) = pair("types");
         let mut l = link(client);
         for (seq, what) in [(1, PollResult::Running), (2, PollResult::Idle), (3, PollResult::Snapshot { snap: 3, out: composition("我再", true) })] {
-            server.write_all(&proto::encode_server(seq, &ServerMsg::Polled(proto::Polled { pending: true, what })).unwrap(), soon()).expect("written");
+            server.write_all(&proto::encode_server(seq, &ServerMsg::Polled(proto::Polled { config_gen: 0, pending: true, pred_pending: false, what })).unwrap(), soon()).expect("written");
         }
-        // A message of the reserved pushed type: malformed since PROTO 4.
         let mut f = proto::encode_server(4, &ServerMsg::Busy).unwrap();
         f[6..8].copy_from_slice(&proto::T_PUSHED.to_le_bytes());
         server.write_all(&f, soon()).expect("written");
@@ -891,5 +952,29 @@ mod tests {
         assert!(matches!(super::poll_on(&mut l, 7, 0), Asked::Idle { pending: true }));
         assert!(matches!(super::poll_on(&mut l, 7, 0), Asked::Snapshot { snap: 3, pending: true, .. }));
         assert!(matches!(super::poll_on(&mut l, 7, 3), Asked::Failed), "T_PUSHED is malformed");
+    }
+
+    /// WIN-W1 §1.2 (W1-05): `config_gen` mismatch on `Out` triggers `T_GET_CONFIG` refresh,
+    /// and a 40 ms timeout on `T_GET_CONFIG` keeps the connection without tripping the key breaker.
+    #[test]
+    fn config_gen_mismatch_refreshes_config_and_timeout_does_not_trip_breaker() {
+        use super::{proto, ClientConfig, Key, ServerMsg};
+        let (server, client) = pair("cfg");
+        let mut l = link(client);
+        assert!(l.config.config_gen == 0 && l.config.key_scheme == 1);
+        // 1. Key answer (seq 1) announces config_gen=2, followed by Config (seq 2) switching key_scheme to 0.
+        let mut out_v2 = composition("你", false);
+        out_v2.config_gen = 2;
+        let cfg_v2 = ClientConfig { config_gen: 2, key_scheme: 0, ..ClientConfig::default() };
+        server.write_all(&proto::encode_server(1, &ServerMsg::Out(out_v2)).unwrap(), soon()).expect("out written");
+        server.write_all(&proto::encode_server(2, &ServerMsg::Config(cfg_v2)).unwrap(), soon()).expect("cfg written");
+        let (o, keep) = super::call(&mut l, 7, Key { kind: 1, ch: 's' as u32, modifiers: 0 }).expect("key call");
+        assert!(keep && o.config_gen == 2);
+        assert!(l.config == cfg_v2 && l.config.key_scheme == 0, "ClientConfig updated on config_gen mismatch");
+
+        // 2. Explicit get_config timeout with 0 bytes read keeps connection and leaves TIMEOUTS untouched.
+        let before = super::TIMEOUTS.load(std::sync::atomic::Ordering::Acquire);
+        assert!(super::get_config_on(&mut l), "0-byte timeout keeps link alive");
+        assert!(super::TIMEOUTS.load(std::sync::atomic::Ordering::Acquire) == before, "circuit breaker not tripped by get_config");
     }
 }

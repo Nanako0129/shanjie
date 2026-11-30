@@ -102,7 +102,7 @@ else {
     if ($installId -cnotmatch '[a-z]') { Fail 'Directory' "the install folder's id $installId has no lower-case letter (a public property can be set from the command line)" }
 }
 $expectedFiles = @(
-    'shanjie_tip.dll', 'shanjie-host.exe', 'LICENSE',
+    'shanjie_tip.dll', 'shanjie-host.exe', 'shanjie-settings.exe', 'LICENSE',
     'data\lexicon\mcbpmf-data.txt', 'data\lexicon\overlay-add.tsv', 'data\lexicon\sandhi-add.tsv', 'data\lexicon\names-add.tsv', 'data\lexicon\lexicon-core.sjlx', 'data\lexicon\demote.tsv',
     'data\lexicon\variant-order.tsv', 'data\lexicon\std-exempt.tsv', 'data\lexicon\rerank-protect.tsv', 'data\lexicon\word-boost.tsv', 'data\lexicon\digits.tsv', 'data\lexicon\mixed-words.tsv',
     'data\packs\acg-add.tsv', 'data\packs\acg-sources.tsv', 'data\packs\acg.json', 'data\packs\it-add.tsv', 'data\packs\it-sources.tsv', 'data\packs\it.json',
@@ -179,22 +179,95 @@ if ($files.ContainsKey('LICENSES\CC-BY-SA-4.0-attribution.txt')) {
 }
 
 # ---- the binaries ----
-Section 'shanjie_tip.dll and shanjie-host.exe'
-foreach ($rel in 'shanjie_tip.dll', 'shanjie-host.exe') {
+Section 'shanjie_tip.dll, shanjie-host.exe and shanjie-settings.exe'
+foreach ($rel in 'shanjie_tip.dll', 'shanjie-host.exe', 'shanjie-settings.exe') {
     if (-not $files.ContainsKey($rel)) { continue }
     $deps = Invoke-Dumpbin '/dependents' $files[$rel]
     $deps | ForEach-Object { Write-Host "  $_" }
     if (-not ($deps -match '(?i)^\s+kernel32\.dll$')) { Fail 'Binaries' "$rel`: no import list read" }
     if ($deps -match '(?i)vcruntime|msvcp|ucrtbase|api-ms-win-crt') { Fail 'Binaries' "$rel imports a C runtime DLL" }
+    if ($deps -match '(?i)delay load') { Fail 'Binaries' "$rel has delay-loaded imports" }
+    $imports = Invoke-Dumpbin '/imports' $files[$rel]
+    if ($imports -match '(?i)delay load') { Fail 'Binaries' "$rel has delay-loaded imports" }
     $exports = Invoke-Dumpbin '/exports' $files[$rel]
     if (-not ($exports -match '\sSjMarkReleaseIds$')) { Fail 'Binaries' "$rel has no SjMarkReleaseIds export (not a release-ids build)" }
     if ($exports -match '\sSjMarkTiming$') { Fail 'Binaries' "$rel exports SjMarkTiming (a timing build)" }
 }
-if ($files.ContainsKey('shanjie-host.exe')) {
-    $headers = Invoke-Dumpbin '/headers' $files['shanjie-host.exe']
+foreach ($rel in 'shanjie-host.exe', 'shanjie-settings.exe') {
+    if (-not $files.ContainsKey($rel)) { continue }
+    $headers = Invoke-Dumpbin '/headers' $files[$rel]
     $sub = @($headers -match 'subsystem \(')
-    Write-Host "  shanjie-host.exe: $($sub -join '; ')"
-    if (-not ($headers -match 'subsystem \(Windows GUI\)')) { Fail 'Binaries' 'shanjie-host.exe is not a windows-subsystem program' }
+    Write-Host "  $rel`: $($sub -join '; ')"
+    if (-not ($headers -match 'subsystem \(Windows GUI\)')) { Fail 'Binaries' "$rel is not a windows-subsystem program" }
+}
+# shanjie-settings.exe embedded RT_MANIFEST ID 1 (W1-06): read via LoadLibraryExW(LOAD_LIBRARY_AS_DATAFILE) + FindResourceW.
+if ($files.ContainsKey('shanjie-settings.exe')) {
+    if (-not ('ShanjieManifestReader' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class ShanjieManifestReader {
+    private const uint LOAD_LIBRARY_AS_DATAFILE = 0x00000002;
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr LoadLibraryExW(string lpLibFileName, IntPtr hFile, uint dwFlags);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool FreeLibrary(IntPtr hModule);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr FindResourceW(IntPtr hModule, IntPtr lpName, IntPtr lpType);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern uint SizeofResource(IntPtr hModule, IntPtr hResInfo);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr LoadResource(IntPtr hModule, IntPtr hResInfo);
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr LockResource(IntPtr hResData);
+    public static byte[] ReadManifestId1(string path) {
+        IntPtr hMod = LoadLibraryExW(path, IntPtr.Zero, LOAD_LIBRARY_AS_DATAFILE);
+        if (hMod == IntPtr.Zero) return null;
+        try {
+            IntPtr hRes = FindResourceW(hMod, new IntPtr(1), new IntPtr(24));
+            if (hRes == IntPtr.Zero) return null;
+            uint size = SizeofResource(hMod, hRes);
+            if (size == 0) return null;
+            IntPtr hData = LoadResource(hMod, hRes);
+            if (hData == IntPtr.Zero) return null;
+            IntPtr ptr = LockResource(hData);
+            if (ptr == IntPtr.Zero) return null;
+            byte[] buf = new byte[size];
+            Marshal.Copy(ptr, buf, 0, (int)size);
+            return buf;
+        } finally {
+            FreeLibrary(hMod);
+        }
+    }
+}
+'@
+    }
+    $mBytes = [ShanjieManifestReader]::ReadManifestId1($files['shanjie-settings.exe'])
+    if (-not $mBytes) {
+        Fail 'Binaries' 'shanjie-settings.exe has no embedded RT_MANIFEST ID 1'
+    } else {
+        try {
+            $mText = [Text.Encoding]::UTF8.GetString($mBytes).TrimStart([char]0xFEFF)
+            [xml]$mXml = $mText
+            $execNodes = @($mXml.SelectNodes("//*[local-name()='requestedExecutionLevel']"))
+            if ($execNodes.Count -ne 1) {
+                Fail 'Binaries' "shanjie-settings.exe manifest has $($execNodes.Count) requestedExecutionLevel element(s), expected 1"
+            } else {
+                $lvl = $execNodes[0].GetAttribute('level')
+                $uia = $execNodes[0].GetAttribute('uiAccess')
+                Write-Host "  shanjie-settings.exe manifest: level=$lvl uiAccess=$uia"
+                if ($lvl -cne 'asInvoker' -or $uia -cne 'false') {
+                    Fail 'Binaries' "shanjie-settings.exe manifest has level='$lvl' uiAccess='$uia', expected asInvoker/false"
+                }
+            }
+            $ccNodes = @($mXml.SelectNodes("//*[local-name()='assemblyIdentity' and @name='Microsoft.Windows.Common-Controls' and @version='6.0.0.0']"))
+            if ($ccNodes.Count -lt 1) {
+                Fail 'Binaries' 'shanjie-settings.exe manifest does not declare Microsoft.Windows.Common-Controls 6.0.0.0'
+            }
+        } catch {
+            Fail 'Binaries' "shanjie-settings.exe manifest XML parse failed: $($_.Exception.Message)"
+        }
+    }
 }
 
 # installer-ca.dll: the only DLL in the Binary table; its static imports in the list; no delay-load; the three exports.

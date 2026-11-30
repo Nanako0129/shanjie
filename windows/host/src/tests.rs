@@ -44,7 +44,7 @@ impl Client {
         // SAFETY: NUL-terminated name.
         let h = unsafe { CreateFileW(PCWSTR(name.as_ptr()), access, FILE_SHARE_MODE(0), None, OPEN_EXISTING, flags, None) }.need("the test pipe opens");
         let mut c = Client { pipe: Pipe::new(h).need("event"), seq: 0 };
-        let m = c.call(&ClientMsg::Hello { build_hash: proto::BUILD_HASH, pid: std::process::id(), tid: 0 });
+        let m = c.call(&ClientMsg::Hello { build_hash: proto::BUILD_HASH, pid: std::process::id(), tid: 0, app_id: vec![] });
         (c, m)
     }
 
@@ -92,7 +92,7 @@ impl Client {
     }
 
     fn keyk(&mut self, ctx: u64, key: Key) -> Out {
-        match self.call(&ClientMsg::Key { ctx, key }) {
+        match self.call(&ClientMsg::Key { ctx, key, allow_learning: false, left_context: vec![] }) {
             ServerMsg::Out(o) => {
                 check(o.ran && !o.core_error && proto::out_ok(&o), "a usable Out");
                 o
@@ -158,28 +158,28 @@ fn the_rerank_comes_back_through_a_poll_and_only_to_its_owner() {
     let until = Instant::now() + Duration::from_secs(60);
     let (id, snap) = loop {
         match a.poll(ctx, 0).1 {
-            Polled { pending: true, what: PollResult::Snapshot { snap, out } } => break (snap, out),
-            Polled { pending: true, what: PollResult::Running } if Instant::now() < until => std::thread::sleep(Duration::from_millis(5)),
+            Polled { pending: true, what: PollResult::Snapshot { snap, out }, .. } => break (snap, out),
+            Polled { pending: true, what: PollResult::Running, .. } if Instant::now() < until => std::thread::sleep(Duration::from_millis(5)),
             _ => fail("A's poll gave neither `running` nor the snapshot"),
         }
     };
     check(proto::snapshot_ok(&snap) && snap.preedit == w("我等一下再過去"), "the snapshot is the reranked composition");
-    // B with A's ctx, and A with another ctx: the fixed answer, the same bytes but for the seq, 18 of them: none of A's text.
+    // B with A's ctx, and A with another ctx: the fixed answer, the same bytes but for the seq, 27 of them (PROTO 5): none of A's text.
     let (fb, pb) = b.poll(ctx, 0);
     let (fa, pa) = a.poll(ctx + 1, id);
-    let fixed = Polled { pending: false, what: PollResult::Idle };
+    let fixed = Polled { config_gen: engine::config_gen(), pending: false, pred_pending: false, what: PollResult::Idle };
     check(pb == fixed && pa == fixed, "a non-owner gets `idle`, flag 0");
-    check(fb.len() == proto::HEADER_LEN + 2 && fa.len() == fb.len() && fb[..8] == fa[..8] && fb[proto::HEADER_LEN..] == fa[proto::HEADER_LEN..], "byte for byte the same but for the seq");
+    check(fb.len() == proto::HEADER_LEN + 11 && fa.len() == fb.len() && fb[..8] == fa[..8] && fb[proto::HEADER_LEN..] == fa[proto::HEADER_LEN..], "byte for byte the same but for the seq");
     // A, with its own ctx, still gets the same snapshot, until it hands the number back.
-    check(matches!(a.poll(ctx, 0).1, Polled { pending: true, what: PollResult::Snapshot { snap: again, out } } if again == id && out == snap), "the same snapshot again");
+    check(matches!(a.poll(ctx, 0).1, Polled { pending: true, what: PollResult::Snapshot { snap: again, out }, .. } if again == id && out == snap), "the same snapshot again");
     check(a.poll(ctx, id).1 == fixed, "confirmed: idle, flag 0");
     let sent = a.keyk(ctx, kind(ENTER));
     check(sent.commit == w("我等一下再過去") && !sent.pending, "Enter sends the reranked text");
 }
 
-/// A client of the protocol before this one (PROTO 3) is told so, and nothing else (docs/spec/windows-tip.md §5.3).
+/// A client of the protocol before this one (PROTO 4) is told so, and nothing else (WIN-W1 §1.2).
 #[test]
-fn a_proto_3_hello_is_refused_with_reason_1() {
+fn a_proto_4_hello_is_refused_with_reason_1() {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
     let name = server_name();
     let access = 0x0000_0001 | 0x0000_0002 | 0x0010_0000 | 0x0002_0000;
@@ -187,8 +187,8 @@ fn a_proto_3_hello_is_refused_with_reason_1() {
     // SAFETY: NUL-terminated name.
     let h = unsafe { CreateFileW(PCWSTR(name.as_ptr()), access, FILE_SHARE_MODE(0), None, OPEN_EXISTING, flags, None) }.need("the test pipe opens");
     let pipe = Pipe::new(h).need("event");
-    let mut hello = proto::encode_client(5, &ClientMsg::Hello { build_hash: proto::BUILD_HASH, pid: std::process::id(), tid: 0 }).need("encode");
-    hello[4..6].copy_from_slice(&3u16.to_le_bytes());
+    let mut hello = proto::encode_client(5, &ClientMsg::Hello { build_hash: proto::BUILD_HASH, pid: std::process::id(), tid: 0, app_id: vec![] }).need("encode");
+    hello[4..6].copy_from_slice(&4u16.to_le_bytes());
     pipe.write_all(&hello, deadline()).need("write");
     let f = pipe.read_frame(deadline()).need("an answer");
     check(proto::decode_server(&f) == Some((5, ServerMsg::Refuse { reason: proto::REFUSE_PROTO })), "Refuse { 1 } with the seq of the Hello");
@@ -727,17 +727,25 @@ fn keys_of(name: &str) -> &'static str {
 fn out_of(s: &Snap) -> Out {
     let open = s.selected >= 0;
     Out {
+        config_gen: 0,
         ran: true,
         core_error: false,
         took_over: false,
         handled: s.handled,
         pending: false,
+        pred_pending: false,
         commit: s.commit.clone(),
         preedit: s.preedit.clone(),
         cursor_utf16: s.cursor,
         candidate_selected: s.selected,
         candidate_first: if open { s.first } else { 0 },
         candidate_total: if open { s.total } else { 0 },
+        candidate_vertical: if open { 1 } else { 0 },
+        candidate_columns: 0,
+        english_run_utf16_start: 0,
+        english_run_utf16_len: 0,
+        active_span_utf16_start: 0,
+        active_span_utf16_len: 0,
         candidates: if open { s.candidates.clone() } else { Vec::new() },
     }
 }
@@ -861,17 +869,172 @@ fn the_key_scheme_value_is_read_as_the_spec_says() {
     }
 }
 
-/// `Welcome` carries the key scheme of the installed engine (the shared server's is 0).
+/// `Welcome` carries the full `ClientConfig` of the installed engine (the shared server's `key_scheme` is 0).
 #[test]
 fn the_welcome_carries_the_scheme_of_the_engine() {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
     let until = Instant::now() + Duration::from_secs(10);
     let _c = loop {
         match Client::hello() {
-            (c, m) if m == ServerMsg::Welcome { build_hash: proto::BUILD_HASH, key_scheme: 0 } => break c,
+            (c, ServerMsg::Welcome { build_hash, config }) if build_hash == proto::BUILD_HASH && config.key_scheme == 0 => break c,
             (_, ServerMsg::Refuse { reason: proto::REFUSE_LIMIT }) if Instant::now() < until => std::thread::sleep(Duration::from_millis(20)),
             _ => fail("the shared server's Welcome says scheme 0"),
         }
     };
     check(engine::key_scheme() == 0, "the installed engine's scheme");
+}
+
+/// WIN-W1 §1.2 / §3.1: `T_GET_CONFIG`, `T_PICK`, `T_SET_ASCII`, `T_PAGE`, and `T_CLEAR_LEARNING` over the pipe.
+#[test]
+fn proto_5_config_and_stubs_work_over_pipe() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut c = Client::welcomed();
+    match c.call(&ClientMsg::GetConfig) {
+        ServerMsg::Config(cfg) => check(cfg == engine::client_config() && cfg.config_gen == engine::config_gen(), "GetConfig returns live ClientConfig"),
+        _ => fail("GetConfig did not return Config"),
+    }
+    for req in [ClientMsg::Pick { ctx: 1, index: 0 }, ClientMsg::SetAscii { ctx: 1, on: true }, ClientMsg::Page { ctx: 1, delta: 1 }, ClientMsg::Page { ctx: 1, delta: -1 }] {
+        match c.call(&req) {
+            ServerMsg::Out(o) => check(o.ran && !o.handled && proto::out_ok(&o), "W1 stub returns valid empty Out"),
+            _ => fail("W1 stub did not return Out"),
+        }
+    }
+    // Medium non-AC non-restricted client calling T_CLEAR_LEARNING gets Cleared { ok: false } in W1.
+    check(c.call(&ClientMsg::ClearLearning) == ServerMsg::Cleared { ok: false }, "W1 ClearLearning returns Cleared { ok: false }");
+}
+
+/// WIN-W1 §1.3 / §3.1 (W1-02): a process whose image is not `<install_dir>\shanjie-settings.exe`
+/// calling `T_GET_DIAG` is immediately disconnected with no response.
+#[test]
+fn non_settings_exe_calling_get_diag_is_disconnected_without_reply() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut c = Client::welcomed();
+    c.send(&ClientMsg::GetDiag);
+    check(c.pipe.read_frame(Some(Instant::now() + Duration::from_secs(3))).is_err(), "non-settings client gets no reply and is disconnected");
+}
+
+/// WIN-W1 §1.3 / §3.1 (W1-03): HKCU `REG_LINK` is rejected by `settings_reg::read_settings_from_key`,
+/// falling back safely to defaults instead of following the symlink target.
+#[test]
+fn hkcu_reg_link_is_rejected_and_falls_back_to_defaults() {
+    use crate::settings_reg;
+    use windows::core::w as wide;
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegDeleteTreeW, RegDeleteValueW, RegSetValueExW, HKEY, KEY_READ, KEY_WRITE, REG_DWORD, REG_LINK, REG_OPTION_CREATE_LINK,
+        REG_OPTION_VOLATILE,
+    };
+
+    let pid = std::process::id();
+    let hkcu = settings_reg::open_hkcu(KEY_READ | KEY_WRITE).need("RegOpenCurrentUser");
+    let target_rel = format!(r"Software\shanjie-w1-test-target-{pid}");
+    let link_rel = format!(r"Software\shanjie-w1-test-link-{pid}");
+    let target_w: Vec<u16> = target_rel.encode_utf16().chain([0]).collect();
+    let link_w: Vec<u16> = link_rel.encode_utf16().chain([0]).collect();
+
+    // Create volatile target key with KeyScheme = 0 (non-default).
+    let mut h_target = HKEY::default();
+    // SAFETY: NUL-terminated path; closed and deleted below.
+    let rc = unsafe { RegCreateKeyExW(hkcu.0, PCWSTR(target_w.as_ptr()), None, PCWSTR::null(), REG_OPTION_VOLATILE, KEY_WRITE, None, &mut h_target, None) };
+    check(rc == ERROR_SUCCESS, "create volatile target key");
+    let zero = 0u32.to_le_bytes();
+    // SAFETY: valid 4-byte DWORD buffer.
+    check(unsafe { RegSetValueExW(h_target, wide!("KeyScheme"), None, REG_DWORD, Some(&zero)) } == ERROR_SUCCESS, "write KeyScheme=0 on target");
+    // SAFETY: opened above.
+    unsafe {
+        let _ = RegCloseKey(h_target);
+    }
+    // Sanity check: reading target directly returns KeyScheme = 0.
+    check(settings_reg::read_settings_from_key(hkcu.0, &target_rel).settings.key_scheme == 0, "target key reads KeyScheme=0");
+
+    // Create volatile REG_LINK key pointing at the target key under HKCU.
+    let facts = token::process_facts().need("own token");
+    let sid = token::sid_string(&facts.user).need("user sid");
+    let sym_target: Vec<u8> = format!(r"\Registry\User\{sid}\{target_rel}").encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let mut h_link = HKEY::default();
+    // SAFETY: volatile REG_LINK key in current user's HKCU; value deleted and key removed below.
+    let rc_link = unsafe {
+        RegCreateKeyExW(hkcu.0, PCWSTR(link_w.as_ptr()), None, PCWSTR::null(), REG_OPTION_VOLATILE | REG_OPTION_CREATE_LINK, KEY_WRITE, None, &mut h_link, None)
+    };
+    check(rc_link == ERROR_SUCCESS, "create volatile REG_LINK key");
+    // SAFETY: valid UTF-16LE byte slice (no trailing NUL, as required by REG_LINK).
+    let set_rc = unsafe { RegSetValueExW(h_link, wide!("SymbolicLinkValue"), None, REG_LINK, Some(&sym_target)) };
+    check(set_rc == ERROR_SUCCESS, "set SymbolicLinkValue");
+    // Must reject REG_LINK and return default KeyScheme = 1 (NOT 0 from target!).
+    let got = settings_reg::read_settings_from_key(hkcu.0, &link_rel);
+    check(got.settings.key_scheme == 1 && got.key_scheme_source == 2, "REG_LINK rejected and fell back to default KeyScheme=1");
+    // Clean up link safely without following it.
+    // SAFETY: open link handle; deleting SymbolicLinkValue first neutralises the link.
+    unsafe {
+        let _ = RegDeleteValueW(h_link, wide!("SymbolicLinkValue"));
+        let _ = RegCloseKey(h_link);
+        let _ = RegDeleteKeyW(hkcu.0, PCWSTR(link_w.as_ptr()));
+    }
+    // SAFETY: clean up volatile target key.
+    unsafe {
+        let _ = RegDeleteTreeW(hkcu.0, PCWSTR(target_w.as_ptr()));
+    }
+}
+
+/// WIN-W1 §1.3 / §3.1 (W1-04): invalid DWORDs, wrong types, >256 `AppProfiles` entries and invalid names
+/// never crash and clamp cleanly; `ReloadDriver` skips unrelated/no-op diffs without bumping `config_gen`.
+#[test]
+fn hkcu_invalid_values_and_app_profiles_cap_and_diff_noop() {
+    use crate::settings_reg::{self, ReloadDriver};
+    use shanjie_win_proto::settings::Settings;
+    use windows::core::w as wide;
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegSetValueExW, HKEY, KEY_READ, KEY_WRITE, REG_DWORD, REG_OPTION_VOLATILE, REG_SZ};
+
+    let pid = std::process::id();
+    let hkcu = settings_reg::open_hkcu(KEY_READ | KEY_WRITE).need("RegOpenCurrentUser");
+    let base_rel = format!(r"Software\shanjie-w1-test-clamp-{pid}");
+    let app_rel = format!(r"{base_rel}\AppProfiles");
+    let base_w: Vec<u16> = base_rel.encode_utf16().chain([0]).collect();
+    let app_w: Vec<u16> = app_rel.encode_utf16().chain([0]).collect();
+
+    let mut h_base = HKEY::default();
+    let mut h_app = HKEY::default();
+    // SAFETY: volatile test keys under current user's HKCU, deleted below.
+    unsafe {
+        check(RegCreateKeyExW(hkcu.0, PCWSTR(base_w.as_ptr()), None, PCWSTR::null(), REG_OPTION_VOLATILE, KEY_WRITE, None, &mut h_base, None) == ERROR_SUCCESS, "create base");
+        let sz: Vec<u8> = "not-a-dword\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let _ = RegSetValueExW(h_base, wide!("KeyScheme"), None, REG_SZ, Some(&sz));
+        let bad_dw = 999u32.to_le_bytes();
+        let _ = RegSetValueExW(h_base, wide!("RerankLevel"), None, REG_DWORD, Some(&bad_dw));
+        let _ = RegSetValueExW(h_base, wide!("FuzzyFlags"), None, REG_DWORD, Some(&bad_dw));
+        let _ = RegCloseKey(h_base);
+
+        check(RegCreateKeyExW(hkcu.0, PCWSTR(app_w.as_ptr()), None, PCWSTR::null(), REG_OPTION_VOLATILE, KEY_WRITE, None, &mut h_app, None) == ERROR_SUCCESS, "create AppProfiles");
+        let zero = 0u32.to_le_bytes();
+        let _ = RegSetValueExW(h_app, wide!("bad name.exe"), None, REG_DWORD, Some(&zero));
+        let _ = RegSetValueExW(h_app, wide!(".."), None, REG_DWORD, Some(&zero));
+        for i in 0..270u32 {
+            let n: Vec<u16> = format!("App{i:03}.EXE\0").encode_utf16().collect();
+            let v = (i % 2).to_le_bytes();
+            let _ = RegSetValueExW(h_app, PCWSTR(n.as_ptr()), None, REG_DWORD, Some(&v));
+        }
+        let _ = RegCloseKey(h_app);
+    }
+
+    let got = settings_reg::read_settings_from_key(hkcu.0, &base_rel);
+    check(got.settings.key_scheme == 1 && got.key_scheme_source == 2, "wrong-type KeyScheme clamps to default 1");
+    check(got.settings.rerank_level == 1, "out-of-range RerankLevel clamps to default 1");
+    check(got.settings.fuzzy_flags == 0, "out-of-range FuzzyFlags clamps to 0");
+    check(got.settings.app_profiles.len() == shanjie_win_proto::settings::APP_PROFILES_MAX, "AppProfiles capped at 256");
+    check(!got.settings.app_profiles.contains_key("bad name.exe") && !got.settings.app_profiles.contains_key(".."), "invalid names filtered");
+
+    // Clean up volatile key.
+    // SAFETY: our own volatile test key.
+    unsafe {
+        let _ = RegDeleteTreeW(hkcu.0, PCWSTR(base_w.as_ptr()));
+    }
+
+    // ReloadDriver diff no-op: unchanged settings must not bump config_gen.
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    installed();
+    let gen_before = engine::config_gen();
+    let mut driver = ReloadDriver::new(crate::testkit::repo_root().to_path_buf(), None, Settings::default());
+    check(!driver.apply(Settings::default()), "identical settings diff is a no-op");
+    check(engine::config_gen() == gen_before, "config_gen unchanged on no-op diff");
 }
