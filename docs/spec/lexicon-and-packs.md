@@ -25,7 +25,7 @@
 - `names-english.txt`（名單層的英文寫法，§3.1）屬於名單層，但不是解碼的一層：一行一個英文寫法、沒有讀音與標籤欄，編進核心而不是載入的檔，所以沒有缺檔的情況，評測 CLI 的 `--no-names` 也不影響它；只在英文段結束時換大小寫（`docs/spec/english-mixed.md` §4.4）。
 - `mixed-words.tsv`（中英混合詞，`docs/spec/english-mixed.md` §5.7）也不是詞庫的一層：候選清單多一項，解碼器在英文 token 後面把它的列當成一個可以選的詞（`docs/spec/decoder.md` §4.7），Shift＋字母的英文段照它切分、列預測；選用，缺檔或有一列不合規就整張不載入、不回錯誤。
 - 載入分兩部分（`engine::load_lexicon_split`）：
-  - **主詞庫**（`engine::load_lexicon_core`）：基底（`mcbpmf-data.txt`），接著依序 `overlay-add.tsv`、`sandhi-add.tsv`、`names-add.tsv`（評測 CLI 的 `--no-names` 略過名單層），套異體排序表。每一層依序串流餵給 `Builder`（`feed_base_line`／`feed_overlay_line`，層別 `OverlayLayer`），單趟用 64 KiB 的 `BufReader`（`engine::stream_lines`）逐行讀，沒有任何一個檔案的整份文字留在記憶體裡；效果等同依這個順序把各層文字串接成一份，每一段之間補一個換行。讀檔失敗回報的是依這個順序最先壞的檔；壞列與壞基底分數的停止規則照舊：壞基底分數最先回報，壞疊加層列使後面所有層的列都不再餵入（檔案照樣讀完），`OverlayDuplicate` 先於 `BadOverlayRow`。同一個讀音下的所有列最後一起穩定排序（見 §1.3）。建一次、之後不改；引擎之間共用同一份（§1.5）。
+  - **主詞庫**（`engine::load_lexicon_core`）：基底（`mcbpmf-data.txt`），接著依序 `overlay-add.tsv`、`sandhi-add.tsv`、`names-add.tsv`（評測 CLI 的 `--no-names` 略過名單層），套異體排序表。每一層依序串流餵給 `Builder`（`feed_base_line`／`feed_overlay_line`，層別 `OverlayLayer`），單趟用 64 KiB 的 `BufReader`（`engine::stream_lines`）逐行讀，沒有任何一個檔案的整份文字留在記憶體裡；效果等同依這個順序把各層文字串接成一份，每一段之間補一個換行。讀檔失敗回報的是依這個順序最先壞的檔；壞列與壞基底分數的停止規則照舊：壞基底分數最先回報，壞疊加層列使後面所有層的列都不再餵入（檔案照樣讀完），`OverlayDuplicate` 先於 `BadOverlayRow`。同一個讀音下的所有列最後一起穩定排序（見 §1.3）。建一次、之後不改；引擎之間共用同一份（§1.5）。這是 `engine::load_lexicon_core_text`（文字建法）；資料目錄裡有預編譯檔 `lexicon-core.sjlx` 時，`load_lexicon_core` 改成唯讀映射它、驗證、直接當主詞庫用，檔與文字對不上（來源檔大小不同、建檔設定不同、任何一條檢查不成立）是載入失敗，不退回文字建法（格式、驗證與來源選擇在 `docs/spec/lexicon-binary.md`）。評測 CLI 與測試預設走文字建法（`data/lexicon` 裡沒有這個檔），評測 CLI 與重播的 `--lexicon-bin` 強制映射。兩條路建出的主詞庫逐項相同（`docs/spec/lexicon-binary.md` §8）。
   - **詞包層**（`Lexicon::with_layer_parts`）：詞包列（動漫詞包先讀，其餘詞包依 `PACK_FILES` 的順序：動漫、經典台詞、資訊、迷因、美妝；各檔整檔讀進一份暫時的文字，建層之後釋放）、評測專用的 `--extra-overlay` 檔，疊在主詞庫上，查詢時才看（§1.5）。詞包檔不得有 `colloq` 列（§1.2）。
   - 兩部分合起來讀到的詞庫，和把這些文字依序接成一份、同一個讀音下的所有列一起穩定排序（§1.3）建出來的詞庫相同：每個讀音的詞條與分數、每個詞的勝出列、音節（以文字對應）、錯誤的種類與先後都相同（`core/tests/pack_layer.rs`）；不同的只有 §1.5 列的幾處。
 - 一個要求的詞包，檔案不存在時什麼都不貢獻（引擎和沒有它逐位元組相同）；檔案存在卻讀不了或解析失敗是載入失敗。C ABI 與評測 CLI 的差別在 §4.1。
@@ -34,8 +34,8 @@
 
 ### 1.2 檔案格式與解析規則
 
-- 基底：每行 `讀音 詞 分數`，空白分隔、剛好三欄，讀音以 `-` 接音節；以 `#` 或 `_` 開頭的行、欄數不對的行、詞的字數不等於音節數的行略過；分數不是數字回 `BadScore`。
-- 疊加層類（疊加層、變調層、名單層、詞包）：每行 `讀音<TAB>詞<TAB>分數<TAB>標籤`，剛好四欄，沒有標頭、沒有註解行。四欄不足、超過或分數不是數字的列是壞列：解析到它就停；它只在沒有更早的重複列時才被回報（`BadOverlayRow`，只帶那一行的字數）。
+- 基底：每行 `讀音 詞 分數`，空白分隔、剛好三欄，讀音以 `-` 接音節；以 `#` 或 `_` 開頭的行、欄數不對的行、詞的字數不等於音節數的行略過；分數不是有限的數字（含 `NaN`、`inf`）回 `BadScore`。
+- 疊加層類（疊加層、變調層、名單層、詞包）：每行 `讀音<TAB>詞<TAB>分數<TAB>標籤`，剛好四欄，沒有標頭、沒有註解行。四欄不足、超過或分數不是有限的數字（含 `NaN`、`inf`；預編譯檔的驗證也拒絕非有限分數，`docs/spec/lexicon-binary.md` §4.3 第 16 條）的列是壞列：解析到它就停；它只在沒有更早的重複列時才被回報（`BadOverlayRow`，只帶那一行的字數）。
 - 疊加層列接在基底後面：同一個（讀音, 詞）若已出現在更早的列（基底或疊加層），回 `OverlayDuplicate`（只帶詞的字數；同時有好幾個時回檔案順序最前的那一個）；全部沒有列是 `EmptyLexicon`。
 - 錯誤只帶種類與長度，不帶輸入文字（隱私規則見 `docs/spec/privacy.md`）。
 - 標籤是 `colloq` 的列（疊字陰平化的口語讀音，`docs/spec/decoder.md` §8.7；`sandhi-add.tsv` 與 `overlay-add.tsv` 都有）不進上面的詞條，另外存一份：讀音各自排序、同讀音照分數排，只用到它們的音節另外編號（不算詞庫的音節，`has_syllable`、容錯表、單字詞條的判斷都看不到）。只有 `Lexicon::colloq_range`（以及帶開關參數的 `entries_with`、`has_with`、`CappedLexicon::best_lp_with`、`best_lp_delta_with`）讀得到，呼叫的人決定開關：解碼器與引擎在「變調與口語讀音」開著時把它們當成那個讀音的詞條，關掉時等於沒有這些列（`docs/spec/decoder.md` §6.6）。它們的詞照一般規則封頂（§1.4），不參加重複列檢查、異體排序與 `by_word`；字數不等於音節數的列不收。詞包檔不得有 `colloq` 列：詞包層的建構遇到就失敗（`Error::LayerColloqRow`，只帶列號，引擎的載入錯誤指出是哪一個詞包檔的第幾列），整份文字建的詞庫（`Builder`，測試與對照用）照舊收這種列。
@@ -45,8 +45,8 @@
 
 - 每個讀音下的詞依分數由高到低排；同分時基底在前、疊加層依檔案順序、詞包列在最後（依檔案順序）。主詞庫的實作是「先照檔案順序收齊所有列，再對每個讀音各做一次穩定排序」，沒有另外建舊式的對照表；層對它動到的讀音做同一件事（§1.5）。
 - 每個詞字串另有一個「勝出的列」（`by_word`）：同一個詞出現在好幾列時取分數最高的；同分取檔案裡最前面的（嚴格較大才取代）。
-- 建置（`Builder::finish`）照實際數量一次配好完成後的表：`by_word` 的暫存 `winners` 與兩張位元表照不同詞數、`readings` 與 `fkeys` 照讀音數與讀音鍵總長（含常談列的讀音）、`ents` 照主表列數加上常談補位列數、`words` 照常談詞的位元組數，所以建好的 `ents`、`key_pool`、`readings`、`by_word` 容量等於長度（`builder_finish_equals_the_c837ac4f_oracle` 斷言）。原因：macOS 的配置器對超過約 1 MiB 的區塊，釋放之後仍把它算在行程的足跡裡到結束，所以降低尖峰靠的是不留整份文字、不讓表倍增再留下舊區塊，不是提早釋放；以前 `ents` 剛好配滿之後又被 13 筆常談列倍增（8.6 → 17.3 MB）。
-- 主詞庫的結構（`core/src/lib.rs`，`Core`；`Lexicon` 是主詞庫加上可有可無的一層，§1.5）：
+- 建置（`Builder::finish`）照實際數量一次配好完成後的表：`by_word` 的暫存 `winners` 與兩張位元表照不同詞數、`readings` 與 `fkeys` 照讀音數與讀音鍵總長（含常談列的讀音）、`ents` 照主表列數加上常談補位列數、`words` 照常談詞的位元組數，再把它們寫成一份剛好大小的影像（`Core::from_parts`，格式同預編譯檔，`docs/spec/lexicon-binary.md`），建好的主詞庫只留這份影像與解碼到 heap 的小表（`builder_finish_equals_the_c837ac4f_oracle` 斷言影像就是那些表的編碼）。原因：macOS 的配置器對超過約 1 MiB 的區塊，釋放之後仍把它算在行程的足跡裡到結束，所以降低尖峰靠的是不留整份文字、不讓表倍增再留下舊區塊，不是提早釋放；以前 `ents` 剛好配滿之後又被 13 筆常談列倍增（8.6 → 17.3 MB）。
+- 主詞庫的結構（`core/src/lib.rs`，`Core`；`Lexicon` 是主詞庫加上可有可無的一層，§1.5）。`Core` 的表存在一份 `SJLX0001` 影像裡（從文字建的在記憶體、預編譯檔是映射）：`readings`、`ents`、`words`、`by_word`、`colloq`、`overlay_bits` 每次讀一個元素就地以小端序解碼；`syl_ids`／`syl_names`、`key_pool`、`manual`、`variants`、`overlay_extra` 解碼到 heap（`docs/spec/lexicon-binary.md` §5）：
 
 | 欄位 | 內容 |
 |---|---|
@@ -61,11 +61,11 @@
 | `overlay_extra` | 同一種詞、但詞庫丟掉了它的列（`colloq` 列的字數不等於音節數），所以不在 `by_word` 裡：排序的字串陣列，正式資料是空的、不佔堆；`is_overlay_only` 在 `by_word` 找不到時二分搜尋它 |
 
 - 查詢全用二分搜尋：讀音（`&[String]` 每次解碼先轉成編號，不認得的音節是 `u32::MAX`）、詞（依位元組）；由詞反查讀音用 `readings[].start` 的 `partition_point`。有層時先查主詞庫、再查層（§1.5）。
-- 分數維持 `f64`；只用標準函式庫，沒有 `unsafe`、沒有 mmap；資料在執行時從文字檔解析。
+- 分數維持 `f64`；只用標準函式庫。資料在執行時從文字檔解析，或從預編譯檔唯讀映射（`docs/spec/lexicon-binary.md`；新增的 `unsafe` 只有呼叫 `Mapped::open_bounded` 的那一處，查詢路徑上沒有）。
 - 公開的只有 `max_len`、`reading_count()`、`entries(&[String])`、`word_info(&str)` 等讀取函式，欄位都是私有的。`reading_count()`／`reading_syllables(r)` 列舉讀音的順序是主詞庫的讀音在前（依音節編號序列排序）、只有層才有的讀音在後；`CappedLexicon::readings()` 也是。讀它們的地方（預測索引、數字的合法表）不看順序。
 - 記憶體：這個結構落地時量過，載入 50 萬列疊加後的 `shanjie-eval --set dev --limit 302` 峰值常駐記憶體約 87 MB（只載基底約 37 MB）；詞庫之後變大（疊加層約 36 萬列、名單層約 2 千列、詞包再加），這些數字只當量級。
 - ITEM-F2 的量測（Mac、交錯 3 輪、量測時 1 分鐘負載 4.3–5.9，對 F2 之前的 `ae8779ea`）：建詞庫的尖峰（`/usr/bin/time -l shanjie-eval --rows <單列檔>`，不帶 `--lm`，peak memory footprint）84.38／84.13／84.07 MB → 62.83／57.44／57.57 MB（中位數少約 25.3 MiB）；一個引擎常駐（`pack_switch_bench memory data/lexicon data/packs data/lm 31 0 2 shared` 的 `one_engine_mib`）180／180／180 → 151／151／151；載入常談表（`pack_switch_bench phases … 31 5` 的 `load_colloquial` ms_median）152／183／126 → 15.6／13.0／13.1；`new_with_packs` ms_median 216／227／183 → 249／190／224（中位數比 1.04）。同一批對照：只做 c837ac4f 的版本尖峰 78.09／74.94／74.96 MB；另一種做法（建置前多讀一趟只數數量、原地重排、不穩定排序）尖峰 41.2 MB，但 `new_with_packs` 約 310–333 ms（慢約 50%），所以沒有採用。macOS 的配置器不歸還大區塊，這些數字是這個平台的；其他平台沒有量。
-- 驗證：`core/src/tests.rs` 的 `learner_word_score_takes_last_duplicate`、`overlay_duplicate_within_overlay_is_error`、`overlay_bad_rows_report_length_only`（結構改寫不能改變這三個行為）；`core/src/tests.rs` 的 `builder_finish_equals_the_c837ac4f_oracle`（把改前的 `Builder::finish`——`Raw` 版、穩定排序——原樣留成測試用的對照，對正式資料（無詞包與全詞包）與同讀音同分超過 32 列、同詞同分散在不同讀音的合成輸入，逐項比對 `readings`、`key_pool`、`ents`、`words`、`by_word`、`colloq`、`overlay_bits`、`overlay_extra`，錯誤路徑比整個 `Result`，並斷言建好的表沒有多餘容量）、`layered_build_equals_the_joined_text`、`layered_error_order`、`overlay_only_follows_the_layers`；`core/tests/colloquial_overlay_bits.rs` 逐詞比對 `is_overlay_only` 與檔案詞集；`cli/tests/golden.rs` 的 `matches_s1_references_byte_for_byte` 逐位元組比 `eval/golden/s1-dev302.txt`、`s1-dev302-nooverlay.txt`、`s1-overlay-sets.txt`，`unigram.txt` 在 `--no-overlay` 下比對。
+- 驗證：`core/src/tests.rs` 的 `learner_word_score_takes_last_duplicate`、`overlay_duplicate_within_overlay_is_error`、`overlay_bad_rows_report_length_only`（結構改寫不能改變這三個行為）；`core/src/tests.rs` 的 `builder_finish_equals_the_c837ac4f_oracle`（把改前的 `Builder::finish`——`Raw` 版、穩定排序——原樣留成測試用的對照，對正式資料（無詞包與全詞包）與同讀音同分超過 32 列、同詞同分散在不同讀音的合成輸入，逐項比對 `readings`、`key_pool`、`ents`、`words`、`by_word`、`colloq`、`overlay_bits`、`overlay_extra`，錯誤路徑比整個 `Result`，並斷言主詞庫的影像就是那些表的編碼、沒有多餘的位元組）、`layered_build_equals_the_joined_text`、`layered_error_order`、`overlay_only_follows_the_layers`；`core/tests/colloquial_overlay_bits.rs` 逐詞比對 `is_overlay_only` 與檔案詞集；`cli/tests/golden.rs` 的 `matches_s1_references_byte_for_byte` 逐位元組比 `eval/golden/s1-dev302.txt`、`s1-dev302-nooverlay.txt`、`s1-overlay-sets.txt`，`unigram.txt` 在 `--no-overlay` 下比對。
 
 ### 1.4 封頂（只寫與詞包有關的部分）
 
