@@ -45,7 +45,10 @@ use std::sync::{Condvar, Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
 
 /// Owned engine handle; freed on drop (ALWAYS outside the `SHARED` lock).
-pub struct EngineBox(*mut ShanjieEngine);
+pub struct EngineBox {
+    ptr: *mut ShanjieEngine,
+    layout: u8,
+}
 const _: () = {
     fn assert_send<T: Send>() {}
     #[allow(dead_code)]
@@ -58,25 +61,38 @@ const _: () = {
 unsafe impl Send for EngineBox {}
 
 impl EngineBox {
-    /// Wraps a raw handle returned by `load` / `warmed` / `rebuild_from_shared`.
+    /// Wraps a raw handle returned by `load` / `warmed` / `rebuild_from_shared` together with its `layout` (0 or 1).
+    ///
+    /// # Safety
+    /// `p` must be a live, uniquely owned `ShanjieEngine` handle created with `layout.min(1)`.
+    pub unsafe fn from_raw_layout(p: *mut ShanjieEngine, layout: u8) -> Self {
+        Self { ptr: p, layout: layout.min(1) }
+    }
+
+    /// Wraps a raw handle with default layout `0`.
     ///
     /// # Safety
     /// `p` must be a live, uniquely owned `ShanjieEngine` handle from the core C ABI.
+    #[allow(dead_code)]
     pub unsafe fn from_raw(p: *mut ShanjieEngine) -> Self {
-        Self(p)
+        Self { ptr: p, layout: 0 }
     }
 
     pub fn as_ptr(&self) -> *mut ShanjieEngine {
-        self.0
+        self.ptr
+    }
+
+    pub fn layout(&self) -> u8 {
+        self.layout
     }
 }
 
 impl Drop for EngineBox {
     fn drop(&mut self) {
-        if !self.0.is_null() {
+        if !self.ptr.is_null() {
             // SAFETY: uniquely owned handle, freed once outside `SHARED`.
-            unsafe { core_ffi::shanjie_engine_free(self.0) };
-            self.0 = ptr::null_mut();
+            unsafe { core_ffi::shanjie_engine_free(self.ptr) };
+            self.ptr = ptr::null_mut();
             #[cfg(test)]
             probe::ENGINE_FREES.fetch_add(1, Ordering::SeqCst);
         }
@@ -120,10 +136,17 @@ struct Snapshot {
     out: Out,
 }
 
+struct PendingEngine {
+    eng: EngineBox,
+    levels_mask: u8,
+}
+
 pub struct Shared {
     eng: Option<EngineBox>,
+    /// Keyboard layout (`0` or `1`) of the currently installed live `eng` (never reflects a parked `pending_eng`).
+    live_layout: u8,
     /// Rebuilt engine parked while an active composition owns `eng`; promoted at the next idle boundary.
-    pending_eng: Option<EngineBox>,
+    pending_eng: Option<PendingEngine>,
     /// Monotonic counter incremented every time `eng` is replaced, so `catch_up()` detects swaps across `drop(g)`.
     eng_gen: u64,
     owner: Option<Owner>,
@@ -135,13 +158,13 @@ pub struct Shared {
     snap: Option<Snapshot>,
     /// The number of the last snapshot: counts up for the life of the process.
     snaps: u64,
-    /// Current validated HKCU settings.
+    /// Current validated HKCU settings (reflects desired non-rebuild settings even while `pending_eng` is parked).
     settings: Option<Settings>,
     /// Supported rerank strengths bitmask reported by the loaded small model (`0..=7`).
     rerank_levels_mask: u8,
-    /// Monotonic configuration generation; incremented only when `ClientConfig` or W1 engine state changes.
+    /// Monotonic configuration generation; incremented when `ClientConfig` or active engine state changes.
     config_gen: u64,
-    /// Latest wire `ClientConfig` served in `Welcome` and `T_CONFIG`.
+    /// Latest wire `ClientConfig` served in `Welcome` and `T_CONFIG` (`layout` strictly matches live `eng`).
     client_config: ClientConfig,
 }
 
@@ -167,6 +190,7 @@ const DEFAULT_CLIENT_CONFIG: ClientConfig = ClientConfig {
 
 static SHARED: Mutex<Shared> = Mutex::new(Shared {
     eng: None,
+    live_layout: 0,
     pending_eng: None,
     eng_gen: 0,
     owner: None,
@@ -278,24 +302,29 @@ pub fn install_with_settings(e: *mut ShanjieEngine, settings: &Settings) {
     if settings.rerank {
         ensure_rerank_thread();
     }
+    let layout = settings.layout.min(1);
     // SAFETY: `e` is not yet shared with any other thread.
     let levels_mask = unsafe { query_rerank_levels(e) };
-    // SAFETY: uniquely owned handle from `load_with_settings` / `warmed_with_settings`.
-    let eng_box = unsafe { EngineBox::from_raw(e) };
-    let old = {
+    // SAFETY: uniquely owned handle from `load_with_settings` / `warmed_with_settings`, created with `layout`.
+    let eng_box = unsafe { EngineBox::from_raw_layout(e, layout) };
+    let (old, old_pending) = {
         let mut g = lock_wait();
+        let old_pending = g.pending_eng.take().map(|p| p.eng);
+        g.live_layout = layout;
         g.rerank_levels_mask = levels_mask;
         g.config_gen = g.config_gen.wrapping_add(1).max(1);
         g.client_config = settings.to_client_config(g.config_gen, levels_mask, LEARNING_STATUS_UNAVAILABLE);
+        g.client_config.layout = layout;
         g.settings = Some(settings.clone());
         CONFIG_GEN.store(g.config_gen, Ordering::Release);
         KEY_SCHEME.store(g.client_config.key_scheme, Ordering::Release);
         RERANK.store(settings.rerank, Ordering::Release);
         g.eng_gen = g.eng_gen.wrapping_add(1);
-        g.eng.replace(eng_box)
+        (g.eng.replace(eng_box), old_pending)
     };
-    // Old engine (if any, e.g. in tests) dropped strictly OUTSIDE `SHARED`.
+    // Old engines (if any, e.g. in tests) dropped strictly OUTSIDE `SHARED`.
     drop(old);
+    drop(old_pending);
     READY.store(true, Ordering::Release);
 }
 
@@ -305,69 +334,126 @@ pub fn install(e: *mut ShanjieEngine, scheme: u32, rerank: bool) {
     install_with_settings(e, &s);
 }
 
-/// Applies W1-active in-place setters (`KeyScheme`, `DemoteSensitive`, `Rerank`, `RerankLevel`) to a single engine.
+/// Whether `a` and `b` differ in a rebuild-requiring setting (`Packs & 0x1F` or `Layout`).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn affects_rebuild(a: &Settings, b: &Settings) -> bool {
+    active_packs_mask(a) != active_packs_mask(b) || a.layout.min(1) != b.layout.min(1)
+}
+
+/// Whether `a` and `b` differ in any in-place engine setter active in WIN-W7.
+pub(crate) fn affects_in_place_setter(a: &Settings, b: &Settings) -> bool {
+    a.affects_w1_engine_setter(b)
+        || (a.fuzzy_flags & settings::FUZZY_ALL_MASK) != (b.fuzzy_flags & settings::FUZZY_ALL_MASK)
+        || a.tone3_sandhi != b.tone3_sandhi
+        || a.abbreviation != b.abbreviation
+        || a.punct_layout.min(1) != b.punct_layout.min(1)
+        || a.effective_half_punct_mask() != b.effective_half_punct_mask()
+}
+
+/// Whether any WIN-W7-relevant setting (engine setter, rebuild setting, `ClientConfig`, or diagnostics) changed.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn affects_w7_anything(a: &Settings, b: &Settings) -> bool {
+    affects_rebuild(a, b) || affects_in_place_setter(a, b) || a.affects_client_config(b) || a.diag_log != b.diag_log
+}
+
+/// Applies all W7-active in-place setters (`KeyScheme`, `DemoteSensitive`, `Rerank`, `RerankLevel`,
+/// `FuzzyFlags`, `Tone3Sandhi`, `Abbreviation`, `PunctLayout`, `HalfPunct`/`HalfPunctMask`) to a single engine.
 ///
 /// # Safety
 /// `e` is a live engine handle, used exclusively on the calling thread or under `SHARED`.
-unsafe fn apply_w1_setters_raw(e: *mut ShanjieEngine, s: &Settings) -> bool {
+unsafe fn apply_w7_setters_raw(e: *mut ShanjieEngine, s: &Settings) -> bool {
     let scheme = u32::from(s.key_scheme.min(1));
     let demote = u32::from(s.demote_sensitive);
     let rerank = u32::from(s.rerank);
     let level = u32::from(s.rerank_level.min(2));
+    let fuzzy = s.fuzzy_flags & settings::FUZZY_ALL_MASK;
+    let tone3 = u32::from(s.tone3_sandhi);
+    let abbr = u32::from(s.abbreviation);
+    let punct_layout = u32::from(s.punct_layout.min(1));
+    let half_punct = s.effective_half_punct_mask();
     // SAFETY: caller contract; snapshots returned by setters are freed immediately by `snap`.
     unsafe {
         snap(|o| core_ffi::shanjie_engine_set_demote(e, demote, o))
             && snap(|o| core_ffi::shanjie_engine_set_key_scheme(e, scheme, o))
             && snap(|o| core_ffi::shanjie_engine_set_rerank(e, rerank, o))
             && snap(|o| core_ffi::shanjie_engine_set_rerank_level(e, level, o))
+            && snap(|o| core_ffi::shanjie_engine_set_fuzzy(e, fuzzy, o))
+            && snap(|o| core_ffi::shanjie_engine_set_tone3(e, tone3, o))
+            && snap(|o| core_ffi::shanjie_engine_set_abbreviation(e, abbr, o))
+            && snap(|o| core_ffi::shanjie_engine_set_punct_layout(e, punct_layout, o))
+            && snap(|o| core_ffi::shanjie_engine_set_half_punct(e, half_punct, o))
     }
 }
 
-/// Applies only the W1-active in-place setters that differ between `old` and `new` to a single live engine.
+/// Applies only the W7-active in-place setters that differ between `old` and `new` to a single live engine.
 ///
 /// # Safety
 /// `e` is a live engine handle under `SHARED`.
-unsafe fn apply_changed_w1_setters_raw(e: *mut ShanjieEngine, old: &Settings, new: &Settings) {
+unsafe fn apply_changed_w7_setters_raw(e: *mut ShanjieEngine, old: &Settings, new: &Settings) {
     // SAFETY: caller contract; snapshots returned by setters are freed immediately by `snap`.
     unsafe {
         if old.demote_sensitive != new.demote_sensitive {
             let _ = snap(|o| core_ffi::shanjie_engine_set_demote(e, u32::from(new.demote_sensitive), o));
         }
-        if old.key_scheme != new.key_scheme {
+        if old.key_scheme.min(1) != new.key_scheme.min(1) {
             let _ = snap(|o| core_ffi::shanjie_engine_set_key_scheme(e, u32::from(new.key_scheme.min(1)), o));
         }
         if old.rerank != new.rerank {
             let _ = snap(|o| core_ffi::shanjie_engine_set_rerank(e, u32::from(new.rerank), o));
         }
-        if old.rerank_level != new.rerank_level {
+        if old.rerank_level.min(2) != new.rerank_level.min(2) {
             let _ = snap(|o| core_ffi::shanjie_engine_set_rerank_level(e, u32::from(new.rerank_level.min(2)), o));
+        }
+        let old_fuzzy = old.fuzzy_flags & settings::FUZZY_ALL_MASK;
+        let new_fuzzy = new.fuzzy_flags & settings::FUZZY_ALL_MASK;
+        if old_fuzzy != new_fuzzy {
+            let _ = snap(|o| core_ffi::shanjie_engine_set_fuzzy(e, new_fuzzy, o));
+        }
+        if old.tone3_sandhi != new.tone3_sandhi {
+            let _ = snap(|o| core_ffi::shanjie_engine_set_tone3(e, u32::from(new.tone3_sandhi), o));
+        }
+        if old.abbreviation != new.abbreviation {
+            let _ = snap(|o| core_ffi::shanjie_engine_set_abbreviation(e, u32::from(new.abbreviation), o));
+        }
+        if old.punct_layout.min(1) != new.punct_layout.min(1) {
+            let _ = snap(|o| core_ffi::shanjie_engine_set_punct_layout(e, u32::from(new.punct_layout.min(1)), o));
+        }
+        let old_hp = old.effective_half_punct_mask();
+        let new_hp = new.effective_half_punct_mask();
+        if old_hp != new_hp {
+            let _ = snap(|o| core_ffi::shanjie_engine_set_half_punct(e, new_hp, o));
         }
     }
 }
 
-/// Hot-applies non-pack settings changes in place (WIN-W1 §1.3).
+/// Hot-applies non-rebuild settings changes in place (WIN-W1 §1.3, WIN-W7 §1.1).
 /// Starts `rerank_thread` lazily via `Once` when `Rerank` flips `0 -> 1`.
 /// Updates BOTH `g.eng` and `g.pending_eng` (if queued) so a pending swap never reverts settings.
-/// Increments `config_gen` only when `ClientConfig` or W1 engine setters changed.
+/// Invariant (b): `ClientConfig.layout` strictly preserves `g.live_layout` (never changes while `pending_eng` is parked).
+/// Increments `config_gen` only when `ClientConfig` (at `g.live_layout`) or active engine setters changed.
 pub fn apply_settings_in_place(new: &Settings) -> u64 {
     if new.rerank {
         ensure_rerank_thread();
     }
     let mut g = lock_wait();
     let old = g.settings.clone().unwrap_or_default();
-    let setters_changed = old.affects_w1_engine_setter(new);
-    let cfg_changed = old.affects_client_config(new);
+    let setters_changed = affects_in_place_setter(&old, new);
+    let mut next_cfg = new.to_client_config(g.client_config.config_gen, g.rerank_levels_mask, LEARNING_STATUS_UNAVAILABLE);
+    // Invariant (b): `ClientConfig.layout` always reflects the currently installed `g.eng`.
+    next_cfg.layout = g.live_layout;
+    let cfg_changed = next_cfg != g.client_config;
     if !setters_changed && !cfg_changed {
+        g.settings = Some(new.clone());
         return g.config_gen;
     }
     if setters_changed {
         if let Some(eng) = g.eng.as_ref() {
             // SAFETY: live engine under `SHARED`.
-            unsafe { apply_changed_w1_setters_raw(eng.as_ptr(), &old, new) };
+            unsafe { apply_changed_w7_setters_raw(eng.as_ptr(), &old, new) };
         }
         if let Some(pending) = g.pending_eng.as_ref() {
             // SAFETY: live parked engine under `SHARED`.
-            unsafe { apply_changed_w1_setters_raw(pending.as_ptr(), &old, new) };
+            unsafe { apply_changed_w7_setters_raw(pending.eng.as_ptr(), &old, new) };
         }
         if !new.rerank {
             drop(rr().discard());
@@ -375,7 +461,8 @@ pub fn apply_settings_in_place(new: &Settings) -> u64 {
         }
     }
     g.config_gen = g.config_gen.wrapping_add(1).max(1);
-    g.client_config = new.to_client_config(g.config_gen, g.rerank_levels_mask, LEARNING_STATUS_UNAVAILABLE);
+    next_cfg.config_gen = g.config_gen;
+    g.client_config = next_cfg;
     g.settings = Some(new.clone());
     CONFIG_GEN.store(g.config_gen, Ordering::Release);
     KEY_SCHEME.store(g.client_config.key_scheme, Ordering::Release);
@@ -383,25 +470,25 @@ pub fn apply_settings_in_place(new: &Settings) -> u64 {
     g.config_gen
 }
 
-/// Builds a replacement engine from `shared` OUTSIDE the `SHARED` lock (WIN-W1 §1.3, W1-04; WIN-W6).
-/// Uses fixed layout (`0`) and full 5-pack mask (`active_packs_mask(settings) & 0x1F`), then applies all active settings.
+/// Builds a replacement engine from `shared` OUTSIDE the `SHARED` lock (WIN-W1 §1.3, W1-04; WIN-W6; WIN-W7 §1.1).
+/// Uses `settings.layout.min(1)` and full 5-pack mask (`active_packs_mask(settings) & 0x1F`), then applies all W7 settings.
 /// Returns `None` on any failure without affecting the live engine.
 pub fn rebuild_from_shared(shared: &SharedHandle, dir: &Path, settings: &Settings) -> Option<EngineBox> {
     let packs_dir = CString::new(dir.join("data").join("packs").to_str()?).ok()?;
     let packs = active_packs_mask(settings);
+    let layout = settings.layout.min(1);
     let mut e: *mut ShanjieEngine = ptr::null_mut();
     // SAFETY: `shared.0` is a valid `ShanjieShared` used on one thread at a time; `packs_dir` is NUL-terminated.
-    let rc = unsafe { core_ffi::shanjie_engine_new_shared(shared.0, 0, packs_dir.as_ptr(), packs, &mut e) };
+    let rc = unsafe { core_ffi::shanjie_engine_new_shared(shared.0, u32::from(layout), packs_dir.as_ptr(), packs, &mut e) };
     if rc != 0 || e.is_null() {
         return None;
     }
     // SAFETY: uniquely owned fresh engine, not yet installed.
     let ok = unsafe {
         snap(|o| core_ffi::shanjie_engine_set_prediction(e, 0, o))
-            && snap(|o| core_ffi::shanjie_engine_set_abbreviation(e, 0, o))
             && snap(|o| core_ffi::shanjie_engine_set_english(e, 0, o))
             && snap(|o| core_ffi::shanjie_engine_set_candidate_vertical(e, 1, o))
-            && apply_w1_setters_raw(e, settings)
+            && apply_w7_setters_raw(e, settings)
             && core_ffi::shanjie_engine_set_learning(e, 0) == 0
     };
     if !ok {
@@ -409,69 +496,109 @@ pub fn rebuild_from_shared(shared: &SharedHandle, dir: &Path, settings: &Setting
         unsafe { core_ffi::shanjie_engine_free(e) };
         return None;
     }
-    // SAFETY: live, uniquely owned engine handle.
-    Some(unsafe { EngineBox::from_raw(e) })
+    // SAFETY: live, uniquely owned engine handle created with `layout`.
+    Some(unsafe { EngineBox::from_raw_layout(e, layout) })
 }
 
-/// Installs a rebuilt engine non-blockingly (WIN-W1 §1.3, W1-04):
-/// - If `g.owner.is_none()`, swaps into `g.eng` at once and discards rerank/snap state.
-/// - If `g.owner.is_some()`, parks it in `g.pending_eng` (replacing any earlier parked engine).
-/// - Old engine (swapped-out `eng` or superseded `pending_eng`) is ALWAYS dropped AFTER releasing `SHARED`.
+/// Installs a rebuilt engine non-blockingly (WIN-W1 §1.3, WIN-W7 §1.1):
+/// - If `g.owner.is_none() || !g.composing`, swaps into `g.eng` at once, updates `ClientConfig.layout` and `config_gen` atomically, and discards rerank/snap state.
+/// - If `g.owner.is_some() && g.composing`, parks it in `g.pending_eng` (replacing any earlier parked engine) while keeping `ClientConfig.layout` at `g.live_layout`!
+/// - Old engines (swapped-out `eng` or superseded `pending_eng`) are ALWAYS dropped AFTER releasing `SHARED`.
 pub fn install_rebuilt(new_eng: EngineBox, settings: &Settings) -> u64 {
     if settings.rerank {
         ensure_rerank_thread();
     }
     // SAFETY: `new_eng` is uniquely owned before entering `SHARED`.
     let levels_mask = unsafe { query_rerank_levels(new_eng.as_ptr()) };
-    let (config_gen, old_to_drop) = {
+    let new_layout = new_eng.layout();
+    let (config_gen, old_a, old_b) = {
         let mut g = lock_wait();
         let old_settings = g.settings.clone().unwrap_or_default();
-        let old = if g.owner.is_none() || !g.composing {
+        if g.owner.is_none() || !g.composing {
             own(&mut g, None);
+            let old_pending = g.pending_eng.take().map(|p| p.eng);
+            g.live_layout = new_layout;
+            g.rerank_levels_mask = levels_mask;
             g.eng_gen = g.eng_gen.wrapping_add(1);
-            g.eng.replace(new_eng)
+            let old_eng = g.eng.replace(new_eng);
+            g.config_gen = g.config_gen.wrapping_add(1).max(1);
+            g.client_config = settings.to_client_config(g.config_gen, levels_mask, LEARNING_STATUS_UNAVAILABLE);
+            g.client_config.layout = g.live_layout;
+            g.settings = Some(settings.clone());
+            CONFIG_GEN.store(g.config_gen, Ordering::Release);
+            KEY_SCHEME.store(g.client_config.key_scheme, Ordering::Release);
+            RERANK.store(settings.rerank, Ordering::Release);
+            (g.config_gen, old_eng, old_pending)
         } else {
-            // While active composition keeps `g.eng` live, also sync any changed in-place setters onto `g.eng`
-            // so the active engine never diverges from the newly published `g.client_config`.
-            if old_settings.affects_w1_engine_setter(settings) {
+            // While active composition keeps `g.eng` live, sync any changed non-rebuild setters onto `g.eng`
+            // without changing `ClientConfig.layout` (Invariant (b)).
+            let setters_changed = affects_in_place_setter(&old_settings, settings);
+            if setters_changed {
                 if let Some(eng) = g.eng.as_ref() {
                     // SAFETY: live engine under `SHARED`.
-                    unsafe { apply_changed_w1_setters_raw(eng.as_ptr(), &old_settings, settings) };
+                    unsafe { apply_changed_w7_setters_raw(eng.as_ptr(), &old_settings, settings) };
                 }
                 if !settings.rerank {
                     drop(rr().discard());
                     RR_CHANGED.notify_all();
                 }
             }
-            g.pending_eng.replace(new_eng)
-        };
-        g.rerank_levels_mask = levels_mask;
-        g.config_gen = g.config_gen.wrapping_add(1).max(1);
-        g.client_config = settings.to_client_config(g.config_gen, levels_mask, LEARNING_STATUS_UNAVAILABLE);
-        g.settings = Some(settings.clone());
-        CONFIG_GEN.store(g.config_gen, Ordering::Release);
-        KEY_SCHEME.store(g.client_config.key_scheme, Ordering::Release);
-        RERANK.store(settings.rerank, Ordering::Release);
-        (g.config_gen, old)
+            let mut next_cfg = settings.to_client_config(g.client_config.config_gen, g.rerank_levels_mask, LEARNING_STATUS_UNAVAILABLE);
+            next_cfg.layout = g.live_layout;
+            let cfg_changed = next_cfg != g.client_config;
+            if setters_changed || cfg_changed {
+                g.config_gen = g.config_gen.wrapping_add(1).max(1);
+                next_cfg.config_gen = g.config_gen;
+                g.client_config = next_cfg;
+                CONFIG_GEN.store(g.config_gen, Ordering::Release);
+                KEY_SCHEME.store(g.client_config.key_scheme, Ordering::Release);
+                RERANK.store(settings.rerank, Ordering::Release);
+            }
+            g.settings = Some(settings.clone());
+            let old_pending = g.pending_eng.replace(PendingEngine { eng: new_eng, levels_mask }).map(|p| p.eng);
+            (g.config_gen, old_pending, None)
+        }
     };
-    // Drop old engine strictly OUTSIDE `SHARED`.
-    drop(old_to_drop);
+    // Drop old engines strictly OUTSIDE `SHARED`.
+    drop(old_a);
+    drop(old_b);
     config_gen
 }
 
 /// Promotes `g.pending_eng` into `g.eng` when no owner holds an active composition.
+/// Invariant (b): atomically updates `ClientConfig.layout` and `config_gen` inside `SHARED` at the exact swap.
+/// Invariant (c): re-applies the latest `g.settings` non-rebuild setters onto `pending.eng` before swap.
 /// Returns the displaced old engine so the caller drops it strictly AFTER releasing `SHARED`.
 fn promote_pending(g: &mut Shared) -> Option<EngineBox> {
     if g.owner.is_some() {
         return None;
     }
-    let new_eng = g.pending_eng.take()?;
+    let pending = g.pending_eng.take()?;
     g.window = false;
     g.snap = None;
     drop(rr().discard());
     RR_CHANGED.notify_all();
+    let s = g.settings.clone().unwrap_or_default();
+    // SAFETY: `pending.eng` is uniquely owned and being installed under `SHARED`.
+    unsafe {
+        let _ = apply_w7_setters_raw(pending.eng.as_ptr(), &s);
+    }
+    let new_layout = pending.eng.layout();
+    g.live_layout = new_layout;
+    g.rerank_levels_mask = pending.levels_mask;
     g.eng_gen = g.eng_gen.wrapping_add(1);
-    g.eng.replace(new_eng)
+    let old = g.eng.replace(pending.eng);
+    let mut next_cfg = s.to_client_config(g.config_gen, g.rerank_levels_mask, LEARNING_STATUS_UNAVAILABLE);
+    next_cfg.layout = new_layout;
+    if next_cfg != g.client_config {
+        g.config_gen = g.config_gen.wrapping_add(1).max(1);
+        next_cfg.config_gen = g.config_gen;
+        g.client_config = next_cfg;
+        CONFIG_GEN.store(g.config_gen, Ordering::Release);
+        KEY_SCHEME.store(g.client_config.key_scheme, Ordering::Release);
+        RERANK.store(s.rerank, Ordering::Release);
+    }
+    old
 }
 
 // ---- the rerank thread ----
@@ -531,8 +658,9 @@ unsafe fn snap(f: impl FnOnce(*mut *mut ShanjieOutput) -> i32) -> bool {
     rc == 0
 }
 
-/// Loads the engine of `dir/data` using active settings (`KeyScheme`, `DemoteSensitive`, `Rerank`, `RerankLevel`, `Packs & 0x1F`)
-/// while holding W2–W8 settings fixed (`Layout = 0`, `Prediction = 0`, `Abbreviation = 0`, `English = 0`, `CandidateVertical = 1`, `Learning = 0`).
+/// Loads the engine of `dir/data` using all WIN-W6 & WIN-W7 active settings (`Layout`, `KeyScheme`, `DemoteSensitive`,
+/// `Rerank`, `RerankLevel`, `FuzzyFlags`, `Tone3Sandhi`, `Abbreviation`, `PunctLayout`, `HalfPunct`/`HalfPunctMask`, `Packs & 0x1F`)
+/// while holding W2–W8 settings fixed (`Prediction = 0`, `English = 0`, `CandidateVertical = 1`, `Learning = 0`).
 pub fn load_with_settings(dir: &Path, settings: &Settings) -> Option<*mut ShanjieEngine> {
     fn c(p: PathBuf) -> Option<CString> {
         CString::new(p.to_str()?).ok()
@@ -541,20 +669,20 @@ pub fn load_with_settings(dir: &Path, settings: &Settings) -> Option<*mut Shanji
     let (lexicon, packs_dir) = (c(data.join("lexicon"))?, c(data.join("packs"))?);
     let (lm, tiny, colloquial) = (c(data.join("lm").join("bigram.sjlm"))?, c(data.join("lm").join("tinylm.sjtl"))?, c(data.join("lm").join("colloquial.sjlm"))?);
     let packs = active_packs_mask(settings);
+    let layout = u32::from(settings.layout.min(1));
     let mut e: *mut ShanjieEngine = ptr::null_mut();
     // SAFETY: valid NUL-terminated strings and a live handle; freed on the first failing call.
     unsafe {
-        if core_ffi::shanjie_engine_new_packs(lexicon.as_ptr(), 0, packs_dir.as_ptr(), packs, &mut e) != 0 || e.is_null() {
+        if core_ffi::shanjie_engine_new_packs(lexicon.as_ptr(), layout, packs_dir.as_ptr(), packs, &mut e) != 0 || e.is_null() {
             return None;
         }
         let ok = core_ffi::shanjie_engine_load_lm(e, lm.as_ptr()) == 0
             && core_ffi::shanjie_engine_load_tinylm(e, tiny.as_ptr()) == 0
             && core_ffi::shanjie_engine_load_colloquial(e, colloquial.as_ptr()) == 0
             && snap(|o| core_ffi::shanjie_engine_set_prediction(e, 0, o))
-            && snap(|o| core_ffi::shanjie_engine_set_abbreviation(e, 0, o))
             && snap(|o| core_ffi::shanjie_engine_set_english(e, 0, o))
             && snap(|o| core_ffi::shanjie_engine_set_candidate_vertical(e, 1, o))
-            && apply_w1_setters_raw(e, settings)
+            && apply_w7_setters_raw(e, settings)
             && core_ffi::shanjie_engine_set_learning(e, 0) == 0;
         if !ok {
             core_ffi::shanjie_engine_free(e);

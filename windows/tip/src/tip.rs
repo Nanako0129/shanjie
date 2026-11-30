@@ -26,7 +26,7 @@ use crate::timing;
 #[cfg(windows)]
 use crate::token;
 #[cfg(windows)]
-use shanjie_win_proto::Out;
+use shanjie_win_proto::{ClientConfig, Out};
 #[cfg(windows)]
 use std::cell::{Cell, RefCell};
 #[cfg(windows)]
@@ -564,15 +564,15 @@ impl TextService_Impl {
         let Some(k) = map_key(wparam.0 as u32, read_mods(), self.cand_open.get()) else { return Ok(false) };
         let window = self.cand_open.get();
         let composing = self.comp.borrow().is_some() || window;
-        // §3.6: with a composition or a window every mapped key may be eaten. With none, the core's key scheme decides, and the scheme is only what this
-        // connection's `Welcome` said (this DLL never reads the registry). A thread that has no connection yet refuses, without connecting, the keys
-        // both schemes pass on; for any other it connects first and decides with the scheme it then learns.
+        // §3.6: with a composition or a window every mapped key may be eaten. With none, the live `ClientConfig` decides (this DLL never reads the
+        // registry). A thread that has no connection yet refuses, without connecting, only the keys no valid config eats; for any other it connects first
+        // and decides with the `ClientConfig` it then learns.
         let mut eat = if composing {
-            may_eat(0, true, window, &k)
+            may_eat(&ClientConfig::default(), true, window, k)
         } else {
-            match client::scheme() {
-                Some(s) => may_eat(s, false, false, &k),
-                None => may_eat_either(&k),
+            match client::config() {
+                Some(cfg) => may_eat(&cfg, false, false, k),
+                None => may_eat_either(k),
             }
         };
         // §5.4, §5.6: a key that would only pass through must be refused here, not let go in OnKeyDown (an IMM32 host loses it).
@@ -581,8 +581,8 @@ impl TextService_Impl {
                 timing::diag(timing::EV_TEST_UNUSABLE);
                 eat = false;
             } else {
-                // A connection made or replaced just now may belong to a host with another scheme: decide again with the live one.
-                eat = may_eat(client::scheme().unwrap_or(0), false, false, &k);
+                // A connection made or replaced just now may belong to a host with another ClientConfig: decide again with the live one.
+                eat = client::config().is_some_and(|cfg| may_eat(&cfg, false, false, k));
             }
         }
         if eat {

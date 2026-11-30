@@ -442,12 +442,12 @@ pub fn ready() -> bool {
 }
 
 /// The key scheme of this thread's live connection (from its `Welcome` or latest `T_CONFIG`), or `None` when not connected.
+#[allow(dead_code)]
 pub fn scheme() -> Option<u8> {
     LINK.try_with(|cell| cell.try_borrow().ok().and_then(|slot| slot.as_ref().map(|l| l.config.key_scheme))).ok().flatten()
 }
 
 /// The latest `ClientConfig` cached on this thread's live connection (for W2–W8 consumers).
-#[allow(dead_code)]
 pub fn config() -> Option<ClientConfig> {
     LINK.try_with(|cell| cell.try_borrow().ok().and_then(|slot| slot.as_ref().map(|l| l.config))).ok().flatten()
 }

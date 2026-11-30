@@ -231,8 +231,7 @@ impl ReloadDriver {
 
     /// Processes a freshly read `Settings` snapshot. Returns `true` if any active state changed.
     pub fn apply(&mut self, next: Settings) -> bool {
-        let packs_changed = engine::active_packs_mask(&self.current) != engine::active_packs_mask(&next);
-        if !self.current.affects_w1_anything(&next) && !packs_changed {
+        if !engine::affects_w7_anything(&self.current, &next) {
             // Unrelated change (e.g. `Update\*` subkey or unchanged values): do not touch engine or bump config_gen.
             self.current = next;
             return false;
@@ -240,7 +239,8 @@ impl ReloadDriver {
         if self.current.diag_log != next.diag_log {
             diag::set_enabled(next.diag_log);
         }
-        if packs_changed {
+        let rebuild_needed = engine::affects_rebuild(&self.current, &next);
+        if rebuild_needed {
             if let Some(prev) = self.last_rebuild {
                 let elapsed = prev.elapsed();
                 if elapsed < REBUILD_COOLDOWN {
@@ -255,14 +255,15 @@ impl ReloadDriver {
                 self.current = next;
                 return true;
             }
-            // Rebuild failed: preserve existing live engine (never exit the host), keep all 5 old pack bits,
-            // and still apply non-pack settings / ClientConfig updates.
+            // Rebuild failed: preserve existing live engine (never exit the host), keep all 5 old pack bits and layout,
+            // and still apply non-rebuild settings / ClientConfig updates.
             let mut kept = next;
             kept.pack_acg = self.current.pack_acg;
             kept.pack_quotes = self.current.pack_quotes;
             kept.pack_it = self.current.pack_it;
             kept.pack_meme = self.current.pack_meme;
             kept.pack_beauty = self.current.pack_beauty;
+            kept.layout = self.current.layout;
             let gen = engine::apply_settings_in_place(&kept);
             diag::record_settings_reload(gen, kept.key_scheme, kept.rerank, engine::active_packs_mask(&kept), false);
             self.current = kept;
