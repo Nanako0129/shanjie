@@ -45,7 +45,7 @@
 
 - 每個讀音下的詞依分數由高到低排；同分時基底在前、疊加層依檔案順序、詞包列在最後（依檔案順序）。主詞庫的實作是「先照檔案順序收齊所有列，再對每個讀音各做一次穩定排序」，沒有另外建舊式的對照表；層對它動到的讀音做同一件事（§1.5）。
 - 每個詞字串另有一個「勝出的列」（`by_word`）：同一個詞出現在好幾列時取分數最高的；同分取檔案裡最前面的（嚴格較大才取代）。
-- 建置（`Builder::finish`）照實際數量一次配好完成後的表：`by_word` 的暫存 `winners` 與兩張位元表照不同詞數、`readings` 與 `fkeys` 照讀音數與讀音鍵總長（含常談列的讀音）、`ents` 照主表列數加上常談補位列數、`words` 照常談詞的位元組數，再把它們寫成一份剛好大小的影像（`Core::from_parts`，格式同預編譯檔，`docs/spec/lexicon-binary.md`），建好的主詞庫只留這份影像與解碼到 heap 的小表（`builder_finish_equals_the_c837ac4f_oracle` 斷言影像就是那些表的編碼）。原因：macOS 的配置器對超過約 1 MiB 的區塊，釋放之後仍把它算在行程的足跡裡到結束，所以降低尖峰靠的是不留整份文字、不讓表倍增再留下舊區塊，不是提早釋放；以前 `ents` 剛好配滿之後又被 13 筆常談列倍增（8.6 → 17.3 MB）。
+- 建置（`Builder::finish`）照實際數量一次配好完成後的表：`by_word` 的暫存 `winners` 與兩張位元表照不同詞數、`readings` 與 `fkeys` 照讀音數與讀音鍵總長（含常談列的讀音）、`ents` 照主表列數加上常談補位列數、`words` 照常談詞的位元組數，再把它們寫成一份剛好大小的影像（`Core::from_parts`，格式同預編譯檔，`docs/spec/lexicon-binary.md`；影像先算好總長、一次配好，寫完一段就釋放那張表，不倍增也不最後再縮成一份複本；超過影像上限的文字是載入錯誤 `Error::LexiconCap`），建好的主詞庫只留這份影像與解碼到 heap 的小表（`builder_finish_equals_the_c837ac4f_oracle` 斷言影像就是那些表的編碼）。原因：macOS 的配置器對超過約 1 MiB 的區塊，釋放之後仍把它算在行程的足跡裡到結束，所以降低尖峰靠的是不留整份文字、不讓表倍增再留下舊區塊，不是提早釋放；以前 `ents` 剛好配滿之後又被 13 筆常談列倍增（8.6 → 17.3 MB）。
 - 主詞庫的結構（`core/src/lib.rs`，`Core`；`Lexicon` 是主詞庫加上可有可無的一層，§1.5）。`Core` 的表存在一份 `SJLX0001` 影像裡（從文字建的在記憶體、預編譯檔是映射）：`readings`、`ents`、`words`、`by_word`、`colloq`、`overlay_bits` 每次讀一個元素就地以小端序解碼；`syl_ids`／`syl_names`、`key_pool`、`manual`、`variants`、`overlay_extra` 解碼到 heap（`docs/spec/lexicon-binary.md` §5）：
 
 | 欄位 | 內容 |

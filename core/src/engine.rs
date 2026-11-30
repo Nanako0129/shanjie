@@ -1473,7 +1473,8 @@ pub fn set_lexicon_bin(path: Option<PathBuf>) {
 fn load_lexicon_core(data_dir: &Path, names: bool) -> Result<Lexicon, LoadError> {
     let forced = LEXICON_BIN.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let path = forced.clone().unwrap_or_else(|| data_dir.join(LEXICON_BIN_FILE));
-    if forced.is_none() && matches!(std::fs::metadata(&path), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+    // `symlink_metadata`: only no entry at all means the text route; a dangling link is a file that fails to open.
+    if forced.is_none() && matches!(std::fs::symlink_metadata(&path), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
         return load_lexicon_core_text(data_dir, names);
     }
     let core = crate::lexbin::open(&path, data_dir, names, crate::tone3::neutral_delta(), forced.is_some()).map_err(|e| LoadError::Parse { path, detail: e.to_string() })?;

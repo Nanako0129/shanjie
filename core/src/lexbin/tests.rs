@@ -17,7 +17,7 @@ fn small() -> Lexicon {
 }
 
 fn image_of(l: &Lexicon) -> Vec<u8> {
-    encode(&l.core.to_parts(), &l.core.meta)
+    encode(l.core.to_parts(), &l.core.meta)
 }
 
 fn rehash(b: &mut [u8]) {
@@ -40,7 +40,15 @@ fn parts_case(f: impl FnOnce(&mut CoreParts)) -> Result<(), LexbinError> {
     let l = small();
     let mut p = l.core.to_parts();
     f(&mut p);
-    check_image(&encode(&p, &l.core.meta))
+    check_image(&encode(p, &l.core.meta))
+}
+
+/// `parts_case`, `decode` only: what decoding alone refuses (the caps counted before anything is allocated past them), `validate` not run.
+fn decode_case(f: impl FnOnce(&mut CoreParts)) -> Result<(), LexbinError> {
+    let l = small();
+    let mut p = l.core.to_parts();
+    f(&mut p);
+    decode(CoreBytes::Owned(encode(p, &l.core.meta).into_boxed_slice())).map(|_| ())
 }
 
 fn seg(b: &[u8], i: usize) -> (usize, usize) {
@@ -83,10 +91,10 @@ fn an_image_round_trips_and_the_text_core_passes_the_same_checks() {
     let l = small();
     l.core.validate().unwrap();
     let b = image_of(&l);
-    assert_eq!(encode_unhashed(&l.core.to_parts(), &l.core.meta), l.core.image(), "the text core's own image is the encoding of its tables");
+    assert_eq!(encode_unhashed(l.core.to_parts(), &l.core.meta), l.core.image(), "the text core's own image is the encoding of its tables");
     assert!(l.core.image()[HASH_AT..HASH_AT + 32].iter().all(|&c| c == 0) && b[HEADER_LEN..] == l.core.image()[HEADER_LEN..], "the in-memory image differs from the file's only in the hash");
     let core = parse(CoreBytes::Owned(b.clone().into_boxed_slice())).unwrap();
-    assert_eq!(encode(&core.to_parts(), &core.meta), b, "serialize(parse(f)) == f");
+    assert_eq!(encode(core.to_parts(), &core.meta), b, "serialize(parse(f)) == f");
     let m = Lexicon::over(Arc::new(core));
     for r in 0..l.reading_count() {
         let k: Vec<String> = l.reading_syllables(r).iter().map(|s| s.to_string()).collect();
@@ -126,6 +134,17 @@ fn container_cases() {
     assert_eq!(raw_case(|b| put64(b, at(SEG_WORDS) + 8, u64::MAX)), Err(E::Layout), "a length that overflows");
     assert_eq!(raw_case(|b| put64(b, at(SEG_OVERLAY_EXTRA), u64::MAX - 3)), Err(E::Layout), "an offset past the end");
     assert_eq!(raw_case(|b| b.extend_from_slice(&[0; 8])), Err(E::Layout), "bytes after the last section");
+    // `main_ents` two values long, the sections after it moved by 8: every other part of the layout holds.
+    let main_ents_16 = |b: &mut Vec<u8>| {
+        let (o, l) = seg(b, SEG_MAIN_ENTS);
+        b.splice(o + l..o + l, [0u8; 8]);
+        put64(b, at(SEG_MAIN_ENTS) + 8, 16);
+        for i in SEG_MAIN_ENTS + 1..NSEG {
+            let off = le64(b, at(i));
+            put64(b, at(i), off + 8);
+        }
+    };
+    assert_eq!(raw_case(main_ents_16), Err(E::Layout), "a main_ents section of 16 bytes");
     let (off, len) = seg(&image_of(&small()), SEG_SYL_NAMES);
     assert!((off + len) % 8 != 0, "premise: the syllable names end off an 8-byte boundary");
     assert_eq!(raw_case(|b| b[off + len] = 1), Err(E::Layout), "a padding byte that is not zero");
@@ -154,13 +173,20 @@ fn syllable_cases() {
     // Two equal colloquial names: the second name's bytes made the first's (both 8 bytes).
     let mut p = small().core.to_parts();
     p.colloq_syls.insert("ㄘㄚ˙".into(), s + 1);
-    let mut b = encode(&p, &small().core.meta);
+    let mut b = encode(p, &small().core.meta);
     let off = seg(&b, SEG_COLLOQ_NAMES).0;
     let first = b[off + 4..off + 4 + "ㄗㄚ˙".len()].to_vec();
     assert_eq!(first.len(), "ㄘㄚ˙".len(), "premise: the two names are as long");
     b[off + 8 + first.len()..off + 8 + 2 * first.len()].copy_from_slice(&first);
     rehash(&mut b);
     assert_eq!(check_image(&b), Err(E::ColloqSyls), "a repeated colloquial name");
+    // `MAX_SYLS` names in all, counted while decoding: one more is refused before the names past the cap are read or a map is built.
+    let more = |p: &mut CoreParts, n: usize| p.syl_names.extend((0..n).map(|i| format!("x{i}")));
+    let (s0, c0) = (small().core.syl_names.len(), small().core.colloq_syls.len());
+    assert!(c0 > 0, "premise: the small lexicon has colloquial names");
+    decode_case(|p| more(p, MAX_SYLS - s0 - c0)).unwrap();
+    assert_eq!(decode_case(|p| more(p, MAX_SYLS - s0 + 1)), Err(E::SylNames), "one syllable name past the cap");
+    assert_eq!(decode_case(|p| more(p, MAX_SYLS - s0 - c0 + 1)), Err(E::ColloqSyls), "the colloquial names past the cap");
     // Invariant 7 needs 4,294,967,295 names to break: `validate` compares S + C with u32::MAX in u64, so the sum cannot wrap.
 }
 
@@ -224,7 +250,7 @@ fn keys_are_ordered_by_number_not_by_bytes() {
     // The byte order: the keys of s1 and s256 swapped, so the readings are sorted by bytes there and not by number.
     let (x, y) = (p.readings[a].key_off as usize, p.readings[z].key_off as usize);
     p.key_pool.swap(x, y);
-    assert_eq!(check_image(&encode(&p, &l.core.meta)), Err(LexbinError::KeyOrder));
+    assert_eq!(check_image(&encode(p, &l.core.meta)), Err(LexbinError::KeyOrder));
 }
 
 // ---- D: entries and strings (15-19) ----
@@ -309,6 +335,39 @@ fn bit_extra_variant_and_manual_cases() {
     assert_eq!(parts_case(|p| p.manual.words.push(m("怕", &["ㄅㄚ"]))), Err(E::Manual), "no such entry");
     assert_eq!(parts_case(|p| p.manual.words = vec![m("叭", &["ㄅㄚ"]); MAX_MANUAL + 1]), Err(E::Manual), "too many");
     assert_eq!(raw_case(|b| { let (o, _) = sg(SEG_MANUAL); put32(b, o, 1 << 30); }), Err(E::Manual), "a length past the section");
+    // The string caps hold while decoding, before a reading is split into syllables or a word into characters: a 1 MiB reading of '-' would
+    // otherwise be a million strings.
+    let dashes = |n: usize| vec![String::new(); n + 1];
+    assert_eq!(decode_case(|p| p.manual.words.push((vec!['叭'], dashes(1 << 20)))), Err(E::Manual), "a 1 MiB manual reading");
+    assert_eq!(decode_case(|p| p.manual.words.push((vec!['叭'], dashes(MAX_KEY_LEN)))), Err(E::Manual), "a manual reading of 65 syllables (65 bytes)");
+    assert_eq!(decode_case(|p| p.manual.words.push((vec!['a'; MAX_KEY_LEN + 1], vec!["ㄅㄚ".into()]))), Err(E::Manual), "a manual word of 65 characters");
+    assert_eq!(decode_case(|p| p.manual.words.push((vec!['叭'; 100], vec!["ㄅㄚ".into()]))), Err(E::Manual), "a manual word of 300 bytes");
+    assert_eq!(decode_case(|p| p.variants[0].1.reading = dashes(1 << 20)), Err(E::Variants), "a 1 MiB variant reading");
+    assert_eq!(decode_case(|p| p.variants[0].1.reading = dashes(MAX_KEY_LEN)), Err(E::Variants), "a variant reading of 65 syllables");
+    assert_eq!(decode_case(|p| p.variants[0].1.less = "a".repeat(MAX_WORD_BYTES + 1)), Err(E::Variants), "a variant word past the cap");
+    decode_case(|p| {
+        p.manual.words.push((vec!['叭'; MAX_KEY_LEN], vec!["x".repeat(MAX_SYL_BYTES); MAX_KEY_LEN]));
+        p.variants[0].1.more = "a".repeat(MAX_WORD_BYTES);
+    })
+    .unwrap();
+}
+
+/// docs/spec/lexicon-binary.md §4.3: text past a cap of the image (`manual`, `variants`, `overlay_extra`, the syllable names) builds no core:
+/// an error, never a panic, so the text route never makes a core a file could not hold.
+#[test]
+fn text_past_a_cap_is_an_error() {
+    use crate::Error;
+    let cjk = |i: usize| char::from_u32(0x4e00 + i as u32).unwrap();
+    let n = 4200;
+    let base: String = (0..n).map(|i| format!("ㄅㄚ {} -3\n", cjk(i))).collect::<String>() + "ㄅㄚ 龘 -2\n";
+    let manual: String = (0..n).map(|i| format!("ㄇㄚ\t{}\t-5\tmanual\n", cjk(i))).collect();
+    assert_eq!(Lexicon::parse_layers(&base, &[(&manual, OverlayLayer::Overlay)], None).err(), Some(Error::LexiconCap(LexbinError::Manual)), "4,200 manual rows");
+    let variants: String = (0..n).map(|i| format!("ㄅㄚ\t{}\t龘\tx\n", cjk(i))).collect();
+    assert_eq!(Lexicon::parse_layers(&base, &[], Some(&VariantOrder::parse(&variants).unwrap())).err(), Some(Error::LexiconCap(LexbinError::Variants)), "4,200 variant rows");
+    let extra: String = (0..n).map(|i| format!("ㄇㄚ\t{0}{0}\t-5\tcolloq\n", cjk(i))).collect();
+    assert_eq!(Lexicon::parse_layers(&base, &[(&extra, OverlayLayer::Overlay)], None).err(), Some(Error::LexiconCap(LexbinError::OverlayExtra)), "4,200 overlay_extra words");
+    let syls: String = (0..MAX_SYLS).map(|i| format!("x{i} 八 -3\n")).collect();
+    assert_eq!(Lexicon::parse_layers(&(syls + "ㄅㄚ 八 -3\n"), &[], None).err(), Some(Error::LexiconCap(LexbinError::SylNames)), "MAX_SYLS + 1 syllable names");
 }
 
 // ---- mutations: whatever is accepted is safe to read ----
@@ -378,7 +437,7 @@ fn random_byte_mutations_are_refused_or_safe() {
         if let Ok(core) = parse(CoreBytes::Owned(b.clone().into_boxed_slice())) {
             accepted += 1;
             changed += (b != base) as usize;
-            assert_eq!(encode(&core.to_parts(), &core.meta), b, "an accepted image round trips");
+            assert_eq!(encode(core.to_parts(), &core.meta), b, "an accepted image round trips");
             sweep(&Lexicon::over(Arc::new(core)));
         }
     }
@@ -392,7 +451,8 @@ fn structured_mutations_are_refused_or_safe() {
     let lm = lm();
     let base = image_of(&small());
     let mut rng = Rng(0x5eed_1e8b_0002);
-    let fields: [(usize, usize, usize); 6] = [(SEG_READINGS, 12, 3), (SEG_COLLOQ, 12, 3), (SEG_ENTS, 16, 2), (SEG_BY_WORD, 4, 1), (SEG_KEY_POOL, 4, 1), (SEG_MAIN_ENTS, 8, 1)];
+    // The entries' third field is the low half of the score's bits.
+    let fields: [(usize, usize, usize); 6] = [(SEG_READINGS, 12, 3), (SEG_COLLOQ, 12, 3), (SEG_ENTS, 16, 3), (SEG_BY_WORD, 4, 1), (SEG_KEY_POOL, 4, 1), (SEG_MAIN_ENTS, 8, 1)];
     let (mut accepted, mut changed) = (0, 0);
     for _ in 0..600 {
         let mut b = base.clone();
@@ -401,17 +461,21 @@ fn structured_mutations_are_refused_or_safe() {
         let n = len / size;
         let at = off + rng.below(n) * size + rng.below(nfield) * 4;
         let cur = le32(&b, at);
-        let v = [0, 1, 2, cur.wrapping_sub(1), cur.wrapping_add(1), n as u32, n as u32 + 1, rng.below(64) as u32, u32::MAX, cur][rng.below(10)];
+        // Every mutant changes a byte: a value equal to the current one is drawn again.
+        let mut v = cur;
+        while v == cur {
+            v = [0, 1, 2, cur.wrapping_sub(1), cur.wrapping_add(1), n as u32, n as u32 + 1, rng.below(64) as u32, u32::MAX][rng.below(9)];
+        }
         put32(&mut b, at, v);
         rehash(&mut b);
         if let Ok(core) = parse(CoreBytes::Owned(b.clone().into_boxed_slice())) {
             accepted += 1;
             changed += (b != base) as usize;
-            assert_eq!(encode(&core.to_parts(), &core.meta), b, "an accepted image round trips");
+            assert_eq!(encode(core.to_parts(), &core.meta), b, "an accepted image round trips");
             surface(&Lexicon::over(Arc::new(core)), &lm);
         }
     }
-    assert!(accepted > 0, "the unchanged values at least are accepted");
+    assert!(changed == accepted && accepted > 0, "every accepted mutant changed a byte, and some are accepted");
     println!("lexbin structured mutations: 600 tried, {accepted} accepted, {changed} of them changed");
 }
 
@@ -452,9 +516,15 @@ fn a_stale_file_or_other_settings_are_refused() {
     std::fs::write(d.join("sandhi-add.tsv"), "ㄅㄚ\t捌\t-7\t0\n").unwrap();
     assert!(open(&bin, &d, true, delta, false).is_ok(), "premise: the sizes match");
     assert_eq!(open(&bin, &d, true, delta, true).err(), Some(LexbinError::SourceHash("sandhi-add.tsv")));
-    // Without the file the text route.
+    // Without the file the text route; a dangling link of that name is a file that cannot be opened, not a missing one.
     std::fs::remove_file(&bin).unwrap();
     assert_eq!(crate::engine::load_lexicon_packs_detailed(&d, None).unwrap().0.core_source(), "text");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(d.join("no-such.sjlx"), &bin).unwrap();
+        assert!(crate::engine::load_lexicon_packs_detailed(&d, None).is_err(), "a dangling lexicon-core.sjlx link fails the load");
+        std::fs::remove_file(&bin).unwrap();
+    }
     std::fs::remove_dir_all(&d).unwrap();
 }
 
@@ -474,6 +544,11 @@ fn the_build_replaces_the_file_by_rename() {
     assert_eq!(old.image(), &image[..], "the old mapping still reads its bytes");
     assert_eq!(std::fs::read(&bin).unwrap(), image);
     assert!(std::fs::read_dir(&d).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().contains(".tmp")), "no temporary file left");
+    // A file already at the temporary name is not this write's: the write fails and leaves it alone.
+    let tmp = d.join(format!(".{}.tmp{}", crate::engine::LEXICON_BIN_FILE, std::process::id()));
+    std::fs::write(&tmp, b"someone else's").unwrap();
+    assert!(write_atomic(&bin, &image).is_err());
+    assert_eq!(std::fs::read(&tmp).unwrap(), b"someone else's", "the other file is kept");
     std::fs::remove_dir_all(&d).unwrap();
 }
 
@@ -505,7 +580,7 @@ fn the_shipped_core_mapped_equals_the_core_built_from_the_text() {
     write_atomic(&bin, &image).unwrap();
     let mapped = open(&bin, &dir, true, crate::tone3::neutral_delta(), true).unwrap();
     assert!(mapped.is_mapped());
-    assert_eq!(encode(&mapped.to_parts(), &mapped.meta), image, "serialize(parse(f)) == f");
+    assert_eq!(encode(mapped.to_parts(), &mapped.meta), image, "serialize(parse(f)) == f");
     let (a, b) = (text.core.to_parts(), mapped.to_parts());
     assert_eq!(a.syl_names, b.syl_names);
     assert_eq!(a.syl_ids, b.syl_ids);

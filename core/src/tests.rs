@@ -928,7 +928,7 @@ impl OracleBuilder {
         let found: Vec<(usize, VariantRow)> = variants.map_or(&[][..], |v| &v.rows[..]).iter().filter_map(|(_, v)| Some((core.find(&core.ids(&v.reading))?, v.clone()))).collect();
         core.variants = found;
         core.words.shrink_to_fit();
-        Ok(Lexicon::over(Arc::new(crate::Core::from_parts(core))))
+        Ok(Lexicon::over(Arc::new(crate::Core::from_parts(core)?)))
     }
 }
 
@@ -994,7 +994,7 @@ fn oracle_and_new(base: &str, layers: &[(&str, OverlayLayer)], variants: Option<
 /// and is exactly the image of its tables, `ents` (the colloquial rows counted in), the key pool, the readings and `by_word` among them.
 fn assert_allocated_exactly(l: &Lexicon, what: &str) {
     let l = &*l.core;
-    assert_eq!(l.image(), &lexbin::encode_unhashed(&l.to_parts(), &l.meta)[..], "{what}: image of the tables");
+    assert_eq!(l.image(), &lexbin::encode_unhashed(l.to_parts(), &l.meta)[..], "{what}: image of the tables");
 }
 
 fn assert_oracle_agrees(base: &str, layers: &[(&str, OverlayLayer)], variants: Option<&VariantOrder>, what: &str) -> Result<Lexicon, Error> {

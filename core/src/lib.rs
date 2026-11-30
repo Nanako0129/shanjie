@@ -49,6 +49,9 @@ pub enum Error {
     BadVariantOrder { line: usize },
     /// A row tagged `tone3::COLLOQ_TAG` in the rows of a pack layer (row number from 1, over all the layer's rows): the core holds those rows.
     LayerColloqRow { row: usize },
+    /// The always-on lexicon built from the text exceeds a cap of its `SJLX0001` image (docs/spec/lexicon-binary.md §4.3: the syllable names,
+    /// the manual, variant or `overlay_extra` rows, a manual or variant row's length): the kind of the cap.
+    LexiconCap(lexbin::LexbinError),
 }
 
 impl fmt::Display for Error {
@@ -71,6 +74,7 @@ impl fmt::Display for Error {
             Error::AcceptMismatch { row } => write!(f, "accept file does not match the rows (row {row})"),
             Error::BadVariantOrder { line } => write!(f, "bad variant-order table (line {line})"),
             Error::LayerColloqRow { row } => write!(f, "a colloquial row in the pack rows (row {row}): the packs may not hold them"),
+            Error::LexiconCap(e) => write!(f, "the always-on lexicon exceeds a cap of lexicon-core.sjlx ({e:?})"),
         }
     }
 }
@@ -830,7 +834,7 @@ impl Builder {
         drop(rows);
         let mut core = CoreParts { max_len, syl_ids, syl_names, key_pool: fkeys, readings, ents, words, by_word, manual, variants: Vec::new(), colloq, colloq_syls, main_ents, overlay_bits, overlay_extra: overlay_extra.into_boxed_slice(), base_pool };
         core.variants = variants.map_or(&[][..], |v| &v.rows[..]).iter().filter_map(|(_, v)| Some((core.find(&core.ids(&v.reading))?, v.clone()))).collect();
-        Ok(Lexicon::over(Arc::new(Core::from_parts(core))))
+        Ok(Lexicon::over(Arc::new(Core::from_parts(core)?)))
     }
 }
 
@@ -847,14 +851,15 @@ impl CoreParts {
 }
 
 impl Core {
-    /// The core of `parts`, its tables written into one in-memory image (the text route; no file, no hash checked).
-    fn from_parts(parts: CoreParts) -> Core {
-        let image = lexbin::encode_unhashed(&parts, &lexbin::Meta::default());
+    /// The core of `parts`, its tables written into one in-memory image (the text route; no file, no hash checked). The tables are consumed
+    /// while the image is written (`encode_unhashed`). Text past a cap of the image (`lexbin::decode` counts them) is an error, so the text
+    /// route never builds a core a file could not hold.
+    fn from_parts(parts: CoreParts) -> Result<Core, Error> {
         let max_len = parts.max_len;
-        drop(parts);
-        let core = lexbin::decode(CoreBytes::Owned(image.into_boxed_slice())).expect("an image encoded from the builder's tables decodes");
+        let image = lexbin::encode_unhashed(parts, &lexbin::Meta::default());
+        let core = lexbin::decode(CoreBytes::Owned(image.into_boxed_slice())).map_err(Error::LexiconCap)?;
         debug_assert_eq!(core.max_len, max_len, "the decoded max_len is the builder's");
-        core
+        Ok(core)
     }
     /// Whether the image is a mapped file (`lexicon: source=mmap`) rather than built from the text in memory.
     fn is_mapped(&self) -> bool {

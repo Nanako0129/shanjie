@@ -6,7 +6,7 @@
 
 - **建**：`shanjie-eval lexbin build --out <檔> [--lexicon <資料夾>]`（§7）。用和執行時同一段程式（`engine::load_lexicon_core_text`，名單層開、目前的 neutral delta）從文字建好主詞庫，再寫成檔。
 - **讀**：引擎建主詞庫時（`engine::load_lexicon_core`）資料目錄裡有 `lexicon-core.sjlx` 就映射它（§5）；沒有就照舊從文字建。評測 CLI 與 `shanjie-replay` 的 `--lexicon-bin <檔>` 強制映射指定的檔。
-- 從文字建的主詞庫也存成同一種影像（只在記憶體，`Core::from_parts`；檔頭的雜湊欄位留零，不花時間算），所以兩條路讀表的程式完全相同；差別只在位元組來自配置的記憶體還是映射的檔。
+- 從文字建的主詞庫也存成同一種影像（只在記憶體，`Core::from_parts`；檔頭的雜湊欄位留零，不花時間算），所以兩條路讀表的程式完全相同；差別只在位元組來自配置的記憶體還是映射的檔。影像一次配到最終長度，建置的表邊寫邊釋放（寫完一段就放掉那張表）。文字超過影像的上限（§4.3：音節名個數、`manual`／`variants`／`overlay_extra` 的列數、手動詞與異體列的字串長度）時，文字建法回一般的載入錯誤（`Error::LexiconCap`，帶那一條的錯誤種類），不 panic，也不建出檔案裝不下的主詞庫：兩條路的主詞庫永遠一樣。
 
 ## 2. 檔頭
 
@@ -67,7 +67,7 @@
 
 ### 4.3 不變量與錯誤種類
 
-每條不成立回 `LexbinError` 的一個種類（只帶種類，不帶內容；R2）。上限：檔案 64 MiB（`MAX_FILE`，出貨檔的 2.6 倍）；音節名 32 位元組；鍵長 64；`overlay_extra`、`variants`、`manual` 各 4,096 個（建檔時出貨資料是 0、35、38）。
+每條不成立回 `LexbinError` 的一個種類（只帶種類，不帶內容；R2）。上限：檔案 64 MiB（`MAX_FILE`，出貨檔的 2.6 倍）；音節名 32 位元組；鍵長 64；音節名個數 8,192（`MAX_SYLS`，`syl_names` 與常談音節名合計；設定時出貨資料是 1,417 + 2）；`overlay_extra`、`variants`、`manual` 各 4,096 個（建檔時出貨資料是 0、35、38）；手動詞與異體列的讀音字串 2,112 位元組（`MAX_READING_BYTES`＝64 個 32 位元組的音節名各接一個 `-`；設定時出貨資料最長 74）、讀音最多 64 個音節（`-` 少於 64 個；出貨資料最多 7 個）、詞的字串 256 位元組（`MAX_WORD_BYTES`＝64 個 4 位元組的字；出貨資料最長 21），手動詞最多 64 個字。
 
 | # | 不變量 | 錯誤 |
 |---|---|---|
@@ -99,7 +99,7 @@
 | 26 | `variants`：照表檔列序（建檔與映射都不重排）；讀音索引 < R、列的音節等於那個讀音的鍵；`less ≠ more`，兩個詞都是那個讀音的詞條；(讀音, `less`) 不重複；沒有鏈（沒有一列的 `more` 等於任何一列的 `less`）；重複與鏈用排序過的暫存副本查；≤ 4,096 列 | `Variants` |
 | 27 | `manual`：字數等於音節數、每個音節都是已知的名字、那個讀音下有這個詞條、≤ 4,096 組 | `Manual` |
 
-字串清單的長度超出段、不是 UTF-8、手動詞的字串不是兩個一組，或數量超過第 25–27 條的上限（解碼時就數，超過的部分不配置），在解碼時就回那一段的錯誤種類（第 5、6、25、26、27 條）。音節名的個數只受第 7 條與檔案大小限制。
+字串清單的長度超出段、不是 UTF-8、手動詞的字串不是兩個一組，或數量超過音節名個數與第 25–27 條的上限，或手動詞、異體列的字串超過上面的長度上限，在解碼時就回那一段的錯誤種類（第 5、6、25、26、27 條）。這些上限在解碼時就數、在切音節或切字之前就查，超過的部分不配置，所以解碼配置的記憶體是段長的一個小常數倍，從不由檔裡讀到的計數決定；音節名個數的上限也限住由它建的雜湊表與第一次模糊查詢才建的容錯表。
 
 **位元組序**：小端位元組直接逐位元組比較的順序不等於數值順序（1 的位元組 `01 00 00 00` 排在 256 的 `00 01 00 00` 之後）。所有排序檢查、二分搜尋與層的 gallop 都先解碼再比（`lexbin/tests.rs` 的 `keys_are_ordered_by_number_not_by_bytes`）。
 
@@ -111,16 +111,18 @@
 - **過期與設定**：每次載入（App 也一樣）先比對檔頭記的五個來源檔大小和資料目錄裡的實際大小（五次 `stat`），不同就是詞庫載入失敗（`Stale`），不退回文字建法；檔頭的建檔設定（含不含名單、neutral delta）和這次執行的不同也一樣（`Settings`）。評測 CLI 與重播用 `--lexicon-bin` 時另外重算五個來源檔的 SHA-256 和檔頭比對（`SourceHash`，印出是哪一個檔）；`--lexicon-bin` 和 `--no-names` 一起用直接拒絕，和不同的 `--neutral-delta` 一起用由 `Settings` 拒絕。
 - **App 不重算文字的雜湊**：bundle 裡的 `.sjlx` 與文字由 `scripts/build-app.sh` 同時產生、`scripts/check-app.sh` 核對（§7），執行時只比大小。
 - **來源記錄**：`Lexicon::core_source()`／`Engine::lexicon_source()` 回 `mmap` 或 `text`。評測 CLI、`shanjie-replay` 與 `pack_switch_bench` 在 stderr 印一行 `lexicon: source=mmap` 或 `lexicon: source=text`；摘要行、`--rowstats`、`--picks` 不變。App 不為此改程式，C ABI 不變：要確認 App 走映射，看輸入法行程有沒有映射 bundle 裡的 `lexicon-core.sjlx`（`lsof -p <PID>`）。
-- **分段計時**：`phase-timing` 編譯時，`new_with_packs` 的分段多出 `lexbin_map`、`lexbin_hash`（含檔頭檢查）、`lexbin_decode`、`lexbin_validate`、`lexbin_sources`（來源檔的大小或雜湊）。
+- **分段計時**：`phase-timing` 編譯時，`new_with_packs` 的分段多出 `lexbin_map`、`lexbin_hash`（含檔頭檢查）、`lexbin_decode`、`lexbin_validate`、`lexbin_sources`（來源檔的大小或雜湊）。`pack_switch_bench phases <放了 .sjlx 的資料夾> data/packs data/lm <遮罩> <輪數>` 在 stderr 的 `laps new_with_packs` 那行印出。
+- **資料目錄裡的同名項目**：`lexicon-core.sjlx` 完全不存在才走文字建法；壞掉的符號連結（`symlink_metadata` 看得到、打不開）算載入失敗，不退回文字。
+- **記憶體**（1 列 `shanjie-eval --lm data/lm/bigram.sjlm --profile formal --dev 302 --limit 1`，`/usr/bin/time -l` 的 peak memory footprint，Mac、交錯 3 輪、1 分鐘負載約 3.1，不是閒置窗）：映射 95.6–95.8 MB；文字建法 130.8–131.2 MB；這個格式之前的文字建法（`d3f450ea`）117.7–119.4 MB；影像改成一次配到最終長度、邊寫邊釋放表之前的文字建法（`9b21a6bf`，影像邊寫邊倍增、最後再縮成剛好大小）150.4–150.7 MB。文字建法仍比 `d3f450ea` 高約 12 MB，沒有再拆是哪一段造成的。
 - 封頂後的主詞庫、預測索引與數字合法表的主詞庫部分不在檔裡：它們依賴模型（`load_lm` 之後才有）。`load_lm` 為封頂遮罩仍逐行讀 `overlay-add.tsv` 與 `names-add.tsv`，讀音表仍讀 `mcbpmf-data.txt`，所以四份文字照舊留在 bundle 與安裝資料夾裡。
 
 ## 6. 映射期間的檔案
 
-映射期間檔案不能被原地改寫或截斷（`core/src/mmap.rs` 的既有規則：讀到新結尾之後的頁是 SIGBUS，讀到驗證之後才改的位元組會破壞已驗過的不變量）。App 更新是整個 bundle 以改名換掉；Windows 安裝程式先停常駐程序再換檔；`lexbin build` 一律先寫同資料夾的暫存檔再改名換上，從不開目標檔來寫。使用者自己資料夾裡的那份，同一個使用者的程序本來就能改，和 `bigram.sjlm`、`tinylm.sjtl` 的情況相同。
+映射期間檔案不能被原地改寫或截斷（`core/src/mmap.rs` 的既有規則：讀到新結尾之後的頁是 SIGBUS，讀到驗證之後才改的位元組會破壞已驗過的不變量）。App 更新是整個 bundle 以改名換掉；Windows 安裝程式先停常駐程序再換檔；`lexbin build` 一律先寫同資料夾的暫存檔再改名換上，從不開目標檔來寫。其餘情況程式擋不了，是操作的人的承諾：`--lexicon-bin` 指的任意檔、開發時用 `cp` 蓋過去的那份（`cp` 以 O_TRUNC 原地開舊檔）、引擎執行中被拔掉的外接碟上的資料夾；違反時是 SIGBUS 或讀到驗證之後才變的位元組。使用者自己資料夾裡的那份，同一個使用者的程序本來就能改，和 `bigram.sjlm`、`tinylm.sjtl` 的情況相同。
 
 ## 7. 建檔與打包
 
-- `shanjie-eval lexbin build --out <檔> [--lexicon <資料夾>]`（預設 `data/lexicon`）：建好影像、跑一次 §4.2 的全部檢查（含雜湊），再寫到 `<檔>` 旁邊的 `.<檔名>.tmp<PID>`、`sync`、改名換上；失敗時刪掉暫存檔。
+- `shanjie-eval lexbin build --out <檔> [--lexicon <資料夾>]`（預設 `data/lexicon`）：建好影像、跑一次 §4.2 的全部檢查（含雜湊），再寫到 `<檔>` 旁邊的 `.<檔名>.tmp<PID>`（`create_new`）、`sync`、改名換上；建好暫存檔之後的任何失敗都刪掉它，暫存名已經有別的檔（`create_new` 拒絕）時不碰那個檔、直接失敗。
 - **macOS**：`scripts/build-app.sh` 先 `cargo build --release --locked -p cli --bin shanjie-eval`，把四份文字與 `variant-order.tsv` 複製進 `Contents/Resources` 之後，從那幾份複本建 `Resources/lexicon-core.sjlx`，照現行規則簽章（bundle 的簽章封存它）。`scripts/check-app.sh` 要求這個檔存在，並用同一個評測 CLI 在新的 `mktemp -d` 資料夾從 repo 的 `data/lexicon` 重建一次，和 bundle 裡的逐位元組比對，不同就失敗。CC BY-SA 的署名檔列出它（它由 `overlay-add.tsv` 與 `names-add.tsv` 等建成）。
 - **Windows**：`scripts/windows/build-msi.ps1 binaries` 另外編 `shanjie-eval`（repo 自己的 target 資料夾）並建 `<dir>\bin\lexicon-core.sjlx`（資料，不簽章）；`windows/installer/shanjie.wxs` 把它裝到 `data\lexicon\`；`scripts/windows/check-msi.ps1` 用同一個評測 CLI 從 repo 的 `data\lexicon` 重建並比對雜湊，署名檔的第一段也要列出它。
 - `macos/Tests/ShanjieKitTests/Support.swift` 的資源資料夾也有這個檔（每次測試行程用 `target/release/shanjie-eval` 從 `data/lexicon` 建一次），所以 Swift 測試的引擎和 App 一樣走映射；CI 的 Swift 工作因此先編評測 CLI。
@@ -128,10 +130,11 @@
 ## 8. 測試
 
 - `core/src/lexbin/tests.rs`：
-  - 每條檢查各至少一個壞檔案例（`container_cases`、`syllable_cases`、`key_and_reading_cases`、`entry_cases`、`by_word_cases`、`bit_extra_variant_and_manual_cases`）。除了「內容雜湊不符」那一例，每個案例改完內容後重算雜湊（或從改過的表重新編碼），讓檔案通過雜湊、碰到後面的結構檢查，並斷言回的是上表指定的錯誤種類。第 7 條要四十億個音節名才能違反，只在程式裡以 u64 比較。
+  - 每條檢查各至少一個壞檔案例（`container_cases`、`syllable_cases`、`key_and_reading_cases`、`entry_cases`、`by_word_cases`、`bit_extra_variant_and_manual_cases`）；`main_ents` 段 16 位元組（後面的段跟著移、版面其餘都對）回 `Layout`。解碼時就數的上限（音節名個數剛好 8,192 可以、多一個不行；1 MiB 的 `-` 讀音、65 個音節、65 個字、超過長度的詞）另外只跑 `decode`，斷言解碼本身就拒絕。
+  - 文字超過上限（4,200 列手動詞、4,200 列異體、4,200 個 `overlay_extra` 詞、8,193 個音節名）回 `Error::LexiconCap`，不 panic（`text_past_a_cap_is_an_error`）。除了「內容雜湊不符」那一例，每個案例改完內容後重算雜湊（或從改過的表重新編碼），讓檔案通過雜湊、碰到後面的結構檢查，並斷言回的是上表指定的錯誤種類。第 7 條要四十億個音節名才能違反，只在程式裡以 u64 比較。
   - 往返與文字主詞庫的驗證（`an_image_round_trips_and_the_text_core_passes_the_same_checks`）、位元組序對數值序（`keys_are_ordered_by_number_not_by_bytes`）。
-  - 模糊測試：固定種子，2,000 次隨機改 1–3 個位元（`random_byte_mutations_are_refused_or_safe`）與 600 次照結構改計數、位移、讀音起點、鍵長、`by_word`（`structured_mutations_are_refused_or_safe`），每次重算雜湊；被接受的檔都要往返成立，並跑完整個查詢面（每個讀音的詞條開關常談各一次、每個詞的 `by_word` 查詢、`colloq_range`、音節；結構突變另建封頂主詞庫、預測索引、疊一個詞包的層）不 panic。
-  - 過期與設定（`a_stale_file_or_other_settings_are_refused`）、原子改名（`the_build_replaces_the_file_by_rename`：目標的 inode 改變，舊的映射照讀舊位元組）。
+  - 模糊測試：固定種子，2,000 次隨機改 1–3 個位元（`random_byte_mutations_are_refused_or_safe`）與 600 次照結構改計數、位移、讀音起點、鍵長、`by_word`、詞條分數的低 32 位元（`structured_mutations_are_refused_or_safe`；每次都改到位元組，和原值相同就重抽），每次重算雜湊；被接受的檔都要往返成立，並跑完整個查詢面（每個讀音的詞條開關常談各一次、每個詞的 `by_word` 查詢、`colloq_range`、音節；結構突變另建封頂主詞庫、預測索引、疊一個詞包的層）不 panic。
+  - 過期與設定、壞掉的符號連結（`a_stale_file_or_other_settings_are_refused`）、原子改名（`the_build_replaces_the_file_by_rename`：目標的 inode 改變，舊的映射照讀舊位元組；暫存名已有別的檔時寫入失敗、那個檔留著）。
   - 出貨資料（release）：從文字建的主詞庫與映射的主詞庫逐欄位相同（分數按位元）、表的位元組相同、建兩次相同、往返成立、文字主詞庫過 `validate`（`the_shipped_core_mapped_equals_the_core_built_from_the_text`）。
 - `core/tests/pack_layer.rs`：32 種遮罩的結構比對另跑一份「主詞庫來自映射」（`every_pack_mask_reads_as_the_lexicon_parsed_from_one_text_over_the_mapped_core`），並以 `same_lexicon` 比映射的主詞庫與文字建的主詞庫；文字那一邊斷言來源是 `text`。
 - `cli/tests/lexbin.rs`：`lexbin build` 的檔可重現、`--lexicon-bin` 對不帶的摘要行與 `--rowstats` 逐位元組相同且 stderr 是 `source=mmap`、`--no-names` 與不同的 `--neutral-delta` 被拒絕。

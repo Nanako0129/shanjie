@@ -22,6 +22,14 @@ pub const MAX_MANUAL: usize = 4096;
 /// Invariants 5, 9: the longest syllable name (bytes) and reading key (syllables).
 pub const MAX_SYL_BYTES: usize = 32;
 pub const MAX_KEY_LEN: usize = 64;
+/// Invariants 5-7: the most syllable names, `syl_names` and the colloquial ones together (the shipped data had 1,417 + 2 when this cap was set).
+/// Counted while decoding, so neither the names nor the maps built from them (nor the fuzzy tables built from those) grow past it.
+pub const MAX_SYLS: usize = 8192;
+/// Invariants 26, 27: the longest reading string of a manual or variant row, `MAX_KEY_LEN` names of `MAX_SYL_BYTES` with a `-` after each
+/// (2,112 bytes; the shipped data's longest was 74), and the longest word string of one, `MAX_KEY_LEN` characters of 4 bytes (256 bytes; the
+/// shipped data's longest was 21). Checked while decoding, before a string is split into syllables or characters.
+pub const MAX_READING_BYTES: usize = MAX_KEY_LEN * (MAX_SYL_BYTES + 1);
+pub const MAX_WORD_BYTES: usize = MAX_KEY_LEN * 4;
 
 pub(crate) const HEADER_LEN: usize = 544;
 const TOOL_AT: usize = 16;
@@ -161,49 +169,45 @@ fn put_str(out: &mut Vec<u8>, s: &str) {
 }
 
 /// The image of `parts` with the header `meta`, its content hash filled in (a file's image). The same parts and meta give the same bytes.
-pub(crate) fn encode(parts: &CoreParts, meta: &Meta) -> Vec<u8> {
+pub(crate) fn encode(parts: CoreParts, meta: &Meta) -> Vec<u8> {
     let mut out = encode_unhashed(parts, meta);
     let hash = content_hash(&out);
     out[HASH_AT..HASH_AT + 32].copy_from_slice(&hash);
     out
 }
 
-/// `encode` with the hash field left zero: the image a core built from the text keeps in memory (`Core::from_parts`). Nothing reads it from a
-/// file, so there is no damage for a hash to catch, and the text route does not pay for hashing it.
-pub(crate) fn encode_unhashed(parts: &CoreParts, meta: &Meta) -> Vec<u8> {
-    let mut segs: [Vec<u8>; NSEG] = Default::default();
-    for n in &parts.syl_names {
-        put_str(&mut segs[SEG_SYL_NAMES], n);
-    }
-    let mut colloq_names: Vec<(&String, &u32)> = parts.colloq_syls.iter().collect();
-    colloq_names.sort_by_key(|&(_, &i)| i);
-    for (n, _) in colloq_names {
-        put_str(&mut segs[SEG_COLLOQ_NAMES], n);
-    }
-    segs[SEG_KEY_POOL] = parts.key_pool.iter().flat_map(|k| k.to_le_bytes()).collect();
-    let reading = |r: &Reading| [r.key_off, r.key_len, r.start].into_iter().flat_map(u32::to_le_bytes);
-    segs[SEG_READINGS] = parts.readings.iter().flat_map(reading).collect();
-    segs[SEG_ENTS] = parts.ents.iter().flat_map(|e| e.off.to_le_bytes().into_iter().chain(e.len.to_le_bytes()).chain(e.score.to_bits().to_le_bytes())).collect();
-    segs[SEG_WORDS] = parts.words.as_bytes().to_vec();
-    segs[SEG_BY_WORD] = parts.by_word.iter().flat_map(|k| k.to_le_bytes()).collect();
-    for (w, r) in parts.manual.iter() {
-        put_str(&mut segs[SEG_MANUAL], &w.iter().collect::<String>());
-        put_str(&mut segs[SEG_MANUAL], &r.join("-"));
-    }
-    for (ri, v) in &parts.variants {
-        segs[SEG_VARIANTS].extend_from_slice(&(*ri as u32).to_le_bytes());
-        put_str(&mut segs[SEG_VARIANTS], &v.reading.join("-"));
-        put_str(&mut segs[SEG_VARIANTS], &v.less);
-        put_str(&mut segs[SEG_VARIANTS], &v.more);
-    }
-    segs[SEG_COLLOQ] = parts.colloq.iter().flat_map(reading).collect();
-    segs[SEG_MAIN_ENTS] = (parts.main_ents as u64).to_le_bytes().to_vec();
-    segs[SEG_OVERLAY_BITS] = parts.overlay_bits.iter().flat_map(|k| k.to_le_bytes()).collect();
-    for w in parts.overlay_extra.iter() {
-        put_str(&mut segs[SEG_OVERLAY_EXTRA], w);
-    }
+/// The bytes of `r` joined with `-`.
+fn joined_len(r: &[String]) -> usize {
+    r.iter().map(String::len).sum::<usize>() + r.len().saturating_sub(1)
+}
 
-    let mut out = vec![0u8; HEADER_LEN];
+/// `encode` with the hash field left zero: the image a core built from the text keeps in memory (`Core::from_parts`). Nothing reads it from a
+/// file, so there is no damage for a hash to catch, and the text route does not pay for hashing it. The image is allocated once at its final
+/// length and each table of `parts` is dropped as soon as its section is written, so the tables and the image are never both held whole.
+pub(crate) fn encode_unhashed(parts: CoreParts, meta: &Meta) -> Vec<u8> {
+    let CoreParts { max_len: _, syl_ids, syl_names, key_pool, readings, ents, words, by_word, manual, variants, colloq, colloq_syls, main_ents, overlay_bits, overlay_extra, base_pool } = parts;
+    drop(syl_ids);
+    let mut colloq_names: Vec<(String, u32)> = colloq_syls.into_iter().collect();
+    colloq_names.sort_by_key(|&(_, i)| i);
+    let manual = manual.words;
+    let lens: [usize; NSEG] = [
+        syl_names.iter().map(|n| 4 + n.len()).sum(),
+        colloq_names.iter().map(|(n, _)| 4 + n.len()).sum(),
+        key_pool.len() * 4,
+        readings.len() * 12,
+        ents.len() * 16,
+        words.len(),
+        by_word.len() * 4,
+        manual.iter().map(|(w, r)| 8 + w.iter().map(|c| c.len_utf8()).sum::<usize>() + joined_len(r)).sum(),
+        variants.iter().map(|(_, v)| 16 + joined_len(&v.reading) + v.less.len() + v.more.len()).sum(),
+        colloq.len() * 12,
+        8,
+        overlay_bits.len() * 8,
+        overlay_extra.iter().map(|w| 4 + w.len()).sum(),
+    ];
+    let total = lens.iter().fold(HEADER_LEN, |at, len| at.next_multiple_of(8) + len);
+    let mut out = Vec::with_capacity(total);
+    out.resize(HEADER_LEN, 0);
     out[..8].copy_from_slice(MAGIC);
     out[8..12].copy_from_slice(&VERSION.to_le_bytes());
     let tool = &meta.tool.as_bytes()[..meta.tool.len().min(TOOL_MAX)];
@@ -216,14 +220,65 @@ pub(crate) fn encode_unhashed(parts: &CoreParts, meta: &Meta) -> Vec<u8> {
     }
     out[NAMES_AT..NAMES_AT + 4].copy_from_slice(&(meta.names as u32).to_le_bytes());
     out[DELTA_AT..DELTA_AT + 8].copy_from_slice(&meta.neutral_delta_bits.to_le_bytes());
-    out[BASE_POOL_AT..BASE_POOL_AT + 4].copy_from_slice(&parts.base_pool.to_le_bytes());
-    for (i, seg) in segs.iter().enumerate() {
+    out[BASE_POOL_AT..BASE_POOL_AT + 4].copy_from_slice(&base_pool.to_le_bytes());
+    // Section `i` starts here: the padding to 8, its (offset, length) in the header.
+    let begin = |out: &mut Vec<u8>, i: usize| {
         let off = out.len().next_multiple_of(8);
         out.resize(off, 0);
         out[SEGS_AT + i * 16..SEGS_AT + i * 16 + 8].copy_from_slice(&(off as u64).to_le_bytes());
-        out[SEGS_AT + i * 16 + 8..SEGS_AT + i * 16 + 16].copy_from_slice(&(seg.len() as u64).to_le_bytes());
-        out.extend_from_slice(seg);
+        out[SEGS_AT + i * 16 + 8..SEGS_AT + i * 16 + 16].copy_from_slice(&(lens[i] as u64).to_le_bytes());
+    };
+    let reading = |out: &mut Vec<u8>, r: &Reading| [r.key_off, r.key_len, r.start].iter().for_each(|v| out.extend_from_slice(&v.to_le_bytes()));
+    begin(&mut out, SEG_SYL_NAMES);
+    syl_names.iter().for_each(|n| put_str(&mut out, n));
+    drop(syl_names);
+    begin(&mut out, SEG_COLLOQ_NAMES);
+    colloq_names.iter().for_each(|(n, _)| put_str(&mut out, n));
+    drop(colloq_names);
+    begin(&mut out, SEG_KEY_POOL);
+    key_pool.iter().for_each(|k| out.extend_from_slice(&k.to_le_bytes()));
+    drop(key_pool);
+    begin(&mut out, SEG_READINGS);
+    readings.iter().for_each(|r| reading(&mut out, r));
+    drop(readings);
+    begin(&mut out, SEG_ENTS);
+    for e in &ents {
+        out.extend_from_slice(&e.off.to_le_bytes());
+        out.extend_from_slice(&e.len.to_le_bytes());
+        out.extend_from_slice(&e.score.to_bits().to_le_bytes());
     }
+    drop(ents);
+    begin(&mut out, SEG_WORDS);
+    out.extend_from_slice(words.as_bytes());
+    drop(words);
+    begin(&mut out, SEG_BY_WORD);
+    by_word.iter().for_each(|k| out.extend_from_slice(&k.to_le_bytes()));
+    drop(by_word);
+    begin(&mut out, SEG_MANUAL);
+    for (w, r) in &manual {
+        put_str(&mut out, &w.iter().collect::<String>());
+        put_str(&mut out, &r.join("-"));
+    }
+    drop(manual);
+    begin(&mut out, SEG_VARIANTS);
+    for (ri, v) in &variants {
+        out.extend_from_slice(&(*ri as u32).to_le_bytes());
+        put_str(&mut out, &v.reading.join("-"));
+        put_str(&mut out, &v.less);
+        put_str(&mut out, &v.more);
+    }
+    drop(variants);
+    begin(&mut out, SEG_COLLOQ);
+    colloq.iter().for_each(|r| reading(&mut out, r));
+    drop(colloq);
+    begin(&mut out, SEG_MAIN_ENTS);
+    out.extend_from_slice(&(main_ents as u64).to_le_bytes());
+    begin(&mut out, SEG_OVERLAY_BITS);
+    overlay_bits.iter().for_each(|k| out.extend_from_slice(&k.to_le_bytes()));
+    drop(overlay_bits);
+    begin(&mut out, SEG_OVERLAY_EXTRA);
+    overlay_extra.iter().for_each(|w| put_str(&mut out, w));
+    debug_assert_eq!((out.len(), out.capacity()), (total, total), "the image is exactly the length computed up front");
     out
 }
 
@@ -282,25 +337,41 @@ pub(crate) fn container(b: &[u8]) -> R<[(usize, usize); NSEG]> {
     Ok(segs)
 }
 
-/// The length-prefixed strings of a section; anything that is not a whole number of them, not UTF-8, or more than `max` of them is `err`
-/// (the caps of invariants 25-27 hold before anything is allocated for the strings past them).
-fn strings(b: &[u8], err: LexbinError, max: usize) -> R<Vec<String>> {
+/// One length-prefixed string at `*at` of `b`, at most `max_len` bytes; `*at` moves past it. Anything else (past the end, longer, not UTF-8)
+/// is `err`, and nothing is allocated for a string that is refused.
+fn one_str(b: &[u8], at: &mut usize, err: LexbinError, max_len: usize) -> R<String> {
+    let len = b.get(*at..*at + 4).map(|_| le32(b, *at) as usize).ok_or(err)?;
+    let s = b.get(*at + 4..).and_then(|r| r.get(..len)).filter(|_| len <= max_len).ok_or(err)?;
+    *at += 4 + len;
+    Ok(std::str::from_utf8(s).map_err(|_| err)?.to_string())
+}
+
+/// The length-prefixed strings of a section; anything that is not a whole number of them, not UTF-8, more than `max` of them or one longer than
+/// `max_len` bytes is `err` (the caps hold before anything is allocated for the strings past them).
+fn strings(b: &[u8], err: LexbinError, max: usize, max_len: usize) -> R<Vec<String>> {
     let mut out = Vec::new();
     let mut at = 0;
     while at < b.len() {
         if out.len() >= max {
             return Err(err);
         }
-        let len = b.get(at..at + 4).map(|_| le32(b, at) as usize).ok_or(err)?;
-        let s = b.get(at + 4..).and_then(|r| r.get(..len)).ok_or(err)?;
-        out.push(std::str::from_utf8(s).map_err(|_| err)?.to_string());
-        at += 4 + len;
+        out.push(one_str(b, &mut at, err, max_len)?);
     }
     Ok(out)
 }
 
+/// A reading string of a manual or variant row split into its syllables: at most `MAX_KEY_LEN` of them (counted before splitting).
+fn syls_of(r: &str, err: LexbinError) -> R<Vec<String>> {
+    if r.bytes().filter(|&c| c == b'-').count() >= MAX_KEY_LEN {
+        return Err(err);
+    }
+    Ok(r.split('-').map(String::from).collect())
+}
+
 /// The core of an image: the header and the layout checked (`container`), the heap tables decoded, the large tables located. Neither the hash nor
-/// `Core::validate` is run here (`parse` runs both); nothing here panics on any bytes.
+/// `Core::validate` is run here (`parse` runs both). Nothing here panics on any bytes, and what it allocates is bounded by the caps counted
+/// here (`MAX_SYLS`, the row caps of invariants 25-27, the string lengths of `MAX_READING_BYTES` and `MAX_WORD_BYTES`): a small constant
+/// multiple of the sections' length, never a count read in the image.
 pub(crate) fn decode(bytes: CoreBytes) -> R<Core> {
     let segs = {
         let b = match &bytes {
@@ -315,19 +386,25 @@ pub(crate) fn decode(bytes: CoreBytes) -> R<Core> {
     };
     let sec = |i: usize| &b[segs[i].0..segs[i].0 + segs[i].1];
     let tab = |i: usize| Tab { off: segs[i].0, n: segs[i].1 / ELEM[i] };
-    let syl_names = strings(sec(SEG_SYL_NAMES), LexbinError::SylNames, usize::MAX)?;
-    let colloq_names = strings(sec(SEG_COLLOQ_NAMES), LexbinError::ColloqSyls, usize::MAX)?;
+    let syl_names = strings(sec(SEG_SYL_NAMES), LexbinError::SylNames, MAX_SYLS, usize::MAX)?;
+    let colloq_names = strings(sec(SEG_COLLOQ_NAMES), LexbinError::ColloqSyls, MAX_SYLS - syl_names.len(), usize::MAX)?;
     let syl_ids: HashMap<String, u32> = syl_names.iter().enumerate().map(|(i, n)| (n.clone(), i as u32)).collect();
     let colloq_syls: HashMap<String, u32> = colloq_names.iter().enumerate().map(|(i, n)| (n.clone(), (syl_names.len() + i) as u32)).collect();
     // A repeated name leaves the map shorter than the list: `Core::validate` refuses it (invariants 5, 6).
     let key_pool: Box<[u32]> = sec(SEG_KEY_POOL).chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
     let readings = tab(SEG_READINGS);
     let max_len = (0..readings.n).map(|i| le32(b, readings.off + i * 12 + 4) as usize).max().unwrap_or(0);
-    let manual_strs = strings(sec(SEG_MANUAL), LexbinError::Manual, 2 * MAX_MANUAL)?;
+    let manual_strs = strings(sec(SEG_MANUAL), LexbinError::Manual, 2 * MAX_MANUAL, MAX_READING_BYTES)?;
     if manual_strs.len() % 2 != 0 {
         return Err(LexbinError::Manual);
     }
-    let manual = ManualSet { words: manual_strs.chunks_exact(2).map(|p| (p[0].chars().collect(), p[1].split('-').map(String::from).collect())).collect() };
+    let mut manual = ManualSet { words: Vec::with_capacity(manual_strs.len() / 2) };
+    for p in manual_strs.chunks_exact(2) {
+        if p[0].len() > MAX_WORD_BYTES || p[0].chars().count() > MAX_KEY_LEN {
+            return Err(LexbinError::Manual);
+        }
+        manual.words.push((p[0].chars().collect(), syls_of(&p[1], LexbinError::Manual)?));
+    }
     let mut variants = Vec::new();
     let vb = sec(SEG_VARIANTS);
     let mut at = 0;
@@ -338,20 +415,13 @@ pub(crate) fn decode(bytes: CoreBytes) -> R<Core> {
         }
         let ri = vb.get(at..at + 4).map(|_| le32(vb, at) as usize).ok_or(bad)?;
         at += 4;
-        let mut three = Vec::with_capacity(3);
-        for _ in 0..3 {
-            let len = vb.get(at..at + 4).map(|_| le32(vb, at) as usize).ok_or(bad)?;
-            let s = vb.get(at + 4..).and_then(|r| r.get(..len)).ok_or(bad)?;
-            three.push(std::str::from_utf8(s).map_err(|_| bad)?.to_string());
-            at += 4 + len;
-        }
-        let more = three.pop().unwrap_or_default();
-        let less = three.pop().unwrap_or_default();
-        let reading = three.pop().unwrap_or_default();
-        variants.push((ri, VariantRow { reading: reading.split('-').map(String::from).collect(), less, more }));
+        let reading = syls_of(&one_str(vb, &mut at, bad, MAX_READING_BYTES)?, bad)?;
+        let less = one_str(vb, &mut at, bad, MAX_WORD_BYTES)?;
+        let more = one_str(vb, &mut at, bad, MAX_WORD_BYTES)?;
+        variants.push((ri, VariantRow { reading, less, more }));
     }
     let main_ents = usize::try_from(le64(sec(SEG_MAIN_ENTS), 0)).map_err(|_| LexbinError::Readings)?;
-    let overlay_extra: Box<[Box<str>]> = strings(sec(SEG_OVERLAY_EXTRA), LexbinError::OverlayExtra, MAX_OVERLAY_EXTRA)?.into_iter().map(String::into_boxed_str).collect();
+    let overlay_extra: Box<[Box<str>]> = strings(sec(SEG_OVERLAY_EXTRA), LexbinError::OverlayExtra, MAX_OVERLAY_EXTRA, usize::MAX)?.into_iter().map(String::into_boxed_str).collect();
     let meta = Meta {
         tool: std::str::from_utf8(&b[TOOL_AT..TOOL_AT + le32(b, 12) as usize]).map_err(|_| LexbinError::Header)?.to_string(),
         sources: std::array::from_fn(|i| {
@@ -387,7 +457,7 @@ pub(crate) fn parse(bytes: CoreBytes) -> R<Core> {
     Ok(core)
 }
 
-/// Whether `syls` are all known syllable names: the names of `CoreParts`/`Core::syl_ids`.
+/// Whether `n` has the form of a syllable name (invariant 5): nonempty, at most `MAX_SYL_BYTES`, no `-`, no control character.
 fn name_ok(n: &str) -> bool {
     !n.is_empty() && n.len() <= MAX_SYL_BYTES && !n.contains('-') && !n.chars().any(char::is_control)
 }
@@ -589,9 +659,12 @@ impl Core {
 /// (`names`, `neutral_delta`), the five source files' sizes in `data_dir` (`stat`) and, with `verify_hashes` (the evaluation CLI's
 /// `--lexicon-bin`), their SHA-256. Any difference is an error: never the text route instead.
 pub(crate) fn open(path: &Path, data_dir: &Path, names: bool, neutral_delta: f64, verify_hashes: bool) -> R<Core> {
-    // SAFETY: the file is not rewritten in place or truncated while it is mapped: the App's copy is replaced with the whole bundle, by
-    // rename, and `write_atomic` (the only writer here) renames a new file over it (docs/spec/lexicon-binary.md §6). The mapping is checked
-    // in full (`parse`) before anything reads it, and is unmapped with the last core that holds it.
+    // SAFETY: the file must not be rewritten in place or truncated while it is mapped. The App's copy is replaced with the whole bundle, by
+    // rename, and `write_atomic` (the only writer here) renames a new file over it (docs/spec/lexicon-binary.md §6). Everything else is the
+    // operator's promise, not something this code can enforce: a file given to `--lexicon-bin` (any path), a copy a developer overwrites in
+    // place (`cp` opens the existing file with O_TRUNC), a data folder on a disk that is unplugged while the engine runs. Breaking it is a
+    // SIGBUS on the next read of a page past the new end, or bytes that change after `parse` checked them. The mapping is checked in full
+    // (`parse`) before anything reads it, and is unmapped with the last core that holds it.
     let m = unsafe { crate::mmap::Mapped::open_bounded(path, Some(MAX_FILE)) }.map_err(|e| match e {
         crate::mmap::MapError::Io => LexbinError::Io,
         crate::mmap::MapError::Empty | crate::mmap::MapError::TooLarge => LexbinError::Size,
@@ -628,20 +701,22 @@ pub fn build_image(data_dir: &Path) -> Result<Vec<u8>, String> {
         let text = std::fs::read(data_dir.join(file)).map_err(|e| format!("cannot read {} ({:?})", data_dir.join(file).display(), e.kind()))?;
         meta.sources[i] = (text.len() as u64, crate::eval::sha256(&text));
     }
-    let image = encode(&lex.core.to_parts(), &meta);
+    let image = encode(lex.core.to_parts(), &meta);
     parse(CoreBytes::Owned(image.clone().into_boxed_slice())).map_err(|e| format!("the built image fails its own checks: {e}"))?;
     Ok(image)
 }
 
 /// Writes `image` to `out` by writing a new file in the same folder and renaming it over `out`: `out` itself is never opened for writing
-/// (another process may have it mapped). The new file is removed when anything fails.
+/// (another process may have it mapped). The new file is removed when anything after creating it fails; a file already at the temporary
+/// name (`create_new` refuses it) is not this call's and is left alone.
 pub fn write_atomic(out: &Path, image: &[u8]) -> Result<(), String> {
     use std::io::Write;
     let dir = out.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let name = out.file_name().ok_or("the output path has no file name")?.to_string_lossy().into_owned();
     let tmp = dir.join(format!(".{name}.tmp{}", std::process::id()));
+    let fail = |e: std::io::Error| format!("cannot write {} ({:?})", out.display(), e.kind());
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp).map_err(fail)?;
     let res = (|| -> std::io::Result<()> {
-        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
         f.write_all(image)?;
         f.sync_all()?;
         drop(f);
@@ -649,7 +724,7 @@ pub fn write_atomic(out: &Path, image: &[u8]) -> Result<(), String> {
     })();
     res.map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
-        format!("cannot write {} ({:?})", out.display(), e.kind())
+        fail(e)
     })
 }
 
