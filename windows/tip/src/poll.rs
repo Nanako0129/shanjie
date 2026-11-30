@@ -126,6 +126,17 @@ impl<S> Default for Presentation<S> {
     }
 }
 
+/// Outcome of checking the 100 ms inertia deadline on a `WM_TIMER` wakeup (WIN-W2 §1.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InertiaCheck {
+    /// No inertia window is armed.
+    Inactive,
+    /// Timer fired early relative to QPC `Instant::now()`; re-arm for the remaining milliseconds.
+    Remaining(u64),
+    /// Deadline reached; hide the retained inert prediction row.
+    Expired,
+}
+
 impl<S> Presentation<S> {
     pub fn generation(&self) -> u64 {
         self.gen
@@ -183,14 +194,23 @@ impl<S> Presentation<S> {
         }
     }
 
-    /// Returns `true` when the 100 ms inertia window has expired and clears the deadline.
-    pub fn inertia_expired(&mut self, now_ms: u64) -> bool {
-        if self.inertia_until_ms.is_some_and(|until| now_ms >= until) {
-            self.inertia_until_ms = None;
-            true
-        } else {
-            false
+    /// Checks the 100 ms inertia deadline: clears and returns `Expired` once `now_ms >= until`,
+    /// or returns `Remaining(until - now_ms)` so the caller can re-arm a Win32 timer that fired early.
+    pub fn inertia_check(&mut self, now_ms: u64) -> InertiaCheck {
+        match self.inertia_until_ms {
+            Some(until) if now_ms >= until => {
+                self.inertia_until_ms = None;
+                InertiaCheck::Expired
+            }
+            Some(until) => InertiaCheck::Remaining(until - now_ms),
+            None => InertiaCheck::Inactive,
         }
+    }
+
+    /// Returns `true` when the 100 ms inertia window has expired and clears the deadline.
+    #[cfg(test)]
+    pub fn inertia_expired(&mut self, now_ms: u64) -> bool {
+        self.inertia_check(now_ms) == InertiaCheck::Expired
     }
 }
 
@@ -1017,5 +1037,19 @@ mod tests {
         let second_syl = Out { cursor_utf16: 2, ..out("測ㄕ", false) };
         let second_syl = Out { candidates: vec![w("測試")], candidate_total: 1, candidate_vertical: 2, ..second_syl };
         assert!(!hides_first_syllable_row(&cfg, &second_syl, true));
+    }
+
+    #[test]
+    fn early_inertia_timer_wakeup_returns_remaining_until_deadline() {
+        let mut pr: Presentation<u32> = Presentation::default();
+        assert_eq!(pr.inertia_check(1000), InertiaCheck::Inactive);
+        assert_eq!(pr.resolve(RowAction::KeepWaitingOrHide, true, 1000), ApplyEffect::RetainInert);
+        // Win32 SetTimer firing 4 ms early must report Remaining(4) and keep the deadline armed.
+        assert_eq!(pr.inertia_check(1096), InertiaCheck::Remaining(4));
+        assert!(pr.inertia_armed());
+        // Once the deadline is reached, inertia_check clears it and returns Expired.
+        assert_eq!(pr.inertia_check(1100), InertiaCheck::Expired);
+        assert!(!pr.inertia_armed());
+        assert_eq!(pr.inertia_check(1105), InertiaCheck::Inactive);
     }
 }
