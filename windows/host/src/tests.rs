@@ -1393,7 +1393,7 @@ fn layout_hot_swap_invariants_and_pending_setter_retention() {
     let mut driver = ReloadDriver::new(bad_dir.clone(), Some(shared_for_fail), cfg_mid.clone());
     let mut want_std = cfg_mid.clone();
     want_std.layout = 0;
-    want_std.pack_acg = false;
+    want_std.pack_acg = true;
     check(driver.apply(want_std), "ReloadDriver processed diff");
     let _ = std::fs::remove_dir_all(&bad_dir);
     check(engine::client_config().layout == 1, "Invariant (b): rebuild failure keeps ClientConfig.layout=1");
