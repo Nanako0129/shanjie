@@ -884,7 +884,7 @@ fn the_welcome_carries_the_scheme_of_the_engine() {
     check(engine::key_scheme() == 0, "the installed engine's scheme");
 }
 
-/// WIN-W1 §1.2 / §3.1: `T_GET_CONFIG`, `T_PICK`, `T_SET_ASCII`, `T_PAGE`, and `T_CLEAR_LEARNING` over the pipe.
+/// WIN-W1/W2: `T_GET_CONFIG`, `T_PICK` (non-owner -> `core_error + took_over, handled=false`), `T_SET_ASCII`, `T_PAGE`, and `T_CLEAR_LEARNING` over the pipe.
 #[test]
 fn proto_5_config_and_stubs_work_over_pipe() {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
@@ -895,8 +895,8 @@ fn proto_5_config_and_stubs_work_over_pipe() {
     }
     for req in [ClientMsg::Pick { ctx: 1, index: 0 }, ClientMsg::SetAscii { ctx: 1, on: true }, ClientMsg::Page { ctx: 1, delta: 1 }, ClientMsg::Page { ctx: 1, delta: -1 }] {
         match c.call(&req) {
-            ServerMsg::Out(o) => check(o.ran && !o.handled && proto::out_ok(&o), "W1 stub returns valid empty Out"),
-            _ => fail("W1 stub did not return Out"),
+            ServerMsg::Out(o) => check(o.ran && !o.handled && proto::out_ok(&o), "pipe request returns valid non-handled Out"),
+            _ => fail("pipe request did not return Out"),
         }
     }
     // Medium non-AC non-restricted client calling T_CLEAR_LEARNING gets Cleared { ok: false } in W1.
@@ -1098,4 +1098,197 @@ fn settings_app_connection_does_not_pollute_diag_and_empty_stays_true() {
     let _c = Client::welcomed();
     let (_, empty2, text2) = diag::export();
     check(!empty2 && !text2.is_empty(), "non-settings client Hello records app_switch");
+}
+
+struct RestoreHostBaseline;
+impl Drop for RestoreHostBaseline {
+    fn drop(&mut self) {
+        crate::testkit::restore_test_baseline();
+    }
+}
+
+fn pipe_wait_pred_snapshot(c: &mut Client, ctx: u64, mut acked: u64, initial: Out) -> Out {
+    if !initial.pred_pending && !initial.candidates.is_empty() {
+        return initial;
+    }
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        let (_, p) = c.poll(ctx, acked);
+        match p.what {
+            PollResult::Snapshot { snap, out } => {
+                check(proto::snapshot_ok(&out), "pipe pred snapshot passes snapshot_ok");
+                acked = snap;
+                if !out.pred_pending || !out.candidates.is_empty() {
+                    return out;
+                }
+            }
+            PollResult::Running => {
+                if Instant::now() > until {
+                    fail("timed out waiting for pipe prediction snapshot");
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            PollResult::Idle => {
+                if Instant::now() > until {
+                    fail("pipe poll went Idle before delivering prediction snapshot");
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+}
+
+/// WIN-W2 §3.1: passive prediction bar over pipe -> `Tab` enters -> `Esc` exits -> digit `'1'` selects ->
+/// `T_PICK` selects (including non-owner `core_error+took_over`, out-of-range `rc == 2`, and `RR` in-flight no-catch_up).
+#[test]
+fn prediction_row_tab_digit_esc_and_t_pick_over_pipe() {
+    use engine::probe;
+    use shanjie_win_proto::settings::Settings;
+    use std::sync::atomic::Ordering;
+
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    let _restore = RestoreHostBaseline;
+    installed();
+    quiet();
+
+    let mut cfg = Settings::default();
+    cfg.key_scheme = 0;
+    cfg.rerank = true;
+    cfg.prediction = true;
+    engine::apply_settings_in_place(&cfg);
+
+    let mut a = Client::welcomed();
+    let mut b = Client::welcomed();
+    let ctx = 21;
+
+    // 1. Type `'s'` (ㄋ): passive vertical prediction row arrives over pipe.
+    let o0 = a.key(ctx, 's');
+    let passive = pipe_wait_pred_snapshot(&mut a, ctx, 0, o0);
+    check(
+        passive.candidate_selected == -1 && passive.candidate_vertical == 2 && !passive.candidates.is_empty() && proto::out_ok(&passive),
+        "pipe delivers passive vertical prediction row",
+    );
+
+    // 2. `Tab` enters prediction row (`candidate_selected == 0`), `Esc` exits back to passive (`-1`).
+    let tab_key = parse_keys("tab")[0];
+    let entered = a.keyk(ctx, tab_key);
+    check(
+        entered.handled && entered.candidate_selected == 0 && entered.candidate_vertical == 2 && !entered.candidates.is_empty(),
+        "Tab enters prediction row",
+    );
+    let exited = a.keyk(ctx, kind(ESC));
+    check(exited.handled && exited.candidate_selected == -1 && exited.candidate_vertical == 2, "Esc exits prediction row back to passive");
+
+    // 3. Digit `'1'` selects item 0.
+    let d1 = a.key(ctx, '1');
+    check(d1.handled && !d1.preedit.is_empty(), "digit 1 selects prediction item");
+
+    a.send(&ClientMsg::Release { ctx });
+    std::thread::sleep(Duration::from_millis(50));
+
+    // 4. `T_PICK` error paths & happy path over pipe.
+    a.key(ctx, 's');
+    a.key(ctx, 'u');
+    let o_ni = a.key(ctx, '3');
+    let row_before_pick = pipe_wait_pred_snapshot(&mut a, ctx, 0, o_ni);
+    check(row_before_pick.candidate_selected == -1 && !row_before_pick.candidates.is_empty(), "passive row open before T_PICK");
+
+    // Non-owner `Pick` touches nothing and returns `core_error: true, took_over: true, handled: false`.
+    match b.call(&ClientMsg::Pick { ctx, index: 0 }) {
+        ServerMsg::Out(o) => check(o.ran && o.core_error && o.took_over && !o.handled && proto::out_ok(&o), "non-owner T_PICK rejected without takeover"),
+        _ => fail("non-owner T_PICK did not return Out"),
+    }
+
+    // Out-of-range `Pick(99)` returns `core_error: true, handled: false` without resetting composition.
+    match a.call(&ClientMsg::Pick { ctx, index: 99 }) {
+        ServerMsg::Out(o) => check(o.ran && o.core_error && !o.took_over && !o.handled && proto::out_ok(&o), "out-of-range T_PICK returns core_error, handled=false"),
+        _ => fail("out-of-range T_PICK did not return Out"),
+    }
+
+    // Valid `Pick(0)` selects item 0 and bumps `PRED_TAKES`.
+    let t_before = probe::PRED_TAKES.load(Ordering::SeqCst);
+    match a.call(&ClientMsg::Pick { ctx, index: 0 }) {
+        ServerMsg::Out(o) => check(o.ran && !o.core_error && o.handled && !o.preedit.is_empty() && proto::out_ok(&o), "valid T_PICK selects prediction"),
+        _ => fail("valid T_PICK did not return Out"),
+    }
+    check(probe::PRED_TAKES.load(Ordering::SeqCst) > t_before, "T_PICK triggers pred_take");
+
+    a.send(&ClientMsg::Release { ctx });
+    std::thread::sleep(Duration::from_millis(50));
+
+    // 5. `T_PICK` while `RR` is in flight (`GATE` held): returns immediately without `catch_up` (`ENTER_WAITS` unchanged).
+    {
+        let _rr_gate = probe::GATE.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut last = Out { ran: true, core_error: false, handled: true, took_over: false, config_gen: 0, pending: false, pred_pending: false, commit: Vec::new(), preedit: Vec::new(), cursor_utf16: 0, candidate_selected: -1, candidate_first: 0, candidate_total: 0, candidate_vertical: 0, candidate_columns: 0, english_run_utf16_start: 0, english_run_utf16_len: 0, active_span_utf16_start: 0, active_span_utf16_len: 0, candidates: Vec::new() };
+        for k in parse_keys("j i 3 2 / 3 u space v u 8 4 y 9 4 e j i 4 f m 4") {
+            last = a.keyk(ctx, k);
+        }
+        check(last.pending && (last.pred_pending || !last.candidates.is_empty()), "SENTENCE starts RR job and schedules prediction under GATE");
+        let pred_row = pipe_wait_pred_snapshot(&mut a, ctx, 0, last);
+        check(!pred_row.candidates.is_empty() && pred_row.candidate_selected == -1, "pre-rerank prediction row delivered over pipe");
+        let waits_before = probe::ENTER_WAITS.load(Ordering::SeqCst);
+        match a.call(&ClientMsg::Pick { ctx, index: 0 }) {
+            ServerMsg::Out(o) => check(o.ran && !o.core_error && o.handled && proto::out_ok(&o), "T_PICK succeeds without waiting for RR GATE"),
+            _ => fail("T_PICK under RR GATE did not return Out"),
+        }
+        check(probe::ENTER_WAITS.load(Ordering::SeqCst) == waits_before, "T_PICK over pipe NEVER calls catch_up");
+    }
+
+    a.send(&ClientMsg::Release { ctx });
+    let until = Instant::now() + Duration::from_secs(10);
+    while !probe::idle() || !probe::pred_idle() {
+        if Instant::now() > until {
+            fail("timed out draining background threads after pipe prediction test");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// WIN-W2 §3.1: `page_keys_open(&out)` is false on BOTH passive and entered vertical prediction rows (`candidate_vertical == 2`),
+/// so `PageUp`/`PageDown` (`VK_PRIOR`/`VK_NEXT`) are never mapped/eaten, while prediction navigation/selection keys still match the core.
+#[test]
+fn prediction_may_eat_and_page_keys_match_the_core() {
+    use crate::keys::{map_key, may_eat, page_keys_open, Mods};
+
+    let core = Direct::with_prediction(0, true);
+    core.reset();
+    let _ = core.key(chr('s'));
+    let _ = core.key(chr('u'));
+    let mut passive = core.key(chr('3'));
+    if let Some(Some(settled)) = core.settle_pred() {
+        passive = settled;
+    }
+    check(passive.selected == -1 && passive.vertical == 2 && !passive.candidates.is_empty(), "Direct yields passive vertical prediction row");
+
+    let mut passive_out = out_of(&passive);
+    passive_out.candidate_selected = passive.selected;
+    passive_out.candidate_vertical = passive.vertical;
+    passive_out.candidate_first = passive.first;
+    passive_out.candidate_total = passive.total;
+    passive_out.candidates = passive.candidates.clone();
+    check(!page_keys_open(&passive_out), "page_keys_open is false on passive prediction row");
+
+    let tab_key = parse_keys("tab")[0];
+    let entered = core.key(tab_key);
+    check(entered.selected == 0 && entered.vertical == 2 && !entered.candidates.is_empty(), "Tab yields entered vertical prediction row");
+    let mut entered_out = out_of(&entered);
+    entered_out.candidate_selected = entered.selected;
+    entered_out.candidate_vertical = entered.vertical;
+    entered_out.candidate_first = entered.first;
+    entered_out.candidate_total = entered.total;
+    entered_out.candidates = entered.candidates.clone();
+    check(!page_keys_open(&entered_out), "page_keys_open MUST stay false on entered vertical prediction row (vertical == 2 != 1)");
+
+    let plain = Mods::default();
+    let p_open = page_keys_open(&entered_out);
+    check(map_key(0x21, plain, p_open).is_none(), "VK_PRIOR (PageUp) never mapped on entered vertical prediction row");
+    check(map_key(0x22, plain, p_open).is_none(), "VK_NEXT (PageDown) never mapped on entered vertical prediction row");
+
+    // Digits 1..=9, Tab, arrows, Enter, Esc: check on fresh passive & entered prediction rows that core-handled keys satisfy `may_eat`.
+    for key_vk in [0x09u32, 0x0D, 0x1B, 0x25, 0x26, 0x27, 0x28, 0x31, 0x32, 0x39] {
+        let k = map_key(key_vk, plain, p_open).need("non-page key maps");
+        check(may_eat(0, true, entered.selected >= 0, &k), &format!("vk {key_vk:#x} satisfies may_eat on entered prediction row"));
+    }
+    check(core.key(kind(ESC)).selected == -1, "Esc returns entered row to passive");
+    check(may_eat(0, true, false, &tab_key) && core.key(tab_key).selected == 0, "Tab enters from passive and may_eat agrees");
 }

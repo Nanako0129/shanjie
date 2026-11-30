@@ -229,7 +229,8 @@ impl ReloadDriver {
         Self { dir, shared, current: initial, last_rebuild: None }
     }
 
-    /// Processes a freshly read `Settings` snapshot. Returns `true` if any W1-relevant state changed.
+    /// Processes a freshly read `Settings` snapshot. Returns `true` if any active state changed
+    /// (`affects_w1_anything` covers W1 engine setters, `Prediction`, W1 packs, `ClientConfig`, and `DiagLog`).
     pub fn apply(&mut self, next: Settings) -> bool {
         if !self.current.affects_w1_anything(&next) {
             // Unrelated change (e.g. `Update\*` subkey or unchanged values): do not touch engine or bump config_gen.
@@ -497,5 +498,41 @@ mod tests {
         assert_eq!(last.rerank_level, 2);
         assert!(!last.demote_sensitive);
         assert!(!last.pack_acg && !last.pack_it);
+    }
+
+    /// WIN-W2 §3.1: `ReloadDriver::apply` propagates `Prediction` hot-reload (`0 -> 1 -> 0`) and ignores unchanged writes.
+    #[test]
+    fn reload_driver_propagates_prediction_toggle() {
+        let _one = crate::testkit::ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::testkit::installed();
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                crate::testkit::restore_test_baseline();
+            }
+        }
+        let _restore = Restore;
+
+        let mut base = Settings::default();
+        base.key_scheme = 0;
+        base.rerank = true;
+        base.prediction = false;
+        let gen0 = engine::apply_settings_in_place(&base);
+        let mut driver = ReloadDriver::new(crate::testkit::repo_root().to_path_buf(), None, base.clone());
+
+        let mut on = base.clone();
+        on.prediction = true;
+        assert!(driver.apply(on.clone()), "Prediction 0 -> 1 triggers reload");
+        let gen1 = engine::config_gen();
+        assert!(gen1 > gen0 && engine::client_config().prediction, "config_gen bumped and client_config.prediction is true");
+
+        assert!(!driver.apply(on.clone()), "unchanged Settings with Prediction=1 does not re-apply");
+        assert_eq!(engine::config_gen(), gen1, "unchanged Settings keeps config_gen steady");
+
+        let mut off = on;
+        off.prediction = false;
+        assert!(driver.apply(off), "Prediction 1 -> 0 triggers reload");
+        let gen2 = engine::config_gen();
+        assert!(gen2 > gen1 && !engine::client_config().prediction, "config_gen bumped and client_config.prediction is false");
     }
 }

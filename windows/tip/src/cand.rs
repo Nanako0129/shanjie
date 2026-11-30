@@ -12,15 +12,18 @@
 //! text rectangle inside one), under `guard::run` (a panic must not leave the window procedure). The Direct2D and DirectWrite factories are
 //! one pair per process, made on a background thread by the first key the TIP eats (`prewarm`; every GUI process loads the TIP, most never type). The render target is a
 //! software one (no GPU driver loaded into every app, no device loss) and is made again for each drawing.
-use crate::candlayout::{self, Metrics, Rect};
+use crate::candlayout::{self, Metrics, Mode, Rect};
 use crate::dll;
 use crate::guard;
+use crate::poll;
 use crate::timing;
-use shanjie_win_proto::Out;
-use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicI8, Ordering};
-use std::sync::{Mutex, Once, PoisonError};
+use shanjie_win_proto::{ClientConfig, Out};
 use std::cell::RefCell;
+use std::ffi::{c_void, OsString};
+use std::os::windows::ffi::OsStringExt;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicI8, Ordering};
+use std::sync::{Mutex, Once, OnceLock, PoisonError};
 use windows::core::{w, BOOL, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F};
@@ -39,17 +42,20 @@ use windows::Win32::Graphics::Gdi::{
     DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Accessibility::NotifyWinEvent;
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
-use windows::Win32::UI::TextServices::{ITfContext, ITfInputScope, GUID_PROP_INPUTSCOPE, IS_PASSWORD, InputScope};
+use windows::Win32::UI::TextServices::{
+    ITfContext, ITfInputScope, GUID_PROP_INPUTSCOPE, IS_ALPHANUMERIC_PIN, IS_ALPHANUMERIC_PIN_SET, IS_NUMERIC_PASSWORD, IS_NUMERIC_PIN, IS_PASSWORD, InputScope,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetAncestor, GetWindowThreadProcessId, IsWindow, KillTimer, RegisterClassExW, SetTimer, SetWindowPos, ShowWindow, UpdateLayeredWindow,
     EVENT_OBJECT_IME_CHANGE, EVENT_OBJECT_IME_HIDE, EVENT_OBJECT_IME_SHOW, GA_ROOT, MA_NOACTIVATE, OBJID_CLIENT, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOREDRAW, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
-    HWND_TOPMOST, ULW_ALPHA, USER_TIMER_MINIMUM, WM_MOUSEACTIVATE, WM_NCDESTROY, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    HWND_TOPMOST, ULW_ALPHA, USER_TIMER_MINIMUM, WM_CAPTURECHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_NCDESTROY, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows_core::Interface;
 
@@ -129,24 +135,55 @@ fn light_theme() -> bool {
     }
 }
 
-// ---- what the key handler hands over ----
+// ---- what the key / poll handler hands over ----
 
-/// One update of the window, built inside the edit session (`capture`) and drawn after it. No `Debug`: it holds candidate text.
+/// Cached once per host process via `GetModuleFileNameW(None, ...)` (AppContainer-safe, zero per-key OS calls).
+pub fn host_is_browser() -> bool {
+    static IS_BROWSER: OnceLock<bool> = OnceLock::new();
+    *IS_BROWSER.get_or_init(|| {
+        let mut cap = 512usize;
+        loop {
+            let mut buf = vec![0u16; cap];
+            // SAFETY: `buf` holds `cap` UTF-16 units; `None` queries this host executable.
+            let n = unsafe { GetModuleFileNameW(None, &mut buf) } as usize;
+            if n == 0 {
+                return false;
+            }
+            if n < cap {
+                let path = OsString::from_wide(&buf[..n]);
+                let base = std::path::Path::new(&path).file_name().and_then(|s| s.to_str()).unwrap_or("");
+                return poll::is_browser_exe(base);
+            }
+            if cap >= 65536 {
+                return false;
+            }
+            cap *= 2;
+        }
+    })
+}
+
+/// One update of the popup window, built inside an edit session (`capture`) and drawn outside it. No `Debug`: holds candidate text.
 pub struct Show {
     /// The composition's text rectangle, in the screen coordinates `ITfContextView::GetTextExt` gave.
     pub rect: RECT,
     /// The window `ITfContextView::GetWnd` named (it is only used when it belongs to this thread).
     pub owner: HWND,
     pub items: Vec<Vec<u16>>,
-    pub selected: usize,
+    /// `None` for a passive prediction row (first slot carries `⇥`), `Some(i)` for candidate window or entered prediction row.
+    pub selected: Option<usize>,
+    pub mode: Mode,
     /// When the `Out` arrived (`timing::now_us`): event 66 starts there.
     pub t_out: u64,
 }
 
-/// Read inside the edit session of the key: the rectangle of the composition, its view's window and the candidates of `out`. `None` when there
-/// is nothing to draw: the context is a password field (input scope `IS_PASSWORD`), the rectangle cannot be read, or the answer has no window.
-pub fn capture(ec: u32, ctx: &ITfContext, composition: &windows::Win32::UI::TextServices::ITfComposition, out: &Out, t_out: u64) -> Option<Show> {
-    let selected = usize::try_from(out.candidate_selected).ok()?;
+/// Read inside an edit session: the rectangle of the composition, its view's window, and the candidates/mode of `out`.
+/// `None` when there is nothing to draw: empty candidates, `BrowserFirstSyllable` suppression, `IS_PASSWORD`/PIN input scope,
+/// or unavailable text rectangle.
+pub fn capture(ec: u32, ctx: &ITfContext, composition: &windows::Win32::UI::TextServices::ITfComposition, out: &Out, cfg: &ClientConfig, t_out: u64) -> Option<Show> {
+    let (mode, selected) = candlayout::mode_of(out)?;
+    if poll::hides_first_syllable_row(cfg, out, host_is_browser()) {
+        return None;
+    }
     // SAFETY: live interfaces; the out parameters are locals.
     unsafe {
         let range = composition.GetRange().ok()?;
@@ -158,11 +195,11 @@ pub fn capture(ec: u32, ctx: &ITfContext, composition: &windows::Win32::UI::Text
         let mut clipped = BOOL(0);
         view.GetTextExt(ec, &range, &mut rect, &mut clipped).ok()?;
         let owner = view.GetWnd().unwrap_or_default();
-        Some(Show { rect, owner, items: out.candidates.clone(), selected, t_out })
+        Some(Show { rect, owner, items: out.candidates.clone(), selected, mode, t_out })
     }
 }
 
-/// The input scope `IS_PASSWORD` among the scopes of the composition's range.
+/// Password and PIN input scopes: neither candidate window nor prediction row is shown in these fields.
 ///
 /// # Safety
 /// `ec` is the cookie of the running edit session and `range` belongs to `ctx`.
@@ -178,7 +215,9 @@ unsafe fn is_password(ec: u32, ctx: &ITfContext, range: &windows::Win32::UI::Tex
         if scope.GetInputScopes(&mut scopes, &mut n).is_err() || scopes.is_null() {
             return false;
         }
-        let found = std::slice::from_raw_parts(scopes, (n as usize).min(64)).iter().any(|s| s.0 == IS_PASSWORD.0);
+        let found = std::slice::from_raw_parts(scopes, (n as usize).min(64))
+            .iter()
+            .any(|s| matches!(s.0, x if x == IS_PASSWORD.0 || x == IS_NUMERIC_PASSWORD.0 || x == IS_NUMERIC_PIN.0 || x == IS_ALPHANUMERIC_PIN.0 || x == IS_ALPHANUMERIC_PIN_SET.0));
         CoTaskMemFree(Some(scopes.cast()));
         found
     }
@@ -186,10 +225,18 @@ unsafe fn is_password(ec: u32, ctx: &ITfContext, range: &windows::Win32::UI::Tex
 
 // ---- the window of this thread ----
 
+pub type PickCb = Rc<dyn Fn(u32)>;
+
 struct State {
     hwnd: HWND,
     owner: HWND,
     shown: bool,
+    passive: bool,
+    waiting: bool,
+    can_pick: bool,
+    cells: Vec<Rect>,
+    down_cell: Option<usize>,
+    on_pick: Option<PickCb>,
 }
 
 thread_local! {
@@ -218,14 +265,53 @@ fn state() -> Option<(HWND, HWND, bool)> {
     STATE.with(|s| s.try_borrow().ok().and_then(|g| g.as_ref().map(|st| (st.hwnd, st.owner, st.shown))))
 }
 
+/// Whether a passive prediction row is currently displayed on this thread.
+pub fn is_passive_shown() -> bool {
+    STATE.with(|s| s.try_borrow().ok().is_some_and(|g| g.as_ref().is_some_and(|st| st.shown && st.passive)))
+}
+
+/// Whether the displayed passive prediction row is currently retained inert (`waiting = true`).
+pub fn is_waiting() -> bool {
+    STATE.with(|s| s.try_borrow().ok().is_some_and(|g| g.as_ref().is_some_and(|st| st.shown && st.waiting)))
+}
+
+/// Marks the currently displayed passive prediction row as inert (`waiting`) or interactive (`!waiting`).
+pub fn set_waiting(waiting: bool) {
+    STATE.with(|s| {
+        if let Ok(mut g) = s.try_borrow_mut() {
+            if let Some(st) = g.as_mut() {
+                st.waiting = waiting;
+                if waiting {
+                    st.down_cell = None;
+                }
+            }
+        }
+    });
+}
+
 fn set_shown(shown: bool) {
     STATE.with(|s| {
         if let Ok(mut g) = s.try_borrow_mut() {
             if let Some(st) = g.as_mut() {
                 st.shown = shown;
+                if !shown {
+                    st.passive = false;
+                    st.waiting = false;
+                    st.can_pick = false;
+                    st.cells.clear();
+                    st.down_cell = None;
+                    st.on_pick = None;
+                }
             }
         }
     });
+}
+
+fn client_xy(lparam: LPARAM) -> (i32, i32) {
+    let raw = lparam.0 as isize;
+    let x = (raw & 0xFFFF) as i16 as i32;
+    let y = ((raw >> 16) & 0xFFFF) as i16 as i32;
+    (x, y)
 }
 
 /// Takes the window out of `STATE` and destroys it (state first: `DestroyWindow` sends `WM_NCDESTROY` to the procedure, which touches `STATE`).
@@ -300,13 +386,60 @@ fn register_class() -> bool {
     CLASS_OK.load(Ordering::Acquire)
 }
 
-/// Only what the window uses: it takes no activation, forgets its handle when it is destroyed (with its owner, the system destroys it too), hides on
-/// the timer of `hide_later` and re-reads the colour theme when Windows says the colours changed. No message carries a pointer of ours.
+/// Only what the window uses: it takes no activation, handles mouse clicks on prediction cells via thread-local
+/// `STATE` (never `GWLP_USERDATA`/`cbWndExtra`), forgets its handle on `WM_NCDESTROY`, hides on the timer of
+/// `hide_later`, and re-reads the colour theme on `WM_SETTINGCHANGE`.
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     guard::run(
         LRESULT(0),
         || match msg {
             WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+            WM_LBUTTONDOWN => {
+                let (x, y) = client_xy(lparam);
+                STATE.with(|s| {
+                    if let Ok(mut g) = s.try_borrow_mut() {
+                        if let Some(st) = g.as_mut() {
+                            if st.hwnd == hwnd && st.shown && st.can_pick && !st.waiting {
+                                st.down_cell = candlayout::hit_test(&st.cells, x, y);
+                            } else {
+                                st.down_cell = None;
+                            }
+                        }
+                    }
+                });
+                LRESULT(0)
+            }
+            WM_LBUTTONUP => {
+                let (x, y) = client_xy(lparam);
+                let hit = STATE.with(|s| {
+                    s.try_borrow_mut().ok().and_then(|mut g| {
+                        let st = g.as_mut()?;
+                        let down = st.down_cell.take()?;
+                        if st.hwnd == hwnd && st.shown && st.can_pick && !st.waiting && candlayout::hit_test(&st.cells, x, y) == Some(down) {
+                            st.on_pick.clone().map(|cb| (cb, down as u32))
+                        } else {
+                            None
+                        }
+                    })
+                });
+                if let Some((cb, idx)) = hit {
+                    cb(idx);
+                }
+                LRESULT(0)
+            }
+            WM_CAPTURECHANGED => {
+                STATE.with(|s| {
+                    if let Ok(mut g) = s.try_borrow_mut() {
+                        if let Some(st) = g.as_mut() {
+                            if st.hwnd == hwnd {
+                                st.down_cell = None;
+                            }
+                        }
+                    }
+                });
+                // SAFETY: default procedure for the message received.
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
             WM_NCDESTROY => {
                 STATE.with(|s| {
                     if let Ok(mut g) = s.try_borrow_mut() {
@@ -517,24 +650,21 @@ fn layout(dw: &IDWriteFactory, text: &[u16], f: &IDWriteTextFormat, max_w: i32, 
     unsafe { dw.CreateTextLayout(text, f, max_w.max(0) as f32, max_h.max(0) as f32).ok() }
 }
 
-/// Lays the texts out (the widest sets the window's width), then draws the window: border, background, the selected row's block and bar, the
-/// numbers 1 to 9 and the texts. `work_w` is the width of the monitor's work area.
-fn draw(d2d: &ID2D1Factory, dw: &IDWriteFactory, m: &Metrics, items: &[Vec<u16>], selected: usize, light: bool, work_w: i32) -> Option<Frame> {
+/// U+21E5 RIGHTWARDS ARROW TO BAR (`⇥`), drawn in slot 0 of a passive prediction row (docs/spec/prediction.md §8).
+const TAB_GLYPH: [u16; 1] = [0x21E5];
+
+fn measure_width(l: &IDWriteTextLayout) -> Option<i32> {
+    let mut tm = DWRITE_TEXT_METRICS::default();
+    // SAFETY: a live layout and a valid out pointer.
+    unsafe { l.GetMetrics(&mut tm) }.ok()?;
+    Some(tm.widthIncludingTrailingWhitespace.ceil() as i32)
+}
+
+/// Draws the popup window for `mode` (`CandidateWindow`, `VerticalPred`, or `HorizontalPred`) and returns `(frame, hit_cells)`.
+/// Passive prediction rows (`selected == None`) draw `⇥` only on cell 0 with no numbers and no selection highlight.
+fn draw(d2d: &ID2D1Factory, dw: &IDWriteFactory, m: &Metrics, mode: Mode, items: &[Vec<u16>], selected: Option<usize>, light: bool, work_w: i32) -> Option<(Frame, Vec<Rect>)> {
     let theme = if light { &LIGHT } else { &DARK };
     let (text_format, number_format) = formats(dw, m)?;
-    // The most a text may take is what a window of half the work area leaves it; the layouts trim there.
-    let cap = m.text_width(work_w / 2);
-    let layouts: Vec<IDWriteTextLayout> = items.iter().map(|t| layout(dw, t, &text_format, cap, m.row)).collect::<Option<_>>()?;
-    let mut widest = 0i32;
-    for l in &layouts {
-        let mut tm = DWRITE_TEXT_METRICS::default();
-        // SAFETY: a live layout and a valid out pointer.
-        unsafe { l.GetMetrics(&mut tm) }.ok()?;
-        widest = widest.max(tm.widthIncludingTrailingWhitespace.ceil() as i32);
-    }
-    let width = m.width(widest, work_w);
-    let height = m.height(items.len());
-    let frame = Frame::new(width, height)?;
     let props = D2D1_RENDER_TARGET_PROPERTIES {
         r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
         pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
@@ -543,45 +673,120 @@ fn draw(d2d: &ID2D1Factory, dw: &IDWriteFactory, m: &Metrics, items: &[Vec<u16>]
         usage: D2D1_RENDER_TARGET_USAGE_NONE,
         minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
     };
-    // SAFETY: a software DC render target bound to the frame's DC for the extent of this function; the brush and the layouts are used only between
-    // BeginDraw and EndDraw, and everything is dropped before the frame.
-    unsafe {
-        let rt = d2d.CreateDCRenderTarget(&props).ok()?;
-        rt.BindDC(frame.dc, &RECT { left: 0, top: 0, right: frame.w, bottom: frame.h }).ok()?;
-        // Per-pixel alpha cannot carry ClearType: grey-scale text.
-        rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-        let brush: ID2D1SolidColorBrush = rt.CreateSolidColorBrush(&color(theme.border), None).ok()?;
-        let opts = D2D1_DRAW_TEXT_OPTIONS(D2D1_DRAW_TEXT_OPTIONS_CLIP.0 | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT.0);
-        rt.BeginDraw();
-        rt.Clear(Some(&D2D1_COLOR_F::default()));
-        let outer = Rect { left: 0, top: 0, right: width, bottom: height };
-        rt.FillRoundedRectangle(&rounded(outer, m.window_radius), &brush);
-        brush.SetColor(&color(theme.window));
-        let inner = Rect { left: m.border, top: m.border, right: width - m.border, bottom: height - m.border };
-        rt.FillRoundedRectangle(&rounded(inner, m.window_radius - m.border), &brush);
-        for (i, l) in layouts.iter().enumerate() {
-            let block = m.block(i, width);
-            let on = i == selected;
-            if on {
-                brush.SetColor(&color(theme.selected));
-                rt.FillRoundedRectangle(&rounded(block, m.block_radius), &brush);
-                let mid = (block.top + block.bottom) / 2;
-                let bar = Rect { left: block.left, top: mid - m.bar_h / 2, right: block.left + m.bar_w, bottom: mid - m.bar_h / 2 + m.bar_h };
-                brush.SetColor(&color(theme.bar));
-                rt.FillRoundedRectangle(&rounded(bar, m.bar_w / 2), &brush);
+    let opts = D2D1_DRAW_TEXT_OPTIONS(D2D1_DRAW_TEXT_OPTIONS_CLIP.0 | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT.0);
+
+    match mode {
+        Mode::CandidateWindow | Mode::VerticalPred => {
+            // The most a text may take is what a window of half the work area leaves it; the layouts trim there.
+            let cap = m.text_width(work_w / 2);
+            let layouts: Vec<IDWriteTextLayout> = items.iter().map(|t| layout(dw, t, &text_format, cap, m.row)).collect::<Option<_>>()?;
+            let mut widest = 0i32;
+            for l in &layouts {
+                widest = widest.max(measure_width(l)?);
             }
-            let top = m.row_top(i) as f32;
-            let digit = [u16::from(b'1') + i as u16];
-            if let Some(n) = layout(dw, &digit, &number_format, m.text_x - m.number_x, m.row) {
-                brush.SetColor(&color(if on { theme.number_selected } else { theme.number }));
-                rt.DrawTextLayout(origin((block.left + m.number_x) as f32, top), &n, &brush, opts);
+            let (width, height, cells) = candlayout::layout_vertical(m, items.len(), widest, work_w);
+            let frame = Frame::new(width, height)?;
+            // SAFETY: software DC render target bound to `frame.dc` for this function; resources dropped before `frame`.
+            unsafe {
+                let rt = d2d.CreateDCRenderTarget(&props).ok()?;
+                rt.BindDC(frame.dc, &RECT { left: 0, top: 0, right: frame.w, bottom: frame.h }).ok()?;
+                rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+                let brush: ID2D1SolidColorBrush = rt.CreateSolidColorBrush(&color(theme.border), None).ok()?;
+                rt.BeginDraw();
+                rt.Clear(Some(&D2D1_COLOR_F::default()));
+                let outer = Rect { left: 0, top: 0, right: width, bottom: height };
+                rt.FillRoundedRectangle(&rounded(outer, m.window_radius), &brush);
+                brush.SetColor(&color(theme.window));
+                let inner = Rect { left: m.border, top: m.border, right: width - m.border, bottom: height - m.border };
+                rt.FillRoundedRectangle(&rounded(inner, m.window_radius - m.border), &brush);
+                let passive = selected.is_none();
+                for (i, l) in layouts.iter().enumerate() {
+                    let block = cells[i];
+                    let on = selected == Some(i);
+                    if on {
+                        brush.SetColor(&color(theme.selected));
+                        rt.FillRoundedRectangle(&rounded(block, m.block_radius), &brush);
+                        let mid = (block.top + block.bottom) / 2;
+                        let bar = Rect { left: block.left, top: mid - m.bar_h / 2, right: block.left + m.bar_w, bottom: mid - m.bar_h / 2 + m.bar_h };
+                        brush.SetColor(&color(theme.bar));
+                        rt.FillRoundedRectangle(&rounded(bar, m.bar_w / 2), &brush);
+                    }
+                    let top = m.row_top(i) as f32;
+                    let label: Option<[u16; 1]> = if passive {
+                        (i == 0).then_some(TAB_GLYPH)
+                    } else {
+                        Some([u16::from(b'1') + i as u16])
+                    };
+                    if let Some(ch) = label {
+                        if let Some(n) = layout(dw, &ch, &number_format, m.text_x - m.number_x, m.row) {
+                            brush.SetColor(&color(if on { theme.number_selected } else { theme.number }));
+                            rt.DrawTextLayout(origin((block.left + m.number_x) as f32, top), &n, &brush, opts);
+                        }
+                    }
+                    brush.SetColor(&color(theme.text));
+                    rt.DrawTextLayout(origin((block.left + m.text_x) as f32, top), l, &brush, opts);
+                }
+                rt.EndDraw(None, None).ok()?;
             }
-            brush.SetColor(&color(theme.text));
-            rt.DrawTextLayout(origin((block.left + m.text_x) as f32, top), l, &brush, opts);
+            Some((frame, cells))
         }
-        rt.EndDraw(None, None).ok()?;
+        Mode::HorizontalPred => {
+            let max_measure = (work_w / 2).max(m.min_width);
+            let mut raw_widths = Vec::with_capacity(items.len());
+            let mut layouts = Vec::with_capacity(items.len());
+            for t in items {
+                let l = layout(dw, t, &text_format, max_measure, m.block_h)?;
+                raw_widths.push(measure_width(&l)?);
+                layouts.push(l);
+            }
+            let entered = selected.is_some();
+            let (width, height, hcells) = candlayout::layout_horizontal(m, &raw_widths, entered, work_w);
+            for (i, hc) in hcells.iter().enumerate() {
+                if raw_widths[i] > hc.text_w {
+                    layouts[i] = layout(dw, &items[i], &text_format, hc.text_w, m.block_h)?;
+                }
+            }
+            let frame = Frame::new(width, height)?;
+            // SAFETY: software DC render target bound to `frame.dc` for this function; resources dropped before `frame`.
+            unsafe {
+                let rt = d2d.CreateDCRenderTarget(&props).ok()?;
+                rt.BindDC(frame.dc, &RECT { left: 0, top: 0, right: frame.w, bottom: frame.h }).ok()?;
+                rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+                let brush: ID2D1SolidColorBrush = rt.CreateSolidColorBrush(&color(theme.border), None).ok()?;
+                rt.BeginDraw();
+                rt.Clear(Some(&D2D1_COLOR_F::default()));
+                let outer = Rect { left: 0, top: 0, right: width, bottom: height };
+                rt.FillRoundedRectangle(&rounded(outer, m.window_radius), &brush);
+                brush.SetColor(&color(theme.window));
+                let inner = Rect { left: m.border, top: m.border, right: width - m.border, bottom: height - m.border };
+                rt.FillRoundedRectangle(&rounded(inner, m.window_radius - m.border), &brush);
+                for (i, hc) in hcells.iter().enumerate() {
+                    let on = selected == Some(i);
+                    if on {
+                        brush.SetColor(&color(theme.selected));
+                        rt.FillRoundedRectangle(&rounded(hc.block, m.block_radius), &brush);
+                        let mid = (hc.block.top + hc.block.bottom) / 2;
+                        let bar = Rect { left: hc.block.left, top: mid - m.bar_h / 2, right: hc.block.left + m.bar_w, bottom: mid - m.bar_h / 2 + m.bar_h };
+                        brush.SetColor(&color(theme.bar));
+                        rt.FillRoundedRectangle(&rounded(bar, m.bar_w / 2), &brush);
+                    }
+                    let top = hc.block.top as f32;
+                    if let Some(lx) = hc.label_x {
+                        let ch = if entered { [u16::from(b'1') + i as u16] } else { TAB_GLYPH };
+                        if let Some(n) = layout(dw, &ch, &number_format, m.horiz_num_w, m.block_h) {
+                            brush.SetColor(&color(if on { theme.number_selected } else { theme.number }));
+                            rt.DrawTextLayout(origin(lx as f32, top), &n, &brush, opts);
+                        }
+                    }
+                    brush.SetColor(&color(theme.text));
+                    rt.DrawTextLayout(origin(hc.text_x as f32, top), &layouts[i], &brush, opts);
+                }
+                rt.EndDraw(None, None).ok()?;
+            }
+            let cells = hcells.into_iter().map(|c| c.block).collect();
+            Some((frame, cells))
+        }
     }
-    Some(frame)
 }
 
 /// Hands `frame` to the layered window at (`x`, `y`).
@@ -618,21 +823,38 @@ fn ensure_window(owner: HWND, x: i32, y: i32) -> Option<HWND> {
     let hwnd = unsafe { CreateWindowExW(ex, CLASS_NAME, PCWSTR::null(), WS_POPUP, x, y, 1, 1, (!owner.0.is_null()).then_some(owner), None, Some(dll::module().into()), None) }.ok()?;
     STATE.with(|s| {
         if let Ok(mut g) = s.try_borrow_mut() {
-            *g = Some(State { hwnd, owner, shown: false });
+            *g = Some(State {
+                hwnd,
+                owner,
+                shown: false,
+                passive: false,
+                waiting: false,
+                can_pick: false,
+                cells: Vec::new(),
+                down_cell: None,
+                on_pick: None,
+            });
         }
     });
     Some(hwnd)
 }
 
-/// Draws `v` and shows the window (or moves and redraws it). Any failure leaves no window; the keys still work.
+/// Draws `v` and shows the window (or moves and redraws it) without a click handler.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn show(v: Show) {
+    show_with_pick(v, None);
+}
+
+/// Draws `v` and shows the window (or moves and redraws it), registering `on_pick` in thread-local `STATE`
+/// for prediction rows (`Mode::VerticalPred | Mode::HorizontalPred`). Any failure leaves no window.
+pub fn show_with_pick(v: Show, on_pick: Option<PickCb>) {
     // A window that cannot be redrawn is hidden, so it never keeps the rows of an earlier page while the core is on a new one.
-    if !guard::run(false, || show_inner(v), hide_now) {
+    if !guard::run(false, || show_inner(v, on_pick), hide_now) {
         hide();
     }
 }
 
-fn show_inner(v: Show) -> bool {
+fn show_inner(v: Show, on_pick: Option<PickCb>) -> bool {
     // A hide asked for inside an edit session must not take the new content down.
     if let Some((h, _, _)) = state() {
         // SAFETY: a timer of this thread's window, if any.
@@ -661,13 +883,29 @@ fn show_inner(v: Show) -> bool {
     };
     let work = Rect { left: work.left, top: work.top, right: work.right, bottom: work.bottom };
     let m = Metrics::new(dpi);
-    let Some(frame) = draw(&d2d, &dw, &m, &v.items, v.selected, light_theme(), work.right.saturating_sub(work.left)) else { return false };
+    let Some((frame, cells)) = draw(&d2d, &dw, &m, v.mode, &v.items, v.selected, light_theme(), work.right.saturating_sub(work.left)) else {
+        return false;
+    };
     let comp = Rect { left: v.rect.left, top: v.rect.top, right: v.rect.right, bottom: v.rect.bottom };
     let (x, y) = candlayout::place(comp, frame.w, frame.h, work);
     // The new content goes in before the window is shown, so the last field's candidates never flash.
     if !present(hwnd, &frame, x, y) {
         return false;
     }
+    let can_pick = matches!(v.mode, Mode::VerticalPred | Mode::HorizontalPred);
+    let passive = can_pick && v.selected.is_none();
+    STATE.with(|s| {
+        if let Ok(mut g) = s.try_borrow_mut() {
+            if let Some(st) = g.as_mut() {
+                st.passive = passive;
+                st.waiting = false;
+                st.can_pick = can_pick;
+                st.cells = if can_pick { cells } else { Vec::new() };
+                st.down_cell = None;
+                st.on_pick = if can_pick { on_pick } else { None };
+            }
+        }
+    });
     let was_shown = state().is_some_and(|(_, _, s)| s);
     if !was_shown {
         // SAFETY: this thread's window; shown without activation. SetWindowPos with SWP_SHOWWINDOW, not ShowWindow: the first ShowWindow of a
@@ -694,10 +932,10 @@ pub fn hide() {
 
 fn hide_now() {
     let Some((h, _, shown)) = state() else { return };
+    set_shown(false);
     if !shown || !mine(h) {
         return;
     }
-    set_shown(false);
     // One transparent pixel in place of the last picture, then the window goes (no candidate stays in the window's surface).
     if let Some(blank) = Frame::new(1, 1) {
         let _ = present_blank(h, &blank);
@@ -717,9 +955,20 @@ fn present_blank(h: HWND, blank: &Frame) -> bool {
     unsafe { UpdateLayeredWindow(h, None, None, Some(&size), Some(blank.dc), Some(&src), COLORREF(0), Some(&b), ULW_ALPHA) }.is_ok()
 }
 
-/// A hide for a place that runs inside an edit session (`OnCompositionTerminated`): the window is not touched there; a timer of the window itself
-/// hides it a few milliseconds later, from the message loop.
+/// A hide for a place that runs inside an edit session (`OnCompositionTerminated`): clears click/waiting state immediately
+/// and hides the window a few milliseconds later from the message loop.
 pub fn hide_later() {
+    STATE.with(|s| {
+        if let Ok(mut g) = s.try_borrow_mut() {
+            if let Some(st) = g.as_mut() {
+                st.waiting = false;
+                st.can_pick = false;
+                st.cells.clear();
+                st.down_cell = None;
+                st.on_pick = None;
+            }
+        }
+    });
     if let Some((h, _, true)) = state() {
         if mine(h) {
             // SAFETY: a timer of this thread's window; the window procedure takes it.
