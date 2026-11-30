@@ -2027,6 +2027,8 @@ fn candidate_vertical_cold_hot_reload_and_shared_rebuild_and_vertical_expand() {
     let o_v = a.keyk(ctx, kind(DOWN));
     check(o_v.candidate_selected == 0 && o_v.candidate_vertical == 1, "hot reload CandidateVertical=1 opens vertical window");
     a.send(&ClientMsg::Release { ctx });
+    drop(a);
+    quiet();
 }
 
 /// WIN-W8 §3.1: `active_span_utf16_start` and `active_span_utf16_len` are forwarded on key outputs,
@@ -2080,6 +2082,8 @@ fn active_span_utf16_forwarded_on_keys_and_rerank_snapshot() {
     }
     check(moved_span, "active_span_utf16_start tracks cursor movement left across words");
     a.send(&ClientMsg::Release { ctx });
+    drop(a);
+    quiet();
 }
 
 /// WIN-W8 §3.1 (W8-05): `T_PAGE` dispatched via `server.rs` -> `engine::page` across all 4 geometries
@@ -2095,6 +2099,17 @@ fn t_page_four_geometries_isolation_and_no_reset_over_pipe() {
     let _restore = RestoreHostBaseline;
     installed();
     quiet();
+    let drain_start = Instant::now() + Duration::from_secs(10);
+    while !probe::idle() || !probe::pred_idle() {
+        if Instant::now() > drain_start {
+            fail("timed out draining background threads before W8 T_PAGE test");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let rr_takes0 = probe::TAKES.load(Ordering::SeqCst);
+    let rr_frees0 = probe::FREES.load(Ordering::SeqCst);
+    let pred_takes0 = probe::PRED_TAKES.load(Ordering::SeqCst);
+    let pred_frees0 = probe::PRED_FREES.load(Ordering::SeqCst);
 
     let mut cfg = Settings::default();
     cfg.key_scheme = 1;
@@ -2197,25 +2212,28 @@ fn t_page_four_geometries_isolation_and_no_reset_over_pipe() {
     check(!h5_prev.core_error && h5_prev.handled && h5_prev.candidate_columns == 9 && h5_prev.candidate_first == 0, "horizontal 5x9 T_PAGE -1 -> first 0");
 
     a.send(&ClientMsg::Release { ctx });
+    drop(a);
+    drop(b);
+    quiet();
     let until = Instant::now() + Duration::from_secs(10);
     while !probe::idle()
         || !probe::pred_idle()
-        || probe::FREES.load(Ordering::SeqCst) != probe::TAKES.load(Ordering::SeqCst)
-        || probe::PRED_FREES.load(Ordering::SeqCst) != probe::PRED_TAKES.load(Ordering::SeqCst)
+        || (probe::FREES.load(Ordering::SeqCst) - rr_frees0) != (probe::TAKES.load(Ordering::SeqCst) - rr_takes0)
+        || (probe::PRED_FREES.load(Ordering::SeqCst) - pred_frees0) != (probe::PRED_TAKES.load(Ordering::SeqCst) - pred_takes0)
     {
         if Instant::now() > until {
             fail(&format!(
                 "timed out draining background threads after W8 T_PAGE test (idle={}, pred_idle={}, rr={}/{}, pred={}/{})",
                 probe::idle(),
                 probe::pred_idle(),
-                probe::FREES.load(Ordering::SeqCst),
-                probe::TAKES.load(Ordering::SeqCst),
-                probe::PRED_FREES.load(Ordering::SeqCst),
-                probe::PRED_TAKES.load(Ordering::SeqCst),
+                probe::FREES.load(Ordering::SeqCst) - rr_frees0,
+                probe::TAKES.load(Ordering::SeqCst) - rr_takes0,
+                probe::PRED_FREES.load(Ordering::SeqCst) - pred_frees0,
+                probe::PRED_TAKES.load(Ordering::SeqCst) - pred_takes0,
             ));
         }
         std::thread::sleep(Duration::from_millis(5));
     }
-    check(probe::FREES.load(Ordering::SeqCst) == probe::TAKES.load(Ordering::SeqCst), "rerank free == take");
-    check(probe::PRED_FREES.load(Ordering::SeqCst) == probe::PRED_TAKES.load(Ordering::SeqCst), "pred free == take");
+    check(probe::FREES.load(Ordering::SeqCst) - rr_frees0 == probe::TAKES.load(Ordering::SeqCst) - rr_takes0, "rerank free == take");
+    check(probe::PRED_FREES.load(Ordering::SeqCst) - pred_frees0 == probe::PRED_TAKES.load(Ordering::SeqCst) - pred_takes0, "pred free == take");
 }
