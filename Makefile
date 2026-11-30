@@ -94,13 +94,17 @@ test-python:
 	# The tw-conv guard (docs/spec/models.md §9.10, §9.8), last so the other suites report first.
 	python3 -W ignore -m unittest tools/test_tw_conv_guard.py
 
+# The tests build their lexicon-core.sjlx with target/release/shanjie-eval (macos/Tests/ShanjieKitTests/Support.swift): built here, so a fresh
+# tree has it and a stale one is never used.
 test-swift: rust
+	cargo build --release --locked -p cli --bin shanjie-eval
 	@$(call relink_if_stale,Debug)
 	@$(call rebuild_if_header_stale,Debug)
 	swift test --package-path macos --force-resolved-versions
 
 # The timing build's tests (docs/spec/semantic-rerank.md §8.6): the same suite with the SHANJIE_TIMING blocks compiled in, so it runs more tests.
 test-swift-timing: rust
+	cargo build --release --locked -p cli --bin shanjie-eval
 	@$(call relink_if_stale,Debug)
 	@$(call rebuild_if_header_stale,Debug)
 	swift test --package-path macos --force-resolved-versions -Xswiftc -DSHANJIE_TIMING

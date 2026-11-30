@@ -125,7 +125,7 @@
 - `shanjie-eval lexbin build --out <檔> [--lexicon <資料夾>]`（預設 `data/lexicon`）：建好影像、跑一次 §4.2 的全部檢查（含雜湊），再寫到 `<檔>` 旁邊的 `.<檔名>.tmp<PID>`（`create_new`）、`sync`、改名換上；建好暫存檔之後的任何失敗都刪掉它，暫存名已經有別的檔（`create_new` 拒絕）時不碰那個檔、直接失敗。
 - **macOS**：`scripts/build-app.sh` 先 `cargo build --release --locked -p cli --bin shanjie-eval`，把四份文字與 `variant-order.tsv` 複製進 `Contents/Resources` 之後，從那幾份複本建 `Resources/lexicon-core.sjlx`，照現行規則簽章（bundle 的簽章封存它）。`scripts/check-app.sh` 要求這個檔存在，並用同一個評測 CLI 在新的 `mktemp -d` 資料夾從 repo 的 `data/lexicon` 重建一次，和 bundle 裡的逐位元組比對，不同就失敗。CC BY-SA 的署名檔列出它（它由 `overlay-add.tsv` 與 `names-add.tsv` 等建成）。
 - **Windows**：`scripts/windows/build-msi.ps1 binaries` 另外編 `shanjie-eval`（repo 自己的 target 資料夾）並建 `<dir>\bin\lexicon-core.sjlx`（資料，不簽章）；`windows/installer/shanjie.wxs` 把它裝到 `data\lexicon\`；`scripts/windows/check-msi.ps1` 用同一個評測 CLI 從 repo 的 `data\lexicon` 重建並比對雜湊，署名檔的第一段也要列出它。
-- `macos/Tests/ShanjieKitTests/Support.swift` 的資源資料夾也有這個檔（每次測試行程用 `target/release/shanjie-eval` 從 `data/lexicon` 建一次），所以 Swift 測試的引擎和 App 一樣走映射；CI 的 Swift 工作因此先編評測 CLI。
+- `macos/Tests/ShanjieKitTests/Support.swift` 的資源資料夾也有這個檔（每次測試行程用 `target/release/shanjie-eval` 從 `data/lexicon` 建一次），所以 Swift 測試的引擎和 App 一樣走映射；CI 的 Swift 工作與 `make test-swift`（及 `test-swift-timing`）因此先編評測 CLI（`cargo build --release --locked -p cli --bin shanjie-eval`），新的樹不缺、舊的不會被沿用。
 
 ## 8. 測試
 
