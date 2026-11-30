@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Tests scripts/ci-changes.sh (docs/spec/release-and-ci.md §1.2): each case feeds a list of paths and compares the three lines it prints.
+# Tests scripts/ci-changes.sh (docs/spec/release-and-ci.md §1.2): each case feeds a list of paths and compares the three lines it prints,
+# names and values (`run=… mac_core=… mac_app=…`, in that order).
 # ci.yml's `changes` job runs this before it uses the script's output; any wrong case fails that job.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
@@ -8,7 +9,10 @@ n=0
 check() {   # check "<run> <mac_core> <mac_app>" path...
   local want=$1; shift
   local got
-  got=$(printf '%s\n' "$@" | "$here/ci-changes.sh" | sed 's/^[a-z_]*=//' | tr '\n' ' ' | sed 's/ $//')
+  local r c a
+  read -r r c a <<< "$want"
+  want="run=$r mac_core=$c mac_app=$a"
+  got=$(printf '%s\n' "$@" | "$here/ci-changes.sh" | tr '\n' ' ' | sed 's/ $//')
   n=$((n + 1))
   if [ "$got" != "$want" ]; then
     echo "FAIL: [$*] -> '$got', expected '$want'"
@@ -17,9 +21,9 @@ check() {   # check "<run> <mac_core> <mac_app>" path...
 }
 check_empty() {   # no input at all
   local got
-  got=$("$here/ci-changes.sh" < /dev/null | sed 's/^[a-z_]*=//' | tr '\n' ' ' | sed 's/ $//')
+  got=$("$here/ci-changes.sh" < /dev/null | tr '\n' ' ' | sed 's/ $//')
   n=$((n + 1))
-  if [ "$got" != "true true true" ]; then echo "FAIL: [empty input] -> '$got', expected 'true true true'"; fails=$((fails + 1)); fi
+  if [ "$got" != "run=true mac_core=true mac_app=true" ]; then echo "FAIL: [empty input] -> '$got', expected 'run=true mac_core=true mac_app=true'"; fails=$((fails + 1)); fi
 }
 
 # Documentation only: nothing runs.

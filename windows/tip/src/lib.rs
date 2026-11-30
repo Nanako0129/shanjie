@@ -1,5 +1,5 @@
 //! shanjie TSF text input processor (docs/spec/windows-tip.md §3.1). Windows only, except the pure modules (`keys`, `candlayout`, `poll`, and the line format
-//! and event codes of `timing`), which are built everywhere so their unit tests run on every CI platform; the rest is an empty crate elsewhere.
+//! and event codes of `timing`), which are built everywhere so their unit tests run on Linux and Windows in CI (and macOS locally); the rest is an empty crate elsewhere.
 //!
 //! The core, in the resident host `shanjie-host.exe` (docs/spec/windows-tip.md §5), decides what a key does; this crate is its thin
 //! client: it maps keys in, carries them to the host and back (`client`), applies the answer to the TSF document, draws the candidate window

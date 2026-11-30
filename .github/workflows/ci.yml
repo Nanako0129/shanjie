@@ -79,7 +79,9 @@ jobs:
             echo "previous main run for $BASE: $prev"
             [[ "$prev" == success ]] || run=true
           fi
-          # A value the script did not print counts as true (run more, never less).
+          # A value the script did not print counts as true (run more, never less). On a push the two macOS flags follow run: the job
+          # conditions ignore them on a push anyway, and the log should say what runs.
+          if [[ "$GITHUB_EVENT_NAME" != pull_request && "$run" != false ]]; then mac_core=true mac_app=true; fi
           [[ "$run" == false ]] || run=true
           [[ "$mac_core" == false ]] || mac_core=true
           [[ "$mac_app" == false ]] || mac_app=true
