@@ -230,7 +230,7 @@ impl Direct {
     #[allow(dead_code)]
     pub fn set_pred_async(&self, on: bool) {
         // SAFETY: a live engine of this struct.
-        let rc = unsafe { core_ffi::shanjie_engine_set_pred_async(self.0, u8::from(on)) };
+        let rc = unsafe { core_ffi::shanjie_engine_set_pred_async(self.0, u32::from(on)) };
         check(rc == 0, "set_pred_async succeeds");
     }
 

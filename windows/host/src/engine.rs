@@ -1264,7 +1264,7 @@ pub fn key(me: Owner, k: Key) -> Answer {
     // SAFETY: `e` is still the live `g.eng` under `SHARED`.
     let (jobs_ok, old_b) = unsafe { take_jobs_after_engine_call(&mut g, e, me, out.as_ref()) };
     let pending = rr().pending(me);
-    let pred_pending = if jobs_ok { unsafe { pred_pending_raw(e) } || pred::pending(me) } else { false };
+    let pred_pending = if jobs_ok { (unsafe { pred_pending_raw(e) }) || pred::pending(me) } else { false };
     let cfg_gen = g.config_gen;
     drop(g);
     // Old engines dropped strictly OUTSIDE `SHARED`.
@@ -1313,7 +1313,7 @@ pub fn pick(me: Owner, index: u32) -> Answer {
             // SAFETY: `e` is still the live `g.eng` under `SHARED`.
             let (jobs_ok, old_eng) = unsafe { take_jobs_after_engine_call(&mut g, e, me, out.as_ref()) };
             let pending = rr().pending(me);
-            let pred_pending = if jobs_ok { unsafe { pred_pending_raw(e) } || pred::pending(me) } else { false };
+            let pred_pending = if jobs_ok { (unsafe { pred_pending_raw(e) }) || pred::pending(me) } else { false };
             let cfg_gen = g.config_gen;
             drop(g);
             drop(old_eng);
