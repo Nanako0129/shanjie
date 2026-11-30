@@ -25,10 +25,9 @@ pub const MAX_KEY_LEN: usize = 64;
 /// Invariants 5-7: the most syllable names, `syl_names` and the colloquial ones together (the shipped data had 1,417 + 2 when this cap was set).
 /// Counted while decoding, so neither the names nor the maps built from them (nor the fuzzy tables built from those) grow past it.
 pub const MAX_SYLS: usize = 8192;
-/// Invariants 26, 27: the longest reading string of a manual or variant row, `MAX_KEY_LEN` names of `MAX_SYL_BYTES` with a `-` after each
-/// (2,112 bytes; the shipped data's longest was 74), and the longest word string of one, `MAX_KEY_LEN` characters of 4 bytes (256 bytes; the
-/// shipped data's longest was 21). Checked while decoding, before a string is split into syllables or characters.
-pub const MAX_READING_BYTES: usize = MAX_KEY_LEN * (MAX_SYL_BYTES + 1);
+/// Invariant 26: the longest `less` or `more` word string of a variant row, `MAX_KEY_LEN` characters of 4 bytes (256 bytes; the shipped data's
+/// longest was 21). Checked while decoding. A manual word is held to `MAX_KEY_LEN` characters (`chars().count()`), a manual or variant reading
+/// to `MAX_KEY_LEN` syllables (`syls_of`), both before the string is split; neither needs a byte cap, since a string is at most its section.
 pub const MAX_WORD_BYTES: usize = MAX_KEY_LEN * 4;
 
 pub(crate) const HEADER_LEN: usize = 544;
@@ -370,7 +369,7 @@ fn syls_of(r: &str, err: LexbinError) -> R<Vec<String>> {
 
 /// The core of an image: the header and the layout checked (`container`), the heap tables decoded, the large tables located. Neither the hash nor
 /// `Core::validate` is run here (`parse` runs both). Nothing here panics on any bytes, and what it allocates is bounded by the caps counted
-/// here (`MAX_SYLS`, the row caps of invariants 25-27, the string lengths of `MAX_READING_BYTES` and `MAX_WORD_BYTES`): a small constant
+/// here (`MAX_SYLS`, the row caps of invariants 25-27, the character and syllable counts of manual rows, `MAX_WORD_BYTES` for variant words): a small constant
 /// multiple of the sections' length, never a count read in the image.
 pub(crate) fn decode(bytes: CoreBytes) -> R<Core> {
     let segs = {
@@ -394,13 +393,13 @@ pub(crate) fn decode(bytes: CoreBytes) -> R<Core> {
     let key_pool: Box<[u32]> = sec(SEG_KEY_POOL).chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
     let readings = tab(SEG_READINGS);
     let max_len = (0..readings.n).map(|i| le32(b, readings.off + i * 12 + 4) as usize).max().unwrap_or(0);
-    let manual_strs = strings(sec(SEG_MANUAL), LexbinError::Manual, 2 * MAX_MANUAL, MAX_READING_BYTES)?;
+    let manual_strs = strings(sec(SEG_MANUAL), LexbinError::Manual, 2 * MAX_MANUAL, usize::MAX)?;
     if manual_strs.len() % 2 != 0 {
         return Err(LexbinError::Manual);
     }
     let mut manual = ManualSet { words: Vec::with_capacity(manual_strs.len() / 2) };
     for p in manual_strs.chunks_exact(2) {
-        if p[0].len() > MAX_WORD_BYTES || p[0].chars().count() > MAX_KEY_LEN {
+        if p[0].chars().count() > MAX_KEY_LEN {
             return Err(LexbinError::Manual);
         }
         manual.words.push((p[0].chars().collect(), syls_of(&p[1], LexbinError::Manual)?));
@@ -415,7 +414,7 @@ pub(crate) fn decode(bytes: CoreBytes) -> R<Core> {
         }
         let ri = vb.get(at..at + 4).map(|_| le32(vb, at) as usize).ok_or(bad)?;
         at += 4;
-        let reading = syls_of(&one_str(vb, &mut at, bad, MAX_READING_BYTES)?, bad)?;
+        let reading = syls_of(&one_str(vb, &mut at, bad, usize::MAX)?, bad)?;
         let less = one_str(vb, &mut at, bad, MAX_WORD_BYTES)?;
         let more = one_str(vb, &mut at, bad, MAX_WORD_BYTES)?;
         variants.push((ri, VariantRow { reading, less, more }));

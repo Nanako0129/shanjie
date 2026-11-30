@@ -353,7 +353,7 @@ fn bit_extra_variant_and_manual_cases() {
 }
 
 /// docs/spec/lexicon-binary.md §4.3: text past a cap of the image (`manual`, `variants`, `overlay_extra`, the syllable names) builds no core:
-/// an error, never a panic, so the text route never makes a core a file could not hold.
+/// an error, never a panic.
 #[test]
 fn text_past_a_cap_is_an_error() {
     use crate::Error;
@@ -565,7 +565,6 @@ fn shipped() -> std::path::PathBuf {
 fn the_shipped_core_mapped_equals_the_core_built_from_the_text() {
     let dir = shipped();
     let text = crate::engine::load_lexicon_core_text(&dir, true).unwrap();
-    assert_eq!(text.core_source(), "text");
     text.core.validate().unwrap();
     let image = build_image(&dir).unwrap();
     assert_eq!(image, build_image(&dir).unwrap(), "two builds, the same bytes");

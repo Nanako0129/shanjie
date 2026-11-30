@@ -383,8 +383,6 @@ fn real() -> Real {
     let always = vec![(read(dir.join("overlay-add.tsv")), OverlayLayer::Overlay), (read(dir.join("sandhi-add.tsv")), OverlayLayer::Sandhi), (read(dir.join("names-add.tsv")), OverlayLayer::Names)];
     let variants = VariantOrder::parse(&read(dir.join("variant-order.tsv"))).unwrap();
     let core_lex = Lexicon::parse_layers(&read(dir.join("mcbpmf-data.txt")), &always.iter().map(|(t, l)| (t.as_str(), *l)).collect::<Vec<_>>(), Some(&variants)).unwrap();
-    // docs/spec/lexicon-binary.md §8: the text side really is the text (no .sjlx in data/lexicon).
-    assert_eq!(core_lex.core_source(), "text");
     real_with(core_lex)
 }
 

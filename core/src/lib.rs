@@ -852,8 +852,9 @@ impl CoreParts {
 
 impl Core {
     /// The core of `parts`, its tables written into one in-memory image (the text route; no file, no hash checked). The tables are consumed
-    /// while the image is written (`encode_unhashed`). Text past a cap of the image (`lexbin::decode` counts them) is an error, so the text
-    /// route never builds a core a file could not hold.
+    /// while the image is written (`encode_unhashed`). Text past a cap that `lexbin::decode` counts (or an image past `MAX_FILE`, `LexiconCap(Size)`
+    /// from `container`) is an error. The text route never runs `Core::validate`: the invariants only it checks (a reading of over 64
+    /// syllables, a syllable name over 32 bytes or with a control character) are enforced by `lexbin build` and by loading a file.
     fn from_parts(parts: CoreParts) -> Result<Core, Error> {
         let max_len = parts.max_len;
         let image = lexbin::encode_unhashed(parts, &lexbin::Meta::default());
