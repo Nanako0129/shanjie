@@ -30,6 +30,11 @@
 | `dev/mixed-words/follow.tsv` | 2,100（A 420、B 1,680） | 後接的詞用詞庫的讀音，後接的常見字詞用標準讀音 | 中英混合詞進解碼器（`docs/spec/decoder.md` §4.7）的掃描子集，`掃描\t英文\t列讀音\t寫法\t後接\t後接讀音`：A 是每一列後面接「第一個音節等於這一列最後一個音節、第一個字不同」的詞各 5 個（想打的是字母加那個詞），B 是每一列後面接 12 個常見單字與 8 個常見雙字詞（想打的是混合詞加後續）；`core/tests/engine_mixed.rs` 的 `the_scan_rows_split_no_more_than_measured` 用 App 的建法在聊天、標準檔逐列打，錯的組數不得多於選定加分時量到的（`docs/spec/english-mixed.md` §14）。公開詞庫與本專案詞表的組合（CC0） |
 | `learn/cases.tsv` | 14 組 × 5 列 | 確認過 | 學習模擬（teach／common／rare＋same_ctx） |
 | `ablation/v0.7.0/` | — | — | v0.7.0 標準檔的逐項拿掉表（三個集合的結果、每一格的 CLI 指令）與兩個閘門列的離線重算 `gate_offline.py`；不是評測列，只有結果與重跑方法 |
+| `accept/`（`dev302.tsv`、`user-reported.tsv`、`user-typing.tsv` 與 `*.doubt.tsv`） | — | — | 判準 v2 逐列可接受答案與盲判疑義清單（`docs/spec/evaluation.md` §3.5；雜湊見下方專表） |
+| `bench/`（`suite-v1/`、`suite-v2/`、`results/`、`kpi/`、`static/`、`external/`） | — | — | 跨版本基準套件、結果 JSON、每版 KPI 與靜態／外部輸入法實打紀錄（`docs/spec/evaluation.md` §7） |
+| `golden/` | — | — | Python 參考實作與 Rust 核心逐位元組對照金標（`make test-golden` 與 `core/tests/` 核對） |
+| `probe/`（`s2r-probe.txt`、`colloq-probe-words.tsv`） | — | — | `--set probe` 的「一／不」變調讀音探針與口語輕聲探針詞表 |
+| `sw/`（`sensitive-reading.txt`） | — | — | 敏感詞與同音讀音回歸探針（`cli/tests/golden.rs` 核對 `eval/golden/sw-probe.txt`） |
 
 ## 規則
 

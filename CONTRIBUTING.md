@@ -34,6 +34,9 @@
 
 ```sh
 # 語言模型、詞類表、Kneser–Ney 側檔、語意校正模型、trigram 表與口語表（常談）不在 repo 裡，從 Release 下載（CC BY-SA 4.0；都要，說明見 docs/spec/models.md）
+# 建議直接跑共用的下載與 SHA-256 核對腳本（需已 gh auth login）：
+GITHUB_REPOSITORY=Nanako0129/BopoMola bash scripts/fetch-models.sh
+# 或手動逐檔下載：
 gh release download sj-lm-7-9.7m -R Nanako0129/BopoMola -p bigram.sjlm -D data/lm
 gh release download sj-wc-6-512c -R Nanako0129/BopoMola -p classes.sjc -D data/lm
 gh release download sj-kn-2-397k -R Nanako0129/BopoMola -p kn.sjkn -D data/lm
@@ -120,6 +123,10 @@ $B report $OUT      # 背景臂（-now）對同一臂列關的 Engine::key、Pre
 | `tools/`、`scripts/` | 詞庫與模型的建置工具、打包與安裝腳本 |
 | `reference/` | Python 參考實作（`reference/proto/`，golden 檔的逐位元組對照） |
 | `docs/` | 現況規格（`docs/spec/`）、Release 說明（`docs/releases/`）；跨版本基準與每版 KPI 的公開數字在 `site/data/*.json`，網站的 /benchmark 與 /kpi 頁畫成表 |
+| `windows/` | Windows TSF 輸入法：`tip`、`host`、`proto`、`installer`／`installer-ca`，見 `docs/spec/windows-tip.md` 與 `docs/windows/install.md` |
+| `site/` | 官網 `bopomola.nyanako.com` 與 `/try` 試打頁，部署腳本 `scripts/deploy-site.sh` |
+| `packaging/` | Homebrew cask 範本 `packaging/Casks/bopomola.rb` |
+| `LICENSES/` | 第三方與資料授權檔 |
 
 ## 怎麼提改動
 
@@ -132,7 +139,7 @@ $B report $OUT      # 背景臂（-now）對同一臂列關的 Engine::key、Pre
 
 PR 需要：
 
-- **CI 全綠**：Rust 測試、Swift 測試、bundle 檢查。
+- **CI 全綠**：Rust 測試、Swift 測試、Python 工具測試（`ci.yml` 的 `python` job；僅涵蓋 `make test-python` 的一部分，改到 Python 仍須在本機跑 `make test-python`）、bundle 檢查與 Windows CI（`windows`、`windows-tests`、`rowstats`、`windows-msi`）；純文件與網站改動會經 `scripts/ci-changes.sh` 略過重型建置。
 - **說明怎麼看到它有效**：測試名稱、評測數字，或實機操作的步驟。
 - **改到選字結果的改動，附開發集的前後數字**：
   - 在改動前後各跑一次，聊天與書面兩種設定都跑：
