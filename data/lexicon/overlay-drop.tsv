@@ -533,3 +533,8 @@
 麻山	-	rare_geo_or_person
 麻江	-	rare_geo_or_person
 黃牛羌	-	rare_geo_or_person
+重開	-	wrong_reading：ㄓㄨㄥˋ ㄎㄞ 改由手動詞照 ㄔㄨㄥˊ ㄎㄞ 補回（issue #194）
+官將首	-	wrong_reading：ㄍㄨㄢ ㄐㄧㄤ ㄕㄡˇ 改由手動詞照 ㄍㄨㄢ ㄐㄧㄤˋ ㄕㄡˇ 補回（issue #194）
+空白頁	-	wrong_reading：ㄎㄨㄥˋ ㄅㄞˊ ㄧㄝˋ 改由手動詞照 ㄎㄨㄥˋ ㄅㄞˊ ㄧㄝˋ 與 ㄎㄨㄥ ㄅㄞˊ ㄧㄝˋ 補回（issue #194）
+鑭系	-	wrong_reading：ㄌㄢˋ ㄒㄧˋ 改由手動詞照 ㄌㄢˊ ㄒㄧˋ 補回（issue #194）
+錒系	-	wrong_reading：ㄜ ㄒㄧˋ 改由手動詞照 ㄚ ㄒㄧˋ 補回（issue #194）

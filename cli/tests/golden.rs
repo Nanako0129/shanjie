@@ -480,6 +480,10 @@ fn predict_no_kn_scores_differently_from_the_golden() {
 /// the command above (`--packs acg`): three rows are not first, and are pinned as misses like row 8. Row 23 is 樺加沙 under ㄏㄨㄚˋ (first: 畫家殺; its other
 /// reading ㄏㄨㄚˊ, row 22, is first), row 25 is 北士科 (first: 北市科, a base word; at standard and aggressive strength in formal the rerank picks 北士科), row 31
 /// is 氛圍開發 in formal only (first: 分為開發; chat is first). The other 18 new rows are first at all nine settings.
+/// Rows 43-122 (2026-12-01) are the manual words of issue #194 (76 words, 5 of them re-added after a wrong generated row was dropped; with the readings the rows add; rows 43-120 in the order of overlay-manual.tsv,
+/// rows 121-122 the two readings of 空白頁), measured with the command above on the final files; rows 1-42 are unchanged. Not first: row 55 靠齊 (first:
+/// 靠其), 60 試寫 (是寫), 62 互盯 (戶町), 65 戰錘 (戰鎚), 97 字級 (字集) at all nine settings; row 66 漸退 (件退) in chat without the colloquial table at all three
+/// strengths and with it at conservative; row 120 錒系 (阿細) in chat without the colloquial table at all three strengths and at conservative in the other two.
 #[test]
 fn manual_words_come_first_in_the_shipping_setting() {
     let root = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
@@ -489,10 +493,19 @@ fn manual_words_come_first_in_the_shipping_setting() {
     let stats = std::env::temp_dir().join(format!("shanjie-manual-words-{}.rowstats", std::process::id()));
     let lm = lm_path();
     // (profile, with the colloquial table, [conservative, standard, aggressive] misses)
+    let chat_misses = vec!["8", "23", "25", "55", "60", "62", "65", "66", "97", "120"];
     let settings = [
-        ("chat", false, [vec!["8", "23", "25"], vec!["8", "23", "25"], vec!["8", "23", "25"]]),
-        ("chat", true, [vec!["23", "25"], vec!["23", "25"], vec!["23", "25"]]),
-        ("formal", false, [vec!["23", "25", "31"], vec!["23", "31"], vec!["23", "31"]]),
+        ("chat", false, [chat_misses.clone(), chat_misses.clone(), chat_misses]),
+        (
+            "chat",
+            true,
+            [vec!["23", "25", "55", "60", "62", "65", "66", "97", "120"], vec!["23", "25", "55", "60", "62", "65", "97"], vec!["23", "25", "55", "60", "62", "65", "97"]],
+        ),
+        (
+            "formal",
+            false,
+            [vec!["23", "25", "31", "55", "60", "62", "65", "97", "120"], vec!["23", "31", "55", "60", "62", "65", "97"], vec!["23", "31", "55", "60", "62", "65", "97"]],
+        ),
     ];
     for (profile, with_colloquial, per_level) in settings {
         for (level, misses) in ["conservative", "standard", "aggressive"].into_iter().zip(per_level) {
@@ -504,7 +517,7 @@ fn manual_words_come_first_in_the_shipping_setting() {
             args.extend(["--rowstats", stats.to_str().unwrap()]);
             run(&args);
             let got = std::fs::read_to_string(&stats).unwrap();
-            assert_eq!(got.lines().count(), 42, "{profile} {level}");
+            assert_eq!(got.lines().count(), 122, "{profile} {level}");
             let got: Vec<&str> = got.lines().map(|l| l.split('\t').collect::<Vec<_>>()).filter(|f| f[1] == "0").map(|f| f[0]).collect();
             assert_eq!(got, misses, "{profile} colloquial {with_colloquial} {level}: rows whose manual word is not first");
         }
