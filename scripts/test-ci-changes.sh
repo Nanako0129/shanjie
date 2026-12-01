@@ -26,9 +26,17 @@ check_empty() {   # no input at all
   if [ "$got" != "run=true mac_core=true mac_app=true" ]; then echo "FAIL: [empty input] -> '$got', expected 'run=true mac_core=true mac_app=true'"; fails=$((fails + 1)); fi
 }
 
+check_no_trailing_nl() {   # last line without a trailing newline is still processed
+  local got
+  got=$(printf 'docs/x.md\ncore/src/lib.rs' | "$here/ci-changes.sh" | tr '\n' ' ' | sed 's/ $//')
+  n=$((n + 1))
+  if [ "$got" != "run=true mac_core=true mac_app=true" ]; then echo "FAIL: [no trailing nl] -> '$got', expected 'run=true mac_core=true mac_app=true'"; fails=$((fails + 1)); fi
+}
+
 # Documentation only: nothing runs.
 check "false false false" docs/spec/x.md
 check "false false false" site/data/bench.json eval/bench/kpi/v1.json README.md
+check "false false false" macos/README.md windows/README.md
 # The macOS shell only: swift and shell, not core.
 check "true false true" macos/Sources/ShanjieKit/Shell.swift
 check "true false true" macos/Tests/ShanjieKitTests/PackSwitchTests.swift docs/x.md
@@ -44,6 +52,7 @@ check "true true true" macos/Sources/ShanjieKit/Shell.swift .github/workflows/ci
 check "true true true" macos/Sources/ShanjieKit/Shell.swift scripts/build-app.sh
 check "true true true" windows/tip/src/lib.rs data/lexicon/names-add.tsv
 check "true true true" LICENSES/x
+check "true true true" LICENSES/data.md
 check "true true true" eval/dev/user-reported.txt
 # Prefix traps: only the whole folder names count.
 check "true true true" macosx/a
@@ -52,7 +61,9 @@ check "true true true" scripts/windowsx.sh
 check "true true true" scripts/windows
 # Blank lines are ignored; no paths at all means everything runs.
 check "true false true" "" macos/a.swift ""
+check "true true true" "" ""
 check_empty
+check_no_trailing_nl
 
 if [ "$fails" -ne 0 ]; then echo "test-ci-changes: $fails of $n cases failed"; exit 1; fi
 echo "test-ci-changes: $n cases passed"

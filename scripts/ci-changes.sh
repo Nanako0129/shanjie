@@ -20,7 +20,7 @@ run=false
 mac_core=false
 mac_app=false
 seen=false
-while IFS= read -r f; do
+while IFS= read -r f || [ -n "$f" ]; do
   [ -n "$f" ] || continue
   seen=true
   case "$f" in
