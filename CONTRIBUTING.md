@@ -6,7 +6,7 @@
 - 修正詞庫；
 - 改 Swift 殼或 Rust 核心。
 
-先看網站的「更新紀錄」與「路線圖」（https://bopomola.nyanako.com/updates 、https://bopomola.nyanako.com/roadmap ），知道現在做到哪裡；現在的行為與規格在 `docs/spec/`，評測方法在 `docs/spec/evaluation.md`，建置、CI 與本機關卡在 `docs/spec/release-and-ci.md`。
+先看網站的「更新紀錄」與「路線圖」（https://bopomola.dev/updates 、https://bopomola.dev/roadmap ），知道現在做到哪裡；現在的行為與規格在 `docs/spec/`，評測方法在 `docs/spec/evaluation.md`，建置、CI 與本機關卡在 `docs/spec/release-and-ci.md`。
 
 ## 回報選錯的字
 
@@ -124,7 +124,7 @@ $B report $OUT      # 背景臂（-now）對同一臂列關的 Engine::key、Pre
 | `reference/` | Python 參考實作（`reference/proto/`，golden 檔的逐位元組對照） |
 | `docs/` | 現況規格（`docs/spec/`）、Release 說明（`docs/releases/`）；跨版本基準與每版 KPI 的公開數字在 `site/data/*.json`，網站的 /benchmark 與 /kpi 頁畫成表 |
 | `windows/` | Windows TSF 輸入法：`tip`、`host`、`proto`、`installer`／`installer-ca`，見 `docs/spec/windows-tip.md` 與 `docs/windows/install.md` |
-| `site/` | 官網 `bopomola.nyanako.com` 與 `/try` 試打頁，部署腳本 `scripts/deploy-site.sh` |
+| `site/` | 官網 `bopomola.dev` 與 `/try` 試打頁，部署腳本 `scripts/deploy-site.sh` |
 | `packaging/` | Homebrew cask 範本 `packaging/Casks/bopomola.rb` |
 | `LICENSES/` | 第三方與資料授權檔 |
 

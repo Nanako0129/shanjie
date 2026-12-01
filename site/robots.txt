@@ -1,4 +1,4 @@
 User-agent: *
 Allow: /
 
-Sitemap: https://bopomola.nyanako.com/sitemap.xml
+Sitemap: https://bopomola.dev/sitemap.xml

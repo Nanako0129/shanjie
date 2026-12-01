@@ -8,18 +8,18 @@
 <meta property="og:title" content="善解輸入法（BopoMola）｜開源 macOS 注音輸入法，打完一整句不用回頭改同音字">
 <meta property="og:description" content="善解輸入法（BopoMola，原名 shanjie）：看游標前文整句解碼，停頓時本機小模型重排。開源 Apache-2.0，支援 macOS 26 以上與 Apple 晶片。">
 <meta property="og:type" content="website">
-<meta property="og:url" content="https://bopomola.nyanako.com/">
+<meta property="og:url" content="https://bopomola.dev/">
 <meta property="og:site_name" content="善解輸入法（BopoMola）">
 <meta property="og:locale" content="zh_TW">
-<meta property="og:image" content="https://bopomola.nyanako.com/og.png?v=2">
+<meta property="og:image" content="https://bopomola.dev/og.png?v=3">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
 <meta property="og:image:alt" content="善解輸入法（BopoMola）：朱紅「解」字印章與海藍曼波魚副識別，標語「善解，所以選對。」">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="善解輸入法（BopoMola）｜開源 macOS 注音輸入法，打完一整句不用回頭改同音字">
 <meta name="twitter:description" content="善解輸入法（BopoMola，原名 shanjie）：看游標前文整句解碼，停頓時本機小模型重排。開源 Apache-2.0，支援 macOS 26 以上與 Apple 晶片。">
-<meta name="twitter:image" content="https://bopomola.nyanako.com/og.png?v=2">
-<link rel="canonical" href="https://bopomola.nyanako.com/">
+<meta name="twitter:image" content="https://bopomola.dev/og.png?v=3">
+<link rel="canonical" href="https://bopomola.dev/">
 <meta name="theme-color" content="#F6F1E7" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#161413" media="(prefers-color-scheme: dark)">
 <link rel="icon" href="/favicon.ico" sizes="any">
@@ -31,43 +31,52 @@
   "@context": "https://schema.org",
   "@graph": [
     {
+      "@type": "Organization",
+      "@id": "https://bopomola.dev/#org",
+      "name": "善解輸入法",
+      "alternateName": "BopoMola",
+      "url": "https://bopomola.dev/",
+      "logo": "https://bopomola.dev/icon-192.png",
+      "sameAs": ["https://github.com/Nanako0129/BopoMola"]
+    },
+    {
       "@type": "WebSite",
-      "@id": "https://bopomola.nyanako.com/#website",
-      "url": "https://bopomola.nyanako.com/",
+      "@id": "https://bopomola.dev/#website",
+      "url": "https://bopomola.dev/",
       "name": "善解輸入法（BopoMola）",
       "alternateName": ["善解輸入法", "BopoMola", "善解", "善解注音輸入法", "善解注音", "Shanjie", "shanjie"],
       "sameAs": ["https://github.com/Nanako0129/BopoMola"],
       "author": {
         "@type": "Person",
         "name": "Nanako Tsai",
-        "url": "https://nyanako.com/"
+        "url": "https://github.com/Nanako0129"
       },
       "publisher": {
         "@type": "Organization",
-        "@id": "https://nyanako.com/#org",
-        "name": "Nyanako",
-        "url": "https://nyanako.com/"
+        "@id": "https://bopomola.dev/#org",
+        "name": "善解輸入法",
+        "url": "https://bopomola.dev/"
       },
       "inLanguage": "zh-Hant-TW"
     },
     {
       "@type": "SoftwareApplication",
-      "@id": "https://bopomola.nyanako.com/#software",
+      "@id": "https://bopomola.dev/#software",
       "name": "善解輸入法（BopoMola）",
       "alternateName": ["善解輸入法", "BopoMola", "善解", "善解注音輸入法", "善解注音", "Shanjie", "shanjie"],
-      "url": "https://bopomola.nyanako.com/",
+      "url": "https://bopomola.dev/",
       "sameAs": ["https://github.com/Nanako0129/BopoMola"],
       "codeRepository": "https://github.com/Nanako0129/BopoMola",
       "author": {
         "@type": "Person",
         "name": "Nanako Tsai",
-        "url": "https://nyanako.com/"
+        "url": "https://github.com/Nanako0129"
       },
       "publisher": {
         "@type": "Organization",
-        "@id": "https://nyanako.com/#org",
-        "name": "Nyanako",
-        "url": "https://nyanako.com/"
+        "@id": "https://bopomola.dev/#org",
+        "name": "善解輸入法",
+        "url": "https://bopomola.dev/"
       },
       "applicationCategory": "UtilitiesApplication",
       "operatingSystem": "macOS 26 以上（Apple 晶片）",
@@ -85,17 +94,7 @@
   ]
 }
 </script>
-<script>
-(function () {
-  document.documentElement.classList.add("has-js");
-  try {
-    var t = localStorage.getItem("theme");
-    if (t === "light" || t === "dark") {
-      document.documentElement.setAttribute("data-theme", t);
-    }
-  } catch (e) {}
-})();
-</script>
+<script src="/home-init.js"></script>
 <link rel="stylesheet" href="/home.css">
 </head>
 <body>
@@ -759,39 +758,34 @@
 <footer class="site-footer">
   <div class="container">
     <div class="footer-grid">
-      <nav class="footer-col" aria-labelledby="foot-works">
-        <p class="footer-heading" id="foot-works">Nyanako 的作品</p>
+      <nav class="footer-col" aria-labelledby="foot-use">
+        <p class="footer-heading" id="foot-use">開始使用</p>
         <ul class="footer-list">
-          <li><a href="/">善解輸入法：macOS 注音輸入法</a></li>
-          <li><a href="https://syrtis.nyanako.com/">Syrtis：AI 用量與額度監控</a></li>
-          <li><a href="https://photophore.nyanako.com/">Photophore：Apple Watch 夜間生命徵象與壓力</a></li>
-          <li><a href="https://brew.nyanako.com/">手沖配方手帳：濾杯手沖參數與時間軸</a></li>
-        </ul>
-      </nav>
-      <nav class="footer-col footer-col-wide" aria-labelledby="foot-product">
-        <p class="footer-heading" id="foot-product">善解輸入法</p>
-        <ul class="footer-list footer-list-2col">
           <li><a href="/" aria-current="page">首頁</a></li>
           <li><a href="/try">線上試打</a></li>
+          <li><a href="/install">安裝</a></li>
+          <li><a href="/guide">使用說明</a></li>
+          <li><a href="/faq">常見問題</a></li>
+        </ul>
+      </nav>
+      <nav class="footer-col" aria-labelledby="foot-tech">
+        <p class="footer-heading" id="foot-tech">原理與數據</p>
+        <ul class="footer-list">
           <li><a href="/how">怎麼選字</a></li>
           <li><a href="/benchmark">基準測試</a></li>
           <li><a href="/kpi">每版 KPI</a></li>
-          <li><a href="/install">安裝</a></li>
-          <li><a href="/guide">使用說明</a></li>
-          <li><a href="/updates">更新紀錄</a></li>
           <li><a href="/paper">論文</a></li>
-          <li><a href="/faq">常見問題</a></li>
+          <li><a href="/updates">更新紀錄</a></li>
           <li><a href="/roadmap">路線圖</a></li>
-          <li><a href="/licenses">開源與授權</a></li>
         </ul>
       </nav>
       <nav class="footer-col" aria-labelledby="foot-about">
-        <p class="footer-heading" id="foot-about">關於</p>
+        <p class="footer-heading" id="foot-about">專案與支援</p>
         <ul class="footer-list">
-          <li><a href="https://nyanako.com/">Nyanako</a></li>
-          <li><a href="https://nyanako.com/brand/">品牌與標誌</a></li>
           <li><a href="/privacy">隱私與資料</a></li>
+          <li><a href="/licenses">開源與授權</a></li>
           <li><a href="https://github.com/Nanako0129/BopoMola">GitHub</a></li>
+          <li><a href="https://github.com/Nanako0129/BopoMola/releases/latest">Releases 下載</a></li>
           <li><a href="https://www.patreon.com/cw/Nanako0129/membership">Patreon 支持</a></li>
         </ul>
       </nav>
@@ -808,7 +802,7 @@
         <span>善解輸入法（BopoMola）・台灣東岸曼波魚 <em>Mola mola</em></span>
       </span>
       <span aria-hidden="true">・</span>
-      <span>v1.0.0・Apache-2.0・最後更新：<time datetime="2026-12-01">2026-12-01</time></span>
+      <span>v1.0.0・Apache-2.0・最後更新：<time datetime="2026-12-02">2026-12-02</time></span>
     </p>
   </div>
 </footer>

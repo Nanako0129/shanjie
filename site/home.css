@@ -3376,7 +3376,7 @@ h2 {
 
 .footer-grid {
   display: grid;
-  grid-template-columns: minmax(0, 1.45fr) minmax(0, 1.35fr) minmax(0, 0.85fr);
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 28px 36px;
   align-items: start;
 }
