@@ -1,0 +1,7 @@
+# 小麥基底的補丁（BASE-AUDIT-1 §1.1）。授權：CC0。
+# tools/build_base.py 讀上游檔 data/upstream/mcbpmf-3.1.1-data.txt 加這份補丁，寫出 data/lexicon/mcbpmf-data.txt；補丁為空時兩者逐位元組相同。
+# 每列以 tab 分隔，以（讀音, 詞）為鍵（不用列號），必須對到上游的恰好一列：
+#   讀音 <TAB> 詞 <TAB> 動作 <TAB> 新值 <TAB> 類別 <TAB> 依據
+# 動作：drop（刪這一列，新值寫 -）、reading（把讀音改成新值）、word（把詞改成新值）。
+# 類別：ocr、homophone、reading；依據：可查的來源。
+# 同一個（讀音, 詞）只能有一列。# 開頭與空白行略過。

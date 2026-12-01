@@ -91,6 +91,9 @@ test-python:
 	python3 -B eval/ablation/v0.7.0/gate_offline.py --self-test
 	# scripts/build-paper-html.sh: the numbering and the checks of the paper's reading page, on a synthetic paper.
 	python3 -B scripts/paper_html.py --self-test > /dev/null
+	# tools/build_base.py: upstream base + patch -> data/lexicon/mcbpmf-data.txt (docs/contracts/base-audit-1.md §1.1); --check = the committed file is what it builds.
+	python3 -m unittest tools/test_build_base.py
+	python3 tools/build_base.py --check
 	# The tw-conv guard (docs/spec/models.md §9.10, §9.8), last so the other suites report first.
 	python3 -W ignore -m unittest tools/test_tw_conv_guard.py
 
