@@ -113,18 +113,17 @@ $allDirs | ForEach-Object {
     $pId = if ($_.ParentNode.LocalName -eq 'Directory') { Attr $_.ParentNode 'Id' } else { '(root)' }
     Write-Host "  $(Attr $_ 'Id')  Parent=$pId  Name=$(Attr $_ 'Name')"
 }
-$expectedDirs = [ordered]@{
-    TARGETDIR            = @{ Parent = $null;                  Name = 'SourceDir'; ExactName = $true }
-    ProgramFiles64Folder = @{ Parent = 'TARGETDIR';            Name = '.';         ExactName = $false }
-    ProgramMenuFolder    = @{ Parent = 'TARGETDIR';            Name = '.';         ExactName = $false }
-    InstallDir           = @{ Parent = 'ProgramFiles64Folder'; Name = 'Shanjie';   ExactName = $true }
-    DataDir              = @{ Parent = 'InstallDir';           Name = 'data';      ExactName = $true }
-    LexiconDir           = @{ Parent = 'DataDir';              Name = 'lexicon';   ExactName = $true }
-    PacksDir             = @{ Parent = 'DataDir';              Name = 'packs';     ExactName = $true }
-    LmDir                = @{ Parent = 'DataDir';              Name = 'lm';        ExactName = $true }
-    LicensesDir          = @{ Parent = 'InstallDir';           Name = 'LICENSES';  ExactName = $true }
-}
-$seenDirs = @{}
+$expectedDirs = [Collections.Specialized.OrderedDictionary]::new([StringComparer]::Ordinal)
+$expectedDirs.Add('TARGETDIR',            @{ Parent = $null;                  Name = 'SourceDir'; ExactName = $true })
+$expectedDirs.Add('ProgramFiles64Folder', @{ Parent = 'TARGETDIR';            Name = '.';         ExactName = $false })
+$expectedDirs.Add('ProgramMenuFolder',    @{ Parent = 'TARGETDIR';            Name = '.';         ExactName = $false })
+$expectedDirs.Add('InstallDir',           @{ Parent = 'ProgramFiles64Folder'; Name = 'Shanjie';   ExactName = $true })
+$expectedDirs.Add('DataDir',              @{ Parent = 'InstallDir';           Name = 'data';      ExactName = $true })
+$expectedDirs.Add('LexiconDir',           @{ Parent = 'DataDir';              Name = 'lexicon';   ExactName = $true })
+$expectedDirs.Add('PacksDir',             @{ Parent = 'DataDir';              Name = 'packs';     ExactName = $true })
+$expectedDirs.Add('LmDir',                @{ Parent = 'DataDir';              Name = 'lm';        ExactName = $true })
+$expectedDirs.Add('LicensesDir',          @{ Parent = 'InstallDir';           Name = 'LICENSES';  ExactName = $true })
+$seenDirs = [Collections.Generic.Dictionary[string, Xml.XmlNode]]::new([StringComparer]::Ordinal)
 foreach ($d in $allDirs) {
     $id = Attr $d 'Id'
     if (-not $id) { Fail 'Directory' "Directory without Id: $($d.OuterXml)"; continue }
@@ -147,6 +146,12 @@ foreach ($d in $allDirs) {
     } else {
         if ($null -ne $name -and $name -cne '.') {
             Fail 'Directory' "Directory '$id' has Name '$name', expected absent or '.'"
+        }
+        $allowedDirAttrs = @('Id', 'Name')
+        foreach ($a in $d.Attributes) {
+            if ($allowedDirAttrs -cnotcontains $a.Name) {
+                Fail 'Directory' "Directory '$id' has unexpected attribute '$($a.Name)'='$($a.Value)'"
+            }
         }
     }
 }
