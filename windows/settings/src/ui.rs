@@ -2004,6 +2004,12 @@ mod tests {
             for idx in 0..HALF_PUNCT_ITEMS.len() {
                 assert!(!IsWindowEnabled(find_ctrl(ID_HALF_PUNCT_BIT_BASE + idx).unwrap()).as_bool());
             }
+            // Bit 7 (`&（Shift+7）`) must have `&` escaped to `&&` so Win32 BUTTON renders `&` literally.
+            let amp_idx = HALF_PUNCT_ITEMS.iter().position(|(b, _)| *b == 7).unwrap();
+            let amp_h = find_ctrl(ID_HALF_PUNCT_BIT_BASE + amp_idx).unwrap();
+            let mut amp_buf = [0u16; 64];
+            let amp_len = windows::Win32::UI::WindowsAndMessaging::GetWindowTextW(amp_h, &mut amp_buf) as usize;
+            assert_eq!(String::from_utf16_lossy(&amp_buf[..amp_len]), "&&（Shift+7）");
             let note_h = find_ctrl(ID_HALF_PUNCT_ETEN_NOTE).unwrap();
             assert_eq!(GetWindowLongPtrW(note_h, GWL_STYLE) as u32 & WS_VISIBLE.0, 0, "ETen note hidden on Standard");
 
