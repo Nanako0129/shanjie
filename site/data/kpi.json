@@ -16,6 +16,62 @@
       "kyss": 0.9896,
       "n": 302,
       "picks_per100": 0.82,
+      "rewrites": 336,
+      "top1": 287
+     },
+     "rows_sha256": "603850e444efee38b8c121e3d666d6c540acd3a27d5a6a5070a78a962dd98456"
+    },
+    "user-reported": {
+     "learn_broken": 0,
+     "learn_fixed": 1,
+     "n": 80,
+     "off": {
+      "kyss": 0.9773,
+      "n": 80,
+      "picks_per100": 1.76,
+      "rewrites": 97,
+      "top1": 71
+     },
+     "on": {
+      "kyss": 0.9815,
+      "n": 80,
+      "picks_per100": 1.58,
+      "rewrites": 93,
+      "top1": 72
+     },
+     "rows_sha256": "9fd08e50f13eccea94a76faf5260e7edcf49826bd3dcf7ba4e2cf6de17bcce9a"
+    }
+   },
+   "speed": {
+    "idle": true,
+    "machine": "MacBookAir10,1",
+    "p95_us": 3654.0,
+    "rerank_p95_ms": 25.044,
+    "rss_mb": 373.734375,
+    "rule": "window",
+    "speed_load_after": 1.12,
+    "speed_load_before": 1.01,
+    "speed_tm_after": false,
+    "speed_tm_before": false
+   },
+   "version": "v1.0.0"
+  },
+  {
+   "holdout_talk_chat": {
+    "broken": 0,
+    "fixed": 0,
+    "n": 150,
+    "p": 1.0,
+    "rows_sha256": "71f8a5e1a422c00a37598d237744ff49a229ce04dc3f37a1170ea98fe8b6e67e",
+    "top1": 135
+   },
+   "replay": {
+    "dev302": {
+     "n": 302,
+     "off": {
+      "kyss": 0.9896,
+      "n": 302,
+      "picks_per100": 0.82,
       "rewrites": 335,
       "top1": 287
      },
