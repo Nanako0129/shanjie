@@ -133,12 +133,18 @@ kbd { font: 14px var(--mono); padding: 0 6px; border: 1px solid var(--line); bor
 
 /* 頁尾 */
 .site-foot { border-top: 1px solid var(--line); background: var(--surface); color: var(--ink-2); font-size: 14px; }
-.site-foot .in { max-width: var(--col-wide); margin: 0 auto; padding: 22px var(--gutter) 40px; display: flex; flex-wrap: wrap; gap: 10px 22px; justify-content: space-between; align-items: center; }
-.site-foot nav { display: flex; flex-wrap: wrap; gap: 6px 18px; }
-.site-foot a { color: var(--ink-2); text-decoration: none; }
-.site-foot a:hover { color: var(--ink); text-decoration: underline; }
-.site-foot .foot-colophon { display: inline-flex; align-items: center; gap: 7px; }
+.site-foot .in { max-width: var(--col-wide); margin: 0 auto; padding: 36px var(--gutter) 40px; }
+.site-foot .footer-grid { display: grid; grid-template-columns: minmax(0, 1.45fr) minmax(0, 1.35fr) minmax(0, 0.85fr); gap: 28px 36px; align-items: start; }
+.site-foot .footer-heading { margin: 0 0 10px; font-size: 13px; font-weight: 700; letter-spacing: .04em; color: var(--ink); }
+.site-foot .footer-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+.site-foot .footer-list-2col { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 18px; }
+.site-foot a { color: var(--ink-2); text-decoration: none; line-height: 1.55; }
+.site-foot a:hover { color: var(--ink); text-decoration: underline; text-underline-offset: 3px; }
+.site-foot a[aria-current="page"] { color: var(--ink); font-weight: 600; }
+.site-foot .footer-meta { margin: 26px 0 0; padding-top: 18px; border-top: 1px solid var(--line); }
+.site-foot .foot-colophon { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 7px; }
 .site-foot .mola-mark { color: var(--ocean); flex: none; }
+@media (max-width: 799px) { .site-foot .footer-grid { grid-template-columns: 1fr; gap: 24px; } }
 
 /* 首屏 */
 .hero { padding: 64px 0 40px; display: grid; grid-template-columns: auto 1fr; gap: 28px; align-items: center; }
