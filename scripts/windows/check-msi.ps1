@@ -3,7 +3,7 @@
 Checks a built installer against the installer contract: decompiles it with WiX's dark.exe (-sras: every action with its sequence number;
 -x: the installed files and the Binary table extracted) and reads that XML, then the extracted files with dumpbin. Prints every row it
 reads, one line per finding, and exits 1 when anything differs. Every failure line starts with "FAIL [<area>]" so a broken copy can be
-matched to the place it was broken (ci.yml's windows-msi job builds twelve broken copies and the test package T and expects each to fail).
+matched to the place it was broken (ci.yml's windows-msi job builds fourteen broken copies and the test package T and expects each to fail).
 
   check-msi.ps1 -Msi <file.msi> [-Work <dir>]
 

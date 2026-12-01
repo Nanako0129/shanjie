@@ -784,6 +784,7 @@ jobs:
         shell: pwsh
     outputs:
       version: ${{ steps.version.outputs.version }}
+      product-name: ${{ steps.build.outputs.product-name }}
       binaries-artifact-id: ${{ steps.upload-binaries.outputs.artifact-id }}
       sha256-tip: ${{ steps.precheck.outputs.sha256-tip }}
       sha256-host: ${{ steps.precheck.outputs.sha256-host }}
@@ -817,11 +818,26 @@ jobs:
           "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: Build the four unsigned Windows PEs
+        id: build
         env:
           SHANJIE_VERSION: ${{ steps.version.outputs.version }}
         run: |
           Set-StrictMode -Version Latest
           $ErrorActionPreference = 'Stop'
+          [xml]$wxsXml = Get-Content -LiteralPath 'windows/installer/shanjie.wxs' -Raw -Encoding UTF8
+          $wxsNs = [Xml.XmlNamespaceManager]::new($wxsXml.NameTable)
+          $wxsNs.AddNamespace('w', 'http://schemas.microsoft.com/wix/2006/wi')
+          $prodNodes = @($wxsXml.SelectNodes('/w:Wix/w:Product', $wxsNs))
+          if ($prodNodes.Count -ne 1) {
+            throw "error: expected 1 /Wix/Product element in windows/installer/shanjie.wxs, found $($prodNodes.Count)"
+          }
+          $productName = $prodNodes[0].GetAttribute('Name')
+          $allowedProductNames = @('善解', '善解輸入法')
+          if ($productName -isnot [string] -or $allowedProductNames -cnotcontains $productName) {
+            throw "error: windows/installer/shanjie.wxs Product/@Name '$productName' is not in allowlist"
+          }
+          $env:SHANJIE_PRODUCT_NAME = $productName
+          "product-name=$productName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           cargo build --release --locked --target-dir build/win/cargo `
             -p shanjie-tip -p shanjie-host -p shanjie-settings -p shanjie-installer-ca `
             --features release-ids
@@ -843,6 +859,7 @@ jobs:
         id: precheck
         env:
           VERSION: ${{ steps.version.outputs.version }}
+          PRODUCT_NAME: ${{ steps.build.outputs.product-name }}
         run: |
           Set-StrictMode -Version Latest
           $ErrorActionPreference = 'Stop'
@@ -866,7 +883,11 @@ jobs:
             'secur32.dll', 'schannel.dll', 'wintrust.dll'
           )
           $caAllowed = @('msi.dll', 'kernel32.dll', 'user32.dll', 'advapi32.dll', 'imm32.dll', 'ntdll.dll')
-          $wantProduct = '善解輸入法'
+          $allowedProductNames = @('善解', '善解輸入法')
+          $wantProduct = $env:PRODUCT_NAME
+          if ($wantProduct -isnot [string] -or $allowedProductNames -cnotcontains $wantProduct) {
+            throw "unexpected PRODUCT_NAME '$wantProduct'"
+          }
 
           foreach ($name in $expected) {
             $p = Join-Path $dir $name
@@ -1046,6 +1067,7 @@ jobs:
         if: steps.ref-gate.outputs.active == 'true' && steps.cfg.outputs.enabled == 'true'
         env:
           VERSION: ${{ needs.build-windows.outputs.version }}
+          PRODUCT_NAME: ${{ needs.build-windows.outputs.product-name }}
           SHA_TIP: ${{ needs.build-windows.outputs.sha256-tip }}
           SHA_HOST: ${{ needs.build-windows.outputs.sha256-host }}
           SHA_SETTINGS: ${{ needs.build-windows.outputs.sha256-settings }}
@@ -1053,6 +1075,10 @@ jobs:
         run: |
           Set-StrictMode -Version Latest
           $ErrorActionPreference = 'Stop'
+          $allowedProductNames = @('善解', '善解輸入法')
+          if ($env:PRODUCT_NAME -isnot [string] -or $allowedProductNames -cnotcontains $env:PRODUCT_NAME) {
+            throw "unexpected PRODUCT_NAME '$($env:PRODUCT_NAME)'"
+          }
           $dir = Join-Path $env:RUNNER_TEMP 'unsigned-pe'
           $want = [ordered]@{
             'installer-ca.dll'     = $env:SHA_CA
@@ -1073,7 +1099,8 @@ jobs:
             if ($got -cne $want[$name]) { throw "$name SHA-256 mismatch: got $got, expected $($want[$name])" }
             $vi = [Diagnostics.FileVersionInfo]::GetVersionInfo($p)
             $numF = "$($vi.FileMajorPart).$($vi.FileMinorPart).$($vi.FileBuildPart)"
-            if ($vi.ProductName -cne '善解輸入法' -or $vi.ProductVersion -cne $env:VERSION -or $vi.FileVersion -cne $env:VERSION -or $numF -cne $env:VERSION) {
+            $numP = "$($vi.ProductMajorPart).$($vi.ProductMinorPart).$($vi.ProductBuildPart)"
+            if ($vi.ProductName -cne $env:PRODUCT_NAME -or $vi.ProductVersion -cne $env:VERSION -or $vi.FileVersion -cne $env:VERSION -or $numF -cne $env:VERSION -or $numP -cne $env:VERSION) {
               throw "$name VERSIONINFO mismatch before signing"
             }
             $exports = @(& $dumpbin -nologo /exports $p | ForEach-Object { $_.TrimEnd("`r") })
@@ -1107,9 +1134,14 @@ jobs:
         if: steps.ref-gate.outputs.active == 'true' && steps.cfg.outputs.enabled == 'true'
         env:
           VERSION: ${{ needs.build-windows.outputs.version }}
+          PRODUCT_NAME: ${{ needs.build-windows.outputs.product-name }}
         run: |
           Set-StrictMode -Version Latest
           $ErrorActionPreference = 'Stop'
+          $allowedProductNames = @('善解', '善解輸入法')
+          if ($env:PRODUCT_NAME -isnot [string] -or $allowedProductNames -cnotcontains $env:PRODUCT_NAME) {
+            throw "unexpected PRODUCT_NAME '$($env:PRODUCT_NAME)'"
+          }
           $dir = Join-Path $env:RUNNER_TEMP 'signed-pe'
           $expected = @('installer-ca.dll', 'shanjie-host.exe', 'shanjie-settings.exe', 'shanjie_tip.dll')
           $actual = @(Get-ChildItem -LiteralPath $dir -Recurse | ForEach-Object { $_.Name } | Sort-Object)
@@ -1126,7 +1158,9 @@ jobs:
               throw "$name signer subject mismatch: $subj"
             }
             $vi = [Diagnostics.FileVersionInfo]::GetVersionInfo($p)
-            if ($vi.ProductName -cne '善解輸入法' -or $vi.ProductVersion -cne $env:VERSION) {
+            $numF = "$($vi.FileMajorPart).$($vi.FileMinorPart).$($vi.FileBuildPart)"
+            $numP = "$($vi.ProductMajorPart).$($vi.ProductMinorPart).$($vi.ProductBuildPart)"
+            if ($vi.ProductName -cne $env:PRODUCT_NAME -or $vi.ProductVersion -cne $env:VERSION -or $vi.FileVersion -cne $env:VERSION -or $numF -cne $env:VERSION -or $numP -cne $env:VERSION) {
               throw "$name VERSIONINFO changed after signing"
             }
           }
