@@ -1394,14 +1394,21 @@ mod tests {
 
     #[test]
     fn windows_punct_table_applies_to_core_and_serves_candidates() {
+        struct RawEngine(*mut shanjie_core::ffi::ShanjieEngine);
+        impl Drop for RawEngine {
+            fn drop(&mut self) {
+                // SAFETY: `self.0` was created by `shanjie_engine_new` and is uniquely owned here.
+                unsafe { core_ffi::shanjie_engine_free(self.0) };
+            }
+        }
+
         let lexicon = CString::new(repo_root().join("data").join("lexicon").to_str().need("utf8 path")).need("cstring");
         let mut raw: *mut ShanjieEngine = ptr::null_mut();
-        // SAFETY: `lexicon` is a valid NUL-terminated path to `data/lexicon`; `raw` is wrapped immediately in `EngineBox`.
+        // SAFETY: `lexicon` is a valid NUL-terminated path to `data/lexicon`; `raw` is wrapped immediately in `RawEngine`.
         let rc = unsafe { core_ffi::shanjie_engine_new(lexicon.as_ptr(), 0, &mut raw) };
         check(rc == 0 && !raw.is_null(), "lexicon-only engine initializes");
-        // SAFETY: live, uniquely owned engine handle from `shanjie_engine_new`.
-        let eng = unsafe { EngineBox::from_raw(raw) };
-        let e = eng.as_ptr();
+        let eng = RawEngine(raw);
+        let e = eng.0;
 
         // SAFETY: single-threaded exclusive access to `e` in this test.
         let applied = unsafe {

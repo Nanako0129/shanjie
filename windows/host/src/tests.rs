@@ -1618,11 +1618,11 @@ fn windows_punctuation_table_works_in_loaded_and_rebuilt_engines() {
         }
     };
 
-    // 1. Direct engine in KeyScheme 1 (Windows default) and KeyScheme 0; also assert C ABI rc == 0.
+    // 1. Direct engine in KeyScheme 1 (Windows default) and KeyScheme 0; also assert C ABI rc == 0 (idempotent re-apply).
     let s1 = Direct::with_scheme(1);
-    // SAFETY: live engine handle on this thread; `apply_windows_punctuation_raw` checks rc == 0.
-    check(unsafe { engine::apply_windows_punctuation_raw(s1.0) }, "shanjie_engine_set_punctuation returns 0 on engine::load");
     check_punct_on_direct(&s1, 1);
+    // SAFETY: live engine handle on this thread; `apply_windows_punctuation_raw` checks rc == 0.
+    check(unsafe { engine::apply_windows_punctuation_raw(s1.0) }, "shanjie_engine_set_punctuation returns 0 on idempotent re-apply");
 
     let s0 = Direct::with_scheme(0);
     check_punct_on_direct(&s0, 0);
