@@ -591,6 +591,7 @@ fn poll_on(link: &mut Link, ctx: u64, acked: u64) -> Asked {
             if p.config_gen != link.config.config_gen && !get_config_on(link) {
                 return Asked::Failed;
             }
+            let pred_pending = !link.version_mismatch && p.pred_pending;
             match p.what {
                 PollResult::Snapshot { snap, mut out } => {
                     if !proto::snapshot_ok(&out) {
@@ -599,10 +600,16 @@ fn poll_on(link: &mut Link, ctx: u64, acked: u64) -> Asked {
                     if link.version_mismatch {
                         sanitize_mismatched_out(&mut out);
                     }
-                    Asked::Snapshot { snap, out, pending: p.pending, pred_pending: p.pred_pending }
+                    Asked::Snapshot { snap, out, pending: p.pending, pred_pending }
                 }
-                PollResult::Idle => Asked::Idle { pending: p.pending, pred_pending: p.pred_pending },
-                PollResult::Running => Asked::Running,
+                PollResult::Idle => Asked::Idle { pending: p.pending, pred_pending },
+                PollResult::Running => {
+                    if link.version_mismatch && !p.pending {
+                        Asked::Idle { pending: false, pred_pending: false }
+                    } else {
+                        Asked::Running
+                    }
+                }
             }
         }
         Ok(m) => {
@@ -1304,7 +1311,7 @@ mod tests {
             )
             .expect("snapshot written");
         match super::poll_on(&mut l, 7, 0) {
-            Asked::Snapshot { snap: 1, out, pending: true, pred_pending: true } => {
+            Asked::Snapshot { snap: 1, out, pending: true, pred_pending: false } => {
                 assert!(proto::snapshot_ok(&out));
                 assert!(out.candidates.is_empty() && out.candidate_selected == -1);
                 assert!(out.candidate_first == 0 && out.candidate_total == 0);
@@ -1314,6 +1321,33 @@ mod tests {
             }
             _ => panic!("expected sanitized Snapshot"),
         }
+
+        // Under version_mismatch, poll_on clamps pred_pending to false on Idle and collapses
+        // prediction-only Running (pending == false) to Idle, while keeping key Running alive.
+        for (seq, pending, what) in [
+            (5, false, PollResult::Idle),
+            (6, false, PollResult::Running),
+            (7, true, PollResult::Running),
+        ] {
+            server
+                .write_all(
+                    &proto::encode_server(
+                        seq,
+                        &ServerMsg::Polled(proto::Polled {
+                            config_gen: 8,
+                            pending,
+                            pred_pending: true,
+                            what,
+                        }),
+                    )
+                    .unwrap(),
+                    soon(),
+                )
+                .expect("polled written");
+        }
+        assert!(matches!(super::poll_on(&mut l, 7, 0), Asked::Idle { pending: false, pred_pending: false }));
+        assert!(matches!(super::poll_on(&mut l, 7, 0), Asked::Idle { pending: false, pred_pending: false }));
+        assert!(matches!(super::poll_on(&mut l, 7, 0), Asked::Running));
     }
 
     /// WIN-W2 §3.1: `client::pick` sends `T_PICK` over the live pipe without reconnecting/retrying on failure.
