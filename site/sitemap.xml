@@ -1,18 +1,18 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!-- Hand-written. Add a <url> for every new page; change a page's <lastmod> when its content changes. -->
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
-  <url><loc>https://bopomola.nyanako.com/</loc><lastmod>2026-12-01</lastmod></url>
-  <url><loc>https://bopomola.nyanako.com/try</loc><lastmod>2026-12-01</lastmod></url>
-  <url><loc>https://bopomola.nyanako.com/how</loc><lastmod>2026-12-01</lastmod></url>
-  <url><loc>https://bopomola.nyanako.com/benchmark</loc><lastmod>2026-12-01</lastmod></url>
-  <url><loc>https://bopomola.nyanako.com/kpi</loc><lastmod>2026-12-01</lastmod></url>
-  <url><loc>https://bopomola.nyanako.com/install</loc><lastmod>2026-11-28</lastmod></url>
-  <url><loc>https://bopomola.nyanako.com/guide</loc><lastmod>2026-12-01</lastmod></url>
-  <url><loc>https://bopomola.nyanako.com/updates</loc><lastmod>2026-12-01</lastmod></url>
-  <url><loc>https://bopomola.nyanako.com/faq</loc><lastmod>2026-11-28</lastmod></url>
-  <url><loc>https://bopomola.nyanako.com/roadmap</loc><lastmod>2026-12-01</lastmod></url>
-  <url><loc>https://bopomola.nyanako.com/privacy</loc><lastmod>2026-12-01</lastmod></url>
-  <url><loc>https://bopomola.nyanako.com/licenses</loc><lastmod>2026-12-01</lastmod></url>
-  <url><loc>https://bopomola.nyanako.com/paper</loc><lastmod>2026-11-28</lastmod></url>
-  <url><loc>https://bopomola.nyanako.com/paper/zh</loc><lastmod>2026-11-28</lastmod></url>
+  <url><loc>https://bopomola.dev/</loc><lastmod>2026-12-02</lastmod></url>
+  <url><loc>https://bopomola.dev/try</loc><lastmod>2026-12-02</lastmod></url>
+  <url><loc>https://bopomola.dev/how</loc><lastmod>2026-12-02</lastmod></url>
+  <url><loc>https://bopomola.dev/benchmark</loc><lastmod>2026-12-02</lastmod></url>
+  <url><loc>https://bopomola.dev/kpi</loc><lastmod>2026-12-02</lastmod></url>
+  <url><loc>https://bopomola.dev/install</loc><lastmod>2026-12-02</lastmod></url>
+  <url><loc>https://bopomola.dev/guide</loc><lastmod>2026-12-02</lastmod></url>
+  <url><loc>https://bopomola.dev/updates</loc><lastmod>2026-12-02</lastmod></url>
+  <url><loc>https://bopomola.dev/faq</loc><lastmod>2026-12-02</lastmod></url>
+  <url><loc>https://bopomola.dev/roadmap</loc><lastmod>2026-12-02</lastmod></url>
+  <url><loc>https://bopomola.dev/privacy</loc><lastmod>2026-12-02</lastmod></url>
+  <url><loc>https://bopomola.dev/licenses</loc><lastmod>2026-12-02</lastmod></url>
+  <url><loc>https://bopomola.dev/paper</loc><lastmod>2026-12-02</lastmod></url>
+  <url><loc>https://bopomola.dev/paper/zh</loc><lastmod>2026-12-02</lastmod></url>
 </urlset>
