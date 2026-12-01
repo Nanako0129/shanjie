@@ -1,7 +1,7 @@
 //! What the host's test files share (`tests`, on Windows against a real pipe server; `rerank_tests`, on every platform against the engine module): the checks that
 //! name their step, the key tokens, the core driven directly (`Direct`), and the one engine installed in this test process.
 use crate::engine;
-use shanjie_core::ffi::{self as core_ffi, ShanjieEngine, ShanjieKey, ShanjieOutput, ShanjieRerankJob};
+use shanjie_core::ffi::{self as core_ffi, ShanjieEngine, ShanjieKey, ShanjieOutput, ShanjiePredJob, ShanjieRerankJob};
 use shanjie_win_proto::Key;
 use std::ffi::CStr;
 use std::path::Path;
@@ -77,6 +77,17 @@ pub fn installed() {
     ONCE.call_once(|| engine::install(engine::load(repo_root(), 0, true).need("the engine loads from data/ (scripts/fetch-models.sh)"), 0, true));
 }
 
+/// Restores the shared test engine's W1/W2 settings back to the test baseline (scheme 0, rerank on, demote on, level 1, prediction off, ACG|IT).
+pub fn restore_test_baseline() {
+    let mut s = shanjie_win_proto::settings::Settings::default();
+    s.key_scheme = 0;
+    s.rerank = true;
+    s.demote_sensitive = true;
+    s.rerank_level = 1;
+    s.prediction = false;
+    engine::apply_settings_in_place(&s);
+}
+
 /// No connection of an earlier test is still being cleaned up by the pipe server (its `drop_connection` comes after the client closed, on the server's
 /// thread, and clears the applied snapshot whoever owns it). Off Windows there is no server.
 pub fn quiet() {
@@ -133,6 +144,7 @@ pub struct Snap {
     pub selected: i32,
     pub first: u32,
     pub total: u32,
+    pub vertical: u8,
     pub candidates: Vec<Vec<u16>>,
 }
 
@@ -144,7 +156,17 @@ unsafe fn snap_of(o: *mut ShanjieOutput) -> Snap {
         let r = &*o;
         let s = |p: *const std::os::raw::c_char| CStr::from_ptr(p).to_string_lossy().encode_utf16().collect::<Vec<u16>>();
         let candidates = if r.candidates.is_null() { Vec::new() } else { (0..r.candidate_count as usize).map(|i| s(*r.candidates.add(i))).collect() };
-        let snap = Snap { handled: r.handled != 0, commit: s(r.commit), preedit: s(r.preedit), cursor: r.cursor_utf16, selected: r.candidate_selected, first: r.candidate_first, total: r.candidate_total, candidates };
+        let snap = Snap {
+            handled: r.handled != 0,
+            commit: s(r.commit),
+            preedit: s(r.preedit),
+            cursor: r.cursor_utf16,
+            selected: r.candidate_selected,
+            first: r.candidate_first,
+            total: r.candidate_total,
+            vertical: r.candidate_vertical.clamp(0, 2) as u8,
+            candidates,
+        };
         core_ffi::shanjie_output_free(o);
         snap
     }
@@ -170,6 +192,17 @@ impl Direct {
         Direct(engine::load(repo_root(), scheme, rerank).need("the engine loads from data/ (scripts/fetch-models.sh)"))
     }
 
+    #[allow(dead_code)]
+    pub fn with_prediction(scheme: u32, rerank: bool) -> Direct {
+        let mut s = shanjie_win_proto::settings::Settings::default();
+        s.key_scheme = (scheme as u8).min(1);
+        s.rerank = rerank;
+        s.demote_sensitive = true;
+        s.rerank_level = 1;
+        s.prediction = true;
+        Direct(engine::load_with_settings(repo_root(), &s).need("the engine loads from data/ (scripts/fetch-models.sh)"))
+    }
+
     pub fn key(&self, k: Key) -> Snap {
         let mut o: *mut ShanjieOutput = ptr::null_mut();
         // SAFETY: a live engine of this struct; `o` is a valid out pointer.
@@ -177,6 +210,23 @@ impl Direct {
         check(rc == 0 && !o.is_null(), "the core accepts the key");
         // SAFETY: the live output of the call above.
         unsafe { snap_of(o) }
+    }
+
+    #[allow(dead_code)]
+    pub fn pick(&self, index: u32) -> (i32, Option<Snap>) {
+        let mut o: *mut ShanjieOutput = ptr::null_mut();
+        // SAFETY: a live engine of this struct; `o` is a valid out pointer.
+        let rc = unsafe { core_ffi::shanjie_engine_pick(self.0, index, &mut o) };
+        // SAFETY: `o` is either null or a live output returned by `shanjie_engine_pick`.
+        let snap = if o.is_null() { None } else { Some(unsafe { snap_of(o) }) };
+        (rc, snap)
+    }
+
+    #[allow(dead_code)]
+    pub fn set_pred_async(&self, on: bool) {
+        // SAFETY: a live engine of this struct.
+        let rc = unsafe { core_ffi::shanjie_engine_set_pred_async(self.0, u32::from(on)) };
+        check(rc == 0, "set_pred_async succeeds");
     }
 
     pub fn reset(&self) {
@@ -203,6 +253,24 @@ impl Direct {
             let rc = core_ffi::shanjie_engine_rerank_apply(self.0, j, &mut o);
             core_ffi::shanjie_rerank_free(j);
             check(rc == 0 || rc == core_ffi::SHANJIE_NO_CHANGE, "the apply changes the composition or says it did not");
+            Some((rc == 0).then(|| snap_of(o)))
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn settle_pred(&self) -> Option<Option<Snap>> {
+        let mut j: *mut ShanjiePredJob = ptr::null_mut();
+        // SAFETY: a live engine used on this thread only; the job is run, applied and freed once, in that order.
+        unsafe {
+            check(core_ffi::shanjie_engine_pred_take(self.0, &mut j) == 0, "the core hands out the pred job");
+            if j.is_null() {
+                return None;
+            }
+            check(core_ffi::shanjie_pred_run(j) == 0, "the pred job runs");
+            let mut o: *mut ShanjieOutput = ptr::null_mut();
+            let rc = core_ffi::shanjie_engine_pred_apply(self.0, j, &mut o);
+            core_ffi::shanjie_pred_free(j);
+            check(rc == 0 || rc == core_ffi::SHANJIE_NO_CHANGE, "the pred apply changes the composition or says it did not");
             Some((rc == 0).then(|| snap_of(o)))
         }
     }

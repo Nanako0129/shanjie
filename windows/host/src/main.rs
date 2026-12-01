@@ -11,10 +11,16 @@
 // platform, so the rerank tests run against the real core wherever the models are (`rerank_tests`). Outside the tests the binary is empty off Windows.
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
+mod diag;
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
 mod engine;
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
 mod guard;
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod pred;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod rerank;
 // The pipe I/O, the token checks and the timing file are the text service's own modules, shared by path (one copy of each).
@@ -23,6 +29,8 @@ mod rerank;
 mod pipeio;
 #[cfg(windows)]
 mod server;
+#[cfg(windows)]
+mod settings_reg;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod startup;
 #[cfg(any(windows, test))]

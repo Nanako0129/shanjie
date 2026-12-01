@@ -10,30 +10,55 @@ use crate::client::{self, Reply};
 use crate::display::{DisplayEnum, DisplayInfo};
 use crate::doc::{self, Comp, CompSlot};
 use crate::guard;
-use crate::guids::DISPLAY_ATTR_COMPOSING;
-use crate::keys::{map_key, may_eat, may_eat_either, Mods};
-use crate::poll::{self, Asked, Poller};
+use crate::guids::{CLSID_SHANJIE, DISPLAY_ATTR_COMPOSING, LANGID_ZH_TW, PROFILE_SHANJIE};
+use crate::keys::{self, map_key, may_eat, may_eat_either, Mods};
+use crate::poll::{self, ApplyEffect, Asked, Poller, Presentation, RowAction, WriteOutcome};
 use crate::timing;
+use crate::token;
 use shanjie_win_proto::Out;
 use std::cell::{Cell, RefCell};
+use std::os::windows::ffi::OsStrExt;
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
-use windows::Win32::Foundation::{E_INVALIDARG, FALSE, HWND, LPARAM, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
-use windows::core::BOOL;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+use windows::core::{BOOL, BSTR, PCWSTR};
+use windows::Win32::Foundation::{CloseHandle, E_ACCESSDENIED, E_INVALIDARG, E_NOINTERFACE, FALSE, HANDLE, HWND, LPARAM, WPARAM};
+use windows::Win32::Security::{TOKEN_DUPLICATE, TOKEN_QUERY};
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
-use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
+use windows::Win32::System::Threading::{
+    CreateProcessW, DeleteProcThreadAttributeList, GetCurrentProcess, GetCurrentThreadId, InitializeProcThreadAttributeList, OpenProcessToken, UpdateProcThreadAttribute,
+    CREATE_BREAKAWAY_FROM_JOB, CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT, LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_DESKTOP_APP_POLICY,
+    STARTUPINFOEXW, STARTUPINFOW,
+};
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState;
 use windows::Win32::UI::TextServices::{
-    CLSID_TF_CategoryMgr, IEnumTfDisplayAttributeInfo, ITfCategoryMgr, ITfComposition, ITfCompositionSink, ITfCompositionSink_Impl, ITfCompartmentMgr, ITfContext, ITfDisplayAttributeInfo,
-    ITfDisplayAttributeProvider, ITfDisplayAttributeProvider_Impl, ITfDocumentMgr, ITfKeyEventSink, ITfKeyEventSink_Impl, ITfKeystrokeMgr, ITfSource, ITfTextInputProcessorEx,
-    ITfTextInputProcessorEx_Impl, ITfTextInputProcessor_Impl, ITfThreadFocusSink, ITfThreadFocusSink_Impl, ITfThreadMgr, ITfThreadMgrEventSink, ITfThreadMgrEventSink_Impl,
-    GUID_COMPARTMENT_EMPTYCONTEXT, GUID_COMPARTMENT_KEYBOARD_DISABLED, GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, GUID_PROP_ATTRIBUTE, TF_TMAE_SECUREMODE,
+    CLSID_TF_CategoryMgr, IEnumTfDisplayAttributeInfo, ITfCategoryMgr, ITfCompartmentMgr, ITfComposition, ITfCompositionSink, ITfCompositionSink_Impl, ITfContext, ITfDisplayAttributeInfo,
+    ITfDisplayAttributeProvider, ITfDisplayAttributeProvider_Impl, ITfDocumentMgr, ITfFnConfigure, ITfFnConfigure_Impl, ITfFunction, ITfFunctionProvider, ITfFunctionProvider_Impl,
+    ITfFunction_Impl, ITfKeyEventSink, ITfKeyEventSink_Impl, ITfKeystrokeMgr, ITfSource, ITfTextInputProcessorEx, ITfTextInputProcessorEx_Impl, ITfTextInputProcessor_Impl, ITfThreadFocusSink,
+    ITfThreadFocusSink_Impl, ITfThreadMgr, ITfThreadMgrEventSink, ITfThreadMgrEventSink_Impl, GUID_COMPARTMENT_EMPTYCONTEXT, GUID_COMPARTMENT_KEYBOARD_DISABLED,
+    GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, GUID_PROP_ATTRIBUTE, TF_TMAE_SECUREMODE,
 };
+use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer, USER_TIMER_MINIMUM};
 use windows_core::{implement, ComObject, Error, IUnknown, IUnknownImpl, Interface, Ref, Result, GUID};
 
-#[implement(ITfTextInputProcessorEx, ITfThreadMgrEventSink, ITfThreadFocusSink, ITfKeyEventSink, ITfCompositionSink, ITfDisplayAttributeProvider)]
+/// `PROCESS_CREATION_DESKTOP_APP_BREAKAWAY_OVERRIDE` (`WinBase.h`): breaks a packaged Medium caller's child out of the MSIX container.
+const PROCESS_CREATION_DESKTOP_APP_BREAKAWAY_OVERRIDE: u32 = 4;
+const SHOW_RATE_LIMIT: Duration = Duration::from_secs(2);
+static LAST_SHOW: Mutex<Option<Instant>> = Mutex::new(None);
+
+#[implement(
+    ITfTextInputProcessorEx,
+    ITfThreadMgrEventSink,
+    ITfThreadFocusSink,
+    ITfKeyEventSink,
+    ITfCompositionSink,
+    ITfDisplayAttributeProvider,
+    ITfFunctionProvider,
+    ITfFnConfigure
+)]
 pub struct TextService {
     tid: Cell<u32>,
     thread_mgr: RefCell<Option<ITfThreadMgr>>,
@@ -46,20 +71,29 @@ pub struct TextService {
     atom: Cell<u32>,
     /// The composition this instance opened (each instance ends its own, docs/spec/windows-tip.md §3.8).
     comp: CompSlot,
-    /// The last `Out` of this instance had a candidate window open (`candidate_selected >= 0`): Page Up and Page Down are keys of the window (docs/spec/windows-tip.md §3.6).
-    /// Cleared with the composition on every path that ends it (`cand_closed`), so a closed window never claims those keys.
-    cand_open: Cell<bool>,
+    /// Last applied `(preedit, cursor_utf16)` for distinguishing rerank changes from passive prediction updates.
+    last_preedit: RefCell<(Vec<u16>, u32)>,
+    /// `candidate_vertical == 1 && candidate_selected >= 0`: ONLY flag passed to `keys::map_key` for `VK_PRIOR`/`VK_NEXT`.
+    page_keys_open: Cell<bool>,
+    /// `candidate_selected >= 0`: passed to `poller.tick` and `may_eat` (covers candidate window and entered prediction row).
+    sel_open: Cell<bool>,
     /// Document managers this thread has already focused: the keyboard is opened only the first time each one gets focus, so a state
     /// the user changed later (for example Ctrl+Space in that window) is kept. Holding the references keeps their addresses unique;
     /// a manager is removed when TSF uninitialises it (`OnUninitDocumentMgr`), and the list is cleared on Deactivate.
     seen_dims: RefCell<Vec<ITfDocumentMgr>>,
-    /// When to ask the host for the rerank of the open composition (docs/spec/windows-tip.md §5.4).
+    /// When to ask the host for the rerank / prediction of the open composition (docs/spec/windows-tip.md §5.4).
     poller: RefCell<Poller>,
+    /// Generation-guarded UI presentation queue + 100 ms inertia state (WIN-W2 §1.3).
+    presentation: RefCell<Presentation<cand::Show>>,
 }
 
 thread_local! {
     /// The poll timer of this UI thread and the instance it asks for (one text service per thread): set exactly while the instance's poller is armed.
     static POLLING: RefCell<Option<(usize, ComObject<TextService>)>> = const { RefCell::new(None) };
+    /// UI thread one-shot timer for deferred presentation from `PollSession` (`SetTimer(None, ...)`, works before any `HWND` exists).
+    static PRESENT_TIMER: RefCell<Option<(usize, ComObject<TextService>)>> = const { RefCell::new(None) };
+    /// UI thread one-shot 100 ms timer for hiding a retained inert passive prediction row.
+    static INERTIA_TIMER: RefCell<Option<(usize, ComObject<TextService>)>> = const { RefCell::new(None) };
 }
 
 /// The poll timer (a thread timer: it runs on this UI thread, from the host app's message loop, never inside a key's exchange). A timer whose instance is
@@ -81,10 +115,68 @@ unsafe extern "system" fn poll_timer(_hwnd: HWND, _msg: u32, id: usize, _time: u
     );
 }
 
+unsafe extern "system" fn present_timer(_hwnd: HWND, _msg: u32, id: usize, _time: u32) {
+    guard::run(
+        (),
+        || {
+            // SAFETY: a timer of this thread.
+            unsafe {
+                let _ = KillTimer(None, id);
+            }
+            let svc = PRESENT_TIMER
+                .try_with(|cell| {
+                    cell.try_borrow_mut().ok().and_then(|mut slot| {
+                        if slot.as_ref().is_some_and(|(timer, _)| *timer == id) {
+                            slot.take().map(|(_, svc)| svc)
+                        } else {
+                            None
+                        }
+                    })
+                })
+                .ok()
+                .flatten();
+            if let Some(svc) = svc {
+                svc.flush_presentation();
+            }
+        },
+        || {},
+    );
+}
+
+unsafe extern "system" fn inertia_timer(_hwnd: HWND, _msg: u32, id: usize, _time: u32) {
+    guard::run(
+        (),
+        || {
+            // SAFETY: a timer of this thread.
+            unsafe {
+                let _ = KillTimer(None, id);
+            }
+            let svc = INERTIA_TIMER
+                .try_with(|cell| {
+                    cell.try_borrow_mut().ok().and_then(|mut slot| {
+                        if slot.as_ref().is_some_and(|(timer, _)| *timer == id) {
+                            slot.take().map(|(_, svc)| svc)
+                        } else {
+                            None
+                        }
+                    })
+                })
+                .ok()
+                .flatten();
+            if let Some(svc) = svc {
+                svc.check_inertia();
+            }
+        },
+        || {},
+    );
+}
+
 /// What one asynchronous edit session of the poll timer sees of TSF and the pipe (`poll::Port`).
 struct PollSession<'a> {
     ec: u32,
     svc: &'a TextService_Impl,
+    expected_ui_gen: u64,
+    t_out: Cell<u64>,
 }
 
 impl poll::Port for PollSession<'_> {
@@ -96,23 +188,66 @@ impl poll::Port for PollSession<'_> {
     }
     fn ask(&mut self, acked: u64) -> Asked {
         let ctx = self.svc.comp.borrow().as_ref().map(|c| ctx_id(&c.ctx));
-        match ctx {
+        let asked = match ctx {
             Some(ctx) => client::poll(ctx, acked),
-            None => Asked::Idle { pending: false },
-        }
+            None => Asked::Idle { pending: false, pred_pending: false },
+        };
+        self.t_out.set(timing::now_us());
+        asked
     }
-    fn write(&mut self, out: &Out) -> bool {
-        let comp = self.svc.comp.borrow().clone();
-        comp.is_some_and(|c| doc::apply_snapshot(self.ec, &c, self.svc.atom.get(), out).is_ok())
+    fn write(&mut self, out: &Out) -> WriteOutcome {
+        let Some(c) = self.svc.comp.borrow().clone() else {
+            return WriteOutcome::Failed;
+        };
+        let changed = {
+            let prev = self.svc.last_preedit.borrow();
+            prev.0 != out.preedit || prev.1 != out.cursor_utf16
+        };
+        if !changed {
+            return WriteOutcome::Unchanged;
+        }
+        if doc::apply_snapshot(self.ec, &c, self.svc.atom.get(), out).is_err() {
+            return WriteOutcome::Failed;
+        }
+        *self.svc.last_preedit.borrow_mut() = (out.preedit.clone(), out.cursor_utf16);
+        WriteOutcome::Changed
+    }
+    fn on_snapshot(&mut self, out: &Out) {
+        self.svc.page_keys_open.set(keys::page_keys_open(out));
+        self.svc.sel_open.set(out.candidate_selected >= 0);
+        let cfg = client::config().unwrap_or_default();
+        let show = if out.candidates.is_empty() {
+            None
+        } else {
+            self.svc
+                .comp
+                .borrow()
+                .as_ref()
+                .and_then(|c| cand::capture(self.ec, &c.ctx, &c.composition, out, &cfg, self.t_out.get()))
+        };
+        let action = poll::row_action_for(out, show);
+        self.svc.schedule_poll_action(self.expected_ui_gen, action);
+    }
+    fn on_idle(&mut self, pred_pending: bool) {
+        if !pred_pending && cand::is_waiting() {
+            self.svc.schedule_poll_action(self.expected_ui_gen, RowAction::Hide);
+        }
     }
     /// docs/spec/windows-tip.md §5.6, first row: the composition ends here (underline off, the text stays) and the connection closes, so the host drops its side too.
     fn give_up(&mut self) {
         let open = self.svc.comp.borrow_mut().take();
+        *self.svc.last_preedit.borrow_mut() = (Vec::new(), 0);
         if let Some(c) = open {
             let _ = doc::end_composition(self.ec, &c);
         }
         client::close();
-        self.svc.cand_open.set(false);
+        self.svc.page_keys_open.set(false);
+        self.svc.sel_open.set(false);
+        self.svc.invalidate_presentation();
+        self.svc.kill_inertia_timer();
+        if let Ok(mut pr) = self.svc.presentation.try_borrow_mut() {
+            pr.clear_inertia();
+        }
         cand::hide_later();
     }
     fn record(&mut self, event: u32, a: u64, b: u64) {
@@ -132,9 +267,12 @@ impl TextService {
             focus_cookie: Cell::new(None),
             atom: Cell::new(0),
             comp: RefCell::new(None),
-            cand_open: Cell::new(false),
+            last_preedit: RefCell::new((Vec::new(), 0)),
+            page_keys_open: Cell::new(false),
+            sel_open: Cell::new(false),
             seen_dims: RefCell::new(Vec::new()),
             poller: RefCell::new(Poller::default()),
+            presentation: RefCell::new(Presentation::default()),
         }
     }
 }
@@ -180,18 +318,52 @@ fn flag(mgr: &ITfCompartmentMgr, guid: &GUID) -> Option<bool> {
     i32::try_from(&v).ok().map(|n| n != 0)
 }
 
-#[derive(Default)]
 struct Outcome {
     /// The host answered with an `Out`.
     ran: bool,
     eaten: bool,
-    /// The answer had a candidate window open and the document was edited to match.
-    window: bool,
-    /// What to draw for it, read inside the edit session (`cand::capture`); `None` for a password field or when the rectangle was unavailable.
-    show: Option<cand::Show>,
-    /// The answer carried the pending flag (the host has a rerank of this composition under way or waiting), and when it arrived (µs).
+    /// `out.candidate_vertical == 1 && out.candidate_selected >= 0`.
+    page_keys_open: bool,
+    /// `out.candidate_selected >= 0`.
+    sel_open: bool,
+    /// Unified 3-way `(candidates.is_empty(), pred_pending)` presentation action captured inside the edit session.
+    action: RowAction<cand::Show>,
+    /// The answer carried the rerank pending flag, and when it arrived (µs).
     pending: bool,
+    /// The answer carried the prediction pending flag.
+    pred_pending: bool,
+    /// `core_error && !took_over` (`rc == 2`): leave document, flags and open UI unchanged while keeping poll alive.
+    keep_ui: bool,
     t_out: u64,
+}
+
+impl Default for Outcome {
+    fn default() -> Self {
+        Self {
+            ran: false,
+            eaten: false,
+            page_keys_open: false,
+            sel_open: false,
+            action: RowAction::Hide,
+            pending: false,
+            pred_pending: false,
+            keep_ui: false,
+            t_out: 0,
+        }
+    }
+}
+
+fn capture_action(ec: u32, ctx: &ITfContext, comp_slot: &CompSlot, out: &Out, t_out: u64) -> RowAction<cand::Show> {
+    let cfg = client::config().unwrap_or_default();
+    let show = if out.candidates.is_empty() {
+        None
+    } else {
+        comp_slot
+            .borrow()
+            .as_ref()
+            .and_then(|c| cand::capture(ec, ctx, &c.composition, out, &cfg, t_out))
+    };
+    poll::row_action_for(out, show)
 }
 
 impl TextService_Impl {
@@ -199,6 +371,7 @@ impl TextService_Impl {
     fn guarded<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
         guard::com_with(f, || {
             drop(self.comp.try_borrow_mut().map(|mut c| c.take()));
+            let _ = self.last_preedit.try_borrow_mut().map(|mut p| *p = (Vec::new(), 0));
             self.cand_closed();
             self.poll_ended();
         })
@@ -209,10 +382,117 @@ impl TextService_Impl {
         let eaten = guard::run(false, || f().unwrap_or(false), || {
             client::reset_after_panic();
             drop(self.comp.try_borrow_mut().map(|mut c| c.take()));
+            let _ = self.last_preedit.try_borrow_mut().map(|mut p| *p = (Vec::new(), 0));
             self.cand_closed();
             self.poll_ended();
         });
         Ok(eaten.into())
+    }
+
+    fn kill_present_timer(&self) {
+        let _ = PRESENT_TIMER.try_with(|cell| {
+            if let Ok(mut slot) = cell.try_borrow_mut() {
+                if let Some((id, _)) = slot.take() {
+                    // SAFETY: a thread timer set by this thread.
+                    unsafe {
+                        let _ = KillTimer(None, id);
+                    }
+                }
+            }
+        });
+    }
+
+    fn kill_inertia_timer(&self) {
+        let _ = INERTIA_TIMER.try_with(|cell| {
+            if let Ok(mut slot) = cell.try_borrow_mut() {
+                if let Some((id, _)) = slot.take() {
+                    // SAFETY: a thread timer set by this thread.
+                    unsafe {
+                        let _ = KillTimer(None, id);
+                    }
+                }
+            }
+        });
+    }
+
+    fn arm_inertia_timer(&self, delay_ms: u32) {
+        let _ = INERTIA_TIMER.try_with(|cell| {
+            let Ok(mut slot) = cell.try_borrow_mut() else { return };
+            let existing = slot.as_ref().map_or(0, |(id, _)| *id);
+            let delay = delay_ms.max(USER_TIMER_MINIMUM);
+            // SAFETY: thread timer; procedure is guarded and DLL stays loaded once a connection existed.
+            let id = unsafe { SetTimer(None, existing, delay, Some(inertia_timer)) };
+            if id != 0 {
+                *slot = Some((id, self.to_object()));
+            }
+        });
+    }
+
+    fn invalidate_presentation(&self) {
+        self.kill_present_timer();
+        if let Ok(mut pr) = self.presentation.try_borrow_mut() {
+            pr.invalidate();
+        }
+    }
+
+    fn schedule_poll_action(&self, expected_gen: u64, action: RowAction<cand::Show>) {
+        let scheduled = self.presentation.try_borrow_mut().is_ok_and(|mut pr| pr.schedule(expected_gen, action));
+        if !scheduled {
+            return;
+        }
+        let _ = PRESENT_TIMER.try_with(|cell| {
+            let Ok(mut slot) = cell.try_borrow_mut() else { return };
+            let existing = slot.as_ref().map_or(0, |(id, _)| *id);
+            // SAFETY: thread timer (`SetTimer(None, ...)` works even before any popup `HWND` exists).
+            let id = unsafe { SetTimer(None, existing, USER_TIMER_MINIMUM, Some(present_timer)) };
+            if id != 0 {
+                *slot = Some((id, self.to_object()));
+            }
+        });
+    }
+
+    fn flush_presentation(&self) {
+        let due = self.presentation.try_borrow_mut().ok().and_then(|mut pr| pr.take_due());
+        if let Some(action) = due {
+            self.apply_row_action(action);
+        }
+    }
+
+    fn check_inertia(&self) {
+        let check = match self.presentation.try_borrow_mut() {
+            Ok(mut pr) => pr.inertia_check(client::now_ms()),
+            Err(_) => return,
+        };
+        match check {
+            poll::InertiaCheck::Expired => cand::hide(),
+            poll::InertiaCheck::Remaining(rem) => self.arm_inertia_timer(rem.min(poll::INERTIA_MS) as u32),
+            poll::InertiaCheck::Inactive => {}
+        }
+    }
+
+    fn apply_row_action(&self, action: RowAction<cand::Show>) {
+        let effect = match self.presentation.try_borrow_mut() {
+            Ok(mut pr) => pr.resolve(action, cand::is_passive_shown(), client::now_ms()),
+            Err(_) => return,
+        };
+        match effect {
+            ApplyEffect::Show(show) => {
+                self.kill_inertia_timer();
+                let svc = self.to_object();
+                let cb: cand::PickCb = Rc::new(move |idx| {
+                    svc.pick(idx);
+                });
+                cand::show_with_pick(show, Some(cb));
+            }
+            ApplyEffect::RetainInert => {
+                cand::set_waiting(true);
+                self.arm_inertia_timer(poll::INERTIA_MS as u32);
+            }
+            ApplyEffect::Hide => {
+                self.kill_inertia_timer();
+                cand::hide();
+            }
+        }
     }
 
     /// The composition ended or the focus left: no more polls, and a session already asked for will do nothing.
@@ -250,13 +530,14 @@ impl TextService_Impl {
     fn poll_tick(&self) {
         let comp = self.comp.borrow().clone();
         let req = match self.poller.try_borrow_mut() {
-            Ok(mut p) => p.tick(client::now_ms(), comp.as_ref().map(|c| c.composition.as_raw() as usize), self.cand_open.get()),
+            Ok(mut p) => p.tick(client::now_ms(), comp.as_ref().map(|c| c.composition.as_raw() as usize), self.sel_open.get()),
             Err(_) => None,
         };
         if let (Some(req), Some(c)) = (req, comp) {
+            let expected_ui_gen = self.presentation.borrow().generation();
             let svc = self.to_object();
             let asked = doc::request(&c.ctx, self.tid.get(), doc::ASYNC_WRITE, move |ec| {
-                svc.poll_session(ec, req);
+                svc.poll_session(ec, req, expected_ui_gen);
                 Ok(())
             });
             if asked.is_err() {
@@ -269,15 +550,21 @@ impl TextService_Impl {
         self.poll_sync();
     }
 
-    fn poll_session(&self, ec: u32, req: poll::Req) {
+    fn poll_session(&self, ec: u32, req: poll::Req, expected_ui_gen: u64) {
         if let Ok(mut p) = self.poller.try_borrow_mut() {
-            p.session(req, &mut PollSession { ec, svc: self });
+            p.session(req, &mut PollSession { ec, svc: self, expected_ui_gen, t_out: Cell::new(0) });
         }
     }
 
-    /// The core's candidate window is gone, or the composition it belonged to ended: Page Up and Page Down stop being claimed and the window hides.
+    /// The core's candidate window / prediction row is gone, or the composition it belonged to ended.
     fn cand_closed(&self) {
-        self.cand_open.set(false);
+        self.page_keys_open.set(false);
+        self.sel_open.set(false);
+        self.invalidate_presentation();
+        self.kill_inertia_timer();
+        if let Ok(mut pr) = self.presentation.try_borrow_mut() {
+            pr.clear_inertia();
+        }
         cand::hide();
     }
 
@@ -396,6 +683,7 @@ impl TextService_Impl {
     /// Ends this instance's own composition in its own context (underline off, text stays) and tells the host to let go of it.
     fn end_own_composition(&self) {
         let open = self.comp.borrow_mut().take();
+        *self.last_preedit.borrow_mut() = (Vec::new(), 0);
         if let Some(c) = open {
             client::release(ctx_id(&c.ctx));
             doc::end_composition_later(self.tid.get(), c);
@@ -408,6 +696,8 @@ impl TextService_Impl {
         self.guarded(|| {
             self.end_own_composition();
             cand::destroy();
+            self.kill_present_timer();
+            self.kill_inertia_timer();
             self.unadvise();
             client::close();
             self.seen_dims.borrow_mut().clear();
@@ -450,8 +740,8 @@ impl TextService_Impl {
             timing::diag(timing::EV_TEST_CONTEXT);
             return Ok(false);
         }
-        let Some(k) = map_key(wparam.0 as u32, read_mods(), self.cand_open.get()) else { return Ok(false) };
-        let window = self.cand_open.get();
+        let Some(k) = map_key(wparam.0 as u32, read_mods(), self.page_keys_open.get()) else { return Ok(false) };
+        let window = self.sel_open.get();
         let composing = self.comp.borrow().is_some() || window;
         // §3.6: with a composition or a window every mapped key may be eaten. With none, the core's key scheme decides, and the scheme is only what this
         // connection's `Welcome` said (this DLL never reads the registry). A thread that has no connection yet refuses, without connecting, the keys
@@ -483,8 +773,10 @@ impl TextService_Impl {
 
     fn key_down(&self, pic: Ref<'_, ITfContext>, wparam: WPARAM) -> Result<bool> {
         let t0 = timing::now_us();
-        // Every key: an edit session the poll timer asked for before it must not ask or write after it.
+        // Every key: an edit session the poll timer asked for before it must not ask or write after it,
+        // and any deferred poll presentation is invalidated.
         self.poller.borrow_mut().key();
+        self.invalidate_presentation();
         // SAFETY: no preconditions.
         timing::diag_value(timing::EV_KEYDOWN_THREAD, unsafe { GetCurrentThreadId() } as u64);
         if !self.active.get() {
@@ -504,7 +796,7 @@ impl TextService_Impl {
             timing::diag(timing::EV_KD_CONTEXT);
             return Ok(false);
         }
-        let Some(k) = map_key(wparam.0 as u32, read_mods(), self.cand_open.get()) else {
+        let Some(k) = map_key(wparam.0 as u32, read_mods(), self.page_keys_open.get()) else {
             timing::diag(timing::EV_KD_UNMAPPED);
             return Ok(false);
         };
@@ -528,6 +820,7 @@ impl TextService_Impl {
                     // docs/spec/windows-tip.md §5.6, first row: with a composition open, the host's state for it is gone or out of reach.
                     // The composition ends here (underline off, the text stays) and the key is eaten. Without one the key goes to the app.
                     let open = svc.comp.borrow_mut().take();
+                    *svc.last_preedit.borrow_mut() = (Vec::new(), 0);
                     if let Some(c) = open {
                         end_stale(ec, &ctx2, tid, c);
                         o2.set(Outcome { eaten: true, ..Default::default() });
@@ -539,6 +832,7 @@ impl TextService_Impl {
             // A composition this instance left open while another owner took the engine is stale: end it before anything else.
             if out.took_over {
                 let stale = svc.comp.borrow_mut().take();
+                *svc.last_preedit.borrow_mut() = (Vec::new(), 0);
                 if let Some(s) = stale {
                     end_stale(ec, &ctx2, tid, s);
                 }
@@ -549,15 +843,21 @@ impl TextService_Impl {
             }
             match doc::apply(ec, &ctx2, &svc.comp, &sink, atom, &out) {
                 Ok(()) => {
+                    if out.preedit.is_empty() && out.candidate_selected < 0 {
+                        *svc.last_preedit.borrow_mut() = (Vec::new(), 0);
+                    } else {
+                        *svc.last_preedit.borrow_mut() = (out.preedit.clone(), out.cursor_utf16);
+                    }
                     // The text rectangle can only be read inside this session; the window itself is touched after it (docs/spec/windows-tip.md §3.15).
-                    let window = out.candidate_selected >= 0;
-                    let comp = if window { svc.comp.borrow().clone() } else { None };
-                    let show = comp.and_then(|c| cand::capture(ec, &ctx2, &c.composition, &out, t_out));
-                    o2.set(Outcome { ran: true, eaten: out.handled, window, show, pending: out.pending, t_out });
+                    let page_keys_open = keys::page_keys_open(&out);
+                    let sel_open = out.candidate_selected >= 0;
+                    let action = capture_action(ec, &ctx2, &svc.comp, &out, t_out);
+                    o2.set(Outcome { ran: true, eaten: out.handled, page_keys_open, sel_open, action, pending: out.pending, pred_pending: out.pred_pending, keep_ui: false, t_out });
                 }
                 Err(_) => {
                     // The document and the engine disagree now: drop both sides.
                     let open = svc.comp.borrow_mut().take();
+                    *svc.last_preedit.borrow_mut() = (Vec::new(), 0);
                     if let Some(c) = open {
                         let _ = doc::end_composition(ec, &c);
                     }
@@ -570,18 +870,15 @@ impl TextService_Impl {
             timing::diag_value(timing::EV_KEY_SESSION_REFUSED, e.code().0 as u32 as u64);
         }
         let o = outcome.take();
-        // The candidate window follows the answer, outside the edit session: shown or redrawn when the core's window is open, hidden on every other
-        // path that ran a key or ended a composition. A refused or failed session leaves no window.
+        // The candidate window / prediction bar follows the answer, outside the edit session.
         if o.ran || o.eaten {
             if o.eaten {
                 cand::prewarm();
             }
-            if granted.is_ok() && o.window {
-                self.cand_open.set(true);
-                match o.show {
-                    Some(s) => cand::show(s),
-                    None => cand::hide(),
-                }
+            if granted.is_ok() {
+                self.page_keys_open.set(o.page_keys_open);
+                self.sel_open.set(o.sel_open);
+                self.apply_row_action(o.action);
             } else {
                 self.cand_closed();
             }
@@ -592,17 +889,135 @@ impl TextService_Impl {
             if granted.is_err() {
                 // The job did not finish (a panic in it): same cleanup.
                 self.comp.borrow_mut().take();
+                *self.last_preedit.borrow_mut() = (Vec::new(), 0);
                 client::release(me);
             }
-            // The answer's flag, for a composition that is open: the poll timer runs (again) for 600 ms from now. No flag, or no composition: it stops.
-            let pending = o.pending && granted.is_ok() && self.comp.borrow().is_some();
-            self.poller.borrow_mut().key_answered(pending, client::now_ms(), o.t_out, timing::record);
+            let comp_open = granted.is_ok() && self.comp.borrow().is_some();
+            self.poller.borrow_mut().key_answered(o.pending && comp_open, o.pred_pending && comp_open, client::now_ms(), o.t_out, timing::record);
             self.poll_sync();
         } else if o.eaten {
             // The composition was ended because the host was out of reach (§5.6).
             self.poll_ended();
         }
         Ok(o.eaten && granted.is_ok())
+    }
+
+    /// Mouse click on prediction cell `index` -> synchronous TSF edit session -> `ClientMsg::Pick` (WIN-W2 §1.3).
+    fn pick(&self, index: u32) {
+        guard::run(
+            (),
+            || {
+                if !self.active.get() || client::blocked() {
+                    return;
+                }
+                self.poller.borrow_mut().key();
+                self.invalidate_presentation();
+                let Some(ctx) = self.comp.borrow().as_ref().map(|c| c.ctx.clone()) else {
+                    self.cand_closed();
+                    self.poll_ended();
+                    return;
+                };
+                let me = ctx_id(&ctx);
+                let tid = self.tid.get();
+                let atom = self.atom.get();
+                let sink: ITfCompositionSink = self.to_interface();
+                let svc = self.to_object();
+                let outcome = Rc::new(Cell::new(Outcome::default()));
+                let (o2, ctx2) = (outcome.clone(), ctx.clone());
+                let granted = doc::request(&ctx, tid, doc::SYNC_WRITE, move |ec| {
+                    let svc = svc.get();
+                    if !svc.comp.borrow().as_ref().is_some_and(|c| c.ctx.as_raw() == ctx2.as_raw()) {
+                        return Ok(());
+                    }
+                    let reply = client::pick(me, index);
+                    let t_out = timing::now_us();
+                    let out = match reply {
+                        Reply::Out(o) => o,
+                        Reply::Pass => {
+                            let open = svc.comp.borrow_mut().take();
+                            *svc.last_preedit.borrow_mut() = (Vec::new(), 0);
+                            if let Some(c) = open {
+                                end_stale(ec, &ctx2, tid, c);
+                            }
+                            o2.set(Outcome { eaten: true, ..Default::default() });
+                            return Ok(());
+                        }
+                    };
+                    if out.took_over {
+                        let stale = svc.comp.borrow_mut().take();
+                        *svc.last_preedit.borrow_mut() = (Vec::new(), 0);
+                        if let Some(s) = stale {
+                            end_stale(ec, &ctx2, tid, s);
+                        }
+                    }
+                    // On `core_error && !took_over` (`rc == 2`), preserve document, UI and in-flight poll flags!
+                    if out.core_error {
+                        o2.set(Outcome {
+                            ran: true,
+                            keep_ui: !out.took_over,
+                            pending: out.pending,
+                            pred_pending: out.pred_pending,
+                            t_out,
+                            ..Default::default()
+                        });
+                        return Ok(());
+                    }
+                    match doc::apply(ec, &ctx2, &svc.comp, &sink, atom, &out) {
+                        Ok(()) => {
+                            if out.preedit.is_empty() && out.candidate_selected < 0 {
+                                *svc.last_preedit.borrow_mut() = (Vec::new(), 0);
+                            } else {
+                                *svc.last_preedit.borrow_mut() = (out.preedit.clone(), out.cursor_utf16);
+                            }
+                            let page_keys_open = keys::page_keys_open(&out);
+                            let sel_open = out.candidate_selected >= 0;
+                            let action = capture_action(ec, &ctx2, &svc.comp, &out, t_out);
+                            o2.set(Outcome { ran: true, eaten: out.handled, page_keys_open, sel_open, action, pending: out.pending, pred_pending: out.pred_pending, keep_ui: false, t_out });
+                        }
+                        Err(_) => {
+                            let open = svc.comp.borrow_mut().take();
+                            *svc.last_preedit.borrow_mut() = (Vec::new(), 0);
+                            if let Some(c) = open {
+                                let _ = doc::end_composition(ec, &c);
+                            }
+                            client::release(me);
+                        }
+                    }
+                    Ok(())
+                });
+                let o = outcome.take();
+                if o.ran || o.eaten {
+                    if granted.is_ok() {
+                        if !o.keep_ui {
+                            self.page_keys_open.set(o.page_keys_open);
+                            self.sel_open.set(o.sel_open);
+                            self.apply_row_action(o.action);
+                        }
+                    } else {
+                        self.cand_closed();
+                    }
+                }
+                if o.ran {
+                    if granted.is_err() {
+                        self.comp.borrow_mut().take();
+                        *self.last_preedit.borrow_mut() = (Vec::new(), 0);
+                        client::release(me);
+                    }
+                    let comp_open = granted.is_ok() && self.comp.borrow().is_some();
+                    self.poller.borrow_mut().key_answered(o.pending && comp_open, o.pred_pending && comp_open, client::now_ms(), o.t_out, timing::record);
+                    self.poll_sync();
+                } else if o.eaten {
+                    self.poll_ended();
+                }
+            },
+            || {
+                client::reset_after_panic();
+                drop(self.comp.try_borrow_mut().map(|mut c| c.take()));
+                let _ = self.last_preedit.try_borrow_mut().map(|mut p| *p = (Vec::new(), 0));
+                self.cand_closed();
+                self.poll_ended();
+            },
+        );
     }
 
     fn composition_terminated(&self, ecwrite: u32, pcomposition: Ref<'_, ITfComposition>) -> Result<()> {
@@ -618,8 +1033,15 @@ impl TextService_Impl {
                 }
             };
             if let Some(c) = open {
+                *self.last_preedit.borrow_mut() = (Vec::new(), 0);
                 // The window goes with the composition; this runs inside an edit session, so the window hides a moment later from its own timer (cand.rs).
-                self.cand_open.set(false);
+                self.page_keys_open.set(false);
+                self.sel_open.set(false);
+                self.invalidate_presentation();
+                self.kill_inertia_timer();
+                if let Ok(mut pr) = self.presentation.try_borrow_mut() {
+                    pr.clear_inertia();
+                }
                 cand::hide_later();
                 self.poll_ended();
                 // The app ended it; the text is already in the document as displayed. Only the underline and the host's state are left.
@@ -698,6 +1120,9 @@ impl ITfThreadMgrEventSink_Impl for TextService_Impl {
             if let Ok(d) = pdimfocus.ok() {
                 self.open_if_new(Some(d));
             }
+            if self.active.get() && self.comp.borrow().is_none() {
+                client::get_config();
+            }
             Ok(())
         })
     }
@@ -713,6 +1138,9 @@ impl ITfThreadFocusSink_Impl for TextService_Impl {
     fn OnSetThreadFocus(&self) -> Result<()> {
         self.guarded(|| {
             self.open_if_new(None);
+            if self.active.get() && self.comp.borrow().is_none() {
+                client::get_config();
+            }
             Ok(())
         })
     }
@@ -736,6 +1164,174 @@ impl ITfDisplayAttributeProvider_Impl for TextService_Impl {
                 return Err(Error::from_hresult(E_INVALIDARG));
             }
             Ok(DisplayInfo.into())
+        })
+    }
+}
+
+fn configure_display_name() -> &'static str {
+    if cfg!(feature = "release-ids") {
+        "善解輸入法設定"
+    } else {
+        "善解輸入法（開發版）設定"
+    }
+}
+
+/// Launches sibling `shanjie-settings.exe` safely (WIN-W1 §1.5, W1-01).
+fn launch_settings() -> Result<()> {
+    // 1. Strict caller token gate: reject service account, session 0, elevated, non-Medium, AppContainer, or restricted.
+    // Packaged Medium callers (such as Windows 11 Settings) are permitted and broken out via DESKTOP_APP_POLICY below.
+    let Some(f) = token::process_facts() else {
+        return Err(Error::from_hresult(E_ACCESSDENIED));
+    };
+    if token::is_service_account(&f.user) || f.session == 0 || f.elevated || f.integrity != token::MEDIUM_RID || f.app_container.is_some() || f.restricted {
+        return Err(Error::from_hresult(E_ACCESSDENIED));
+    }
+
+    // 2. 2-second rate limit so repeated clicks/calls cannot spawn a storm of settings processes.
+    {
+        let mut last = LAST_SHOW.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if last.is_some_and(|t| t.elapsed() < SHOW_RATE_LIMIT) {
+            return Ok(());
+        }
+        *last = Some(Instant::now());
+    }
+
+    // 3. Strictly resolve `<dll_dir>\shanjie-settings.exe` from this DLL's own path.
+    let dir = crate::dll::module_path().and_then(|p| p.parent().map(|d| d.to_path_buf())).ok_or_else(guard::fail)?;
+    let exe = dir.join("shanjie-settings.exe");
+    let app_w: Vec<u16> = exe.as_os_str().encode_wide().chain([0]).collect();
+    let dir_w: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+
+    // 4. Build a clean user environment block (no host app env vars inherited).
+    let mut htok = HANDLE::default();
+    // SAFETY: pseudo handle of current process; closed below.
+    unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &mut htok) }.map_err(|_| guard::fail())?;
+    let mut env_block: *mut std::ffi::c_void = std::ptr::null_mut();
+    // SAFETY: `htok` has TOKEN_QUERY | TOKEN_DUPLICATE; `bInherit = false`; freed with `DestroyEnvironmentBlock`.
+    let env_ok = unsafe { CreateEnvironmentBlock(&mut env_block, Some(htok), false) };
+    // SAFETY: token opened above.
+    unsafe {
+        let _ = CloseHandle(htok);
+    }
+    if env_ok.is_err() || env_block.is_null() {
+        return Err(guard::fail());
+    }
+
+    let packaged = token::has_package();
+    let mut pi = PROCESS_INFORMATION::default();
+    let base_flags = CREATE_UNICODE_ENVIRONMENT | CREATE_BREAKAWAY_FROM_JOB;
+
+    // SAFETY: NUL-terminated paths, live environment block (freed below), bInheritHandles = FALSE, no untrusted arguments.
+    let started = unsafe {
+        if packaged {
+            let mut size = 0usize;
+            let _ = InitializeProcThreadAttributeList(None, 1, None, &mut size);
+            let mut list_buf = vec![0usize; size.div_ceil(std::mem::size_of::<usize>()).max(1)];
+            let list = LPPROC_THREAD_ATTRIBUTE_LIST(list_buf.as_mut_ptr().cast());
+            let mut policy = PROCESS_CREATION_DESKTOP_APP_BREAKAWAY_OVERRIDE;
+            if InitializeProcThreadAttributeList(Some(list), 1, None, &mut size).is_ok() {
+                let ok = UpdateProcThreadAttribute(
+                    list,
+                    0,
+                    PROC_THREAD_ATTRIBUTE_DESKTOP_APP_POLICY as usize,
+                    Some((&mut policy as *mut u32).cast()),
+                    std::mem::size_of::<u32>(),
+                    None,
+                    None,
+                )
+                .is_ok()
+                    && {
+                        let si = STARTUPINFOEXW {
+                            StartupInfo: STARTUPINFOW { cb: std::mem::size_of::<STARTUPINFOEXW>() as u32, ..Default::default() },
+                            lpAttributeList: list,
+                        };
+                        CreateProcessW(
+                            PCWSTR(app_w.as_ptr()),
+                            None,
+                            None,
+                            None,
+                            false,
+                            base_flags | EXTENDED_STARTUPINFO_PRESENT,
+                            Some(env_block),
+                            PCWSTR(dir_w.as_ptr()),
+                            &si.StartupInfo,
+                            &mut pi,
+                        )
+                        .is_ok()
+                    };
+                DeleteProcThreadAttributeList(list);
+                ok
+            } else {
+                false
+            }
+        } else {
+            let si = STARTUPINFOW { cb: std::mem::size_of::<STARTUPINFOW>() as u32, ..Default::default() };
+            CreateProcessW(PCWSTR(app_w.as_ptr()), None, None, None, false, base_flags, Some(env_block), PCWSTR(dir_w.as_ptr()), &si, &mut pi).is_ok()
+        }
+    };
+
+    // SAFETY: allocated by `CreateEnvironmentBlock` above.
+    unsafe {
+        let _ = DestroyEnvironmentBlock(env_block);
+    }
+
+    if !started {
+        return Err(guard::fail());
+    }
+    // SAFETY: process/thread handles returned by `CreateProcessW`.
+    unsafe {
+        let _ = CloseHandle(pi.hThread);
+        let _ = CloseHandle(pi.hProcess);
+    }
+    Ok(())
+}
+
+impl ITfFunctionProvider_Impl for TextService_Impl {
+    fn GetType(&self) -> Result<GUID> {
+        guard::com(|| Ok(CLSID_SHANJIE))
+    }
+
+    fn GetDescription(&self) -> Result<BSTR> {
+        guard::com(|| Ok(BSTR::from(configure_display_name())))
+    }
+
+    fn GetFunction(&self, rguid: *const GUID, riid: *const GUID) -> Result<IUnknown> {
+        guard::com(|| {
+            if rguid.is_null() || riid.is_null() {
+                return Err(Error::from_hresult(E_INVALIDARG));
+            }
+            // SAFETY: checked non-null; TSF passes valid GUID pointers.
+            let (g, iid) = unsafe { (*rguid, *riid) };
+            if g != GUID::zeroed() && g != CLSID_SHANJIE {
+                return Err(Error::from_hresult(E_INVALIDARG));
+            }
+            if iid != ITfFnConfigure::IID && iid != ITfFunction::IID && iid != IUnknown::IID {
+                return Err(Error::from_hresult(E_NOINTERFACE));
+            }
+            let cfg: ITfFnConfigure = self.to_interface();
+            Ok(cfg.into())
+        })
+    }
+}
+
+impl ITfFunction_Impl for TextService_Impl {
+    fn GetDisplayName(&self) -> Result<BSTR> {
+        guard::com(|| Ok(BSTR::from(configure_display_name())))
+    }
+}
+
+impl ITfFnConfigure_Impl for TextService_Impl {
+    fn Show(&self, _hwndparent: HWND, langid: u16, rguidprofile: *const GUID) -> Result<()> {
+        guard::com(|| {
+            if langid != LANGID_ZH_TW || rguidprofile.is_null() {
+                return Err(Error::from_hresult(E_INVALIDARG));
+            }
+            // SAFETY: checked non-null; TSF passes a valid GUID pointer.
+            let profile = unsafe { *rguidprofile };
+            if profile != PROFILE_SHANJIE && profile != GUID::zeroed() {
+                return Err(Error::from_hresult(E_INVALIDARG));
+            }
+            launch_settings()
         })
     }
 }
