@@ -11,7 +11,7 @@
 - `core`：同一份核心程式碼，Windows 上加少量 `cfg`，行為與 macOS、Linux 相同（§2）。
 - `windows/host`：常駐程序 `shanjie-host.exe`，每個使用者的每個登入工作階段一支，只有它載入模型、監視 HKCU 設定熱重載並保存記憶體內診斷緩衝（§5）。
 - `windows/proto`：DLL、設定程式與常駐程序之間的線上格式（`PROTO = 5`）、HKCU 設定綱要與驗證（`settings.rs`），以及兩種身分（開發版、正式版）的名稱表 `ids.rs`，純 Rust、不分平台（§5.3、§6.1）。
-- `windows/tip`：TSF 文字服務 DLL，常駐程序的薄客戶端，不相依核心，自己用 Direct2D 與 DirectWrite 畫候選窗（§3.15），並透過 `ITfFnConfigure::Show` 啟動同資料夾的設定程式（§3.5）。`crate-type = ["cdylib", "rlib"]`（rlib 給單元測試），除了純函式模組（`keys`、`candlayout`、`poll`，各平台都編、都測）之外都在 `cfg(windows)` 裡，在 macOS 與 Linux 上其餘是空的，不影響既有的建置與測試。
+- `windows/tip`：TSF 文字服務 DLL，常駐程序的薄客戶端，不相依核心，自己用 Direct2D 與 DirectWrite 畫候選窗（§3.15），並透過 `ITfFnConfigure::Show` 啟動同資料夾的設定程式（§3.5）。`crate-type = ["cdylib", "rlib"]`（rlib 給單元測試），除了純函式模組與輔助函式（`keys`、`candlayout`、`poll`、`timing` 行格式與事件碼、`tip` 設定啟動旗標、`cand` 數字標籤與可見列夾限、`client` 版本不符降級輔助，各平台都編、都測）之外都在 `cfg(windows)` 裡，在 macOS 與 Linux 上其餘是空的，不影響既有的建置與測試。
 - `windows/settings`：獨立原生 Win32（ComCtl v6）設定程式 `shanjie-settings.exe`，分六頁（一般、選字、外觀、選字記憶、診斷、關於），以防 symlink 方式讀寫 HKCU，並經 named pipe 向常駐程序取診斷文字與清除記憶（§7）。
 - `windows/installer`、`windows/installer-ca`、`scripts/windows`：Windows 安裝程式（MSI）的定義、自訂動作 DLL 與建置、核對腳本（§6）。
 - CI 的 `windows` 與 `windows-tests` job，以及 `windows` 與 Linux `debug` job 的 rowstats 比對（`rowstats` job，§2.9）；`windows-msi` job 建並核對 MSI（§6.9）。
@@ -238,7 +238,7 @@ Linux `debug` job 在既有步驟之後加三步：
 ### 3.11 計時檔（量測用）
 
 - 只在開了 cargo feature `timing` 的建置裡有（CI 兩種都建）。每行三欄 `<事件代碼>\t<開始>\t<結束>\n`，**只有數字、tab、換行**；開始與結束是同一個時鐘（`QueryPerformanceCounter` 換成微秒）。格式函式 `format_line` 永遠編譯，檔案只在 `timing` 下存在。
-- 事件代碼：1 `ActivateEx`；2 引擎載入（只有常駐程序寫：`new_packs` 之前到 §3.4 最後一個呼叫回來）；3 每個送進常駐程序的按鍵（DLL：進入 `OnKeyDown` 到 edit session 改完文件、**候選窗更新完**、回傳之前（顯示、移動、重畫或隱藏都回來之後；沒有候選窗變化時照舊）；常駐程序：收到到送回）。60–65、69–76 見 §5.8；66–68 見 §3.15。
+- 事件代碼：1 `ActivateEx`；2 引擎載入（只有常駐程序寫：`new_packs` 之前到 §3.4 最後一個呼叫回來）；3 每個送進常駐程序的按鍵（DLL：進入 `OnKeyDown` 到 edit session 改完文件、**候選窗更新完**、回傳之前（顯示、移動、重畫或隱藏都回來之後；沒有候選窗變化時照舊）；常駐程序：收到到送回）。60–65、69–76、78 見 §5.8；66–68 見 §3.15。
 - 診斷事件（兩欄都是當下時間，除非另註）：40 `OnTestKeyDown` 回 TRUE（兩欄為 OS 執行緒 ID）；41–44 `OnTestKeyDown` 回 FALSE 的原因（實例未啟用、客戶端被擋住、鍵盤隔間關著、context 停用或為空）；45 `OnKeyDown` 的同步 edit session 沒拿到（兩欄為 HRESULT）；47 `ActivateEx` 註冊 sink 失敗；48 `ActivateEx` 在安全模式；49 `ActivateEx` 進來的執行緒（兩欄為執行緒 ID）；50 進入 `OnKeyDown`（兩欄為執行緒 ID）；51–55 `OnKeyDown` 在送出之前就回不吃的原因（實例未啟用、客戶端被擋住、鍵盤隔間關著、context 停用或為空、鍵沒有對應）；56 焦點換過來時鍵盤隔間讀到關、被 TIP 重新打開。都只有數字，不含任何按鍵或文字。
 - **只有完整性等級剛好是 Medium 的程序才寫**（程序 token 的 `TokenIntegrityLevel`，RID 0x2000）：High、Low 與 AppContainer 的程序一律不寫。理由：同一個使用者的一般程序改得了該使用者的資料夾（例如把中間的資料夾換成 junction），提升權限的程序照那條路徑建檔就是跨權限寫檔；限定 Medium 後寫入不跨權限。
 - 位置：目前使用者的 `%LOCALAPPDATA%\<計時資料夾>\timing\timing-<pid>.txt`（計時資料夾：開發版身分 `shanjie-dev`、正式版身分 `Shanjie`，§6.1；MSI 裝的建置不帶 `timing`，不會建它），資料夾路徑用 `SHGetKnownFolderPath(FOLDERID_LocalAppData, KF_FLAG_NO_PACKAGE_REDIRECTION)` 取，不讀環境變數。封裝的宿主（例如 MSIX 封裝的記事本）寫 AppData 可能被檔案系統虛擬化而導到 `%LOCALAPPDATA%\Packages\<套件>\LocalCache\Local\<計時資料夾>\timing\`，讀取時兩個位置都要看。
@@ -260,7 +260,7 @@ CI（`windows` job 最後幾步，§5.10）：
   - `r2_panic_marker_never_reaches_stdout_or_stderr`：子程序什麼都不先裝，直接呼叫正式的包裝（`guard::com`），在裡面 panic（訊息帶標記字串）。斷言包裝回 `E_FAIL`（panic 沒穿出去）、`GetErrorInfo` 回 `S_FALSE`（沒有掛上錯誤物件）、子程序的 stdout 與 stderr 都找不到標記；正向對照：另一個子程序用預設 hook、不經包裝 panic，標記必須出現在 stderr。
   - `r2_panic_marker_never_reaches_the_debug_output`：父程序以 `DEBUG_ONLY_THIS_PROCESS` 開子程序，收 `OUTPUT_DEBUG_STRING_EVENT`，斷言沒有標記；子程序先送一個 `R2CHILDRAN` 證明真的跑了；正向對照的子程序自己 `OutputDebugStringW(標記)`，父程序必須收到（UTF-8 與 UTF-16LE 兩種都找）。
   - `r2_candidate_text_never_reaches_stdout_stderr_or_the_debug_output`：子程序真的畫一次候選窗（標記字串當候選字），先斷言窗存在、可見、標題長度 0、`hide` 之後不可見；父程序在 stdout、stderr 與偵錯輸出（兩種編碼）裡都找不到標記。
-- macOS 與 Linux 上 `shanjie-tip` 只有純函式模組 `keys`、`candlayout`、`poll` 與計時檔的行格式（單元測試照跑）；`shanjie-host` 是空的 bin，照樣編得過，它的測試執行檔另外編進引擎模組（`engine`、`rerank`，沒有 Windows 的程式），所以語意校正在常駐程序的測試（`rerank_tests`，對真的核心與模型）在 Linux 的 `debug` job 也跑（release；本機 macOS 的 `make test-rust` 照跑）。
+- macOS 與 Linux 上 `shanjie-tip` 只有純函式模組與輔助（`keys`、`candlayout`、`poll`、`timing` 行格式、`tip` 設定啟動旗標、`cand::candidate_digit_label` 與 `visible_bounds`、`client::sanitize_mismatched_out` 與 `sanitize_mismatched_config`，單元測試照跑）；`shanjie-host` 是空的 bin，照樣編得過，它的測試執行檔另外編進引擎模組（`engine`、`rerank`，沒有 Windows 的程式），所以語意校正在常駐程序的測試（`rerank_tests`，對真的核心與模型）在 Linux 的 `debug` job 也跑（release；本機 macOS 的 `make test-rust` 照跑）。
 
 VM 實測（常駐程序加上的步驟見 §5.11；Hyper-V、zh-TW Windows 11 乾淨檢查點；按鍵從主機送進 VM 主控台、用縮圖截圖、PowerShell Direct 讀狀態；每次跑從同一個檢查點還原）：
 
@@ -301,7 +301,7 @@ DLL 在 App 自己的程序裡畫候選窗：Win32 popup 加 Direct2D 與 Direct
   - 文字用 DirectWrite 的系統字型集合，字型 Microsoft JhengHei UI、地區 zh-TW；不用自訂的 font file loader、不從路徑或環境變數載字型。`DWRITE_WORD_WRAPPING_NO_WRAP` 加字元截斷（省略號）；視窗寬度上限是所在螢幕工作區寬度的一半。
   - Direct2D factory（multi-threaded、`D2D1_DEBUG_LEVEL_NONE`，所有建置都一樣）與 DirectWrite shared factory 整個程序各一份，由**第一個被吃掉的鍵**在背景執行緒建好，並排版一段固定文字讓系統字型集合與 UI 字型先載入（預熱；每個 GUI 程序都會載 TIP，多數不打字，所以不在 `ActivateEx` 建）。預熱只在連上常駐程序之後才會發生，那時 DLL 已不會卸載（§3.2），所以執行緒不會比模組活得久。候選字與編號的兩個文字格式每條 UI 執行緒建一次、之後每次更新重用（只依字級重建）。
   - 尺寸與顏色是 §4.3 的值，放在 `candlayout.rs`（尺寸）與 `cand.rs`（顏色）的具名常數，註解寫那一列；像素尺寸依視窗所在螢幕的 DPI 縮放（100% 是 96、150% 是 144；寬度在兩個量到的點之間直線內插），去掉底部列的外框是 142 × 294（100%）與 215 × 442（150%）。§4.3 沒量到的是：字型大小（候選字 16 px、編號 14 px，100%）、編號與文字在列內的位置、選取色塊的圓角（4 px），它們是暫定值，要照並排截圖校正。顏色用 §4.3 的 24 位元值，選取條高 14 px。
-  - 列數是這一頁的候選數（最多 9，窗高隨列數），編號 1–9，選取列有底色塊與左側選取條。沒有捲動點、底部列、展開成三欄。
+  - 列數是這一頁的候選數（以 `MAX_VISIBLE_ROWS = 9` 為上限，窗高隨可見列數，多出 9 項時於擷取與排版／繪製安全截斷並將選取索引夾限在 `0..count`），編號只由 `candidate_digit_label(idx)` 為索引 `0..9` 產生 `'1'`–`'9'`、`idx >= 9` 回傳 `None`（不畫數字標籤、絕不溢位成 `':'`..`'K'`），選取列有底色塊與左側選取條。沒有捲動點、底部列、展開成三欄。
 - **主題**：讀 `HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize` 的 `AppsUseLightTheme`（讀不到，例如沙箱 App 被拒，就用淺色、不當錯誤），收到 `WM_SETTINGCHANGE`（`ImmersiveColorSet`）時重讀，下一次畫就換色。和微軟注音一樣跟 App 模式（§4.3）。
 - **位置**（`candlayout::place`，純函式、飽和運算，各平台單元測試）：窗的左上角放在組字範圍 `GetTextExt` 矩形的左下角（左緣對齊組字起點）；下方放不下（超出那個螢幕的工作區）就改放在矩形上方（窗的下緣在矩形的上緣）；不超出工作區上緣；左右超出就往內推（窗比工作區寬時左緣優先）。螢幕與工作區用 `MonitorFromRect`、`GetMonitorInfoW`，DPI 用窗在組字位置時的 `GetDpiForWindow`。矩形用 `GetTextExt` 給的座標，不另外換算 DPI 虛擬化。
 - **顯示與隱藏**：
@@ -577,7 +577,7 @@ Windows 版標點候選註記（`docs/spec/keys-and-composition.md` §8.3）：W
   - `Diag { clear_gen, empty, text }`（`text` 上限 `DIAG_MAX_UTF16 = 16384`，`empty == true` 時 `text` 必為空，文字僅允許 printable ASCII 與 `\n`）；
   - `Cleared { ok }`（`ClearLearning` 的回應）。
   - 型別號碼 `0x86`（`T_PUSHED`）保留不用：兩端都不送，收到一律當格式錯誤。
-- `proto` 不同 → `Refuse { 1 }`（`PROTO` 已凍結為 **5**：供 W1–W9 共用，包含設定同步、診斷、學習清除、候選點選／翻頁與進階 `Out` 欄位；PROTO 4 與 PROTO 5 互通時固定回 `Refuse { 1 }`）；`build_hash` 不同不拒絕、不記錄。`Refuse` 的格式在任何版本都不變（沒有旗標），所以版本不同的兩端讀得懂它。收到 `NotReady`、`Busy` 時客戶端關掉連線，下一鍵再連。`Release`、`Reset` 沒有回應。
+- `proto` 不同 → `Refuse { 1 }`（`PROTO` 已凍結為 **5**：供 W1–W9 共用，包含設定同步、診斷、學習清除、候選點選／翻頁與進階 `Out` 欄位；PROTO 4 與 PROTO 5 互通時固定回 `Refuse { 1 }`）；`Welcome.build_hash != proto::BUILD_HASH`（例如升級期間舊 DLL 連上新常駐程序）時不拒絕連線，改為在 `Link` 標記 `version_mismatch = true`、每條不符連線發出一次符合 R2 的診斷（計時事件 `78` `EV_BUILD_MISMATCH` 與靜態 ASCII `OutputDebugStringA`，不含路徑、文字與建置雜湊），並將 `ClientConfig`（`sanitize_mismatched_config`：固定 `candidate_vertical = true`、`prediction = false`、關閉其餘新介面旗標但保留 `key_scheme`／`layout`／`config_gen` 維持基本組字）與所有 `Out`／`Snapshot`（`sanitize_mismatched_out`：未開窗（`candidate_selected < 0` 或 `candidates`／`preedit` 為空）時一律清空候選與被動預測列並設為 `candidate_selected = -1`、`candidate_first = 0`、`candidate_total = 0`、`candidate_vertical = 0`、`candidate_columns = 0`；開窗時強制單欄直排 `candidate_vertical = 1`、`candidate_columns = 0`、`candidates.truncate(9)`、`candidate_selected` 夾限於 `0..(candidates.len() as i32)` 並維持 `candidate_first + candidates.len() <= candidate_total`，同時清空 `pred_pending`、`english_run_utf16_*`、`active_span_utf16_*`，確保輸出恆符合 `proto::out_ok`／`proto::snapshot_ok`）降級為安全單欄基本行為。`Refuse` 的格式在任何版本都不變（沒有旗標），所以版本不同的兩端讀得懂它。收到 `NotReady`、`Busy` 時客戶端關掉連線，下一鍵再連。`Release`、`Reset` 沒有回應。
 - **擁有者由常駐程序指定**：`owner = (連線 ID, ctx)`，連線 ID 單調遞增、不重用；客戶端只送自己的 `ctx`（`ITfContext` 的指標值），它只在自己那條連線裡有意義。換擁有者先 `reset(mode 1)`（§3.4 的那一套：一個引擎）；新擁有者的 `Out` 不帶舊擁有者的候選窗（reset 之後窗是關的）。`Release` 要 `(連線, ctx)` 完全相符才 reset；`Reset` 與斷線只看連線，是目前的擁有者才 reset 並清掉擁有者。
 - **解析規則**（兩端共用）：
   - 讀到 `len` 之後、配置記憶體之前，先檢查 16 ≤ `len` ≤ 64 KiB，而且等於這則訊息實際的位元組數。
@@ -666,7 +666,7 @@ Windows 版標點候選註記（`docs/spec/keys-and-composition.md` §8.3）：W
 - 常駐程序記 2（模型載入）、3（每鍵：收到到送回）、64（一個 AppContainer 客戶端連上，兩欄都是 1）、65（同時連線數創新高時的值，兩欄都是那個數）。DLL 不再寫 2 與 46。
 - 常駐程序另記 69（預熱：開始＝第一鍵之前、結束＝`reset` 之後，單位 µs；沒預熱時不寫）、70（預熱的某一鍵被核心拒絕：兩欄都是數字，依序是那一鍵在按鍵串裡的位置（從 0 起）與核心的回傳碼；只有失敗時寫）、71（啟動時的按鍵習慣：兩欄都是數字，不是時間，依序是交給核心的值（0 或 1）與來源碼（0 沒有值、1 有效的值、2 無效的值而當 1）；70、71 都不套「開始 ≤ 結束」）。只有數字、不含任何按鍵或文字（R2）。
 - 語意校正的事件。DLL 記：72 一次 `Poll` 的往返，兩欄都是數字、不是時間：第一欄是長度（µs，開始＝送出 `Poll` 之前，結束＝讀完回應或逾時），第二欄是結果碼（0 快照、1 沒有變化、2 還在跑、3 逾時而連線留著、4 其他失敗而連線關閉）；73 重排上畫面（開始＝最近一個帶旗標的 `Key` 回應回來的時刻，結束＝非同步 session 寫完組字區，µs）；74 按鍵時重排未完（每個帶旗標的 `Key` 回應寫一筆，兩欄都是 1）。常駐程序記：75 重排執行緒跑一個工作（開始、結束，µs）；76 啟動時的語意校正開關（同 71：兩欄依序是交給核心的值（0 或 1）與來源碼（0 沒有值、1 有效的值、2 無效的值而當 1））。72、76 不套「開始 ≤ 結束」。
-- DLL 記：60 等常駐程序回應（開始＝送出、結束＝收到）；61 `CreateProcessW` 成功的時刻（同一個 QPC 時鐘；冷啟動秒數＝常駐程序事件 2 的結束減這個時刻）；62 逾時或斷線（兩欄都是 Win32 錯誤碼）；63 不符條件而直通（兩欄都是原因碼：1 不准連線、2 不符啟動條件、3 退避中或另一條執行緒正在啟動、4 `CreateProcessW` 失敗（含 Job 不准脫離）、5 啟動後仍找不到、6 `ERROR_PIPE_BUSY`、7 `NotReady`、8 `Busy`、9 伺服器核對不過、10 `Refuse { 1 }`、11 `Refuse { 2 }`（含不認得的原因碼）、12 `Refuse { 3 }`、13 回應型別不對）。42 的意思是「被擋住」（斷路器、`Refuse { 1 }` 之後、`Refuse { 3 }` 的冷卻，或組字區空時連不上常駐程序，§5.4），52 是同樣的擋住出現在 `OnKeyDown`。
+- DLL 記：60 等常駐程序回應（開始＝送出、結束＝收到）；61 `CreateProcessW` 成功的時刻（同一個 QPC 時鐘；冷啟動秒數＝常駐程序事件 2 的結束減這個時刻）；62 逾時或斷線（兩欄都是 Win32 錯誤碼）；63 不符條件而直通（兩欄都是原因碼：1 不准連線、2 不符啟動條件、3 退避中或另一條執行緒正在啟動、4 `CreateProcessW` 失敗（含 Job 不准脫離）、5 啟動後仍找不到、6 `ERROR_PIPE_BUSY`、7 `NotReady`、8 `Busy`、9 伺服器核對不過、10 `Refuse { 1 }`、11 `Refuse { 2 }`（含不認得的原因碼）、12 `Refuse { 3 }`、13 回應型別不對）；78 `Welcome.build_hash` 與 `proto::BUILD_HASH` 不符（每條不符連線記一筆，兩欄皆為 `now_us()`，僅數字、不含雜湊或路徑）。42 的意思是「被擋住」（斷路器、`Refuse { 1 }` 之後、`Refuse { 3 }` 的冷卻，或組字區空時連不上常駐程序，§5.4），52 是同樣的擋住出現在 `OnKeyDown`。
 
 ### 5.9 介面的層級
 
@@ -689,7 +689,7 @@ Windows 版標點候選註記（`docs/spec/keys-and-composition.md` §8.3）：W
 5. **記憶體**：記事本與 explorer 各做兩組（微軟注音、善解），取樣點相同、兩組之間開「執行」對話框的次數相同。判準：善解的差減掉微軟注音的差 < 10 MB。常駐程序的私有記憶體照實報。
 6. **延遲**：DLL 的每鍵（事件 3）中位數、p95、最大值，p95 < 16 ms；事件 60 的 p95 另報；首鍵分常駐程序已在跑（目標 < 16 ms）與冷啟動兩種報。另報事件 65 的最高值。
 7. **故障**：(k1) 記事本組字中結束常駐程序，下一鍵照 §5.6 第一列（組字結束、字留著、這一鍵被吃掉），記事本沒有當掉、沒有啟動常駐程序；在「執行」對話框送一鍵重起常駐程序後，記事本打同一句逐字相同。只記錄、不擋：(k2) 設定 App 的搜尋框（字對不對、事件 64）；(k3) 以系統管理員身分開的記事本（字對不對、常駐程序沒有換、仍是 Medium；常駐程序沒在跑時直通、不啟動）；(k4) 模型載入期間打字（不卡 200 ms、之後不重複出字）；(k5) Low 完整性的測試程序對真的 pipe 呼叫 `CreateNamedPipeW`，應該被拒絕或拿到 `ERROR_PIPE_BUSY`。
-8. **R2 掃描**照 §3.13 (g)，計時資料夾收 `timing-*.txt` 與 `host-*.txt`、事件代碼收 60～76；`%LOCALAPPDATA%\shanjie-dev\` 底下只有計時檔。
+8. **R2 掃描**照 §3.13 (g)，計時資料夾收 `timing-*.txt` 與 `host-*.txt`、事件代碼收 60～76、78；`%LOCALAPPDATA%\shanjie-dev\` 底下只有計時檔。
 9. **取消註冊**照 §3.13 (h)，另外核對重開之後沒有 `shanjie-host` 在跑。
 10. 單元測試（CI）：兩條連線，B 用 A 的 `ctx` 送 `Release`、`Reset`，A 的狀態不變；B 用 A 的 `ctx` 送 `Key`，B 只拿到自己那一鍵、拿不到 A 的 `preedit`（單一引擎下這一鍵接手，A 下一鍵看到 `took_over`）；限流（`Refuse { 2 }`）之後下一條連線照常可用；模擬等級是 `SecurityIdentification`；`proto` 的解析規則。
 11. **量測結果**（測試 VM，常駐程序版；延遲是 DLL 裡花的時間，不含 App 畫字）：
