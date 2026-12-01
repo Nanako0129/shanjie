@@ -831,7 +831,9 @@ mod win_impl {
 }
 
 #[cfg(windows)]
-pub use win_impl::{check_now, fetch_https_manifest, open_download_page, run_background_check};
+pub use win_impl::{check_now, open_download_page, run_background_check};
+#[cfg(all(windows, test))]
+use win_impl::fetch_https_manifest;
 
 #[cfg(test)]
 mod tests {

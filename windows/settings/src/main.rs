@@ -70,17 +70,24 @@ pub fn is_check_update_mode(args: &[String]) -> bool {
 }
 
 /// CI marker exports (`build.rs` passes `/EXPORT:*` when the corresponding feature is enabled).
+/// Distinct return values prevent MSVC `/OPT:ICF` from folding two markers into one aliased export.
 #[cfg(all(windows, feature = "release-ids"))]
 #[no_mangle]
-pub extern "C" fn SjMarkReleaseIds() {}
+pub extern "C" fn SjMarkReleaseIds() -> u32 {
+    1
+}
 
 #[cfg(all(windows, feature = "timing"))]
 #[no_mangle]
-pub extern "C" fn SjMarkTiming() {}
+pub extern "C" fn SjMarkTiming() -> u32 {
+    2
+}
 
 #[cfg(all(windows, feature = "update-test"))]
 #[no_mangle]
-pub extern "C" fn SjMarkUpdateTest() {}
+pub extern "C" fn SjMarkUpdateTest() -> u32 {
+    3
+}
 
 #[cfg(windows)]
 fn self_check(f: &token::Facts) -> bool {

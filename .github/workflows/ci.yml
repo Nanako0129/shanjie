@@ -647,6 +647,8 @@ jobs:
       - name: The update-test build exports SjMarkUpdateTest and check-msi rejects it
         run: |
           $env:SHANJIE_VERSION = "0.0.$env:RUN"
+          [xml]$wxsXml = Get-Content -LiteralPath windows/installer/shanjie.wxs -Raw -Encoding UTF8
+          $env:SHANJIE_PRODUCT_NAME = $wxsXml.Wix.Product.Name
           cargo build --release --locked --target-dir build/msi/update-test/cargo -p shanjie-settings --features release-ids,update-test
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $exe = 'build/msi/update-test/cargo/release/shanjie-settings.exe'
@@ -654,7 +656,7 @@ jobs:
           $dumpbin = @(& $vswhere -latest -products '*' -find 'VC/Tools/MSVC/**/bin/Hostx64/x64/dumpbin.exe') | Select-Object -First 1
           $exports = @(& $dumpbin -nologo /exports $exe | ForEach-Object { $_.TrimEnd("`r") })
           if ($LASTEXITCODE -ne 0) { throw "dumpbin exited with $LASTEXITCODE" }
-          if (-not ($exports -match '\sSjMarkUpdateTest$')) { throw 'update-test shanjie-settings.exe has no SjMarkUpdateTest export' }
+          if (-not ($exports -match '\sSjMarkUpdateTest(\s|$)')) { throw 'update-test shanjie-settings.exe has no SjMarkUpdateTest export' }
           Write-Host 'shanjie-settings.exe (update-test) exports SjMarkUpdateTest'
 
           New-Item -ItemType Directory -Force build/msi/update-test/bin | Out-Null
