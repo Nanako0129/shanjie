@@ -793,11 +793,12 @@ struct Br {
     dec: f64,
     lpd: f64,
     tail: f64,
-    /// `lp_z` with digits in front (`p_w_given_vd`): the whole, the `compat_words` scan, the per-word scoring.
+    /// `lp_z` with digits in front: the whole, then `scan_ns` and `score_ns` of the probe. Tail of one unfinished unit (contract slowkey-1): `scan_ns` finds the
+    /// words the context has seen and reads the per-prefix tables, `score_ns` scores the seen words and adds; any other tail: the `compat_words` scan and the per-word scoring.
     zd: f64,
     zd_scan: f64,
     zd_score: f64,
-    /// `lp_z` with no digit in front (`prob_back`).
+    /// `lp_z` with no digit in front, the same two times.
     zp: f64,
     zp_scan: f64,
     zp_score: f64,
@@ -850,7 +851,7 @@ impl Br {
         let pc = |x: f64| 100.0 * x / self.whole.max(1.0);
         let dec_misc = (self.dec - self.lpd - self.tail - self.zd - self.zp).max(0.0);
         format!(
-            "keys {} whole {:.1} ms | pred row {:.1} ({:.0}%) | digit layer {:.1} ({:.0}%): outside decide {:.1}, decide {:.1} = lp_d {:.1} + tail_units {:.1} + lp_z digits-in-front {:.1} (scan {:.1}, per-word {:.1}) + lp_z plain {:.1} (scan {:.1}, per-word {:.1}) + misc {:.1} | other {:.1} ({:.0}%)",
+            "keys {} whole {:.1} ms | pred row {:.1} ({:.0}%) | digit layer {:.1} ({:.0}%): outside decide {:.1}, decide {:.1} = lp_d {:.1} + tail_units {:.1} + lp_z digits-in-front {:.1} (find {:.1}, score {:.1}) + lp_z plain {:.1} (find {:.1}, score {:.1}) + misc {:.1} | other {:.1} ({:.0}%)",
             self.n,
             ms(self.whole),
             ms(self.pred),
@@ -875,7 +876,7 @@ impl Br {
 }
 
 /// The tables of §1.2 for one process (`label`: row on or off): the mid-syllable keys by first-symbol key and unit length, the breakdown of the
-/// digit-key-first ones, and the medians of bucket entries and compatible words per `lp_z` branch.
+/// digit-key-first ones, and the medians of bucket entries and of the words scored one by one (the seen words of a one-unit tail, the bucket's words otherwise) per `lp_z` branch.
 fn digit_tables(label: &str, p: &Parsed) {
     let mid: Vec<&Ev> = p.evs.iter().filter(|v| v.ev == 'k' && v.class == Class::Mid).collect();
     for digit in [true, false] {
@@ -906,7 +907,7 @@ fn digit_tables(label: &str, p: &Parsed) {
         }
         println!("breakdown {label} digit-first unit len {len}{}: {}", if len == 3 { "+" } else { "" }, sum.line());
         for (name, t) in [("digits-in-front", &mut zd), ("plain", &mut zp)] {
-            println!("  lp_z {name}: splits {} median bucket entries {} median compatible words {}", t.0.len(), pct(&mut t.0, 0.5), pct(&mut t.1, 0.5));
+            println!("  lp_z {name}: splits {} median bucket entries {} median words scored one by one {}", t.0.len(), pct(&mut t.0, 0.5), pct(&mut t.1, 0.5));
         }
     }
 }
@@ -936,7 +937,7 @@ fn slowest(p: &Parsed) {
         );
         for z in v.digits.iter().flat_map(|d| &d.decides).flat_map(|x| &x.splits).filter(|z| z.lpz_run) {
             println!(
-                "    split m {} tail {} ({} symbols{}) {} lp_z {:.3} ms (scan {:.3}, per-word {:.3}) bucket {} compatible {}",
+                "    split m {} tail {} ({} symbols{}) {} lp_z {:.3} ms (find {:.3}, score {:.3}) bucket {} scored {}",
                 z.m,
                 z.tail,
                 z.tail_syms,

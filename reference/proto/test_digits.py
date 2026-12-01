@@ -46,17 +46,50 @@ def mklex(rows=LEX_ROWS):
 
 
 class StubLM:
-    """prob(v, w, pb) = pb unless `over` has (v, w); word() = lp (predict.py's StubLM); a vocabulary for succ_words."""
+    """A small bigram model with the fields of lm.BigramLM that `prob` and the split `lp_z` read, and `prob` written as BigramLM.prob writes it
+    (so the whole-bucket sum and the split sum read one model). `rows` = {context word: {next word: count}}, `succ` = the words that follow `<s>` once,
+    `classes` = {word: class id} (None: no class table), `kn` = (beta, N' of each word in vocabulary order, total) or None. The vocabulary is `<s>`,
+    `</s>`, then every word the arguments name in order, then `words`; word() = lp (predict.py's StubLM)."""
 
-    def __init__(self, over=None, succ=()):
-        self.over = over or {}
-        self.vocab = ["<s>", "</s>"] + list(succ)
+    D, mu, K3 = 0.5, 0.25, 4
+
+    def __init__(self, succ=(), rows=None, classes=None, kn=None, words=()):
+        rows = dict(rows or {})
+        if succ:
+            rows["<s>"] = {w: 1 for w in succ}
+        names = []
+        for v, nxt in rows.items():
+            names += [v, *nxt]
+        names += list(words) + list(classes or ())
+        self.vocab = ["<s>", "</s>"] + [w for i, w in enumerate(names) if w not in ("<s>", "</s>") and w not in names[:i]]
         self.ids = {w: i for i, w in enumerate(self.vocab)}
-        self.ctx = {0: (1, 0.5, {self.ids[w]: 1 for w in succ})} if succ else {}
-        self.kn = None
+        self.ctx = {}
+        for v, nxt in rows.items():
+            entries = {self.ids[w]: k for w, k in sorted(nxt.items(), key=lambda x: self.ids[x[0]])}
+            t = sum(entries.values()) + 2          # a row's total is more than the kept counts, so `back` is positive
+            self.ctx[self.ids[v]] = (t, 1.0 - sum(k - self.D for k in entries.values()) / t, entries)
+        self.kn = None if kn is None else (kn[0], list(kn[1]), kn[2])
+        self.cls = None
+        if classes is not None:
+            self.cls = [classes.get(w, 0xFFFF) for w in self.vocab]
+            self.emit = [0.01 * (i + 1) for i in range(len(self.vocab))]
+            self.Pc = [0.05 * (1 + (i * 7) % 5) for i in range(self.K3 * self.K3)]
 
     def prob(self, v, w, pb):
-        return self.over.get((v, w), pb)
+        vi, wi = self.ids.get(v, -1), self.ids.get(w, -1)
+        c = self.ctx.get(vi)
+        if c is None:
+            back = 1.0
+        else:
+            t, back, entries = c
+            k = entries.get(wi, 0)
+            if k:
+                return (k - self.D) / t + back * pb
+        if self.cls is not None and vi >= 0 and wi >= 0:
+            cv, cw = self.cls[vi], self.cls[wi]
+            if cv != 0xFFFF and cw != 0xFFFF:
+                return back * ((1 - self.mu) * pb + self.mu * self.Pc[cv * self.K3 + cw] * self.emit[wi])
+        return back * pb
 
     def word(self, lam, v, w, lp):
         return lp
@@ -176,20 +209,105 @@ class Scoring(unittest.TestCase):
         self.assertEqual(sc.lp_d("<s>", ["/"], True), DS.NEG)     # the table never saw `/`
 
     def test_lp_z_is_a_plain_sum_in_candidate_order(self):
+        """A tail that is not one unfinished unit: the sum word by word, in candidate order, bit for bit."""
         lex, lm, sc = world()
+        units = P1.units_of(list("ㄋㄧㄢˊㄉ"))                      # a done unit and an open one: `lp_z` is `lp_z_whole`
+        self.assertEqual([c[0] for c in sc.candidates(units)], ["年代"])
+        self.assertEqual(sc.lp_z("<s>", False, units), sc.lp_z_whole("<s>", False, units))
+        self.assertEqual(sc.lp_z("<s>", True, units), sc.lp_z_whole("<s>", True, units))
         units = P1.units_of(["ㄚ"])
         self.assertEqual([c[0] for c in sc.candidates(units)], ["啊", "阿"])
         self.assertAlmostEqual(sc.lp_z("<s>", False, units), math.log10(10 ** -2.0 + 10 ** -2.5))
-        sc.cache.sums.clear()
-        tot = 0.0
-        for w, _, pb in sc.candidates(units):
-            tot += sc.tb.p_w_given_vD(w, "下午", pb, 1.0)
-        self.assertEqual(sc.lp_z("下午", True, units), math.log10(tot))      # digit context: bit equal to the sum written out
+
+    SPLIT_ROWS = {"下午": {"點": 3, "的": 1, "年": 2}, "<s>": {"蛋": 1}}
+    SPLIT_CLASSES = {"點": 0, "蛋": 0, "搭": 1, "下午": 1, "年": 2}   # 的 and 啊 have no class
+
+    def split_world(self):
+        lex = mklex()
+        lm = StubLM(rows=self.SPLIT_ROWS, classes=self.SPLIT_CLASSES, words=[w for _, w, _ in LEX_ROWS], kn=None)
+        lm.kn = (0.7, [3 + i for i in range(len(lm.vocab))], 5000)
+        return lex, lm, DS.Scorer(bd.Table(TABLE_TEXT), lm, P1.Index(lex), DS.Legal(lex))
+
+    def test_lp_z_split_adds_in_the_written_order_and_equals_the_whole_sum(self):
+        lex, lm, sc = self.split_world()
+        for prefix in ["ㄉ", "ㄚ", "ㄅ", "ㄋ", "ㄉㄧ", "ㄓ", "ㄐ"]:      # the last has no word: minus infinity both ways
+            units = P1.units_of([prefix])
+            for ctx in ["下午", "<s>", "沒有這個詞", "點"]:           # a context with seen words, one row without seen words in some buckets, no row, a row-less word
+                for digit in (False, True):
+                    got, whole = sc.lp_z(ctx, digit, units), sc.lp_z_whole(ctx, digit, units)
+                    if whole == DS.NEG:
+                        self.assertEqual(got, DS.NEG)
+                    else:
+                        self.assertLessEqual(abs(got - whole), 1e-9, (prefix, ctx, digit))
+
+    def test_lp_z_split_digit_context_formula(self):
+        lex, lm, sc = self.split_world()
+        units = P1.units_of(["ㄉ"])
+        words = [c[0] for c in sc.candidates(units)]
+        self.assertEqual(sorted(words), ["搭", "的", "蛋", "點", "點心"])
+        pb = {w: pb for w, _, pb in sc.candidates(units)}
+        sum_pb = 0.0
+        for w in words:                                             # candidate order
+            sum_pb += pb[w]
+        sum_nd = 20 + 0 + 0 + 0                                     # W rows: 點 20 (年 is not in the bucket)
+        base = (sum_nd + 1.0 * sum_pb) / (100 + 1.0)
+        self.assertEqual(sc.lp_z_split("下午", True, units), (15 + 1.0 * base) / (30 + 1.0))   # Q row of 下午 (30), P row 點 15
+        self.assertEqual(sc.lp_z_split("沒有這個詞", True, units), base)                           # no Q row: the base sum
+        self.assertEqual(sc.lp_z_split("<s>", True, units), (0 + 1.0 * base) / (3 + 1.0))         # a Q row and no P row
+
+    def test_lp_z_split_plain_context_formula(self):
+        lex, lm, sc = self.split_world()
+        units = P1.units_of(["ㄉ"])
+        cands = sc.candidates(units)
+        pb = {w: p for w, _, p in cands}
+        cv = lm.cls[lm.ids["下午"]]
+        self.assertEqual(cv, 1)
+        t, back, entries = lm.ctx[lm.ids["下午"]]
+        # seen and compatible: 點 (count 3, class 0: mixed), 的 (count 1, no class); 年 is seen but not in the bucket
+        def b_of(w):
+            wi = lm.ids[w]
+            cw = lm.cls[wi]
+            return pb[w] if cw == 0xFFFF else (1 - lm.mu) * pb[w] + lm.mu * lm.Pc[cv * lm.K3 + cw] * lm.emit[wi]
+        seen = 0.0
+        for w, k in sorted(((w, k) for w, k in self.SPLIT_ROWS["下午"].items() if w in pb), key=lambda x: lm.ids[x[0]]):
+            seen += (k - lm.D) / t + back * (pb[w] - b_of(w))
+        nocls = cls = 0.0
+        e = {}
+        for w, _, p in cands:
+            if lm.cls[lm.ids[w]] == 0xFFFF:
+                nocls += p
+            else:
+                cls += p
+                e[lm.cls[lm.ids[w]]] = e.get(lm.cls[lm.ids[w]], 0.0) + lm.emit[lm.ids[w]]
+        part = 0.0
+        for cw in sorted(e):
+            part += lm.Pc[cv * lm.K3 + cw] * e[cw]
+        want = seen + back * (nocls + (1 - lm.mu) * cls + lm.mu * part)
+        self.assertEqual(sc.lp_z_split("下午", False, units), want)
+        self.assertGreater(len(e), 1)                                # the bucket has words of two classes, so the class sum has two terms
+        # a context with no row and no class: the sum of pb stands in for the sum of B, and nothing is seen
+        sum_pb = 0.0
+        for _, _, p in cands:
+            sum_pb += p
+        self.assertEqual(sc.lp_z_split("沒有這個詞", False, units), 0.0 + 1.0 * sum_pb)
+        self.assertLessEqual(abs(math.log10(sc.lp_z_split("沒有這個詞", False, units)) - sc.lp_z_whole("沒有這個詞", False, units)), 1e-9)
+
+    def test_lp_z_split_agrees_with_the_model_without_classes_or_kn(self):
+        lex = mklex()
+        lm = StubLM(rows=self.SPLIT_ROWS, words=[w for _, w, _ in LEX_ROWS])
+        sc = DS.Scorer(bd.Table(TABLE_TEXT), lm, P1.Index(lex), DS.Legal(lex))
+        for prefix in ["ㄉ", "ㄚ", "ㄅ", "ㄋ"]:
+            units = P1.units_of([prefix])
+            for ctx in ["下午", "<s>", "沒有這個詞"]:
+                for digit in (False, True):
+                    self.assertLessEqual(abs(sc.lp_z(ctx, digit, units) - sc.lp_z_whole(ctx, digit, units)), 1e-9)
 
     def test_context_changes_the_sums_and_digits_select_the_digit_context(self):
-        lex, lm, sc = world(lm=StubLM(over={("下午", "啊"): 0.5}))
+        lex, lm, sc = world(lm=StubLM(rows={"下午": {"啊": 2}}))
         units = P1.units_of(["ㄚ"])
-        self.assertAlmostEqual(sc.lp_z("下午", False, units), math.log10(0.5 + 10 ** -2.5))      # the word context's own probability for 啊
+        pa, pb_ = 10 ** -2.0, 10 ** -2.5
+        self.assertAlmostEqual(sc.lp_z("下午", False, units), math.log10(lm.prob("下午", "啊", pa) + lm.prob("下午", "阿", pb_)))   # the word context's own probability for 啊
+        self.assertGreater(lm.prob("下午", "啊", pa), pa)
         self.assertAlmostEqual(sc.lp_z("<s>", False, units), math.log10(10 ** -2.0 + 10 ** -2.5))
         c, _ = sc.decide("下午", [], ["8"], None, None)                                           # no digits before the tail: word context
         self.assertAlmostEqual(c[1][2], sc.lp_d("下午", [], False) + sc.lp_z("下午", False, units))
@@ -537,6 +655,27 @@ class Prediction(unittest.TestCase):
         M.pred_row(env, ("下午", "3", "點", ["ㄉㄧㄢˇ"]), (("chat", 0.5), ("formal", 0.3)))
         self.assertEqual({lam: b for lam, b in seen if lam in (0.5, 0.3)}, {0.5: 1.0, 0.3: 0.75})
         self.assertEqual(lm.kn[0], 1.0)                                       # the shared model is not changed
+
+
+class GoldenCompare(unittest.TestCase):
+    """compare_digits_golden.py (contract slowkey-1 §3 item 2): scores may differ in the low bits, nothing else may differ."""
+
+    LINE = "0\t8\tflush=0\tctx=-\tbuf=8\tsplits=1,0,-2.5;0,1,-1.0\tchoice=0,1\tcls=Z"
+
+    def test_low_bits_pass(self):
+        import compare_digits_golden as CG
+        new = self.LINE.replace("-1.0", "-1.0000000000001")
+        self.assertEqual(CG.compare(self.LINE + "\n", new + "\n"), (2, 1, 2, CG.compare_line(self.LINE, new, 1e-9)[1]))
+        late = "L\tctx=<s>\tkeys=8\ts_z=-3.5\ts_d=∅"
+        self.assertTrue(CG.compare_line(late, late.replace("-3.5", "-3.5000000000002"), 1e-9)[0])
+
+    def test_everything_else_fails(self):
+        import compare_digits_golden as CG
+        for bad in (self.LINE.replace("-1.0", "-1.1"), self.LINE.replace("choice=0,1", "choice=1,0"), self.LINE.replace("splits=1,0", "splits=2,0"),
+                    self.LINE.replace(";0,1,-1.0", ""), self.LINE.replace("buf=8", "buf=9")):
+            self.assertFalse(CG.compare_line(self.LINE, bad, 1e-9)[0], bad)
+        with self.assertRaises(ValueError):
+            CG.compare(self.LINE + "\n", self.LINE + "\n" + self.LINE + "\n")
 
 
 class Verdicts(unittest.TestCase):

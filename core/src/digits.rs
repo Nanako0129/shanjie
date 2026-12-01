@@ -1,12 +1,14 @@
 //! Digits in the Zhuyin composition (docs/spec/english-mixed.md §7.2, §7.8, §7.3): the count table `digits.tsv`, the legal tails of a
 //! buffer of keys, and the scoring that picks, for every key, how many of the buffered keys are digits and how many are the
 //! unfinished syllable behind them. A port of reference/proto/digits_score.py (`Table`, `Legal`, `Scorer.decide`); Python is the
-//! baseline and `cli/tests/golden.rs` compares the scores bit for bit. Every sum is a plain left-to-right float sum in candidate order.
+//! baseline and `core/tests/engine_digits.rs` compares the scores bit for bit. Every sum is a plain left-to-right float sum in candidate order,
+//! except `lp_z` of a tail that is one unfinished unit, which adds the words the context has seen and a per-prefix total in the order of
+//! `Scorer::lp_z_split` (docs/spec/english-mixed.md §7.3 "lpZ 的拆法"); reference/proto/digits_score.py adds in the same order.
 
 use crate::engine::Layout;
 use crate::learn::is_han;
-use crate::lm::{Lm, Scoring};
-use crate::predict::{compat_words, units_of, Index, Unit};
+use crate::lm::{Lm, PlainCtx, Profile, Scoring};
+use crate::predict::{compat_words, units_of, DigitWords, Index, PSums, Unit};
 use std::collections::HashSet;
 #[cfg(feature = "pred-probe")]
 use std::time::Instant;
@@ -170,6 +172,19 @@ impl DigitTable {
         }
     }
 
+    /// N(v,D->.) of the `Q` row of `v`.
+    fn q_count(&self, v: &str) -> Option<u64> {
+        self.find(&self.q, |r| r.0, v).map(|r| r.1)
+    }
+
+    /// The `P` run of `v`: where it starts in `p_inner` and the rows.
+    fn p_run_at(&self, v: &str) -> (usize, &[(Span, u64)]) {
+        match self.find(&self.p_outer, |r| r.0, v) {
+            Some(&(_, start, len)) => (start as usize, &self.p_inner[start as usize..(start + len) as usize]),
+            None => (0, &[]),
+        }
+    }
+
     fn p_count(&self, v: &str, w: &str) -> Option<u64> {
         self.find(self.p_run(v), |r| r.0, w).map(|r| r.1)
     }
@@ -226,6 +241,46 @@ impl DigitTable {
     /// Every word any successor layer can hold (all `W` words and all `P` words): what the word-reading cache is built for.
     pub fn all_words(&self) -> HashSet<&str> {
         self.w.iter().map(|r| self.s(r.0)).chain(self.p_inner.iter().map(|r| self.s(r.0))).collect()
+    }
+}
+
+/// A row of the count table whose word the lexicon has no entry of.
+const NO_WORD: u32 = u32::MAX;
+
+/// What the digit-context `lp_z` reads of the count table over the index, built once per index and table (`DigitCache`): for the `W` rows, per
+/// prefix, Σ N(D->w) over the words compatible with the prefix (an integer, so its order does not matter); and the `wix` of each `W` and `P`
+/// row's word (contract slowkey-1 §1.2).
+pub struct DigitSums {
+    /// By prefix number (`Index::pid`).
+    sum_nd: Box<[u64]>,
+    w_wix: Box<[u32]>,
+    p_wix: Box<[u32]>,
+}
+
+impl DigitSums {
+    pub fn build(table: &DigitTable, idx: &Index, words: &DigitWords) -> DigitSums {
+        let wix = |sp: Span| words.wix(table.s(sp)).unwrap_or(NO_WORD);
+        let w_wix: Box<[u32]> = table.w.iter().map(|r| wix(r.0)).collect();
+        let p_wix: Box<[u32]> = table.p_inner.iter().map(|r| wix(r.0)).collect();
+        let mut sum_nd = vec![0u64; idx.n_pids()];
+        let mut pids = Vec::new();
+        for (r, &x) in table.w.iter().zip(&w_wix) {
+            if x == NO_WORD {
+                continue;
+            }
+            pids.clear();
+            idx.word_pids(x, &mut pids);
+            for &pid in &pids {
+                sum_nd[pid as usize] += r.1;
+            }
+        }
+        DigitSums { sum_nd: sum_nd.into(), w_wix, p_wix }
+    }
+
+    /// The resident bytes, by item (the memory test of contract slowkey-1 §3.5).
+    #[doc(hidden)]
+    pub fn bytes(&self) -> Vec<(&'static str, usize)> {
+        vec![("digits: Σ N(D->w) by prefix", self.sum_nd.len() * 8), ("digits: wix of the W rows", self.w_wix.len() * 4), ("digits: wix of the P rows", self.p_wix.len() * 4)]
     }
 }
 
@@ -386,11 +441,14 @@ pub struct SplitProbe {
     pub digit_branch: bool,
     /// Entries in the first unit's `by_prefix` bucket (what `compat_words` scans).
     pub bucket: usize,
-    /// Words `compat_words` returned.
+    /// Words scored one by one: for a tail that is one unfinished unit the seen words that are compatible (digit context: the rows of the context's `P` run
+    /// that are), always fewer than `bucket`; any other tail the words `compat_words` returned.
     pub compat: usize,
-    /// `lp_z`: the `compat_words` call.
+    /// `lp_z` of a tail that is one unfinished unit: finding the words the context has seen and reading the prefix tables (`Scorer::split_find`);
+    /// any other tail: the `compat_words` call.
     pub scan_ns: u64,
-    /// `lp_z`: the loop over the compatible words.
+    /// `lp_z` of a tail that is one unfinished unit: scoring the seen words and adding (`Scorer::split_total`); any other tail: the loop over the
+    /// compatible words.
     pub score_ns: u64,
     /// The tail as symbols (a closing Space as `_`).
     pub tail: String,
@@ -412,6 +470,8 @@ pub struct Scorer<'a> {
     pub lm: &'a Lm,
     pub idx: &'a Index,
     pub legal: &'a Legal,
+    /// What the digit-context `lp_z` reads of `table` over `idx`.
+    pub sums: &'a DigitSums,
     /// The profile's scoring: its Kneser-Ney beta is the one `lp_z` blends with (`Lm::unigram_back`).
     pub cfg: Scoring,
 }
@@ -443,13 +503,43 @@ pub fn lp_z_words<'i>(lm: &Lm, idx: &'i Index, cfg: Scoring, c: &str, units: &[U
     (if tot > 0.0 { tot.log10() } else { f64::NEG_INFINITY }, best.map(|(w, _)| w))
 }
 
+/// What `Scorer::split_find` found for one `lp_z`.
+#[cfg_attr(not(feature = "pred-probe"), allow(dead_code))]
+enum Found<'a> {
+    Digit { sums: PSums<'a>, sum_nd: u64, sum_nv: u64, q: Option<u64>, seen: usize },
+    Plain { sums: PSums<'a>, ctx: PlainCtx<'a>, seen: Vec<(u32, u32, f64)> },
+}
+
+impl Found<'_> {
+    /// The words of the context that were found compatible (what is scored one by one).
+    #[cfg(feature = "pred-probe")]
+    fn scored(&self) -> usize {
+        match self {
+            Found::Digit { seen, .. } => *seen,
+            Found::Plain { seen, .. } => seen.len(),
+        }
+    }
+}
+
 impl Scorer<'_> {
-    /// `lp_z` with its time split into the `compat_words` scan and the per-word scoring, written into `rec` (feature `pred-probe`). The same
-    /// terms in the same order as `lp_z`, so the value is the same bit for bit.
+    /// `lp_z` with its time written into `rec` (feature `pred-probe`). It takes the path of `lp_z` and gives its value bit for bit. A tail that is one
+    /// unfinished unit (`lp_z_split`): `scan_ns` finds the words the context has seen and reads the prefix tables, `score_ns` scores the seen words and
+    /// adds, `compat` is the number of seen words scored (not the words of the bucket, which `bucket` counts). Any other tail sums the whole bucket:
+    /// `scan_ns` is `compat_words`, `score_ns` the loop over its words, `compat` their number.
     #[cfg(feature = "pred-probe")]
     fn lp_z_probe(&self, c: &str, digit_ctx: bool, units: &[Unit], rec: &mut SplitProbe) -> f64 {
         rec.digit_branch = digit_ctx;
         rec.bucket = self.idx.probe_first_bucket_len(units);
+        if let Some(p) = self.split_unit(units) {
+            let t0 = Instant::now();
+            let found = self.split_find(c, digit_ctx, p);
+            rec.scan_ns = t0.elapsed().as_nanos() as u64;
+            rec.compat = found.as_ref().map_or(0, Found::scored);
+            let t1 = Instant::now();
+            let z = self.split_total(found);
+            rec.score_ns = t1.elapsed().as_nanos() as u64;
+            return z;
+        }
         let ctx = self.lm.context_of(c);
         let t0 = Instant::now();
         let words = compat_words(self.idx, units);
@@ -476,16 +566,101 @@ impl Scorer<'_> {
 
     /// lpZ: log of the sum, over the words compatible with the tail (candidate order), of P(w | C') with C' the word context `c` (no digit
     /// before: the model's probability, not `word_by_id`'s blend) or the digit context (c, D).
+    ///
+    /// A tail that is one unfinished unit goes through `lp_z_split` (the words the context has seen, plus a per-prefix total); the value is the sum of
+    /// `lp_z_whole` up to the order of the float additions. Any other tail sums its words one by one (`lp_z_whole`).
     pub(crate) fn lp_z(&self, c: &str, digit_ctx: bool, units: &[Unit]) -> f64 {
+        match self.split_unit(units) {
+            Some(p) => self.split_total(self.split_find(c, digit_ctx, p)),
+            None => self.lp_z_whole(c, digit_ctx, units),
+        }
+    }
+
+    /// `lp_z` summed over the words of the bucket one by one, in candidate order: what `lp_z` was before the split, kept for tails that are not one
+    /// unfinished unit and as the reference the tests compare `lp_z` to.
+    pub(crate) fn lp_z_whole(&self, c: &str, digit_ctx: bool, units: &[Unit]) -> f64 {
         if !digit_ctx {
             return lp_z_words(self.lm, self.idx, self.cfg, c, units).0;
         }
-        let ctx = self.lm.context_of(c);
         let mut tot = 0.0;
         for (w, lp, wid) in compat_words(self.idx, units) {
-            let pb = self.lm.unigram_back(self.cfg, wid, lp);
-            tot += if digit_ctx { self.table.p_w_given_vd(w, c, pb) } else { self.lm.prob_back(ctx, wid, pb) };
+            tot += self.table.p_w_given_vd(w, c, self.lm.unigram_back(self.cfg, wid, lp));
         }
+        if tot > 0.0 { tot.log10() } else { f64::NEG_INFINITY }
+    }
+
+    /// The characters of the unit when `units` is one unfinished unit and the index has its tables.
+    fn split_unit<'u>(&self, units: &'u [Unit]) -> Option<&'u [char]> {
+        match units {
+            [u] if !u.done && !u.chars.is_empty() && self.idx.lpz_fast() => Some(&u.chars),
+            _ => None,
+        }
+    }
+
+    /// First half of `lp_z` for the unfinished unit `p` (docs/spec/english-mixed.md §7.3 "lpZ 的拆法"): the prefix's sums and the words of the
+    /// context that are compatible with `p`. `None`: no word is compatible.
+    ///
+    /// Digit context: P(w) = (N(v,D->w) + g base(w)) / (q + g) with base(w) = (N(D->w) + g pb(w)) / (nd + g) (no `Q` row for `v`: P = base), so the
+    /// sum needs Σ pb over the prefix's words (table), Σ N(D->w) over them (`DigitSums`) and Σ N(v,D->w) over the `P` run of `v` (the words found here).
+    /// Plain context: the successors of the context with a count get (k - d) / tot + back pb, every other word back B(w) (`PlainCtx`), so the sum
+    /// needs the successors found here and Σ B(w) over the prefix's words (table).
+    fn split_find(&self, c: &str, digit_ctx: bool, p: &[char]) -> Option<Found<'_>> {
+        let prof = (self.cfg.profile == Some(Profile::Formal)) as usize;
+        let sums = self.idx.prefix_sums(p, prof)?;
+        let pid = self.idx.pid(p)?;
+        if digit_ctx {
+            let sum_nd = self.sums.sum_nd[pid as usize];
+            let q = self.table.q_count(c);
+            let (mut sum_nv, mut seen) = (0u64, 0usize);
+            if q.is_some() {
+                let (start, run) = self.table.p_run_at(c);
+                for (i, r) in run.iter().enumerate() {
+                    let wix = self.sums.p_wix[start + i];
+                    if wix != NO_WORD && self.idx.word_compat(wix, p) {
+                        sum_nv += r.1;
+                        seen += 1;
+                    }
+                }
+            }
+            return Some(Found::Digit { sums, sum_nd, sum_nv, q, seen });
+        }
+        let ctx = self.lm.plain_ctx(self.lm.context_of(c));
+        let seen: Vec<(u32, u32, f64)> = ctx.seen().filter_map(|(wid, k)| self.idx.seen_lp(wid, p, pid).map(|lp| (wid, k, lp))).collect();
+        Some(Found::Plain { sums, ctx, seen })
+    }
+
+    /// Second half of `lp_z`: the value from what `split_find` found. The order of the additions (the Python baseline adds the same way):
+    /// digit context: `sum_base` from Σ N(D->w) and Σ pb, then the `Q` row's formula; plain context: the seen words' terms in ascending model id,
+    /// `all_b` (Σ B(w) over the prefix: Σ pb when the context has no class, else the words with no class, then `1 - mu` times the words with a class,
+    /// then `mu` times the classes' Σ Pc emit in ascending class), then `seen + back * all_b`.
+    fn split_total(&self, found: Option<Found<'_>>) -> f64 {
+        let tot = match found {
+            None => 0.0,
+            Some(Found::Digit { sums, sum_nd, sum_nv, q, .. }) => {
+                let nd = self.table.nd as f64;
+                let sum_base = (sum_nd as f64 + GAMMA * sums.all) / (nd + GAMMA);
+                match q {
+                    None => sum_base,
+                    Some(q) => (sum_nv as f64 + GAMMA * sum_base) / (q as f64 + GAMMA),
+                }
+            }
+            Some(Found::Plain { sums, ctx, seen }) => {
+                let mut tot_seen = 0.0;
+                for (wid, k, lp) in seen {
+                    let pb = self.lm.unigram_back(self.cfg, Some(wid), lp);
+                    tot_seen += ctx.kept(k) + ctx.back * (pb - ctx.base(Some(wid), pb));
+                }
+                let all_b = if ctx.cv.is_some() {
+                    let (m1, mu) = ctx.mix();
+                    let mut part = 0.0;
+                    sums.classes(|cw, e| part += ctx.pc(cw).unwrap_or(0.0) * e);
+                    sums.nocls + m1 * sums.cls + mu * part
+                } else {
+                    sums.all
+                };
+                tot_seen + ctx.back * all_b
+            }
+        };
         if tot > 0.0 { tot.log10() } else { f64::NEG_INFINITY }
     }
 
@@ -955,5 +1130,238 @@ mod flat_tests {
         assert!(DigitTable::parse(&format!("{ok}W\t{}\t1\n", key(u16::MAX as usize + 1))).is_none());
         assert!(DigitTable::parse(&format!("{ok}P\tv\t{}\t1\n", key(u16::MAX as usize + 1))).is_none());
         assert!(DigitTable::parse(&format!("T\t1\nN\t1\nC\ta\t{}\nC\tb\t1\n", u64::MAX)).is_none(), "sum_c overflow is a None, not a panic");
+    }
+}
+
+/// Contract slowkey-1 §3: `lp_z` of a tail that is one unfinished unit (the words the context has seen plus the per-prefix totals) against
+/// `lp_z_whole` (the sum over the bucket word by word), on the shipped lexicon, model and count table.
+#[cfg(test)]
+mod lpz_tests {
+    use super::*;
+    use crate::engine::{capping_overlay, load_lexicon_packs, read_packs_detailed, PACK_OOV};
+    use crate::lm::{CappedLexicon, Demote};
+    use std::path::{Path, PathBuf};
+    use std::sync::OnceLock;
+
+    fn root() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf()
+    }
+
+    pub(super) struct Env {
+        pub lm: Lm,
+        pub table: DigitTable,
+        /// Contexts: every 7th row of `Q`, the 64 words with most `P` rows, common words, and a word the model does not have.
+        pub ctxs: Vec<String>,
+    }
+
+    pub(super) fn env() -> &'static Env {
+        static E: OnceLock<Env> = OnceLock::new();
+        E.get_or_init(|| {
+            let lm = Lm::load(&root().join("data/lm/bigram.sjlm")).unwrap();
+            let table = DigitTable::parse(&std::fs::read_to_string(root().join("data/lexicon/digits.tsv")).unwrap()).unwrap();
+            let mut ctxs: Vec<String> = table.q.iter().step_by(7).map(|r| table.s(r.0).to_string()).collect();
+            let mut by_rows: Vec<(&(Span, u32, u32), String)> = table.p_outer.iter().map(|r| (r, table.s(r.0).to_string())).collect();
+            by_rows.sort_by(|a, b| b.0 .2.cmp(&a.0 .2).then(a.1.cmp(&b.1)));
+            ctxs.extend(by_rows.into_iter().take(64).map(|x| x.1));
+            // 8 contexts of each kind of the plain branch the model has (a row without a class is rare).
+            ctxs.extend(lm.test_contexts_by_kind(8).into_iter().flatten());
+            ctxs.extend(["<s>", "的", "我", "你", "是", "了", "在", "有", "不", "下午", "價格", "比賽用嗎", "\u{1}no-such-word"].map(String::from));
+            ctxs.sort();
+            ctxs.dedup();
+            Env { lm, table, ctxs }
+        })
+    }
+
+    pub(super) fn capped(mask: u32) -> CappedLexicon {
+        let e = env();
+        let (dir, packs) = (root().join("data/lexicon"), root().join("data/packs"));
+        let (lex, pack_text) = load_lexicon_packs(&dir, (mask != 0).then_some((packs.as_path(), mask))).unwrap();
+        let overlay = capping_overlay(&dir, &pack_text).unwrap();
+        let demote = Demote::parse(&std::fs::read_to_string(dir.join("demote.tsv")).unwrap()).unwrap();
+        let oov = read_packs_detailed(&packs, mask & PACK_OOV).unwrap();
+        CappedLexicon::with_packs(lex, &overlay, &oov, &e.lm, Some(&demote)).unwrap()
+    }
+
+    /// The scorer over `capped` for `profile`, handed to `f` with the index.
+    pub(super) fn with_scorer<R>(capped: &CappedLexicon, profile: Profile, f: impl FnOnce(&Scorer, &Index) -> R) -> R {
+        let e = env();
+        let idx = capped.predict_index(&e.lm);
+        let (legal, words) = (capped.legal(&e.lm), idx.digit_words_shared(&e.table.all_words()));
+        let sums = DigitSums::build(&e.table, idx, &words);
+        f(&Scorer { table: &e.table, lm: &e.lm, idx, legal: &legal, sums: &sums, cfg: e.lm.scoring(profile) }, idx)
+    }
+
+    pub(super) fn unit(p: &[char]) -> [Unit; 1] {
+        [Unit { chars: p.to_vec(), done: false, tone: None }]
+    }
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self, n: usize) -> usize {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (self.0 >> 33) as usize % n
+        }
+    }
+
+    #[derive(Default)]
+    struct Stats {
+        pairs: usize,
+        max_diff: f64,
+        neg_inf: usize,
+        /// Contexts by kind, plain branch: no row, a row without a class, a row with a class; digit branch: no `Q` row, `Q` row without `P` rows, with.
+        kinds: [usize; 6],
+    }
+
+    fn check(sc: &Scorer, c: &str, digit: bool, p: &[char], st: &mut Stats) {
+        let u = unit(p);
+        let (a, b) = (sc.lp_z(c, digit, &u), sc.lp_z_whole(c, digit, &u));
+        st.pairs += 1;
+        if a == f64::NEG_INFINITY || b == f64::NEG_INFINITY {
+            assert_eq!(a.to_bits(), b.to_bits(), "{c:?} {p:?} digit {digit}: {a} vs {b}");
+            st.neg_inf += 1;
+            return;
+        }
+        let d = (a - b).abs();
+        assert!(d <= 1e-9, "{c:?} {p:?} digit {digit}: {a} vs {b}, differ by {d}");
+        st.max_diff = st.max_diff.max(d);
+        let k = if digit {
+            let (q, run) = (sc.table.q_count(c), sc.table.p_run_at(c).1.len());
+            3 + match (q, run) {
+                (None, _) => 0,
+                (Some(_), 0) => 1,
+                _ => 2,
+            }
+        } else {
+            let pc = sc.lm.plain_ctx(sc.lm.context_of(c));
+            if pc.tot == 0.0 { 0 } else if pc.cv.is_none() { 1 } else { 2 }
+        };
+        st.kinds[k] += 1;
+    }
+
+    /// The 1-character prefixes (all), the slow ones, and every 5th prefix of two and three characters.
+    fn panel(idx: &Index) -> Vec<Vec<char>> {
+        let all = idx.prefixes();
+        let mut out: Vec<Vec<char>> = all.iter().filter(|p| p.len() == 1).cloned().collect();
+        out.extend(all.iter().filter(|p| p.len() > 1).step_by(5).cloned());
+        out
+    }
+
+    fn run(mask: u32, profile: Profile) -> Stats {
+        let (e, cap) = (env(), capped(mask));
+        with_scorer(&cap, profile, |sc, idx| {
+            let (panel, all) = (panel(idx), idx.prefixes());
+            let mut st = Stats::default();
+            for digit in [false, true] {
+                // The slow prefixes against every 4th context of the pool (a whole-bucket sum of one of them takes milliseconds).
+                for c in e.ctxs.iter().step_by(4) {
+                    for p in ["ㄧ", "ㄅ", "ㄉ"] {
+                        check(sc, c, digit, &p.chars().collect::<Vec<_>>(), &mut st);
+                    }
+                }
+                // Every panel prefix against a few contexts, among them one of each kind.
+                for p in &panel {
+                    for c in ["<s>", "的", "下午", "\u{1}no-such-word", &e.ctxs[e.ctxs.len() / 2]] {
+                        check(sc, c, digit, p, &mut st);
+                    }
+                }
+                // 2,000 random (context, prefix) pairs, fixed seed.
+                let mut rng = Rng(0x5eed_0001 + digit as u64);
+                for _ in 0..2000 {
+                    check(sc, &e.ctxs[rng.next(e.ctxs.len())], digit, &all[rng.next(all.len())], &mut st);
+                }
+            }
+            println!("lp_z split vs whole: mask {mask} {profile:?}: {} pairs, max |diff| {:.3e}, -inf {}, context kinds (plain none/no class/class, digits no Q/Q no P/Q with P) {:?}", st.pairs, st.max_diff, st.neg_inf, st.kinds);
+            st
+        })
+    }
+
+    #[test]
+    fn lp_z_split_equals_the_whole_bucket_sum() {
+        // 0: no layer; 29: the four default packs (the shipping layer); 31: every pack (the layer that replaces the most core readings).
+        for (mask, profile) in [(0, Profile::Chat), (0, Profile::Formal), (29, Profile::Chat), (29, Profile::Formal), (31, Profile::Chat)] {
+            let st = run(mask, profile);
+            assert!(st.kinds.iter().all(|&n| n > 0), "every kind of context is covered: {:?}", st.kinds);
+        }
+    }
+
+    /// A prefix with no word (the bucket is not there): minus infinity from both, and the tables say there is nothing.
+    #[test]
+    fn a_prefix_without_words_is_minus_infinity() {
+        let cap = capped(29);
+        with_scorer(&cap, Profile::Chat, |sc, idx| {
+            let p: Vec<char> = "ㄦㄦㄦ".chars().collect();
+            assert!(idx.prefix_sums(&p, 0).is_none());
+            for digit in [false, true] {
+                assert_eq!(sc.lp_z("下午", digit, &unit(&p)), f64::NEG_INFINITY);
+                assert_eq!(sc.lp_z_whole("下午", digit, &unit(&p)), f64::NEG_INFINITY);
+            }
+        });
+    }
+
+    /// Contract slowkey-1 §3 item 2: with `pred-probe` on, `lp_z_probe` is `lp_z` bit for bit on the same path, and `compat` counts the seen words.
+    #[cfg(feature = "pred-probe")]
+    #[test]
+    fn the_probe_takes_the_path_of_lp_z_and_gives_its_bits() {
+        let (e, cap) = (env(), capped(29));
+        for profile in [Profile::Chat, Profile::Formal] {
+            with_scorer(&cap, profile, |sc, idx| {
+                for p in ["ㄧ", "ㄅ", "ㄉ", "ㄅㄧ", "ㄉㄧ"] {
+                    let u = unit(&p.chars().collect::<Vec<_>>());
+                    for c in ["<s>", "的", "下午", "價格", "\u{1}no-such-word"].into_iter().chain(e.ctxs.iter().step_by(40).map(String::as_str)) {
+                        for digit in [false, true] {
+                            let mut rec = SplitProbe::default();
+                            let z = sc.lp_z_probe(c, digit, &u, &mut rec);
+                            assert_eq!(z.to_bits(), sc.lp_z(c, digit, &u).to_bits(), "{c:?} {p} digit {digit}");
+                            assert_eq!(rec.bucket, idx.probe_first_bucket_len(&u));
+                            assert!(rec.compat < rec.bucket, "{c:?} {p} digit {digit}: {} seen words scored of a bucket of {}", rec.compat, rec.bucket);
+                            assert_eq!(rec.digit_branch, digit);
+                        }
+                    }
+                }
+                // A tail that is not one unfinished unit sums the whole bucket: the same bits, `compat` the words of the bucket.
+                let u = units_of("ㄋㄧㄢˊㄉ");
+                for digit in [false, true] {
+                    let mut rec = SplitProbe::default();
+                    let z = sc.lp_z_probe("下午", digit, &u, &mut rec);
+                    assert_eq!(z.to_bits(), sc.lp_z("下午", digit, &u).to_bits());
+                    assert_eq!(rec.compat, compat_words(idx, &u).len());
+                }
+            });
+        }
+    }
+
+    /// Contract slowkey-1 §3 item 5: every resident structure this slice adds, itemised and summed, at most 8 MiB.
+    #[test]
+    fn what_the_tables_keep_resident_is_under_8_mib() {
+        const LIMIT: usize = 8 << 20;
+        let e = env();
+        let (mut core_total, mut digits_core) = (0, 0);
+        let mut layers = Vec::new();
+        for mask in [0u32, 29, 1, 4, 8, 16] {
+            let cap = capped(mask);
+            let idx = cap.predict_index(&e.lm);
+            let (core, layer) = idx.lpz_bytes();
+            let words = idx.digit_words_shared(&e.table.all_words());
+            let digits = DigitSums::build(&e.table, idx, &words).bytes();
+            let (c, l, d): (usize, usize, usize) = (core.iter().map(|x| x.1).sum(), layer.iter().map(|x| x.1).sum(), digits.iter().map(|x| x.1).sum());
+            if mask == 0 {
+                (core_total, digits_core) = (c, d);
+                for (n, b) in core.iter().chain(&digits) {
+                    println!("lpz memory: {n}: {b} bytes");
+                }
+            } else {
+                assert_eq!(c, core_total, "the core part is shared by every index over the same core");
+                for (n, b) in layer.iter().chain(&digits) {
+                    println!("lpz memory: mask {mask}: {n}: {b} bytes");
+                }
+                layers.push((mask, l, d));
+            }
+        }
+        let (_, l29, d29) = layers[0];
+        let shipping = core_total + l29 + d29;
+        // An engine holds the core part once, one layer and one count-table part; the sum over the four packs' layers alone is the most any reading adds up to.
+        let four: usize = core_total + layers[1..].iter().map(|x| x.1).sum::<usize>() + layers[1..].iter().map(|x| x.2).max().unwrap_or(0);
+        println!("lpz memory: core {core_total} + layer(29) {l29} + digits {d29} = {shipping} bytes ({:.2} MiB); core + the four packs' layers {four} bytes ({:.2} MiB); digits without a layer {digits_core}", shipping as f64 / 1048576.0, four as f64 / 1048576.0);
+        assert!(shipping <= LIMIT && four <= LIMIT, "the tables are over 8 MiB");
     }
 }
