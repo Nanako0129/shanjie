@@ -130,7 +130,7 @@ $B report $OUT      # 背景臂（-now）對同一臂列關的 Engine::key、Pre
 
 ## 怎麼提改動
 
-**小改動**直接開 PR，例如錯字、詞庫的一行修正、明顯的 bug。
+**小改動**直接開 PR，例如錯字、詞庫的一行修正、明顯的 bug。基底詞庫 `data/lexicon/mcbpmf-data.txt` 是產生的檔：要刪或改基底的詞，在 `data/upstream/base-patch.tsv` 加一列（格式見檔頭），跑 `python3 tools/build_base.py` 重產，不直接改 `mcbpmf-data.txt`。
 
 **改到行為的改動**先開 issue 討論，例如按鍵規則、候選排序、C ABI、隱私相關的資料流。
 

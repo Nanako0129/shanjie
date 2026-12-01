@@ -2,7 +2,7 @@
 
 這份寫的是現在的行為。
 
-範圍：詞庫有哪些層、每一層的檔案格式與載入規則，以及產生這些檔案的建置工具；選用詞包（動漫與遊戲、資訊與 AI、經典台詞、迷因與實況用語、美妝與保養）的檔案、位元、App 開關與建置。解碼器怎麼用這些分數、封頂與詞包詞當未知詞的算法、異體排序表、一／不變調與輕聲本調列的規則見 `docs/spec/decoder.md`；詞包開關在設定視窗的位置見 `docs/spec/macos-shell.md`；C ABI 的總則見 `docs/spec/c-abi.md`；模型檔本身見 `docs/spec/models.md`；評測集合見 `docs/spec/evaluation.md`。實作在 `core/src/lib.rs`（詞庫）、`core/src/engine.rs`（載入與詞包位元）、`core/src/ffi.rs`、`cli/src/main.rs`，建置工具在 `tools/`（`build_overlay.py`、`build_sandhi.py`、`build_names.py`、`build_acg_pack.py`、`build_it_pack.py`、`it_sources.py`、`it_wiki_counts.py`、`build_quote_pack.py`、`build_meme_pack.py`、`readings.py`），App 端的開關在 `macos/Sources/ShanjieKit/Shell.swift`。
+範圍：詞庫有哪些層、每一層的檔案格式與載入規則，以及產生這些檔案的建置工具；選用詞包（動漫與遊戲、資訊與 AI、經典台詞、迷因與實況用語、美妝與保養）的檔案、位元、App 開關與建置。解碼器怎麼用這些分數、封頂與詞包詞當未知詞的算法、異體排序表、一／不變調與輕聲本調列的規則見 `docs/spec/decoder.md`；詞包開關在設定視窗的位置見 `docs/spec/macos-shell.md`；C ABI 的總則見 `docs/spec/c-abi.md`；模型檔本身見 `docs/spec/models.md`；評測集合見 `docs/spec/evaluation.md`。實作在 `core/src/lib.rs`（詞庫）、`core/src/engine.rs`（載入與詞包位元）、`core/src/ffi.rs`、`cli/src/main.rs`，建置工具在 `tools/`（`build_base.py`、`build_overlay.py`、`build_sandhi.py`、`build_names.py`、`build_acg_pack.py`、`build_it_pack.py`、`it_sources.py`、`it_wiki_counts.py`、`build_quote_pack.py`、`build_meme_pack.py`、`readings.py`），App 端的開關在 `macos/Sources/ShanjieKit/Shell.swift`。
 
 ## 1. 詞庫的層與載入
 
@@ -10,7 +10,7 @@
 
 | 層 | 檔案（`data/lexicon/` 或 `data/packs/`） | 第 4 欄標籤 | 建置工具 | 缺檔 |
 |---|---|---|---|---|
-| 基底 | `mcbpmf-data.txt`（小麥注音詞庫，MIT） | 無（三欄） | 無，原封不動 | 載入失敗 |
+| 基底 | `mcbpmf-data.txt`（小麥注音詞庫，MIT） | 無（三欄） | `tools/build_base.py`：由上游檔 `data/upstream/mcbpmf-3.1.1-data.txt` 加補丁 `data/upstream/base-patch.tsv`（CC0）產生，補丁為空時與上游檔逐位元組相同 | 載入失敗 |
 | 疊加層 | `overlay-add.tsv` | `wikt`、`zhwiki`、`萌典補詞`、`manual`、`slang` | `tools/build_overlay.py` | 載入失敗 |
 | 變調層 | `sandhi-add.tsv` | `sandhi`、`fusion`、`neutral`、`colloq` | `tools/build_sandhi.py` | 載入失敗 |
 | 名單層 | `names-add.tsv` | `names`、`creator`、`store`、`school-list` | `tools/build_names.py` | 載入失敗（評測 CLI 的 `--no-names` 例外；這時指定詞加分表 `word-boost.tsv` 層為 `school-list` 的列略過，§2.13） |

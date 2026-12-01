@@ -8,7 +8,9 @@
 
 | 路徑 | 來源類型與規模 | 授權 | 署名 |
 |---|---|---|---|
-| `data/lexicon/mcbpmf-data.txt` | 小麥注音 McBopomofo 3.1.1 的 `data.txt`（片語源自 libtabe `tsi.src`） | MIT（全文 `LICENSES/McBopomofo-MIT.txt`）；libtabe 為 BSD | 小麥注音、libtabe |
+| `data/lexicon/mcbpmf-data.txt` | 由 `tools/build_base.py` 從上游檔 `data/upstream/mcbpmf-3.1.1-data.txt` 加補丁 `data/upstream/base-patch.tsv` 產生（補丁為空時與上游檔逐位元組相同）；上游是小麥注音 McBopomofo 3.1.1 的 `data.txt`（片語源自 libtabe `tsi.src`） | MIT（全文 `LICENSES/McBopomofo-MIT.txt`）；libtabe 為 BSD | 小麥注音、libtabe |
+| `data/upstream/mcbpmf-3.1.1-data.txt` | 小麥注音 McBopomofo 3.1.1 的 `data.txt` 原檔（片語源自 libtabe `tsi.src`），`tools/build_base.py` 的輸入；不隨 App、Windows 安裝程式與網站內附 | MIT（全文 `LICENSES/McBopomofo-MIT.txt`）；libtabe 為 BSD | 小麥注音、libtabe |
+| `data/upstream/base-patch.tsv` | 基底補丁（（讀音, 詞）、動作 `drop`／`reading`／`word`、新值、類別、依據），`tools/build_base.py` 的輸入；不隨 App 內附 | CC0 | — |
 | `data/lexicon/overlay-add.tsv` | 由 `tools/build_overlay.py` 從 Wikimedia 2026-10-01 的標題 dump 產生：中文維基、英文維基詞典、中文維基詞典（`all-titles-in-ns0`）。OpenCC `STCharacters.txt`、`JPShinjitaiCharacters.txt`（Apache-2.0）只用來過濾，不在檔案內。讀音的依據之一是教育部《國語辭典簡編本》（只取詞名、注音一式、變體類型與變體注音來決定讀音，原資料不散布、不在檔案內）。含「一」「不」的詞另有依 `tools/build_sandhi.py` 規則推出的變調讀音列；`tools/colloq-words.tsv` 列出的疊字詞另有疊字陰平化的讀音列（標籤 `colloq`，詞由那份詞表決定、讀音由規則從這一層自己的讀音推出，見該檔那一列）；檔尾依序接 `overlay-manual.tsv`（手動加的詞）與 `slang-add.tsv`（網路用語）的列。隨 App 內附 | **CC BY-SA 4.0**（整個檔 share-alike）；《國語辭典簡編本》為 CC BY-ND 3.0 臺灣（教育部，只用於決定讀音，資料本身不散布） | Wikipedia 與 Wiktionary 貢獻者；網路用語列另見 `slang-add.tsv` 一列 |
 | `data/lexicon/overlay-manual.tsv` | 手動加的詞（詞、讀音、備註），建置輸入，接在 `overlay-add.tsv` 檔尾 | CC0；併入 `overlay-add.tsv` 後隨該檔以 CC BY-SA 4.0 散布 | — |
 | `data/lexicon/overlay-drop.tsv` | 疊加層不寫的詞（詞、基底的正確寫法或 -、備註），建置輸入，不隨 App 內附 | CC0 | — |
