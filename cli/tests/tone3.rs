@@ -130,9 +130,11 @@ fn tags_and_the_off_arm_with_fuzzy_0() {
     let on = with(&[]);
     assert!(on.status.success());
     let s = String::from_utf8(on.stdout).unwrap();
-    assert!(summary(&s).contains("+rm+rn+t3c  {"), "{s}");
+    // The sandhi mark follows the reading marks and the word-boost table's mark (docs/spec/decoder.md §4.8).
+    let wb = cli::common::word_boost_mark();
+    assert!(summary(&s).contains(&format!("+rm+rn{wb}+t3c  {{")), "{s}");
     let d = String::from_utf8(with(&["--tone3-delta", "1.5"]).stdout).unwrap();
-    assert!(summary(&d).contains("+rm+rn+t3c:d1.5  {"), "{d}");
+    assert!(summary(&d).contains(&format!("+rm+rn{wb}+t3c:d1.5  {{")), "{d}");
     assert!(!with(&["--no-tone3", "--tone3-delta", "1.5"]).status.success());
     assert!(!with(&["--no-tone3"]).status.success(), "premise: off without --fuzzy, the row stops the run as before");
     let off = with(&["--no-tone3", "--fuzzy", "0"]);

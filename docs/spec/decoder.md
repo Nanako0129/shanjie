@@ -12,7 +12,7 @@
 
 | 輸入 | 檔案 | 作用 |
 |---|---|---|
-| 詞庫 | `mcbpmf-data.txt`（基底）、`overlay-add.tsv`、`sandhi-add.tsv`、`names-add.tsv`、選用詞包、`variant-order.tsv`、`demote.tsv`、`std-exempt.tsv`、`rerank-protect.tsv`（只進重排遮罩，不加詞） | 每個讀音下有哪些詞、各自的分數（log10） |
+| 詞庫 | `mcbpmf-data.txt`（基底）、`overlay-add.tsv`、`sandhi-add.tsv`、`names-add.tsv`、選用詞包、`variant-order.tsv`、`demote.tsv`、`std-exempt.tsv`、`rerank-protect.tsv`（只進重排遮罩，不加詞）、選用的 `word-boost.tsv`（指定詞加分表，§4.8，不加詞、不改詞庫分數） | 每個讀音下有哪些詞、各自的分數（log10） |
 | 語言模型 | `bigram.sjlm` 加旁邊的 `classes.sjc`、`kn.sjkn`、`trigram.sjt3`（書面）、`trigram-chat.sjt3`（聊天） | 詞與詞的接續機率 |
 | 設定 | 設定（聊天或書面）、降權開關、模糊輸入位元 | 選 λ、表與扣分 |
 
@@ -22,6 +22,7 @@
 
 - 詞庫依序讀基底、`overlay-add.tsv`、`sandhi-add.tsv`、`names-add.tsv`、選用詞包、（評測用的額外疊加層），接在基底後面，同讀音的列最後一起穩定排序（高分在前）。上述每個檔缺檔或讀不了都是載入失敗（C ABI 回傳 3）；唯一例外是選用詞包的檔缺檔時當作沒有那個詞包。
 - `Engine::load_lm` 另外要求：`classes.sjc`（缺檔、魔數、模型雜湊、長度、機率範圍任一不符就失敗）、`std-exempt.tsv`、`variant-order.tsv`（再讀一次）、`overlay-add.tsv` 與 `names-add.tsv`（再讀一次，逐行串流、不留文字，§2.5）、`mcbpmf-data.txt`（建讀音表，逐行串流，§5）。`kn.sjkn`、兩張 trigram 表是選用的：路徑不存在就是關閉，路徑存在（含壞掉的符號連結）卻讀不了或和模型不符就是載入失敗，不會靜默略過。App 的載入（`Engine::load_lm`）兩張 trigram 表都讀，所以任一張壞掉都讓整個載入失敗；評測 CLI 只讀該設定自己的那張（`--no-tri` 都不讀、`--no-kn` 不讀 `kn.sjkn`、`--no-classes` 不讀 `classes.sjc`）。
+- `word-boost.tsv`（§4.8）是選用的：缺檔時那一項關閉、不回錯誤；檔案在而有一列不成立，建立引擎就失敗（C ABI 回傳 3）。只在建立引擎時讀，`load_lm` 不再讀。
 - 沒有載入語言模型時，組字區走 `decode_beam`（只用詞庫分數，光束 64）；語言模型一旦載入，所有路徑都走 §4。
 
 ## 2. 詞庫分數
@@ -156,6 +157,7 @@
 - `δ` = 降權表的 δ（降權開時，§2.4）＋模糊輸入的容錯扣分（§6）＋三聲變調與輕聲來源的扣分（§6.6）。δ 和學習加分都只動分數，不改「試哪些詞條」。
 - 讀音項見 §5，只加在「單字詞、來自詞庫條目、沒被學習加分」的詞上。
 - 前文重現項見 §4.6，放在這個詞的 δ 裡（負的 δ），每個詞都可能有，包含被學習加分的詞與新詞。
+- 指定詞加分見 §4.8，同樣放在這個詞的 δ 裡（負的 δ，`WORD_BOOST`）：路徑每用到一次表裡的（詞庫讀音, 詞）加一次，被學習加分的詞兩者相加；不進 `lp`、`P` 與封頂。
 
 ### 4.3 段落、前文與收尾
 
@@ -174,7 +176,7 @@
 
 ### 4.5 `Engine::total_score`
 
-組字區目前最佳路徑的總分，逐詞算 `word(λ, 前詞, 詞, lp) − δ`（δ 含前文重現項的加分，§4.6）（trigram 表開時帶兩個歷史詞，起點與收尾照 §4.3，學習加分的詞走 `word_learned`），最後加句尾項；標點把它切成句子，標點本身不計分。沒有模型或沒有詞時回 `None`。不含讀音項：在 `set_reading_decode(false)` 或詞庫沒有讀音表時它等於單段第一名的分數，讀音項開著時差在讀音項。前文重現項在每個詞的 δ 裡，所以算在 `total_score` 裡，不是例外：有前文時它仍等於解碼第一名的分數（同樣不含讀音項）。路徑上帶混合詞標記的詞（§4.7）不逐詞算：它記著的 lp 就是那條邊的整個分數（含它所依據的一般路徑的讀音項），直接加進總分，下一個詞的兩個歷史詞是（起點歷史詞, 漢字部分）。
+組字區目前最佳路徑的總分，逐詞算 `word(λ, 前詞, 詞, lp) − δ`（δ 含前文重現項的加分，§4.6）（trigram 表開時帶兩個歷史詞，起點與收尾照 §4.3，學習加分的詞走 `word_learned`），最後加句尾項；標點把它切成句子，標點本身不計分。沒有模型或沒有詞時回 `None`。不含讀音項：在 `set_reading_decode(false)` 或詞庫沒有讀音表時它等於單段第一名的分數，讀音項開著時差在讀音項。前文重現項在每個詞的 δ 裡，所以算在 `total_score` 裡，不是例外：有前文時它仍等於解碼第一名的分數（同樣不含讀音項）。指定詞加分（§4.8）也在每個詞的 δ 裡，同樣算在 `total_score` 裡，第一名用到表裡的詞時它仍等於解碼第一名的分數。路徑上帶混合詞標記的詞（§4.7）不逐詞算：它記著的 lp 就是那條邊的整個分數（含它所依據的一般路徑的讀音項），直接加進總分，下一個詞的兩個歷史詞是（起點歷史詞, 漢字部分）。
 
 ### 4.6 前文重現項
 
@@ -195,11 +197,38 @@
 
 - **存在條件**（唯一的規則，`Engine::mixed_edges`）：中英混打開著，一個自由段緊接在英文後面，而且段落開頭的 k 個音節（k = 1 到 4）等於表裡那段英文某一列的讀音，就在這 k 個音節上有這條邊；同一段英文有好幾列符合（讀音一長一短）時各有一條。「英文」是段落左邊緊鄰的英文 token，或組字區開頭時核心留著的前文結尾的英文（條件見 `docs/spec/english-mixed.md` §5.7「前文結尾是英文」）。每次解碼都重新判斷，不用標記記住：不看游標在哪裡、後面有沒有音節、是哪個鍵補完的；刪掉音節或 token 就沒有了。只比對打的讀音，模糊輸入與三聲變調的替代讀音不比。同樣的讀音不緊接在英文後面時沒有這條邊。使用者從寫法清單替 token 選過寫法（選回原本那個寫法也算）、或選回被切開的英文字之後，這個 token 後面不再有邊。開著的英文段（還不是 token）後面也沒有。
 - **哪些列有邊**：漢字部分是那幾個音節底下的詞庫詞，或每個字都是它那個音節的單字條目（「不到」「海力士」）。兩種都不是的列沒有邊（出貨的表每一列都有，由測試鎖住）；這樣改選凍結路徑時不會留下詞庫算不出分數的固定詞。
-- **分數**：同一次解碼裡，從同樣的起點歷史、只走這 k 個音節的一般路徑（不經任何混合詞的邊）當中分數最高的那一條的分數 S（它自己的讀音項、降權、學習加分照算），加上 `MIXED_BONUS`（`lm.rs` 的具名常數，2，log10、和詞庫分數同單位）。前文重現項、學習加分、降權 δ、讀音項都不另外加在這條邊上。`MIXED_BONUS` 大於 0，所以這條邊不會和 S 那條路徑同分；和其他路徑同分時照一般規則（先放進去的留下）。
+- **分數**：同一次解碼裡，從同樣的起點歷史、只走這 k 個音節的一般路徑（不經任何混合詞的邊）當中分數最高的那一條的分數 S（它自己的讀音項、降權、學習加分、指定詞加分（§4.8）照算），加上 `MIXED_BONUS`（`lm.rs` 的具名常數，2，log10、和詞庫分數同單位）。前文重現項、學習加分、降權 δ、讀音項、指定詞加分都不另外加在這條邊上（漢字部分的讀音剛好是加分表的一列時，S 那條路徑用到那個詞條就已經含一次加分，邊不再加第二次）。`MIXED_BONUS` 大於 0，所以這條邊不會和 S 那條路徑同分；和其他路徑同分時照一般規則（先放進去的留下）。
 - **狀態**：邊從段落起點的狀態接出（起點歷史詞照 §4.3）。走過之後，下一個詞看到的前一個詞是漢字部分在模型裡的 id（整個漢字部分是一個模型詞時，例如「值」「書」；不是時當成模型不認得的詞），trigram 的狀態是（起點歷史詞, 漢字部分）。合併鍵是（漢字部分, 起點歷史詞, 漢字部分）：和一般路徑解出同一個詞的那條同鍵，邊的分數較高，留下的是邊。
 - **輸出**：經由這條邊的詞帶混合詞標記；它記的 lp 是邊的分數、δ 是 0。引擎用這個標記做三件事：英文 token 顯示表的寫法（`docs/spec/english-mixed.md` §4.4）、這一次重排工作保護這個詞（§7）、學習守門不把它當成學來的詞。
 - **`MIXED_BONUS` 的值**：在格點 {0.5, 1, 2, 3, 4, 6} 上用兩支掃描選的，數字與代價見 `docs/spec/english-mixed.md` §14。`Engine::set_mixed_bonus`（只有 Rust API，不在 `shanjie.h`）給量測與測試換值。
 - 沒有語言模型的引擎（只有詞庫的測試引擎）沒有這條邊。評測 CLI（`shanjie-eval`）逐列解碼、不建 `Engine`，也沒有；重播工具（`shanjie-replay`）建 `Engine`，有。
+
+### 4.8 指定詞加分表（`word-boost.tsv`）
+
+- 作用：詞庫裡已經有、模型也看過，卻輸給同讀音字串的詞（學校縮寫：屏大→坪大、世新→是新），在詞庫裡加分沒有用（模型看過的詞照模型封頂，§2.2）。這張表指定（讀音, 詞），解碼器在路徑用到它時直接在路徑分數上加一個固定的值。
+- **檔案**：`data/lexicon/word-boost.tsv`，選用。四欄以 Tab 分隔：`詞<TAB>讀音<TAB>層<TAB>備註`；讀音的音節以一個空白分隔；層是 `base`（基底或 `overlay-add.tsv` 的詞）或 `school-list`（名單層標籤 `school-list` 的列）；`#` 開頭與空行略過。只收學校縮寫；不收詞包的詞，名單層只收 `school-list` 列。CC0，隨 App 與 Windows 安裝檔內附。
+- **缺檔**：這一項關閉，解碼與所有輸出和沒有這個功能逐位元組相同，不回錯誤。
+- **檢查**（`engine::load_word_boost`，引擎建立、評測 CLI 都走這個函式）：檔案在時，下列任何一種都是載入失敗（建立引擎回 `LoadFailed`，C ABI 回傳 3），錯誤訊息指出列號：
+  - 不是四欄、詞不是純漢字、讀音有空的音節（連續空白、開頭或結尾的空白）或用 `-` 相接、字數不等於音節數；
+  - 層欄不是 `base` 或 `school-list`；
+  - 同一個（讀音, 詞）出現兩次（不論層）；
+  - 層是 `base`，而（讀音, 詞）不是 `mcbpmf-data.txt` 或 `overlay-add.tsv` 的列（`colloq` 標籤的列不算；變調層、名單層、詞包的詞都不算）；
+  - 層是 `school-list`，而（讀音, 詞）不是 `names-add.tsv` 裡標籤 `school-list` 的列（`names`、`creator`、`store` 列、基底詞與詞包詞都不算）。
+  - 檔案在但讀不了（不是 UTF-8、權限）也是載入失敗。
+  - 層的檢查逐行讀那三個檔（只讀用得到的），不靠合併後的詞庫：合併後分不出一個詞條來自哪一層。
+- **名單層沒載入時**（只有評測 CLI 的 `--no-names`；App 與 Windows 輸入法一律載入名單層）：層是 `school-list` 的列略過、不檢查也不算錯；層是 `base` 的列照常檢查與生效，所以一列層標 `base`、不在基底或疊加層的打錯列照樣是載入失敗。
+- **加在哪裡**：§4.2 的詞項增量 δ，和前文重現項同一條管道。光束裡一條路徑每用到一次表裡的（詞庫讀音, 詞），那一步的詞項加 `WORD_BOOST`（log10，所有列共用一個值；實作是 δ 減去它），所以它在路徑分數裡，影響剪枝與 n-best 的順序。逐項：
+  - 比的是這一步詞條的詞庫讀音（§7 遮罩用的 `path_readings_with_fuzzy` 同一個定義）：經由模糊音、鄰鍵、三聲變調、輕聲的替代讀音走到這個詞條的路徑也加；同一個詞在別的讀音下的詞條不加；`colloq` 列與新詞不加。
+  - 不進 `lp`、`capped_score`、`pb`、Kneser-Ney 與 trigram 的機率；不改「試哪些詞條」（每個讀音照舊取前 `PER_KEY` 個）。
+  - 學習加分的詞（§3.3 的例外）：學習抬高 `lp`，這一項另外加在 δ 上，兩者相加、互不取代。
+  - `Engine::total_score`：含（§4.5）。
+  - 傳給語意校正的 n-gram 分數 `ng` 與 τ 閘門：含（`ng` 就是解碼器的路徑分數，`docs/spec/semantic-rerank.md` §1）。
+  - 中英混合詞的邊（§4.7）：S 是同一次解碼裡一般路徑的分數，含那條路徑自己用到的加分；邊上不另外加。
+  - 不含：使用者固定的詞（改選後的詞不經光束，它的 δ 只有降權）、預測列、數字層（`CappedLexicon::readings()` 不變）、英文與注音的比較、候選窗（只照詞庫順序，和降權、前文重現項相同）、沒有語言模型的引擎（`decode_beam`）。
+- **讀檔時機**：建立引擎時讀一次（`Engine::new*`）；`new_shared` 再讀一次（`docs/spec/c-abi.md` §5.4：檔案的位元組和來源引擎讀到的相同時沿用它檢查過的表，不同就重新檢查）；`load_lm` 不再讀，把建立時讀到的表交給封頂後的詞庫。
+- **常數**：`WORD_BOOST` 是 `core/src/lm.rs` 的具名常數，一個值，聊天與書面、三檔語意校正強度、語意校正開或關都一樣，沒有使用者開關，不在 `shanjie.h`。選法：格點 {0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0}，在學校檢查集（`eval/dev/names/schools.txt`）這張表與重排保護詞處理的列上、出貨的聊天設定，取第一名打出最多的值（同數取最小）：2.0（22 列中 10 列；不加分 4 列；同一個值只開 n-gram 17 列，其餘被語意校正與常談換成常用詞）。
+- **評測開關**：評測 CLI 與重播的 `--no-word-boost` 關掉這一項（輸出等於缺檔）；`--word-boost V`（V > 0）換掉 `WORD_BOOST`，選值的格點用它跑、不重編；引擎端是 `Engine::set_word_boost(on, value)`（只有 Rust API，不在 `shanjie.h`，換世代號）。摘要行標記見 §9。
+- Python 參考實作不實作這一項（§9）；和 Python 逐位元組比較的 golden 帶 `--no-word-boost`。
 
 ## 5. 讀音項
 
@@ -422,17 +451,18 @@
 
 ## 9. Python 參考實作與 CLI
 
-- `reference/proto/lm.py`、`trigram.py`、`ime.py` 實作 bigram、詞類、KN、trigram、異體排序表（`ime.py` 的 `load_variant_order`、`lm.py` 的 `cap_overlay`）、降權表（`load_demote`）、詞包詞當未知詞與前後同樣的合併規則，與 Rust 逐位元組相同；`fuzzy_ref.py` 是容錯表的對照。Python **不實作**讀音項、模糊輸入的解碼、學習。golden 由 Python 產生、Rust 比對。
-- 評測 CLI `shanjie-eval --lm MODEL --profile chat|formal`：預設載入 `classes.sjc`、旁邊的 `kn.sjkn` 與該設定自己的 trigram 表；旗標 `--context`（用每列前文定出第一個詞的歷史，摘要行設定欄寫成 `lm-chat+ctx`／`lm-formal+ctx`）、`--no-demote`、`--no-classes`、`--no-kn`、`--no-tri`、`--no-reading-decode`、`--no-recur`、`--no-pool-recur`、`--pool-mask-diff`、`--fuzzy`、`--fuzzy-delta-sound`、`--no-tone3`、`--tone3-delta`、`--neutral-delta`（§6.6）、`--unseen-ceiling`（§2.2）、`--packs`、`--rowstats`、`--dump`、`--picks`（每列送出的句子與它的名次），以及語意校正的 `--tinylm`、`--tinylm-paired`（`docs/spec/semantic-rerank.md` §4.6、§10）。
-- 摘要行標記一覽：`+recur`（有 `--context` 且沒有 `--no-recur`，緊接在 `+ctx` 之後；有 `--tinylm` 而且沒有 `--no-pool-recur` 時是 `+recur+pr`，`docs/spec/semantic-rerank.md` §3.1.1）、`-nodemote`、`-noclasses`、`+kn:<sha8>:θ<θ>:β<β>`、`+tri:<sha8>`、`+fz:<flags>[:d<δ>]`、`+rd+rx:<sha8>+rm+rn`、`+uc:<K>`（有 `--unseen-ceiling K` 時，在讀音項標記之後、`+t3c` 之前；`<K>` 為 Rust `f64` `Display` 寫法；§2.2）、`+t3c[:d<δ>][:n<δ>]`（三聲變調與口語變調開著時，在讀音項標記與 `+uc` 之後；§6.6）。
-- 重播程式（`shanjie-replay`）走引擎的 `load_lm`（三聲變調與口語變調照引擎預設開，`--no-tone3` 關），標記與模型列同 CLI（`+recur` 在讀音項標記之前，有小模型時是 `+recur+pr`，`--no-pool-recur` 時只有 `+recur`，`--no-recur` 時都沒有），另列出實際載入的每個模型檔。
+- `reference/proto/lm.py`、`trigram.py`、`ime.py` 實作 bigram、詞類、KN、trigram、異體排序表（`ime.py` 的 `load_variant_order`、`lm.py` 的 `cap_overlay`）、降權表（`load_demote`）、詞包詞當未知詞與前後同樣的合併規則，與 Rust 逐位元組相同；`fuzzy_ref.py` 是容錯表的對照。Python **不實作**讀音項、指定詞加分（§4.8）、模糊輸入的解碼、學習。golden 由 Python 產生、Rust 比對。
+- 評測 CLI `shanjie-eval --lm MODEL --profile chat|formal`：預設載入 `classes.sjc`、旁邊的 `kn.sjkn` 與該設定自己的 trigram 表；旗標 `--context`（用每列前文定出第一個詞的歷史，摘要行設定欄寫成 `lm-chat+ctx`／`lm-formal+ctx`）、`--no-demote`、`--no-classes`、`--no-kn`、`--no-tri`、`--no-reading-decode`、`--no-word-boost`、`--word-boost`（§4.8）、`--no-recur`、`--no-pool-recur`、`--pool-mask-diff`、`--fuzzy`、`--fuzzy-delta-sound`、`--no-tone3`、`--tone3-delta`、`--neutral-delta`（§6.6）、`--unseen-ceiling`（§2.2）、`--packs`、`--rowstats`、`--dump`、`--picks`（每列送出的句子與它的名次），以及語意校正的 `--tinylm`、`--tinylm-paired`（`docs/spec/semantic-rerank.md` §4.6、§10）。
+- 摘要行標記一覽：`+recur`（有 `--context` 且沒有 `--no-recur`，緊接在 `+ctx` 之後；有 `--tinylm` 而且沒有 `--no-pool-recur` 時是 `+recur+pr`，`docs/spec/semantic-rerank.md` §3.1.1）、`-nodemote`、`-noclasses`、`+kn:<sha8>:θ<θ>:β<β>`、`+tri:<sha8>`、`+fz:<flags>[:d<δ>]`、`+rd+rx:<sha8>+rm+rn`、`+wb:<sha8>[:b<V>]`（讀到 `word-boost.tsv` 而且沒有 `--no-word-boost` 時，緊接在讀音項標記之後；`<sha8>` 是那個檔 SHA-256 的前 8 碼，`:b<V>` 只在值不等於 `WORD_BOOST` 時出現，`<V>` 為 Rust `f64` `Display` 寫法；§4.8）、`+uc:<K>`（有 `--unseen-ceiling K` 時，在讀音項標記與 `+wb` 之後、`+t3c` 之前；`<K>` 為 Rust `f64` `Display` 寫法；§2.2）、`+t3c[:d<δ>][:n<δ>]`（三聲變調與口語變調開著時，在讀音項標記與 `+uc` 之後；§6.6）。
+- 重播程式（`shanjie-replay`）走引擎的 `load_lm`（三聲變調與口語變調照引擎預設開，`--no-tone3` 關），標記與模型列同 CLI（`+recur` 在讀音項標記之前，有小模型時是 `+recur+pr`，`--no-pool-recur` 時只有 `+recur`，`--no-recur` 時都沒有；`+wb:<sha8>[:b<V>]` 同 CLI，在讀音項標記之後、`+t3c` 之前，`--no-word-boost` 時沒有），另列出實際載入的每個模型檔。
 
 ## 10. 驗證
 
-- 單元與整合：`make test-rust`（`core/src/lm.rs` 內的 trigram 公式、遮罩、容錯、`core/src/tests.rs` 的異體排序，`core/tests/kn_tiny.rs`、`tri_tiny.rs`、`pack_oov.rs`、`engine_pack.rs`、`engine_demote.rs`、`engine_fuzzy.rs`、`engine_fuzzy_rerank.rs`、`engine_lm.rs`、`engine_rerank.rs`、`engine_recur.rs`、`reading_decode.rs`、`engine_tone3.rs`、`engine_colloq.rs`，`core/src/tone3.rs` 的位置表、子集與輕聲的替代讀音，`cli/tests/golden.rs`、`tone3.rs`、`colloq.rs`、`fuzzy.rs`、`fuzzy_rerank.rs`、`reading_decode.rs`、`recur.rs`、`replay.rs`）；`make test-python`（`reference/proto/test_recombine.py`、`test_demote.py`、`test_variant_order.py`、`test_fuzzy_ref.py`，`tools/test_build_trigram.py`、`test_kn_cont.py`、`test_build_classes.py`、`test_build_sandhi.py`、`test_build_overlay.py`、`test_build_acg_pack.py`、`test_pack_oov.py`、`test_std_exempt.py`）；`make test-swift`（設定存取、旗標送出）；`make test-golden`。
+- 單元與整合：`make test-rust`（`core/src/lm.rs` 內的 trigram 公式、遮罩、容錯、`core/src/tests.rs` 的異體排序，`core/tests/kn_tiny.rs`、`tri_tiny.rs`、`pack_oov.rs`、`engine_pack.rs`、`engine_demote.rs`、`engine_fuzzy.rs`、`engine_fuzzy_rerank.rs`、`engine_lm.rs`、`engine_rerank.rs`、`engine_recur.rs`、`word_boost.rs`、`reading_decode.rs`、`engine_tone3.rs`、`engine_colloq.rs`，`core/src/tone3.rs` 的位置表、子集與輕聲的替代讀音，`cli/tests/golden.rs`、`tone3.rs`、`colloq.rs`、`fuzzy.rs`、`fuzzy_rerank.rs`、`reading_decode.rs`、`recur.rs`、`word_boost.rs`、`replay.rs`）；`make test-python`（`reference/proto/test_recombine.py`、`test_demote.py`、`test_variant_order.py`、`test_fuzzy_ref.py`，`tools/test_build_trigram.py`、`test_kn_cont.py`、`test_build_classes.py`、`test_build_sandhi.py`、`test_build_overlay.py`、`test_build_acg_pack.py`、`test_pack_oov.py`、`test_std_exempt.py`）；`make test-swift`（設定存取、旗標送出）；`make test-golden`。
 - 跨語言 golden：玩具模型加玩具側檔／表由 Python 產生（`tools/gen_kn_tiny.py`、`gen_tri_tiny.py`、`gen_pack_oov.py`），Rust 逐位元組比對（`kn_tiny.rs`、`tri_tiny.rs`、`pack_oov.rs`）；真模型的 `eval/golden/` 由 `reference/proto/lm_eval.py` 重產，Rust CLI 逐位元組相同，指令見 `docs/spec/evaluation.md`。
 - 規則壞了就要失敗的測試（每條規則至少一個）：合併鍵（沒有合併修正時留下錯的路徑、修正後留下 `下｜來`，用合成小詞庫與模型）、KN 替換與 id ≥ 2 條件、trigram 公式四種情形與下限生效／不生效、單詞段落收尾、壞檔各回對應錯誤、`load_opts` 載入的表確實是映射、強制詞當未知詞且不封頂／非強制詞照封頂、降權只在指定讀音生效與 `*`、`set_demote(0)` 等於沒有表、異體排序的格式與順序與封頂後再套一次、容錯標記（降權後 δ 剛好 2.5 的打的讀音詞不是容錯詞）、遮罩與其退回路徑、學習抬高的字不被讀音項推翻。
 - 前文重現項：前文放其中一個同音詞，同音候選第一名是前文那一個，換成另一個就反過來（語意校正開、關各一次）；前文空或只有一個字元時與關掉它逐列相同（`core/tests/engine_recur.rs`、`cli/tests/recur.rs`，見 `docs/spec/semantic-rerank.md` §10）。候選池的加重：`core/tests/engine_pool_recur.rs`、`cli/tests/replay.rs` 的 `pool_weight_replay_agrees_with_the_cli`（見 `docs/spec/semantic-rerank.md` §10）。
+- 指定詞加分（§4.8）：`core/src/lm.rs` 的單元測試（每用一次加一次、不在表裡或讀音不符的詞不加、沒有表／關掉／值 0 逐位元相同、光束 1 時被加分的詞留下而原本的第一名被剪掉、經由模糊音走到表列也加、學習加分的詞兩者相加、壞列各自報錯並指出列號），`core/tests/word_boost.rs`（出貨的表載得進來；壞列、重複、層欄不合法、`base` 列不在基底或疊加層、`school-list` 列不是 `school-list` 列（`names`、`creator`、`store` 列、詞包詞、基底詞）各自載入失敗並指出列號、引擎建不起來；`--no-names` 時 `school-list` 列略過而 `base` 的打錯列照樣失敗；缺檔與關掉的引擎逐鍵輸出、候選窗與 `total_score` 逐位元相同；`total_score` 等於第一名分數；重排工作拿到的 `ng` 有、沒有加分各一例；候選窗與預測列有、沒有加分相同；`new_shared` 重讀而 `load_lm` 不重讀；混合詞的邊不重複加），`cli/tests/word_boost.rs`（兩支 CLI 的標記位置、`--no-word-boost`、`--word-boost V`、`--no-names`）。
 - 看到它有效：書面、句首 `ㄒㄧㄚˋ ㄌㄞˊ ㄈㄣ ㄒㄧ` 第一名是 `下來分析`；`ㄍㄠˇ ㄨㄢˊ ㄓㄜˋ ㄅㄛ` 開降權是「搞完這波」、關閉是「睪丸這波」；書面打「以敵偽人員的名字命名」的注音整句對（讀音項關閉時是「以狄為…」）；`ㄐㄧㄝˊ ㄓㄚ` 得到「結紮」；`ㄅㄨˋ ㄕˋ` 與 `ㄅㄨˊ ㄕˋ` 都得到「不是」、`ㄎㄢˋ ㄧ ㄒㄧㄚˋ` 得到「看一下」、`ㄈㄚˇ ㄍㄨㄛˊ` 得到「法國」；模糊音開 ㄓ/ㄗ 打 `ㄗ ㄉㄠˋ` 第一名是「知道」；「好」送出後打 `ㄅㄚ˙` 得到「吧」。
 - 選字結果改變的改動，出貨前依 `docs/spec/evaluation.md` 的出貨標準（私人的聊天集合、dev302、打字測驗、錯字回報、調參集）量；調參集與私人集合不公開。
 

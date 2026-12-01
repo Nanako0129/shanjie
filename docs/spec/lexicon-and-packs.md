@@ -13,7 +13,7 @@
 | 基底 | `mcbpmf-data.txt`（小麥注音詞庫，MIT） | 無（三欄） | 無，原封不動 | 載入失敗 |
 | 疊加層 | `overlay-add.tsv` | `wikt`、`zhwiki`、`萌典補詞`、`manual`、`slang` | `tools/build_overlay.py` | 載入失敗 |
 | 變調層 | `sandhi-add.tsv` | `sandhi`、`fusion`、`neutral`、`colloq` | `tools/build_sandhi.py` | 載入失敗 |
-| 名單層 | `names-add.tsv` | `names`、`creator`、`store`、`school-list` | `tools/build_names.py` | 載入失敗（評測 CLI 的 `--no-names` 例外） |
+| 名單層 | `names-add.tsv` | `names`、`creator`、`store`、`school-list` | `tools/build_names.py` | 載入失敗（評測 CLI 的 `--no-names` 例外；這時指定詞加分表 `word-boost.tsv` 層為 `school-list` 的列略過，§2.13） |
 | 動漫與遊戲詞包 | `acg-add.tsv` | `acg`、`acg-oov` | `tools/build_acg_pack.py` | 當作沒有這個詞包 |
 | 經典台詞詞包 | `quotes-add.tsv` | `quotes` | `tools/build_quote_pack.py` | 當作沒有這個詞包 |
 | 資訊與 AI 詞包 | `it-add.tsv` | `it` | `tools/build_it_pack.py` | 當作沒有這個詞包 |
@@ -22,6 +22,7 @@
 
 - `variant-order.tsv`（異體排序表）也在載入時讀，缺檔或有一行不成立都是載入失敗；它的格式與規則在 `docs/spec/decoder.md`，這份不重複。
 - `rerank-protect.tsv`（重排保護詞，§2.12）不是詞庫的一層，不加詞、不改分數：上表各層合併之後才讀，缺檔或有一列不成立都是載入失敗。
+- `word-boost.tsv`（指定詞加分表，§2.13）也不是詞庫的一層，不加詞、不改詞庫分數：選用，缺檔時那一項關閉；檔案在而有一列不成立是載入失敗。
 - `names-english.txt`（名單層的英文寫法，§3.1）屬於名單層，但不是解碼的一層：一行一個英文寫法、沒有讀音與標籤欄，編進核心而不是載入的檔，所以沒有缺檔的情況，評測 CLI 的 `--no-names` 也不影響它；只在英文段結束時換大小寫（`docs/spec/english-mixed.md` §4.4）。
 - `mixed-words.tsv`（中英混合詞，`docs/spec/english-mixed.md` §5.7）也不是詞庫的一層：候選清單多一項，解碼器在英文 token 後面把它的列當成一個可以選的詞（`docs/spec/decoder.md` §4.7），Shift＋字母的英文段照它切分、列預測；選用，缺檔或有一列不合規就整張不載入、不回錯誤。
 - 載入分兩部分（`engine::load_lexicon_split`）：
@@ -202,6 +203,16 @@
 - 效果：只在重排遮罩上。重排的某一段，n-gram 第一名若在對應位置以這個讀音含有這個詞，沒有同位置保有它的候選就不能被選；第一名沒用這個詞時什麼都不保護。解碼器、候選窗與所有分數，和這份檔只有註解時逐位元組相同。
 - 驗證：`core/tests/rerank_protect.rs`（基底詞被遮罩、加入保護不改分數與詞條、只有註解的檔不保護任何東西、壞列各自報錯並指出列號、出貨檔載得進來、缺檔是載入失敗、出貨設定下的真引擎逐鍵重現）。
 
+### 2.13 指定詞加分表（`data/lexicon/word-boost.tsv`）
+
+- 用途：詞庫裡已有、卻輸給同讀音字串的學校縮寫（屏大、嘉大、世新、高醫、藝大…），解碼器在路徑用到它時加一個固定的分數。規則、加在哪裡、常數 `WORD_BOOST` 與評測開關都在 `docs/spec/decoder.md` §4.8，這裡只寫檔案。
+- 格式：四欄以 Tab 分隔，`詞<TAB>讀音<TAB>層<TAB>備註`；讀音的音節以一個空白分隔；層是 `base`（（讀音, 詞）是 `mcbpmf-data.txt` 或 `overlay-add.tsv` 的列）或 `school-list`（是 `names-add.tsv` 標籤 `school-list` 的列）；`#` 開頭與空行略過；CC0，隨 App 內附（`Resources/word-boost.tsv`）與 Windows 安裝檔內附（`data\lexicon\word-boost.tsv`）。
+- 收錄：只收學校縮寫，而且是出貨設定下第一名打不出來的；不收詞包的詞，名單層只收 `school-list` 列（其他標籤的名單詞不收）。只開 n-gram 就排第一、被語意校正或常談換掉的詞不進這張表，進重排保護詞（§2.12）。
+- 選用：缺檔時這一項關閉、不回錯誤。檔案在時，欄位數不對、讀音格式錯、同一個（讀音, 詞）重複、層欄不合法、層是 `base` 而不在基底或 `overlay-add.tsv`、層是 `school-list` 而不是 `school-list` 列，都是載入失敗（C ABI 回 3），錯誤指出列號。
+- 名單層沒載入時（只有評測 CLI 的 `--no-names`）：層是 `school-list` 的列略過、不算錯；層是 `base` 的列照常檢查與生效。
+- 拿掉名單層的某個 `school-list` 詞時，同一個改動也要拿掉這張表裡它的那一列，否則載入失敗。
+- 驗證：`core/tests/word_boost.rs`、`cli/tests/word_boost.rs`、`core/src/lm.rs` 的單元測試（清單見 `docs/spec/decoder.md` §10）；`scripts/check-app.sh` 核對 App 內附的檔和 `data/lexicon` 的逐位元組相同。
+
 ## 3. 名單層 `names-add.tsv`
 
 常開的專有名詞層（公司、品牌、車站、醫院與大型醫療院所、商場影城夜市藝文場館、地名重劃區與山岳步道、學校、店家、餐廳、飯店、軟體、創作者與節目名）。載入規則見 §1.1；標籤 `names`（主流程）、`creator`、`store`、`school-list`（檔尾追加）。`tools/build_names.py` 產生；`names-add.tsv`、`names-sources.tsv`、`names.json`、`names-collisions.tsv`、`names-kept-c.tsv` 以 CC BY-SA 4.0 散布（後兩者為建置輸入，不隨 App 內附），`names-manual.tsv`、`names-readings.tsv`、`names-creators.tsv`、`names-stores.tsv`、`names-schools.tsv` 是 CC0 的建置輸入，不隨 App 內附。名單層另有一份英文寫法 `names-english.txt`（CC0，本專案自寫，編進核心；規則見 `docs/spec/english-mixed.md` §4.4）。
@@ -221,7 +232,7 @@
 | `names-schools.tsv` | 學校名稱與學校縮寫的來源檔（1 詞；§3.5；標籤 `school-list`） |
 | `names-english.txt` | 名單層的英文寫法：一行一個寫法（`[A-Za-z]{3,32}`、至少一個大寫字母，`#` 開頭的行與空行略過），和 `data/english-extra.txt` 合成一張正式寫法表，小寫不得重複。編進核心，不由 `tools/build_names.py` 產生、不隨資料夾載入、不受 `--no-names` 影響 |
 
-- 引擎一律載入 `names-add.tsv`（缺檔是載入失敗）；評測 CLI 的 `--no-names` 才把它拿掉。名單層的詞照 §1.4 封頂；名單層的分數已含 `NAMES_BONUS`，載入端不另外加。
+- 引擎一律載入 `names-add.tsv`（缺檔是載入失敗）；評測 CLI 的 `--no-names` 才把它拿掉，這時指定詞加分表（`word-boost.tsv`，§2.13）層為 `school-list` 的列略過、層為 `base` 的列照常。名單層的詞照 §1.4 封頂；名單層的分數已含 `NAMES_BONUS`，載入端不另外加。
 
 ### 3.2 主流程（`build()`）
 

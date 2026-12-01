@@ -9,7 +9,7 @@ use crate::predict::{
     Mode, Unit,
 };
 use crate::fuzzy::{FUZZY_ADJACENT, FUZZY_ALL, FUZZY_ONE_SYM};
-use crate::lm::{decode_segment_fuzzy, history, pool_order, rerank_pool, fuzzy_path, CappedLexicon, DecodedWord, Demote, End, Learn, Lm, Profile, RecurGrams, Scored, Scoring, Sinit, SinitLayer};
+use crate::lm::{decode_segment_fuzzy, history, pool_order, rerank_pool, fuzzy_path, CappedLexicon, DecodedWord, Demote, End, Learn, Lm, Profile, RecurGrams, Scored, Scoring, Sinit, SinitLayer, WordBoost, WordBoostRow};
 use crate::trigram::TriMemo;
 use crate::digits::DigitTable;
 use crate::english_next::EnglishTable;
@@ -1043,6 +1043,9 @@ pub struct Shared {
     digit_table: Option<Arc<DigitTable>>,
     en_table: Option<Arc<EnglishTable>>,
     auto_table: Option<Arc<AutoTable>>,
+    /// The word-boost table the source engine checked against the lexicon files (docs/spec/decoder.md §4.8): reused when `word-boost.tsv` still
+    /// holds the bytes it was read from.
+    word_boost: Option<Arc<WordBoost>>,
 }
 
 impl Shared {
@@ -1198,6 +1201,13 @@ pub struct Engine {
     /// Whether the decoder adds the reading term (docs/spec/decoder.md §5; default on, the App's behavior). Off only from
     /// `set_reading_decode`, an evaluation switch for `shanjie-replay --no-reading-decode`; not in shanjie.h.
     reading_decode: bool,
+    /// The word-boost table (docs/spec/decoder.md §4.8), read when the engine is built (`word-boost.tsv`; `None`: no file, the feature is off)
+    /// and given to the capped lexicon by every `load_lm`, which does not read the file again.
+    word_boost: Option<Arc<WordBoost>>,
+    /// Evaluation only (`set_word_boost`, `shanjie-replay --no-word-boost` and `--word-boost V`; not in shanjie.h): whether the table applies
+    /// (default on) and the value of one use of a row (default `lm::WORD_BOOST`).
+    word_boost_on: bool,
+    word_boost_value: f64,
     /// Whether rerank jobs are made (default off since S7c-2c, docs/spec/semantic-rerank.md §1.2; `set_rerank`).
     /// `load_tinylm` leaves it as it is.
     rerank_on: bool,
@@ -1622,6 +1632,78 @@ pub fn load_reading_decode(lex: &Lexicon, data_dir: &Path) -> Result<crate::read
     Ok(rd.with_mass_from_reader(lex, open()?).map_err(fail)?.with_syllable_norm(lex))
 }
 
+/// The word-boost table in the data directory (docs/spec/decoder.md §4.8): optional; absent leaves the feature off.
+pub const WORD_BOOST_FILE: &str = "word-boost.tsv";
+
+/// The tag of the names-layer rows a `school-list` row of the word-boost table may name (docs/spec/lexicon-and-packs.md §3).
+const SCHOOL_LIST_TAG: &str = "school-list";
+
+/// The word-boost table of `data_dir` (docs/spec/decoder.md §4.8), the one function the engine (`Engine::new*`) and the evaluation CLI call.
+/// `Ok(None)` when the file is not there (the feature is off, the decoder is the one without it). A file that is there must hold: a row that
+/// breaks the format (`WordBoost::parse_rows`), a `base` row whose (reading, word) is a row of neither `mcbpmf-data.txt` nor `overlay-add.tsv`
+/// (a `colloq` row does not count), or a `school-list` row whose (reading, word) is not a `school-list` row of `names-add.tsv` is a parse
+/// error naming the line; a file that cannot be read is a read error. With `names` false (the CLI's evaluation-only `--no-names`; the engine
+/// always passes true) the `school-list` rows are left out unchecked, and the `base` rows are checked and kept as always. The three files
+/// are read line by line, only those a row needs (about 45 ms for the shipped base and overlay on the development Mac, measured 2026-12-01;
+/// ponytail: it is the read of their 26 MB, a prefilter on the line's start saved 8 ms of it; fold the check into `load_lm`'s own passes
+/// over these files if engine creation needs the time back). `reuse`: a table already checked against the same data files (`Shared`); when the file's
+/// bytes are the ones it was read from, it is returned and no lexicon file is read.
+pub fn load_word_boost(data_dir: &Path, names: bool, reuse: Option<&Arc<WordBoost>>) -> Result<Option<Arc<WordBoost>>, LoadError> {
+    let path = data_dir.join(WORD_BOOST_FILE);
+    let text = match read_file(path.clone()) {
+        Ok(t) => t,
+        Err(LoadError::Read { kind: std::io::ErrorKind::NotFound, .. }) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if let Some(wb) = reuse.filter(|wb| wb.sha256() == crate::eval::sha256_hex(text.as_bytes())) {
+        return Ok(Some(wb.clone()));
+    }
+    let bad = |detail: String| LoadError::Parse { path: path.clone(), detail };
+    let rows: Vec<WordBoostRow> = WordBoost::parse_rows(&text).map_err(bad)?.into_iter().filter(|r| names || !r.school).collect();
+    // (reading with `-` between the syllables, word) of every row of each layer, and which of them a file of its layer held (a key is in one
+    // layer only: `parse_rows` refuses it twice).
+    let key = |r: &WordBoostRow| (r.syls.join("-"), r.word.clone());
+    let keys = |school: bool| -> Vec<(String, String)> { rows.iter().filter(|r| r.school == school).map(key).collect() };
+    let (want, want_school) = (keys(false), keys(true));
+    let mut found: HashSet<(String, String)> = HashSet::new();
+    // The table is a few dozen rows: a scan of them per line, an allocation only for a hit.
+    let mut hit = |want: &[(String, String)], r: &str, w: &str| {
+        if want.iter().any(|(wr, ww)| ww == w && wr == r) {
+            found.insert((r.to_string(), w.to_string()));
+        }
+    };
+    if !want.is_empty() {
+        // As `Builder::feed_base_line` reads the base (three whitespace-separated fields; `#` and `_` lines are no rows).
+        stream_lines(data_dir.join("mcbpmf-data.txt"), |line| {
+            let mut it = line.split_whitespace();
+            if let (Some(r), Some(w), Some(_), None, false) = (it.next(), it.next(), it.next(), it.next(), line.starts_with(['#', '_'])) {
+                hit(&want, r, w);
+            }
+        })?;
+        stream_lines(data_dir.join("overlay-add.tsv"), |line| {
+            let mut it = line.split('\t');
+            if let (Some(r), Some(w), Some(_), Some(tag)) = (it.next(), it.next(), it.next(), it.next()) {
+                if tag != crate::tone3::COLLOQ_TAG {
+                    hit(&want, r, w);
+                }
+            }
+        })?;
+    }
+    if !want_school.is_empty() {
+        stream_lines(data_dir.join(NAMES_FILE), |line| {
+            let mut it = line.split('\t');
+            if let (Some(r), Some(w), Some(_), Some(SCHOOL_LIST_TAG)) = (it.next(), it.next(), it.next(), it.next()) {
+                hit(&want_school, r, w);
+            }
+        })?;
+    }
+    if let Some(r) = rows.iter().find(|r| !found.contains(&key(r))) {
+        let why = if r.school { "a school-list row whose word under this reading is no school-list row of names-add.tsv" } else { "a base row whose word under this reading is in neither mcbpmf-data.txt nor overlay-add.tsv" };
+        return Err(bad(format!("line {}: {why}", r.line)));
+    }
+    Ok(Some(Arc::new(WordBoost::new(rows, &text))))
+}
+
 /// The overlay text the lexicon is parsed with: `overlay-add.tsv` then `sandhi-add.tsv`, with a line
 /// break between them even if the first lacks a trailing one. Appends in place
 /// with an exact reserve: peak RSS of the engine_lm production replay (2026-10-04) was 373 MB before S2r,
@@ -1667,6 +1749,10 @@ impl Engine {
         }
         crate::lap!("demote_check");
         e.data_dir = Some(data_dir.to_path_buf());
+        // Optional (docs/spec/decoder.md §4.8): absent leaves the feature off; a file that is there and breaks a rule is a load failure (a
+        // mistyped row must not quietly boost nothing). Read here only: `load_lm` gives the capped lexicon this table.
+        e.word_boost = load_word_boost(data_dir, true, shared.and_then(|s| s.word_boost.as_ref())).map_err(|_| EngineError::LoadFailed)?;
+        crate::lap!("word_boost");
         // Optional (docs/spec/english-mixed.md §7.2, §7.8): a missing or malformed table leaves the digit feature off and says nothing.
         e.digit_table = match shared {
             Some(s) => s.digit_table.clone(),
@@ -1717,6 +1803,7 @@ impl Engine {
             digit_table: self.digit_table.clone(),
             en_table: self.en_table.clone(),
             auto_table: self.auto_table.clone(),
+            word_boost: self.word_boost.clone(),
         })
     }
 
@@ -1816,6 +1903,9 @@ impl Engine {
             rerank_on: false,
             colloquial: None,
             reading_decode: true,
+            word_boost: None,
+            word_boost_on: true,
+            word_boost_value: crate::lm::WORD_BOOST,
             rerank_level: RerankLevel::Standard,
             learn_guard: true,
             guard_skips: 0,
@@ -1988,6 +2078,30 @@ impl Engine {
         if let Some(st) = &self.lm {
             st.capped.set_reading_active(on);
         }
+    }
+
+    /// Evaluation only (`shanjie-replay --no-word-boost`, `--word-boost V`; not in shanjie.h): with `on` false the decoder does not add the
+    /// word boost (docs/spec/decoder.md §4.8), the arithmetic of an engine whose data directory has no `word-boost.tsv`; `value` replaces
+    /// `lm::WORD_BOOST` for one use of a row. It reaches the model already loaded and the next `load_lm`; the pending job is dropped like
+    /// any decoding change.
+    pub fn set_word_boost(&mut self, on: bool, value: f64) {
+        self.setting_changed();
+        self.invalidate();
+        (self.word_boost_on, self.word_boost_value) = (on, value);
+        if let Some(st) = &self.lm {
+            st.capped.set_word_boost(on, value);
+        }
+    }
+
+    /// The summary tag of the word-boost table the decoder uses now (`+wb:<sha8>`, `:b<V>` after it off the default value; empty without a
+    /// model, without a table or with it switched off): what `shanjie-replay` prints.
+    pub fn word_boost_tag(&self) -> String {
+        self.lm.as_ref().and_then(|st| st.capped.word_boost_tag()).unwrap_or_default()
+    }
+
+    /// Whether the data directory had a word-boost table when the engine was built (tests).
+    pub fn word_boost_loaded(&self) -> bool {
+        self.word_boost.is_some()
     }
 
     /// Evaluation only (`shanjie-replay --no-recur`): with `false` the decoder does not get the context recurrence set (docs/spec/decoder.md §4.6), the arithmetic without the term; the set itself is kept and cleared as before. The pending job is dropped like any decoding change.
@@ -2633,6 +2747,12 @@ impl Engine {
         };
         crate::lap!("reading");
         capped.set_reading_active(self.reading_decode);
+        // The word-boost table read when the engine was built (docs/spec/decoder.md §4.8); the file is not read again here.
+        let capped = match &self.word_boost {
+            Some(wb) => capped.with_word_boost(wb),
+            None => capped,
+        };
+        capped.set_word_boost(self.word_boost_on, self.word_boost_value);
         // Built now, not at the first key: the index takes hundreds of ms (docs/spec/prediction.md §3.1).
         capped.predict_index(&lm);
         crate::lap!("predict_index");
@@ -7073,8 +7193,10 @@ mod shared_fields {
     #[test]
     fn shared_holds_only_models_tables_and_the_data_folder() {
         fn fields(s: Shared) {
-            let Shared { data_dir, lex_core, capped_core, lm, tinylm, colloquial, reading, src_pack_single, digit_table, en_table, auto_table } = s;
+            let Shared { data_dir, lex_core, capped_core, lm, tinylm, colloquial, reading, src_pack_single, digit_table, en_table, auto_table, word_boost } = s;
             let _: Option<Arc<AutoTable>> = auto_table;
+            // The word-boost table: the rows of the data folder's word-boost.tsv and that file's hash, no user input.
+            let _: Option<Arc<WordBoost>> = word_boost;
             // The always-on lexicon and its capped entries: built from the data folder's files, no user input.
             let _: (Arc<Lexicon>, Arc<crate::lm::CappedCore>) = (lex_core, capped_core);
             let _: (PathBuf, Arc<Lm>, Option<Arc<TinyLm>>, Option<Arc<ColloquialTable>>) = (data_dir, lm, tinylm, colloquial);
