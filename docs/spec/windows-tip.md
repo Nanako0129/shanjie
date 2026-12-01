@@ -158,7 +158,8 @@ Linux `debug` job 在既有步驟之後加三步：
 - 引擎只在常駐程序裡、只有一個（§5）。DLL 不載入任何模型。
 - 常駐程序先建好 pipe 再載模型（§5.2）。啟動時依 HKCU 的 `Layout`（0 標準／1 倚天）以 `shanjie_engine_new_packs` 建初始引擎並載入全部模型，接著呼叫 `shanjie_engine_share` 抽出共用只讀資產 handle（`ShanjieShared`，由單一設定監視執行緒持有）；日後詞包或鍵盤排列熱重載時在鎖外以 `shanjie_engine_new_shared(<shared>, layout, <data>\packs, packs & 0x1F)` 重建引擎，不必重複載入模型檔。目前引擎設定邊界：
   1. **已接入冷啟動與熱生效**：`Layout`（0 標準／1 倚天，預設 0，透過 `ShanjieShared` 背景重建與空閒切換）、`set_key_scheme`（`KeyScheme`，0 或 1，預設 1）、`set_demote`（`DemoteSensitive`，預設 1）、`set_rerank`（`Rerank`，預設 1）、`set_rerank_level`（`RerankLevel`，0..=2，預設 1）、`set_fuzzy`（`FuzzyFlags` 6 位元 `0..=63`，預設 0）、`set_tone3`（`Tone3Sandhi`，預設 1）、`set_abbreviation`（`Abbreviation`，預設 0；完整縮寫預測出詞待預測列接通）、`set_punct_layout`（`PunctLayout`，0 蘋果／1 小麥，預設 0）、`set_half_punct`（`HalfPunct` 為 1 時送 `HalfPunctMask & 0x07FFFFFF`，否則 `0`）、完整五詞包遮罩 `packs & 0x1F`（`SHANJIE_PACK_ACG` (`1`)、`SHANJIE_PACK_QUOTES` (`2`)、`SHANJIE_PACK_IT` (`4`)、`SHANJIE_PACK_MEME` (`8`)、`SHANJIE_PACK_BEAUTY` (`16`)；預設遮罩 `29` = `1|4|8|16`，動漫、資訊、迷因與美妝預設開，經典台詞預設關，與 Mac 一致）；
-  2. **先存於 HKCU、於引擎暫時固定**：`set_prediction(0)`、`set_english(0)`、`set_candidate_vertical(1)`（候選窗一律直排，§3.15）、`set_learning(0)`、`profile = 0`（聊天）、不呼叫 `set_left_context`、`learning_open`。各 setter 回傳的快照立刻釋放。
+  2. **先存於 HKCU、於引擎暫時固定**：`set_prediction(0)`、`set_english(0)`、`set_candidate_vertical(1)`（候選窗一律直排，§3.15）、`set_learning(0)`、`shanjie_engine_set_punctuation`（寫入 Windows 內建公開標點候選表，見下）、`profile = 0`（聊天）、不呼叫 `set_left_context`、`learning_open`。各 setter 回傳的快照立刻釋放。
+- **內建標點候選表**：常駐程序在 `engine::load_with_settings` 與 `engine::rebuild_from_shared` 初始化新引擎時，皆以 `shanjie_engine_set_punctuation` 寫入內建公開標點表（`WINDOWS_PUNCT_TABLE_CSTR`，UTF-8 以 `\n` 分行、`\t` 分欄；回傳非 `0` 視為載入／重建失敗，依 R2 不記內容）。Mac 殼在啟動時讀本機 macOS 私有框架的標點檔，Windows 沒有該系統檔，因此由常駐程序改以純公開表供應擴充候補：完整保留核心 `DEFAULT_PUNCT`（`docs/spec/keys-and-composition.md` §8.3）全部 10 列（`，`、`。`、`：`、`「`、`」`、`、`、`『`、`』`、`‘`、`“`），並僅從 MIT 授權的小麥注音詞庫 `data/lexicon/mcbpmf-data.txt`（`_punctuation__` 的 `…`、`—`）擴充 `。`（附加 `……` U+2026 U+2026、`⋯⋯` U+22EF U+22EF）、`、`（附加 `——` U+2014 U+2014），以及新增 `～`（`——` U+2014 U+2014），共 11 列、零蘋果資料。核心預設表 `DEFAULT_PUNCT` 與 `set_punct_layout` 不變。
 - **按鍵習慣、鍵盤排列與設定熱重載**：設定存在 `HKCU\<這個建置的設定機碼>`（開發版 `Software\shanjie-dev`、正式版 `Software\Shanjie`，路徑取自名稱表 `ids.rs`，§6.1）。常駐程序啟動時以防 symlink 方式讀入一次（§5.2），`engine::load_with_settings` 本身不讀登錄，所以測試不受跑測試那台機器的登錄影響。背景監視執行緒偵測 HKCU 變更後即時套用：
   - 只需 setter 的欄位直接更新目前引擎 `g.eng` 與待換引擎 `pending_eng`（若正排隊），並在 `pending_eng` 換入 `g.eng` 前重新套用最新非重建 `Settings`，確保切換後不遺失設定。
   - 需重建引擎的變更（`Packs & 0x1F` 或 `Layout`）在鎖外以 `shanjie_engine_new_shared` 建好新引擎後，空閒時立即切換，組字進行中則暫存於 `pending_eng` 並在組字結束／釋放／斷線／錯誤重設時切換，舊引擎一律在引擎鎖外釋放。
@@ -498,6 +499,8 @@ Windows 版的按鍵預設照這張表（核心的按鍵習慣 1，`docs/spec/ke
 | 單按 Shift、Ctrl+Space | 切中英（各視窗各自記） | 不做 |
 | 候選窗底部列（▲▼、圖示）、捲動點、展開成三欄、滑鼠點選 | 有 | 都沒有（§3.15） |
 | 組字中或窗開著時的標點鍵（`[`、`]`、`\`、`'`、`=`、`` ` ``、Shift+/、Shift+1、Ctrl+\ 等，規則 2） | 沒有量 | 照規則 2：關窗（若有）、丟掉未完成音節，插入全形標點；與微軟注音是否相同沒有量 |
+
+Windows 版標點候選註記（`docs/spec/keys-and-composition.md` §8.3）：Windows 沒有 macOS 的系統標點表，常駐程序於載入與詞包熱重建時主動呼叫 `shanjie_engine_set_punctuation` 安裝內建公開標點表（§3.4，保留 `DEFAULT_PUNCT` 10 列並以 MIT 來源的 `data/lexicon/mcbpmf-data.txt` 補上 `……`、`⋯⋯`、`——`）。按 `Ctrl+.`（習慣 1）或 `Shift+.`（習慣 0）打「。」再按 `↓` 可選 `……` 與 `⋯⋯`；按 `\` 或 `Ctrl+\` 打「、」，以及按 Shift+`` ` ``（`Shift+~`）打「～」，再按 `↓` 皆可選 `——`。
 
 ## 5. 常駐程序（`windows/host`）
 

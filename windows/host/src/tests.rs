@@ -1546,3 +1546,138 @@ fn w7_input_options_behavior_and_combinations() {
     check(driver.apply(eten_abbr), "ReloadDriver restores Standard");
     restore_test_baseline();
 }
+
+/// Windows built-in public punctuation table (`docs/spec/windows-tip.md` §3.4, §4.6;
+/// `docs/spec/keys-and-composition.md` §8.3): `engine::load` and `engine::rebuild_from_shared`
+/// install `WINDOWS_PUNCT_TABLE` via `shanjie_engine_set_punctuation` (rc == 0), adding
+/// `……` / `⋯⋯` under `。` and `——` under `、` and `～` while keeping all `DEFAULT_PUNCT` rows intact.
+#[test]
+fn windows_punctuation_table_works_in_loaded_and_rebuilt_engines() {
+    use shanjie_win_proto::settings::Settings;
+
+    let pick_direct = |core: &Direct, seq: &str, target: &str| -> Vec<u16> {
+        core.reset();
+        for k in parse_keys(seq) {
+            let _ = core.key(k);
+        }
+        let open = core.key(kind(DOWN));
+        check(open.selected == 0 && !open.candidates.is_empty(), "down opens punctuation candidates");
+        let want = w(target);
+        let pos = open.candidates.iter().position(|c| *c == want).need("target alternative present");
+        let digit = char::from_digit((pos + 1) as u32, 10).need("single-digit index");
+        let picked = core.key(chr(digit));
+        check(picked.selected == -1 && picked.preedit == want, "digit pick updates preedit");
+        let committed = core.key(kind(ENTER));
+        check(committed.preedit.is_empty(), "enter commits punctuation");
+        committed.commit
+    };
+
+    let check_punct_on_direct = |core: &Direct, scheme: u32| {
+        let period_seq = if scheme == 1 { "C+." } else { "S+." };
+        let comma_seq = if scheme == 1 { "C+," } else { "S+," };
+
+        // `。` -> includes both `……` (U+2026 U+2026) and `⋯⋯` (U+22EF U+22EF); picking `……` commits exact `……`.
+        core.reset();
+        for k in parse_keys(period_seq) {
+            let _ = core.key(k);
+        }
+        let open = core.key(kind(DOWN));
+        check(open.selected == 0, "period down opens candidates");
+        check(open.candidates.contains(&w("\u{2026}\u{2026}")) && open.candidates.contains(&w("\u{22EF}\u{22EF}")), "period candidates include …… and ⋯⋯");
+        check(pick_direct(core, period_seq, "\u{2026}\u{2026}") == w("\u{2026}\u{2026}"), "picking …… commits exact ……");
+
+        // `、` (`\` and `C+\`) and `～` (`S+``) -> include `——` (U+2014 U+2014) and commit exact `——`.
+        for seq in ["\\", "C+\\", "S+`"] {
+            core.reset();
+            for k in parse_keys(seq) {
+                let _ = core.key(k);
+            }
+            let open = core.key(kind(DOWN));
+            check(open.selected == 0 && open.candidates.contains(&w("\u{2014}\u{2014}")), "candidates include ——");
+            check(pick_direct(core, seq, "\u{2014}\u{2014}") == w("\u{2014}\u{2014}"), "picking —— commits exact ——");
+        }
+
+        // All existing DEFAULT_PUNCT marks keep their original alternatives intact.
+        for (seq, want) in [
+            (comma_seq, &["，", "〈", "《", "︿", "︽"][..]),
+            ("S+;", &["：", "；"][..]),
+            ("[", &["「", "『", "《", "〔", "｛", "〈", "【", "〖"][..]),
+            ("]", &["」", "』", "》", "〕", "｝", "〉", "】", "〗"][..]),
+            ("S+[", &["『", "「", "《", "〔", "｛", "〈", "【", "〖"][..]),
+            ("S+]", &["』", "」", "》", "〕", "｝", "〉", "】", "〗"][..]),
+            ("'", &["‘", "’"][..]),
+            ("S+'", &["“", "”"][..]),
+        ] {
+            core.reset();
+            for k in parse_keys(seq) {
+                let _ = core.key(k);
+            }
+            let open = core.key(kind(DOWN));
+            let expected: Vec<Vec<u16>> = want.iter().map(|s| w(s)).collect();
+            check(open.selected == 0 && open.candidates == expected, "DEFAULT_PUNCT alternatives preserved");
+        }
+    };
+
+    // 1. Direct engine in KeyScheme 1 (Windows default) and KeyScheme 0; also assert C ABI rc == 0 (idempotent re-apply).
+    let s1 = Direct::with_scheme(1);
+    check_punct_on_direct(&s1, 1);
+    // SAFETY: live engine handle on this thread; `apply_windows_punctuation_raw` checks rc == 0.
+    check(unsafe { engine::apply_windows_punctuation_raw(s1.0) }, "shanjie_engine_set_punctuation returns 0 on idempotent re-apply");
+
+    let s0 = Direct::with_scheme(0);
+    check_punct_on_direct(&s0, 0);
+
+    // 2. Rebuilt engine via `rebuild_from_shared` also installs the Windows punctuation table.
+    // SAFETY: live engine exclusive to this thread.
+    let shared = unsafe { engine::share(s1.0) }.need("shanjie_engine_share succeeds");
+    let mut cfg = Settings::default();
+    cfg.key_scheme = 1;
+    let rebuilt = engine::rebuild_from_shared(&shared, crate::testkit::repo_root(), &cfg).need("rebuild_from_shared succeeds");
+    let rebuilt = std::mem::ManuallyDrop::new(rebuilt);
+    let rebuilt_direct = Direct(rebuilt.as_ptr()); // `Direct::drop` frees the handle via `shanjie_engine_free`.
+    check_punct_on_direct(&rebuilt_direct, 1);
+}
+
+/// Real pipe server integration check for Windows punctuation candidates (`……`, `⋯⋯`, `——`).
+#[test]
+fn pipe_server_punctuation_candidates_commit_ellipsis_and_em_dash() {
+    use crate::testkit::restore_test_baseline;
+
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    installed();
+    quiet();
+    restore_test_baseline();
+
+    let mut c = Client::welcomed();
+    let ctx = 88;
+    let pick_pipe = |c: &mut Client, seq: &str, want_both: &[&str], target: &str| -> Vec<u16> {
+        for k in parse_keys(seq) {
+            let _ = c.keyk(ctx, k);
+        }
+        let open = c.keyk(ctx, kind(DOWN));
+        check(open.candidate_selected == 0, "pipe down opens punctuation candidates");
+        for item in want_both {
+            check(open.candidates.contains(&w(item)), "pipe punctuation candidates contain expected item");
+        }
+        let pos = open.candidates.iter().position(|x| *x == w(target)).need("target in pipe candidates");
+        let digit = char::from_digit((pos + 1) as u32, 10).need("single-digit index");
+        let picked = c.key(ctx, digit);
+        check(picked.candidate_selected == -1 && picked.preedit == w(target), "pipe digit pick updates preedit");
+        let committed = c.keyk(ctx, kind(ENTER));
+        check(committed.preedit.is_empty(), "pipe enter clears preedit");
+        committed.commit
+    };
+
+    check(
+        pick_pipe(&mut c, "S+.", &["\u{2026}\u{2026}", "\u{22EF}\u{22EF}"], "\u{2026}\u{2026}") == w("\u{2026}\u{2026}"),
+        "pipe commits exact …… from 。",
+    );
+    check(
+        pick_pipe(&mut c, "\\", &["\u{2014}\u{2014}"], "\u{2014}\u{2014}") == w("\u{2014}\u{2014}"),
+        "pipe commits exact —— from 、",
+    );
+    check(
+        pick_pipe(&mut c, "S+`", &["\u{2014}\u{2014}"], "\u{2014}\u{2014}") == w("\u{2014}\u{2014}"),
+        "pipe commits exact —— from ～",
+    );
+}

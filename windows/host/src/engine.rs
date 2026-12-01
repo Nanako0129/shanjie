@@ -385,6 +385,97 @@ unsafe fn apply_w7_setters_raw(e: *mut ShanjieEngine, s: &Settings) -> bool {
     }
 }
 
+/// Built-in Windows punctuation candidate table (`shanjie_engine_set_punctuation`,
+/// `docs/spec/keys-and-composition.md` §8.3, `docs/spec/windows-tip.md` §3.4).
+///
+/// Preserves all 10 rows of `core::engine::DEFAULT_PUNCT` verbatim (`，`, `。`, `：`, `「`, `」`,
+/// `、`, `『`, `』`, `‘`, `“`), and extends ONLY with public MIT-sourced `……` / `⋯⋯` / `——`
+/// from `data/lexicon/mcbpmf-data.txt` (`_punctuation__` `…` U+2026 & `—` U+2014), zero Apple data:
+/// - `。` appends `……` (U+2026 U+2026) and `⋯⋯` (U+22EF U+22EF)
+/// - `、` appends `——` (U+2014 U+2014)
+/// - `～` adds `——` (U+2014 U+2014)
+const WINDOWS_PUNCT_TABLE_BYTES: &[u8] = concat!(
+    "，\t〈\t《\t︿\t︽\n",
+    "。\t．\t〉\t》\t﹀\t︾\t……\t⋯⋯\n",
+    "：\t；\n",
+    "「\t『\t《\t〔\t｛\t〈\t【\t〖\n",
+    "」\t』\t》\t〕\t｝\t〉\t】\t〗\n",
+    "、\t＼\t／\t——\n",
+    "『\t「\t《\t〔\t｛\t〈\t【\t〖\n",
+    "』\t」\t》\t〕\t｝\t〉\t】\t〗\n",
+    "‘\t’\n",
+    "“\t”\n",
+    "～\t——\n\0",
+)
+.as_bytes();
+
+const WINDOWS_PUNCT_TABLE_CSTR: &CStr = match CStr::from_bytes_with_nul(WINDOWS_PUNCT_TABLE_BYTES) {
+    Ok(s) => s,
+    Err(_) => panic!("WINDOWS_PUNCT_TABLE_BYTES must not contain interior NULs"),
+};
+
+#[cfg(test)]
+pub const WINDOWS_PUNCT_TABLE: &str = match WINDOWS_PUNCT_TABLE_CSTR.to_str() {
+    Ok(s) => s,
+    Err(_) => panic!("WINDOWS_PUNCT_TABLE_BYTES must be valid UTF-8"),
+};
+
+/// Validates a punctuation candidate table against `docs/spec/keys-and-composition.md` §8.3:
+/// non-empty, <= 64 KiB, <= 1,000 non-empty lines, col 0 = single Unicode scalar key,
+/// cols 1+ = one or more non-empty alternatives.
+#[cfg(test)]
+pub fn validate_punct_table(table: &str) -> Result<Vec<(char, Vec<&str>)>, &'static str> {
+    const MAX_BYTES: usize = 64 * 1024;
+    const MAX_LINES: usize = 1000;
+    if table.len() > MAX_BYTES {
+        return Err("punctuation table exceeds 64 KiB");
+    }
+    let lines: Vec<&str> = table.split('\n').filter(|l| !l.is_empty()).collect();
+    if lines.is_empty() || lines.len() > MAX_LINES {
+        return Err("punctuation table line count out of range");
+    }
+    let mut rows = Vec::with_capacity(lines.len());
+    for line in lines {
+        let mut fields = line.split('\t');
+        let mut key_chars = fields.next().unwrap_or("").chars();
+        let (Some(mark), None) = (key_chars.next(), key_chars.next()) else {
+            return Err("punctuation key must be a single Unicode scalar");
+        };
+        let alts: Vec<&str> = fields.collect();
+        if alts.is_empty() || alts.iter().any(|s| s.is_empty()) {
+            return Err("punctuation row must have non-empty alternatives");
+        }
+        rows.push((mark, alts));
+    }
+    Ok(rows)
+}
+
+/// Installs the built-in Windows punctuation candidate table on `e`.
+///
+/// # Safety
+/// `e` is a live engine handle, used exclusively on the calling thread or under `SHARED`.
+pub unsafe fn apply_windows_punctuation_raw(e: *mut ShanjieEngine) -> bool {
+    // SAFETY: caller contract; `WINDOWS_PUNCT_TABLE_CSTR` is static, valid UTF-8, and NUL-terminated.
+    unsafe { core_ffi::shanjie_engine_set_punctuation(e, WINDOWS_PUNCT_TABLE_CSTR.as_ptr()) == 0 }
+}
+
+/// Applies fixed W2–W8 settings, active W6/W7 settings, learning off, and the built-in Windows
+/// punctuation candidate table to a newly created engine handle.
+///
+/// # Safety
+/// `e` is a live, uniquely owned `ShanjieEngine` handle not yet installed.
+unsafe fn configure_engine_raw(e: *mut ShanjieEngine, settings: &Settings) -> bool {
+    // SAFETY: caller contract; snapshots returned by setters are freed immediately by `snap`.
+    unsafe {
+        snap(|o| core_ffi::shanjie_engine_set_prediction(e, 0, o))
+            && snap(|o| core_ffi::shanjie_engine_set_english(e, 0, o))
+            && snap(|o| core_ffi::shanjie_engine_set_candidate_vertical(e, 1, o))
+            && apply_w7_setters_raw(e, settings)
+            && core_ffi::shanjie_engine_set_learning(e, 0) == 0
+            && apply_windows_punctuation_raw(e)
+    }
+}
+
 /// Applies only the W7-active in-place setters that differ between `old` and `new` to a single live engine.
 ///
 /// # Safety
@@ -484,13 +575,7 @@ pub fn rebuild_from_shared(shared: &SharedHandle, dir: &Path, settings: &Setting
         return None;
     }
     // SAFETY: uniquely owned fresh engine, not yet installed.
-    let ok = unsafe {
-        snap(|o| core_ffi::shanjie_engine_set_prediction(e, 0, o))
-            && snap(|o| core_ffi::shanjie_engine_set_english(e, 0, o))
-            && snap(|o| core_ffi::shanjie_engine_set_candidate_vertical(e, 1, o))
-            && apply_w7_setters_raw(e, settings)
-            && core_ffi::shanjie_engine_set_learning(e, 0) == 0
-    };
+    let ok = unsafe { configure_engine_raw(e, settings) };
     if !ok {
         // SAFETY: failed fresh engine, freed once outside `SHARED`.
         unsafe { core_ffi::shanjie_engine_free(e) };
@@ -679,11 +764,7 @@ pub fn load_with_settings(dir: &Path, settings: &Settings) -> Option<*mut Shanji
         let ok = core_ffi::shanjie_engine_load_lm(e, lm.as_ptr()) == 0
             && core_ffi::shanjie_engine_load_tinylm(e, tiny.as_ptr()) == 0
             && core_ffi::shanjie_engine_load_colloquial(e, colloquial.as_ptr()) == 0
-            && snap(|o| core_ffi::shanjie_engine_set_prediction(e, 0, o))
-            && snap(|o| core_ffi::shanjie_engine_set_english(e, 0, o))
-            && snap(|o| core_ffi::shanjie_engine_set_candidate_vertical(e, 1, o))
-            && apply_w7_setters_raw(e, settings)
-            && core_ffi::shanjie_engine_set_learning(e, 0) == 0;
+            && configure_engine_raw(e, settings);
         if !ok {
             core_ffi::shanjie_engine_free(e);
             return None;
@@ -1237,5 +1318,140 @@ pub mod probe {
     }
     pub fn has_pending_eng() -> bool {
         lock_wait().pending_eng.is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testkit::{check, chr, kind, parse_keys, repo_root, Need, DOWN, ENTER, ESC};
+
+    const EXPECTED_ROWS: &[(char, &[&str])] = &[
+        ('，', &["〈", "《", "︿", "︽"]),
+        ('。', &["．", "〉", "》", "﹀", "︾", "……", "⋯⋯"]),
+        ('：', &["；"]),
+        ('「', &["『", "《", "〔", "｛", "〈", "【", "〖"]),
+        ('」', &["』", "》", "〕", "｝", "〉", "】", "〗"]),
+        ('、', &["＼", "／", "——"]),
+        ('『', &["「", "《", "〔", "｛", "〈", "【", "〖"]),
+        ('』', &["」", "》", "〕", "｝", "〉", "】", "〗"]),
+        ('‘', &["’"]),
+        ('“', &["”"]),
+        ('～', &["——"]),
+    ];
+
+    fn send_key(e: *mut ShanjieEngine, k: Key) -> CoreOut {
+        let mut o: *mut ShanjieOutput = ptr::null_mut();
+        // SAFETY: live engine owned by this test; `o` is valid out pointer and freed by `copy_out`.
+        let rc = unsafe { core_ffi::shanjie_engine_key(e, ShanjieKey { kind: k.kind, ch: k.ch, modifiers: k.modifiers }, &mut o) };
+        // SAFETY: output returned by the core call above.
+        let out = unsafe { copy_out(o) };
+        check(rc == 0, "core accepts key");
+        out.need("non-NULL output")
+    }
+
+    fn open_candidates(e: *mut ShanjieEngine, seq: &str) -> Vec<String> {
+        // SAFETY: live engine owned by this test.
+        check(unsafe { reset(e) }, "reset engine");
+        for k in parse_keys(seq) {
+            let _ = send_key(e, k);
+        }
+        let o = send_key(e, kind(DOWN));
+        check(o.candidate_selected == 0 && !o.candidates.is_empty(), "down opens punctuation candidates");
+        o.candidates
+    }
+
+    fn pick_and_commit(e: *mut ShanjieEngine, seq: &str, target: &str) -> String {
+        let cands = open_candidates(e, seq);
+        let pos = cands.iter().position(|c| c == target).need("target alternative present in candidates");
+        let digit = char::from_digit((pos + 1) as u32, 10).need("candidate within single-digit page");
+        let picked = send_key(e, chr(digit));
+        check(picked.candidate_selected == -1 && picked.preedit == target, "digit pick updates preedit");
+        let committed = send_key(e, kind(ENTER));
+        check(committed.preedit.is_empty(), "enter clears preedit");
+        committed.commit
+    }
+
+    #[test]
+    fn windows_punct_table_matches_spec_and_validates() {
+        check(WINDOWS_PUNCT_TABLE.len() <= 64 * 1024, "table fits 64 KiB limit");
+        let rows = validate_punct_table(WINDOWS_PUNCT_TABLE).need("WINDOWS_PUNCT_TABLE validates");
+        check(rows.len() == EXPECTED_ROWS.len(), "table has 11 rows");
+        for ((got_mark, got_alts), (want_mark, want_alts)) in rows.iter().zip(EXPECTED_ROWS.iter()) {
+            check(got_mark == want_mark, "row mark matches spec");
+            check(got_alts.as_slice() == *want_alts, "row alternatives match spec");
+        }
+        check(EXPECTED_ROWS[1].1.contains(&"\u{2026}\u{2026}"), "period includes …… (U+2026 U+2026)");
+        check(EXPECTED_ROWS[1].1.contains(&"\u{22EF}\u{22EF}"), "period includes ⋯⋯ (U+22EF U+22EF)");
+        check(EXPECTED_ROWS[5].1.contains(&"\u{2014}\u{2014}"), "enumeration comma includes —— (U+2014 U+2014)");
+        check(EXPECTED_ROWS[10].1.contains(&"\u{2014}\u{2014}"), "tilde includes —— (U+2014 U+2014)");
+
+        check(validate_punct_table("").is_err(), "empty table rejected");
+        check(validate_punct_table("ab\tcd\n").is_err(), "multi-char key rejected");
+        check(validate_punct_table("，\n").is_err(), "row with no alternatives rejected");
+        check(validate_punct_table("，\t\n").is_err(), "empty alternative rejected");
+    }
+
+    #[test]
+    fn windows_punct_table_applies_to_core_and_serves_candidates() {
+        struct RawEngine(*mut shanjie_core::ffi::ShanjieEngine);
+        impl Drop for RawEngine {
+            fn drop(&mut self) {
+                // SAFETY: `self.0` was created by `shanjie_engine_new` and is uniquely owned here.
+                unsafe { core_ffi::shanjie_engine_free(self.0) };
+            }
+        }
+
+        let lexicon = CString::new(repo_root().join("data").join("lexicon").to_str().need("utf8 path")).need("cstring");
+        let mut raw: *mut ShanjieEngine = ptr::null_mut();
+        // SAFETY: `lexicon` is a valid NUL-terminated path to `data/lexicon`; `raw` is wrapped immediately in `RawEngine`.
+        let rc = unsafe { core_ffi::shanjie_engine_new(lexicon.as_ptr(), 0, &mut raw) };
+        check(rc == 0 && !raw.is_null(), "lexicon-only engine initializes");
+        let eng = RawEngine(raw);
+        let e = eng.0;
+
+        // SAFETY: single-threaded exclusive access to `e` in this test.
+        let applied = unsafe {
+            apply_windows_punctuation_raw(e)
+                && snap(|o| core_ffi::shanjie_engine_set_candidate_vertical(e, 1, o))
+                && snap(|o| core_ffi::shanjie_engine_set_key_scheme(e, 1, o))
+        };
+        check(applied, "shanjie_engine_set_punctuation and scheme 1 setup succeed");
+
+        // Scheme 1: `C+.` produces `。`, opening both `……` and `⋯⋯`; picking `……` commits exact `……`.
+        let period_cands = open_candidates(e, "C+.");
+        check(period_cands == ["。", "．", "〉", "》", "﹀", "︾", "\u{2026}\u{2026}", "\u{22EF}\u{22EF}"], "scheme 1 period candidates");
+        check(pick_and_commit(e, "C+.", "\u{2026}\u{2026}") == "\u{2026}\u{2026}", "scheme 1 picking …… commits exact ……");
+
+        // `\` and `C+\` produce `、`, `S+`` produces `～`; all offer `——` and commit exact `——`.
+        for (seq, head) in [("\\", "、"), ("C+\\", "、"), ("S+`", "～")] {
+            let cands = open_candidates(e, seq);
+            check(cands.first().map(String::as_str) == Some(head), "head matches typed mark");
+            check(cands.contains(&"\u{2014}\u{2014}".to_string()), "candidates include ——");
+            check(pick_and_commit(e, seq, "\u{2014}\u{2014}") == "\u{2014}\u{2014}", "picking —— commits exact ——");
+        }
+
+        // All existing DEFAULT_PUNCT marks keep their original alternatives intact.
+        for (seq, want) in [
+            ("C+,", &["，", "〈", "《", "︿", "︽"][..]),
+            ("S+;", &["：", "；"][..]),
+            ("[", &["「", "『", "《", "〔", "｛", "〈", "【", "〖"][..]),
+            ("]", &["」", "』", "》", "〕", "｝", "〉", "】", "〗"][..]),
+            ("S+[", &["『", "「", "《", "〔", "｛", "〈", "【", "〖"][..]),
+            ("S+]", &["』", "」", "》", "〕", "｝", "〉", "】", "〗"][..]),
+            ("'", &["‘", "’"][..]),
+            ("S+'", &["“", "”"][..]),
+        ] {
+            let cands = open_candidates(e, seq);
+            check(cands.iter().map(String::as_str).collect::<Vec<_>>() == want, "existing DEFAULT_PUNCT alternatives preserved");
+            let _ = send_key(e, kind(ESC));
+        }
+
+        // Scheme 0: `S+.` also produces `。` with `……` and `⋯⋯`, and `S+,` keeps `，`.
+        // SAFETY: exclusive access to `e`.
+        check(unsafe { snap(|o| core_ffi::shanjie_engine_set_key_scheme(e, 0, o)) }, "switch to scheme 0");
+        check(pick_and_commit(e, "S+.", "\u{2026}\u{2026}") == "\u{2026}\u{2026}", "scheme 0 picking …… commits exact ……");
+        let comma0 = open_candidates(e, "S+,");
+        check(comma0 == ["，", "〈", "《", "︿", "︽"], "scheme 0 comma preserves DEFAULT_PUNCT alternatives");
     }
 }
