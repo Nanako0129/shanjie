@@ -383,6 +383,12 @@ static int run_learn(const char *dir, const char *learn_dir) {
   CHECK(513, shanjie_engine_set_learning(e, 2u) == 2);
   CHECK(514, shanjie_engine_set_learning(e, 1u) == 0);
   CHECK(515, shanjie_engine_set_learning(e, 0u) == 0);
+  /* set_learning_read: NULL -> 1, >1 -> 2, 0/1 -> 0; on by default */
+  CHECK(522, shanjie_engine_set_learning_read(0, 1u) == 1);
+  CHECK(523, shanjie_engine_set_learning_read(e, 2u) == 2);
+  CHECK(524, shanjie_engine_set_learning_read(e, 0xffffffffu) == 2);
+  CHECK(525, shanjie_engine_set_learning_read(e, 0u) == 0);
+  CHECK(526, shanjie_engine_set_learning_read(e, 1u) == 0);
   /* nothing written yet */
   CHECK(516, shanjie_engine_learning_status(e, &flags) == 0 && flags == 0u);
   /* no learning_open has succeeded: clear drops memory but returns 3, never a pretend success */

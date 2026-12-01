@@ -1152,6 +1152,9 @@ pub struct Engine {
     /// a key on an empty composition without it clears the left text first (`key`).
     left_fresh: bool,
     learning: bool,
+    /// docs/spec/learning.md §3.2: whether decoding, candidate lists, prediction rows and rerank jobs read `self.learner`
+    /// (default true; `set_learning_read`). Turning it off hides learned data without clearing memory or altering write paths.
+    learning_read: bool,
     /// docs/spec/learning.md §8.1: learning was off at some point of this composition, so its commit learns no new word. Set by
     /// `set_learning(false)` while composing and by any key handled with learning off; cleared by `clear_all` and by
     /// the first key on an empty composition (`key`).
@@ -1793,6 +1796,7 @@ impl Engine {
             pool_recur_on: true,
             left_fresh: false,
             learning: false,
+            learning_read: true,
             paused: false,
             newword: true,
             subspans: crate::learn::NEWWORD_SUBSPANS,
@@ -2198,6 +2202,25 @@ impl Engine {
                 self.paused = true;
             }
         }
+    }
+
+    /// docs/spec/learning.md §3.2: whether decoding, candidate lists, prediction rows and rerank jobs read `self.learner`
+    /// (default true). Calling with the current value is a pure no-op (keeps any pending `RerankJob` and `PredJob`).
+    /// Toggling (`true -> false` or `false -> true`) invalidates pending rerank jobs and bumps `pred_gen` / drops any
+    /// pending `PredJob` without running `catch_up_pred`. Does not clear `self.learner` or alter write paths.
+    pub fn set_learning_read(&mut self, on: bool) {
+        if self.learning_read == on {
+            return;
+        }
+        self.learning_read = on;
+        self.invalidate();
+        self.pred_owed = false;
+        self.pred_job = None;
+        self.pred_gen = next_generation();
+    }
+
+    fn read_learner(&self) -> Option<&Learner> {
+        self.learning_read.then_some(&self.learner)
     }
 
     /// Test hook: whether new-word B learns (default on). Off is S4 alone (docs/spec/learning.md §13.2 baseline).
@@ -3554,11 +3577,12 @@ impl Engine {
         let mut rows: Vec<Pred> = Vec::new();
         if let Some(table) = self.mixed.as_ref().filter(|_| u.len() <= 16 && u.bytes().all(|b| b.is_ascii_uppercase())) {
             let key = format!("{EN_PREFIX}{}", u.to_ascii_lowercase());
-            let today = if self.learner.is_empty() { 0 } else { self.today() };
+            let learner = self.read_learner();
+            let today = if learner.is_none_or(Learner::is_empty) { 0 } else { self.today() };
             rows = table
                 .of_english(&u)
                 .into_iter()
-                .map(|(w, r, _)| Pred { word: w.to_string(), reading: r.to_vec(), start: self.cursor, weight: self.learner.en_weight(&key, r, w, today), key: key.clone() })
+                .map(|(w, r, _)| Pred { word: w.to_string(), reading: r.to_vec(), start: self.cursor, weight: learner.map_or(0.0, |l| l.en_weight(&key, r, w, today)), key: key.clone() })
                 .collect();
             rows.sort_by(|a, b| b.weight.total_cmp(&a.weight)); // stable: `of_english` gives the count order
         }
@@ -4323,7 +4347,7 @@ impl Engine {
             .collect();
         let disp: Vec<char> = self.display.chars().collect();
         let off = |i: usize| (0..i).map(|j| self.token_width(j)).sum::<usize>().min(disp.len());
-        let learned = !self.learner.is_empty();
+        let learned = self.learning_read && !self.learner.is_empty();
         // One start's query, made now (the gate reads the learner, which only the main thread changes); `None` where the start gives no row.
         let query = |s: usize, group: PGroup| -> Option<PQuery> {
             #[cfg(feature = "pred-probe")]
@@ -4490,6 +4514,9 @@ impl Engine {
     /// predicted word, which ends at the cursor) at the exact or last-character level; the global level
     /// counts 0 (docs/spec/learning.md §5.3: it never overrides what the model is sure of).
     fn learned_weight(&self, key: &str, next: Option<&str>, reading: &[String], word: &str, today: i64) -> f64 {
+        if !self.learning_read {
+            return 0.0;
+        }
         let key = record_key(key.to_string(), next);
         match self.learner.lookup(&key, reading, today) {
             (Level::Global, _) => 0.0,
@@ -4813,15 +4840,15 @@ impl Engine {
         let cfg = st.lm.scoring(self.profile);
         let fuzzy = self.effective_fuzzy();
         // The clock (a libc time conversion) is read only when a record could use it.
-        let today = if self.learner.is_empty() { 0 } else { self.today() };
+        let today = if self.learning_read && !self.learner.is_empty() { self.today() } else { 0 };
         // docs/spec/learning.md §8.4: a fixed word the lexicon lacks is a new word picked in the window; once its record is
-        // gone (forgotten, cleared) the span is unfixed and decoded again, never an error.
+        // gone (forgotten, cleared, or hidden by `set_learning_read(false)`) the span is unfixed and decoded again, never an error.
         if self.fixed.iter().any(|f| f.end - f.start >= NEWWORD_MIN) {
-            let (syls, learner, lex, colloq) = (&self.syls, &self.learner, &self.lex, self.tone3);
+            let (syls, learner, lex, colloq) = (&self.syls, self.learning_read.then_some(&self.learner), &self.lex, self.tone3);
             self.fixed.retain(|f| {
                 let r = &syls[f.start..f.end];
                 syls[f.start].starts_with(PUNCT_PREFIX)
-                    || learner.new_word_day(r, &f.word).is_some()
+                    || learner.is_some_and(|l| l.new_word_day(r, &f.word).is_some())
                     || lex.has_with(r, &f.word, colloq)
             });
         }
@@ -4836,7 +4863,8 @@ impl Engine {
                 x
             } else {
                 // A fixed new word scores S(w) of its record, below ACTIVE too (docs/spec/learning.md §8.4).
-                (newword_score(self.learner.new_word_weight(r, &f.word, today).ok_or(EngineError::Internal)?), 0.0)
+                let w = self.read_learner().and_then(|l| l.new_word_weight(r, &f.word, today)).ok_or(EngineError::Internal)?;
+                (newword_score(w), 0.0)
             };
             lp_fixed.push(lp);
             delta_fixed.push(if self.demote { delta } else { 0.0 });
@@ -4893,7 +4921,7 @@ impl Engine {
                 // docs/spec/learning.md §7.2 and §7.3: with a job the pool, its n-gram scores, the anchor and the display before the rerank are the decode that
                 // ignores rule 10 records (`Sinit::Off`); the lift only finds the learned path below. Without a job a rule 10 record has no effect (docs/spec/learning.md §7.6):
                 // the decode is `Sinit::Off` too.
-                let learn = (!self.learner.is_empty()).then(|| Learn {
+                let learn = (self.learning_read && !self.learner.is_empty()).then(|| Learn {
                     learner: &self.learner, before: &before, after, today, eps_global: self.eps_global, sinit: Sinit::Off,
                 });
                 let tone3 = t3_on.map(|_| (&t3[start..stop], crate::tone3::DELTA_TONE3));
@@ -5015,7 +5043,7 @@ impl Engine {
     /// any record that is the answer (the fine layer is used for every candidate); else the mid key, the next two syllables; else the coarse key `^>` plus the
     /// syllable after the first one (the next syllable of the stretch, or `after` for a one-syllable stretch). The longest layer that hits is the only one used.
     fn sinit_chars(&self, start: usize, stop: usize, before: &str, after: Option<&str>, today: i64) -> (SinitLayer, Vec<(char, f64)>) {
-        if self.learner.is_empty() || context_key(before) != SENTINEL {
+        if !self.learning_read || self.learner.is_empty() || context_key(before) != SENTINEL {
             return (SinitLayer::Coarse, Vec::new());
         }
         let first = std::slice::from_ref(&self.syls[start]);
@@ -5050,7 +5078,7 @@ impl Engine {
     /// A word read through the sandhi source (docs/spec/decoder.md §6.6; `t3` is the composition's position table) is compared under the lexicon reading it was
     /// found under, so it is boosted only when learning lifted it there.
     fn boosted(&self, st: &LmState, from: usize, words: &[DecodedWord], t3: &[crate::tone3::Pos]) -> bool {
-        if self.learner.is_empty() {
+        if !self.learning_read || self.learner.is_empty() {
             return false;
         }
         let mut at = from;
@@ -6195,13 +6223,18 @@ impl Engine {
             return (list, HashMap::new(), rows, None);
         }
         let a = self.cursor;
-        let today = if self.learner.has_new_words() { self.today() } else { 0 };
+        let learner = self.read_learner();
+        let today = if learner.is_some_and(Learner::has_new_words) { self.today() } else { 0 };
         for l in (1..=self.lex.max_len.max(NEWWORD_MAX).min(self.avail())).rev() {
             let key = if a == 0 { &self.syls[..l] } else { &self.syls[a - l..a] };
             let lexicon = self.lex.entries_with(key, self.colloq_on());
             // docs/spec/learning.md §8.4: new words first among the same length, so ⌘⌫ reaches them (any weight: a record
             // under ACTIVE is still on disk); one the lexicon has is listed where the lexicon puts it.
-            let new = if (NEWWORD_MIN..=NEWWORD_MAX).contains(&l) { self.learner.new_words_all(key, today) } else { Vec::new() };
+            let new = if (NEWWORD_MIN..=NEWWORD_MAX).contains(&l) {
+                learner.map_or_else(Vec::new, |lr| lr.new_words_all(key, today))
+            } else {
+                Vec::new()
+            };
             for w in new {
                 if !lexicon.iter().any(|(x, _)| *x == w) && seen.insert(w.to_string()) {
                     list.push((w.to_string(), l));
@@ -6581,7 +6614,7 @@ impl Engine {
                 // A word the typed reading does not have (one read through a tolerant syllable: fuzzy input, docs/spec/decoder.md §6.2) cannot be
                 // fixed: `refresh_lm` scores a fixed word under the reading it stands over. As `pieces` and `cap_refreeze` do, it is
                 // left to the decoder. (A punctuation token, a learned new word and every lexicon word pass, as ever.)
-                let held = || self.is_punct(p) || st.capped.best_lp_delta_with(&self.syls[p..q], word, self.tone3).is_some() || self.learner.new_word_day(&self.syls[p..q], word).is_some();
+                let held = || self.is_punct(p) || st.capped.best_lp_delta_with(&self.syls[p..q], word, self.tone3).is_some() || (self.learning_read && self.learner.new_word_day(&self.syls[p..q], word).is_some());
                 if !self.fixed.iter().any(|f| f.start == p && f.end == q) && held() {
                     out.push(Fixed::frozen(p, q, word.clone()));
                 }

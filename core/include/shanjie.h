@@ -460,12 +460,17 @@ int32_t shanjie_engine_set_left_context(ShanjieEngine *engine, const char *utf8)
 //   no new word and counts no use (docs/spec/learning.md §8.1). The mark goes when the composition is empty again
 //   (commit, Esc, reset, or Backspace/Delete of everything).
 int32_t shanjie_engine_set_learning(ShanjieEngine *engine, uint32_t enabled);
-// learning_open: dir is the learning directory (.../Application Support/shanjie); created 0700 if
-//   missing. A missing file starts empty; a corrupt one is renamed learning.tsv.corrupt and starts
-//   empty (both 0). 1 when engine or dir is NULL; 2 when dir is not UTF-8; 3 on I/O failure or a
-//   directory not owned by the user. Windows builds have no learning file yet: a valid call returns 3
-//   without touching the file system (docs/spec/windows-tip.md §2.5). With learning on, picks are still learned in
-//   memory for the session; nothing is written to disk.
+// set_learning_read: 0 or 1 (2 otherwise; 1 when engine is NULL). Default 1 at engine creation. Controls
+//   whether decoding, candidate lists, prediction rows and rerank jobs read the in-memory learner; does not
+//   change the current display, clear memory, or alter write paths. Calling it with the current value is a
+//   no-op (keeps pending ShanjieRerankJob and ShanjiePredJob). Toggling (1 -> 0 or 0 -> 1) invalidates any
+//   pending rerank job and drops/invalidates any pending prediction job (without catching up the owed row).
+int32_t shanjie_engine_set_learning_read(ShanjieEngine *engine, uint32_t enabled);
+// learning_open: dir is the learning directory (.../Application Support/shanjie on macOS; per-user app data
+//   on Windows); created with owner-only permissions (0700 on Unix; protected TokenUser+SYSTEM DACL, Medium
+//   NRNW integrity label and NotContentIndexed on Windows) if missing. A missing file starts empty; a corrupt
+//   one is renamed learning.tsv.corrupt and starts empty (both 0). 1 when engine or dir is NULL; 2 when dir is
+//   not UTF-8; 3 on I/O failure or a directory not owned by the user.
 int32_t shanjie_engine_learning_open(ShanjieEngine *engine, const char *dir);
 // Forgetting: KEY with COMMAND (bit3) and kind BACKSPACE (4) while candidates are open removes the
 //   highlighted word's learned records for that reading (all contexts) and re-decodes; the output
@@ -551,7 +556,7 @@ int32_t shanjie_engine_learning_status(ShanjieEngine *engine, uint32_t *flags);
 //   change once when the result applies. Only a change that re-decodes the composition makes the result stale (apply drops it):
 //   a completed syllable, a deletion, a candidate or prediction pick, punctuation (it does not commit: it enters the composition,
 //   re-decodes and leaves a new job), a learning forget, and the settings that change decoding (profile, demote, rerank, rerank
-//   level, a new model, learning open / clear; set_learning never makes the job stale: it does not change decoding, S7c-2b). Keys that do not re-decode (cursor moves, unfinished zhuyin symbols, entering the
+//   level, a new model, learning open / clear, toggling set_learning_read; set_learning never makes the job stale: it does not change decoding, S7c-2b). Keys that do not re-decode (cursor moves, unfinished zhuyin symbols, entering the
 //   prediction row, pass-through keys) keep the job valid. A key or pick that decodes a free stretch longer than the window W (the small
 //   model's context minus 3 characters, 61 without a model; rerank on or off) first freezes its head down to W - 16 characters as
 //   frozen words (docs/spec/keys-and-composition.md §5.3), then decodes again: its output and its job are those after the freeze. Commits (ENTER, the auto-commit at 128 tokens, reset) send what is

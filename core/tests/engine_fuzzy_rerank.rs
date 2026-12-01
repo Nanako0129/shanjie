@@ -108,24 +108,24 @@ fn a_fuzzy_first_path_is_not_reranked() {
 }
 
 /// A learning directory (a temporary one, removed on drop) with `records` written as its learning.tsv: (context, reading, word, weight),
-/// day `DAY`. The directory is 0700 and the file 0600, as the store requires.
-#[cfg(unix)] // the learning file is Unix only for now (docs/spec/windows-tip.md §2.5)
+/// day `DAY`. The directory is 0700 and the file 0600 on Unix, as the store requires.
 const DAY: i64 = 20_000;
-#[cfg(unix)]
 struct LearnDir(std::path::PathBuf);
-#[cfg(unix)]
 impl LearnDir {
     fn new(tag: &str, records: &[(&str, &str, &str, u32)]) -> LearnDir {
+        #[cfg(unix)]
         use std::os::unix::fs::PermissionsExt;
         let d = std::env::temp_dir().join(format!("shanjie-fz-learn-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir(&d).unwrap();
+        #[cfg(unix)]
         std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();
         let mut text = String::from("#shanjie-learning v1\n");
         for (context, reading, word, weight) in records {
             text.push_str(&format!("{context}\t{reading}\t{word}\t{weight}\t{DAY}\n"));
         }
         std::fs::write(d.join("learning.tsv"), text).unwrap();
+        #[cfg(unix)]
         std::fs::set_permissions(d.join("learning.tsv"), std::fs::Permissions::from_mode(0o600)).unwrap();
         LearnDir(d)
     }
@@ -138,7 +138,6 @@ impl LearnDir {
         e
     }
 }
-#[cfg(unix)]
 impl Drop for LearnDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
@@ -150,7 +149,6 @@ impl Drop for LearnDir {
 /// alternative still, so the stretch is a rescue: skipped by the fuzzy rule (`fuzzy_skips` 1), never by the learning guard
 /// (`guard_skips` 0, though the guard would take the word for a boosted one).
 #[test]
-#[cfg(unix)] // learning_open fails on Windows for now (docs/spec/windows-tip.md §2.5)
 fn a_fuzzy_first_path_with_a_learned_boost_counts_as_a_fuzzy_skip_only() {
     let dir = LearnDir::new("fuzzy-first", &[("^>$", "ㄓ-ㄉㄠˋ", "之道", 1)]);
     let syls = ["ㄗ", "ㄉㄠˋ"];
@@ -167,7 +165,6 @@ fn a_fuzzy_first_path_with_a_learned_boost_counts_as_a_fuzzy_skip_only() {
 /// learner makes a taught word), the rest are fuzzy ones: nothing is guarded. 身為 for ㄕㄣ ㄨㄟˊ is a taught word of a stretch with a
 /// full pool: the guard keeps the job out and counts it.
 #[test]
-#[cfg(unix)] // learning_open fails on Windows for now (docs/spec/windows-tip.md §2.5)
 fn the_guard_counts_only_a_job_it_kept_out() {
     let alone = nbest(&["ㄋㄥˋ", "ㄋㄥˋ"], 15);
     assert!(!alone[0].1 && alone.iter().filter(|p| !p.1).count() == 1 && alone.len() > 1, "premise: one path without a fuzzy word, others behind it");

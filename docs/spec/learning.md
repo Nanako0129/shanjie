@@ -64,8 +64,9 @@
 
 - `set_learning(0)` 丟掉尚未送出的待學段落（每個 `Fixed` 的 `pre` 與 `displaced_new`）。組字區非空時它也標記這段組字為「暫停過」（8.1）。
 - 一段只在「`choose()` 當下」與「送出當下」旗標都是 1 時才學。
-- `set_learning` 不改解碼：解碼只要學習資料非空就讀它；旗標只管要不要記錄選字，所以也不讓重排工作過期。
-- 只接受 0 和 1，其他值回 2。
+- `set_learning` 不改解碼：解碼只要學習資料非空（且 `set_learning_read` 為 1）就讀它；旗標只管要不要記錄選字，所以也不讓重排工作過期。
+- `set_learning_read(0 或 1)`（預設 1）：控制解碼（`refresh_lm`、含固定新詞與句首單字 `sinit_chars`、學習守門 `boosted`）、候選窗建表、預測列（含英文段 `run_row`）與 `freeze_outside` 是否讀取記憶體中的 `Learner`，供跨沙箱／低權限用戶端防止側通道讀出使用者已學詞；保留記憶體與寫入路徑，不改目前顯示。傳入與目前相同的值為純 no-op（保留進行中 `RerankJob` 與 `PredJob`）；切換（`1 → 0` 或 `0 → 1`）時作廢待套用重排工作、遞增 `pred_gen` 並丟棄待套用預測列工作（不觸發補算）。
+- 兩者皆只接受 0 和 1，其他值回 2。
 
 ### 3.3 選單
 
@@ -397,7 +398,8 @@
 |---|---|
 | `set_left_context(engine, utf8)` | 2.3；NULL 引擎回 1；不是 UTF-8 回 2 並清空 |
 | `set_learning(engine, 0 或 1)` | 3.2；其他值回 2；引擎建立時預設 0 |
-| `learning_open(engine, dir)` | 載入；目錄不存在就建（0700）；檔案不存在或損毀（改名成 `.corrupt`）都回 0 並從空的開始；NULL 回 1，不是 UTF-8 回 2，I/O 失敗或目錄不是自己的回 3；Windows 上有效的呼叫回 3、不碰檔案系統 |
+| `set_learning_read(engine, 0 或 1)` | 3.2；NULL 引擎回 1，其他值回 2；引擎建立時預設 1；相同值為 no-op，切換時作廢待套用重排與預測列工作，0 時遮蔽全部學習讀取路徑 |
+| `learning_open(engine, dir)` | 載入；目錄不存在就建（Unix 0700；Windows 受保護 `TokenUser`＋`SYSTEM` DACL、`S:(ML;;NRNW;;;ME)` 與 `NotContentIndexed`）；檔案不存在或損毀（改名成 `.corrupt`）都回 0 並從空的開始；NULL 回 1，不是 UTF-8 回 2，I/O 失敗或目錄不是自己的回 3 |
 | `learning_clear(engine)` | 9.2；失敗或沒有 store 回 3 |
 | `learning_status(engine, &flags)` | bit0 ＝ 上次完整重寫失敗（10.4） |
 
@@ -463,7 +465,7 @@
 - 學習 denylist 的 bundle ID 未逐一在實機核對；只列了密碼管理器，沒有列其他密碼類 App。
 - 斷電可能丟掉最近的追加；忘記或清除之後不久斷電，舊檔可能回來。
 - 忘記的重寫失敗後，`must_rewrite` 只在該引擎裡，重啟或換排列後該詞會從檔案載回來（選單顯示寫入失敗）。
-- Windows 版沒有學習檔，學習只存在工作階段的記憶體裡。
+- 核心已實作 Windows `LearnStore`（`docs/spec/windows-tip.md` §2.5）；`windows/host` 尚未接線開啟學習檔。
 - 追加路徑一次送出最多寫入的筆數可超過 3 筆：句首單字最多同時寫粗、中、細三筆加三層的減半，新詞每個學到、用到、減半各一筆；`JOURNAL_MAX` 計的是實際追加的行數，不是送出次數。
 
 ## 15. 設計取捨

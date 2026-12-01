@@ -33,7 +33,7 @@
 
 - 平台差異只放在 `#[cfg(unix)]`／`#[cfg(windows)]` 的小段落，不複製整個模組。
 - Unix 的程式碼與測試行為不變；不在建置時改寫原始碼，也沒有會改變選字或按鍵行為的 Windows 專用邏輯。
-- Windows 才需要的系統呼叫用 `windows-sys`（`core/Cargo.toml` 的 `[target."cfg(windows)".dependencies]`，版本 0.59，開 `Win32_Foundation`、`Win32_Storage_FileSystem`、`Win32_System_Memory`、`Win32_System_SystemInformation`、`Win32_System_IO`、`Win32_Security`）。`windows-sys` 之外沒有別的 Windows 專用相依。
+- Windows 才需要的系統呼叫用 `windows-sys`（`core/Cargo.toml` 的 `[target."cfg(windows)".dependencies]`，版本 0.59，開 `Win32_Foundation`、`Win32_Storage_FileSystem`、`Win32_System_Memory`、`Win32_System_SystemInformation`、`Win32_System_IO`、`Win32_System_Ioctl`、`Win32_System_SystemServices`、`Win32_System_Threading`、`Win32_System_WindowsProgramming`、`Win32_Security`、`Win32_Security_Authorization`）。`windows-sys` 之外沒有別的 Windows 專用相依。
 - 核心的測試在 macOS、x86_64 Linux 與 x86_64 Windows 上跑；i686 與 aarch64 的 Windows 目標只編譯、不測試（§2.9）。
 
 ### 2.2 唯讀 mmap（n-gram 模型、伴生表與會意模型）
@@ -53,19 +53,26 @@
 
 `core/src/learn.rs` 的 `local_day()`（自 1970-01-01 起算的當地日數）：Unix 版用 `time`／`localtime_r`；Windows 版用 `GetLocalTime`，把年月日以 `days_from_civil` 換成日數。語意相同：使用者當地的日曆日，含夏令時間。
 
-### 2.5 學習檔：Windows 不做
+### 2.5 學習檔（Windows `LearnStore`）
 
-- `LearnStore` 的型別與公開方法在所有平台都編譯，`engine.rs` 不必分平台。Unix 專用的內容在 `cfg(unix)`；`cfg(not(unix))` 的 `open` 不碰檔案系統，直接回 `Err(StoreError::Io)`，其他方法（`save`、`save_forgetting`、`append`、`clear`）同樣回 `Err(StoreError::Io)`（因為 `open` 必失敗，實際走不到）。
-- 結果：`shanjie_engine_learning_open` 在 Windows 上，對有效參數回 3、不建立目錄；`dir` 為 NULL 仍回 1；`shanjie_engine_learning_clear` 回 3。殼照 C 介面的規定在沒有學習檔的狀態下運作：選字照常，學習只在這次執行的記憶體裡，不寫進檔案。`core/include/shanjie.h` 的 `shanjie_engine_learning_open` 註解寫明這一點。
-- 設計取捨：Windows 的學習檔需要另外處理 ACL、reparse point 與多個 App 同時寫入，單純加鎖仍會互相覆蓋；屬資安相關，需要先過 security-reviewer 才做。
-- 驗證：`ffi::tests::learning_open_is_3_on_windows_and_picking_still_works`（只在 Windows 跑）。
+- `core/src/learn_store.rs` 的 `#[cfg(windows)]` 模組實作完整的 `LearnStore`，檔名（`learning.tsv`、`learning.tsv.tmp`、`learning.tsv.corrupt`）、標頭（`#shanjie-learning v1`）與上限（`MAX_BYTES = 16 MiB`）與 Unix 相同，目錄內不建立鎖檔；`LearnStore` 不 `derive(Debug)` 且模組內零日誌（R2）。
+- **權杖身分與安全屬性**：
+  - DACL 主體一律用目前權杖的 `TokenUser`：目錄與檔案皆使用不帶 `OICI` 的受保護 DACL `D:P(A;;FA;;;<TokenUser>)(A;;FA;;;SY)`，並以 `SetKernelObjectSecurity` 僅寫入物件本身（不做子樹自動繼承巡訪，避免改寫目錄內既有硬連結對端的 DACL）；`append` 的允許 ACE 白名單僅限 `{TokenUser, SYSTEM}`。
+  - 所有權核對接受 `Owner SID == TokenUser || Owner SID == TokenOwner`（Medium IL 下 `TokenOwner == TokenUser`，不放寬；Elevated CI 允許自建 `BUILTIN\Administrators` 物件，同時 `C:\Windows`（`TrustedInstaller`）仍回 `StoreError::Ownership`）。
+  - 完整性標籤 `S:(ML;;NRNW;;;ME)`（`NO_READ_UP | NO_WRITE_UP`，擋住 Low IL 讀寫）；目錄與檔案皆設 `FILE_ATTRIBUTE_NOT_CONTENT_INDEXED`。
+- **兩段式零 TOCTOU 開啟與原子寫入**：
+  - `open(dir)` 逐層檢查並建立目錄（遇 reparse point 立刻回 `StoreError::Io`），先唯讀開啟並長期持有不含 `FILE_SHARE_DELETE` 的 `dir_handle`（釘住目錄防止更名／刪除）驗型別／屬性／所有權，再於持有 `dir_handle` 期間以 `CreateFileW`（加 `FILE_FLAG_OPEN_REPARSE_POINT`）開啟寫入 handle 並核對 NTFS File ID（`dwVolumeSerialNumber`/`nFileIndexHigh`/`nFileIndexLow`）完全一致後套用受保護 DACL、Mandatory Label 與 `NotContentIndexed`（零 TOCTOU、不用 `SetNamedSecurityInfoW`）。
+  - `load()` 先唯讀加 `FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS` 開啟，於同一 handle 驗證 `FILE_TYPE_DISK`、`!DIRECTORY`、`!REPARSE_POINT`、所有權與 `nNumberOfLinks == 1`（任一不符直接回 `Opened::Corrupt`，不讀內容、不改 ACL、不更名）；僅超限或標頭損壞時於原讀 handle 仍開啟期間以 `CreateFileW`（加 `FILE_FLAG_OPEN_REPARSE_POINT`）取得寫入 handle、核對相同 NTFS File ID 與屬性後套用安全屬性，再關閉原讀 handle 並以 `FileRenameInfoEx`（退回 `FileRenameInfo`）原子隔離為 `.corrupt`。
+  - `save`／`save_forgetting` 以 `FILE_FLAG_OPEN_REPARSE_POINT`＋`FileDispositionInfoEx` 清舊 `learning.tsv.tmp`，以 `CREATE_NEW`＋嚴格 `SECURITY_ATTRIBUTES`＋`NotContentIndexed` 建新檔、寫完 `FlushFileBuffers`（`save_forgetting` 失敗仍續更名）後直接以 `FileRenameInfoEx` 原子取代 `learning.tsv`；`append` 驗證型別、屬性、連結數、所有權、`SE_DACL_PROTECTED`、白名單與長度上限後單次 `WriteFile`；`clear` 逐一對三檔以 `FILE_FLAG_OPEN_REPARSE_POINT`＋`FileDispositionInfoEx` 刪除，保留目錄與 ACL。
+- **跨沙箱讀取控制**：核心另提供 `shanjie_engine_set_learning_read(engine, enabled)`（`docs/spec/c-abi.md`、`docs/spec/learning.md` §3.2），供常駐程序在服務低權限／沙箱用戶端時遮蔽全部 `Learner` 讀取路徑。
+- 驗證：`ffi::tests::learning_open_persists_and_clears_on_windows`、`core/tests/learn_store.rs`、各 `engine_*.rs` 學習測試與 `core/tests/learn_store_win.rs`（含 `C:\Windows` 所有權、目錄釘住、junction／symlink／開著的 hardlink、寬鬆 DACL、`.corrupt` 屬性、真降權 Medium-IL／Low-IL 子行程隔離與 `set_learning_read`）。
 
 ### 2.6 測試的平台差異
 
-- 測 symlink 或 Unix 權限行為本身的測試標 `#[cfg(unix)]`（例如 `core/tests/learn_store.rs` 整檔、`ffi.rs` 與 `lm.rs` 的 symlink 步驟）。
+- 測 POSIX 權限位元、symlink 或 `mkfifo` 本身的步驟標 `#[cfg(unix)]`（例如 `core/tests/learn_store.rs` 的 `mode()`／`from_mode()`／`symlink`／`mkfifo`／`/usr` 步驟、`engine_learn.rs` 的 `getrusage` 與 Unix append 拒絕測試、`ffi.rs` 與 `lm.rs` 的 symlink 步驟）；Windows 專屬的 ACL、junction、symlink、hardlink 與 Medium／Low IL 子行程隔離測試在 `core/tests/learn_store_win.rs`。
 - 同一個測試只有幾步用 symlink 的，只把那幾步標 `#[cfg(unix)]`，其餘照跑：`lm::tests::load_opts_maps_the_trigram_table`（驗證 trigram 真的有 mmap、與讀進記憶體的分數逐位元相同、空檔／截斷／壞檔頭／目錄都拒絕）、`lm::tests::load_opts_maps_all_ngram_files`（驗證 `.sjlm`、`classes.sjc`、`kn.sjkn` 與兩張 `trigram*.sjt3` 皆經 mmap 載入、逐位元一致與各類錯誤優先序；懸空 symlink 與 FIFO 步驟在 Unix，目錄與壞檔步驟各平台皆跑）、`core/tests/kn_tiny.rs` 的 `load_reads_the_side_file_beside_the_model`（懸空 symlink 步驟只在 Unix）與 `ffi.rs` 的 `child_lm_tables`（損壞、截斷，懸空 symlink 只在 Unix）。
 - 只拿 symlink 組模型資料夾的 fixture（`core/tests/common/toy.rs::lm_path` 等）有 `#[cfg(windows)]` 分支，改用 `fs::copy`；所以 engine_rerank、engine_fuzzy、engine_fuzzy_rerank 在 Windows 上照跑。
-- 會呼叫 `learning_open` 而且預期成功的測試（engine_learn、engine_newword、engine_predict、engine_english、engine_english_next、engine_fuzzy_rerank 裡的那些）在 Windows 一律 `#[cfg(unix)]`；`engine_learn.rs` 自己宣告的 `getrusage` 那段也是。
+- 呼叫 `learning_open` 的跨平台測試（`learn_store.rs`、`engine_learn.rs`、`engine_newword.rs`、`engine_predict.rs`、`engine_english.rs`、`engine_english_next.rs`、`engine_mixed.rs`、`engine_half_punct.rs`、`engine_fuzzy_rerank.rs`）在 Windows 全數啟用；因為 `LearnStore` 持有不含 `FILE_SHARE_DELETE` 的目錄 handle，測試在 `remove_dir_all` 前先 `drop` 引擎／store，且 `engine_learn.rs::store_write_failure_sets_the_status_flag_and_keeps_the_commit` 於 Windows 以 `learning.tsv.tmp` 子目錄作障礙。
 - Windows 不能刪除或改寫正在被 mmap 的檔（Unix 可以）。在還持有 `Lm`／`Colloquial`／engine 時刪或改寫對映檔的測試：`tri_tiny.rs` 的 `load_reads_each_profiles_table_beside_the_model`、`core/tests/kn_tiny.rs` 的 `load_reads_the_side_file_beside_the_model`（刪除 `kn.sjkn` 前補 `#[cfg(windows)] drop(on);`）、`engine_lm.rs` 的 `load_lm_refuses_a_bad_trigram_table`、`ffi.rs` 的 `child_lm_tables`，以及 `lm::tests::load_opts_maps_all_ngram_files`（在刪除／覆寫側檔前明確 `drop(lm)`）與 `colloquial::tests::colloquial_table_maps_sjlm`（在 `remove_dir_all` 前 `drop(colloq)`）。處置：刪除或改寫之前放掉持有映射的物件（既有測試用只在 Windows 編譯的 `#[cfg(windows)] drop(...)`），之後還要用到它的斷言在 Windows 上改成重新載入（`child_lm_tables` 另備一份沒被動過的複本資料夾載入引擎）。Unix 的既有行不動。
 - f64 逐位元比對的 golden：`engine_digits.rs`、`pack_oov.rs` 與 `engine_auto_english.rs` 拿 macOS libm 的位元當答案，glibc 與 Windows 的 `log10` 在最後一位不同，所以跳過條件是 `!cfg!(target_vendor = "apple")`（Linux 照樣跳過；iOS 模擬器照樣比對）：`engine_digits.rs` 的三支與一個斷言、`pack_oov.rs`、`engine_auto_english.rs` 各一支。其他測試在 Windows 上的浮點不同一律視為缺陷，不改容差。
 
@@ -109,7 +116,7 @@ Linux `debug` job 在既有步驟之後加三步：
 
 ### 2.10 已知限制
 
-- Windows 沒有學習檔（§2.5）。
+- `windows/host` 尚未接線開啟核心的 Windows 學習檔（核心實作已完成，見 §2.5）。
 - Windows 上的每鍵 p95 斷言沒有在 CI 驗證（§2.9 第 4 步）。
 - 對映中的 n-gram 模型與伴生表（`.sjlm`、`classes.sjc`、`kn.sjkn`、`trigram*.sjt3`）不能被就地改寫（§2.2）；Windows 另外擋住刪除與 rename 覆蓋，更新這些模型檔要在引擎釋放之後。
 

@@ -364,6 +364,7 @@ fn learned_from_the_row(left: &str, tag: &str) -> String {
     assert_eq!(e.key(Key::new(KeyKind::Enter)).unwrap().preedit, "使用");
     assert_eq!(e.key(Key::new(KeyKind::Enter)).unwrap().commit, "使用");
     let text = std::fs::read_to_string(dir.join(core::learn_store::FILE)).unwrap();
+    drop(e);
     std::fs::remove_dir_all(&dir).unwrap();
     text
 }
@@ -371,7 +372,6 @@ fn learned_from_the_row(left: &str, tag: &str) -> String {
 /// docs/spec/english-mixed.md §8: a row pick behind the English left text learns line for line what the same pick behind "" learns; the
 /// English word is nowhere in the file.
 #[test]
-#[cfg(unix)] // learning_open fails on Windows for now (docs/spec/windows-tip.md §2.5)
 fn the_english_left_text_never_reaches_the_learning_file() {
     let (with, without) = (learned_from_the_row("我說Joe", "with"), learned_from_the_row("", "without"));
     assert!(with.lines().count() > 1, "the pick was learned: {} lines", with.lines().count());
@@ -384,7 +384,6 @@ fn the_english_left_text_never_reaches_the_learning_file() {
 /// byte for byte as the tail; with it on the decode may differ (the term reads the longer text's Han pairs), so that half is asserted with the term off.
 /// A re-pick in the candidate window, then Enter, with learning on.
 #[test]
-#[cfg(unix)] // learning_open fails on Windows for now (docs/spec/windows-tip.md §2.5)
 fn a_long_left_text_decodes_and_learns_as_its_han_tail() {
     let session = |left: &str, tag: &str, recur: bool| {
         let dir = std::env::temp_dir().join(format!("shanjie-english-next-tail-{}-{tag}-{recur}", std::process::id()));
@@ -402,6 +401,7 @@ fn a_long_left_text_decodes_and_learns_as_its_han_tail() {
         let all: Vec<_> = outs.iter().map(|o| (o.preedit.clone(), o.candidates.clone(), o.commit.clone(), o.selected)).collect();
         let records = e.learner().records().to_vec();
         let file = std::fs::read_to_string(dir.join(core::learn_store::FILE)).unwrap();
+        drop(e);
         std::fs::remove_dir_all(&dir).unwrap();
         (all, records, file)
     };
