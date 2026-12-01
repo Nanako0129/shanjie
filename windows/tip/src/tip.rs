@@ -192,6 +192,7 @@ unsafe extern "system" fn poll_timer(_hwnd: HWND, _msg: u32, id: usize, _time: u
     );
 }
 
+#[cfg(windows)]
 unsafe extern "system" fn present_timer(_hwnd: HWND, _msg: u32, id: usize, _time: u32) {
     guard::run(
         (),
@@ -220,6 +221,7 @@ unsafe extern "system" fn present_timer(_hwnd: HWND, _msg: u32, id: usize, _time
     );
 }
 
+#[cfg(windows)]
 unsafe extern "system" fn inertia_timer(_hwnd: HWND, _msg: u32, id: usize, _time: u32) {
     guard::run(
         (),
