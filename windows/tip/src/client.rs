@@ -15,55 +15,146 @@
 //!
 //! The host is the only holder of composition state: nothing typed is kept or replayed here. R2: no key or text reaches a log, a file
 //! or an error; the timing file gets numbers only.
+#[cfg(windows)]
 use crate::guard;
+#[cfg(windows)]
 use crate::pipeio::{self, Pipe, ERR_BAD_DATA, ERR_TIMEOUT};
+#[cfg(windows)]
 use crate::poll::{Asked, Late, Seq, POLL_MS};
+#[cfg(windows)]
 use crate::timing::{self, pass};
+#[cfg(windows)]
 use crate::token::{self, Facts};
-use shanjie_win_proto::{self as proto, ClientConfig, ClientMsg, Key, Out, PollResult, ServerMsg};
+#[cfg(windows)]
+use shanjie_win_proto::{self as proto, ClientMsg, Key, PollResult, ServerMsg};
+use shanjie_win_proto::{ClientConfig, Out};
+#[cfg(windows)]
 use std::cell::RefCell;
+#[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
+#[cfg(windows)]
 use std::path::PathBuf;
+#[cfg(windows)]
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+#[cfg(windows)]
 use std::sync::{Mutex, OnceLock};
+#[cfg(windows)]
 use std::time::{Duration, Instant};
-use windows::core::{PCWSTR, PWSTR};
+#[cfg(windows)]
+use windows::core::{PCSTR, PCWSTR, PWSTR};
+#[cfg(windows)]
 use windows::Win32::Foundation::{CloseHandle, LocalFree, ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY, ERROR_SUCCESS, HANDLE, HLOCAL, HWND, WAIT_OBJECT_0};
+#[cfg(windows)]
 use windows::Win32::Globalization::{CompareStringOrdinal, CSTR_EQUAL};
+#[cfg(windows)]
 use windows::Win32::Security::Authorization::{GetSecurityInfo, SE_KERNEL_OBJECT};
+#[cfg(windows)]
 use windows::Win32::Security::{OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, TOKEN_QUERY};
+#[cfg(windows)]
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, SECURITY_IDENTIFICATION,
     SECURITY_SQOS_PRESENT, FILE_FLAGS_AND_ATTRIBUTES,
 };
+#[cfg(windows)]
+use windows::Win32::System::Diagnostics::Debug::OutputDebugStringA;
+#[cfg(windows)]
 use windows::Win32::System::Pipes::{GetNamedPipeServerProcessId, GetNamedPipeServerSessionId, PeekNamedPipe};
+#[cfg(windows)]
 use windows::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
+#[cfg(windows)]
 use windows::Win32::System::Threading::{
     CreateProcessW, DeleteProcThreadAttributeList, GetCurrentProcessId, GetCurrentThreadId, InitializeProcThreadAttributeList, OpenProcess, OpenProcessToken,
     QueryFullProcessImageNameW, UpdateProcThreadAttribute, WaitForSingleObject, CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, DETACHED_PROCESS,
     EXTENDED_STARTUPINFO_PRESENT, LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
     STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW,
 };
+#[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
 
+/// Clamps UI feature flags to safe single-column defaults when `Welcome.build_hash != proto::BUILD_HASH`,
+/// preserving `key_scheme`, `layout`, and `config_gen` so basic composition continues cleanly.
+pub(crate) fn sanitize_mismatched_config(mut cfg: ClientConfig) -> ClientConfig {
+    cfg.candidate_vertical = true;
+    cfg.prediction = false;
+    cfg.english = false;
+    cfg.shift_toggle = false;
+    cfg.browser_first_syllable = false;
+    cfg.abbreviation = false;
+    cfg.cjk_spacing = false;
+    cfg
+}
+
+/// Degrades an `Out` from a mismatched host build into safe single-column vertical form:
+/// caps `candidates` at 9 items, clamps `candidate_selected` into `-1..(candidates.len() as i32)`,
+/// and clears newer UI metadata (`pred_pending`, `english_run_utf16_*`, `active_span_utf16_*`).
+pub(crate) fn sanitize_mismatched_out(out: &mut Out) {
+    out.pred_pending = false;
+    out.english_run_utf16_start = 0;
+    out.english_run_utf16_len = 0;
+    out.active_span_utf16_start = 0;
+    out.active_span_utf16_len = 0;
+    if out.candidate_selected >= 0 || !out.candidates.is_empty() {
+        out.candidate_vertical = 1;
+        out.candidate_columns = 1;
+        out.candidates.truncate(9);
+        if out.candidates.is_empty() {
+            out.candidate_selected = -1;
+        } else {
+            let max_sel = (out.candidates.len() - 1) as i32;
+            out.candidate_selected = out.candidate_selected.clamp(-1, max_sel);
+        }
+    }
+}
+
+/// Evaluates `Welcome.build_hash` against `proto::BUILD_HASH`, returning `(sanitized_or_raw_config, version_mismatch)`.
+pub(crate) fn apply_welcome(build_hash: u64, config: ClientConfig) -> (ClientConfig, bool) {
+    let mismatch = build_hash != shanjie_win_proto::BUILD_HASH;
+    let cfg = if mismatch { sanitize_mismatched_config(config) } else { config };
+    (cfg, mismatch)
+}
+
+#[cfg(windows)]
+const MISMATCH_DIAG: &[u8] = b"shanjie_tip: build_hash mismatch; degrading candidate UI\0";
+
+#[cfg(windows)]
+fn emit_build_mismatch_diag() {
+    timing::diag(timing::EV_BUILD_MISMATCH);
+    // SAFETY: static NUL-terminated ASCII literal with zero paths, user text, or build hashes (R2).
+    unsafe {
+        OutputDebugStringA(PCSTR(MISMATCH_DIAG.as_ptr()));
+    }
+}
+
 /// §5.4's 200 ms deadline. The in-DLL engine measured a per-key p95 of 5.5 ms and a maximum of 12.5 ms (§3.13); 200 ms is far above both.
+#[cfg(windows)]
 const REPLY: Duration = Duration::from_millis(200);
+#[cfg(windows)]
 const IDLE: Duration = Duration::from_secs(60);
 /// How often the idle check runs (the connection closes between 60 and 75 s idle).
+#[cfg(windows)]
 const IDLE_TICK_MS: u32 = 15_000;
+#[cfg(windows)]
 const BREAKER: Duration = Duration::from_secs(10);
+#[cfg(windows)]
 const COOLDOWN: Duration = Duration::from_secs(60);
+#[cfg(windows)]
 const BACKOFF: Duration = Duration::from_secs(10);
+#[cfg(windows)]
 const STILL_MISSING: Duration = Duration::from_secs(15);
 /// `FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE | READ_CONTROL` (§5.5 item 2): exactly what the pipe's DACL grants an
 /// AppContainer. `GENERIC_READ`/`GENERIC_WRITE` would ask for more and make every AppContainer look shut out.
+#[cfg(windows)]
 pub const PIPE_ACCESS: u32 = 0x0000_0001 | 0x0000_0002 | 0x0010_0000 | 0x0002_0000;
 /// §5.5 item 3: the host can identify the client, never act as it.
+#[cfg(windows)]
 pub const PIPE_FLAGS: FILE_FLAGS_AND_ATTRIBUTES = FILE_FLAGS_AND_ATTRIBUTES(FILE_FLAG_OVERLAPPED.0 | SECURITY_SQOS_PRESENT.0 | SECURITY_IDENTIFICATION.0);
+#[cfg(windows)]
 const HOST_EXE: &str = "shanjie-host.exe";
 /// The one fixed argument of the host's command line (§5.2).
+#[cfg(windows)]
 const HOST_FLAG: &str = "--resident";
 
+#[cfg(windows)]
 pub enum Reply {
     /// The host's answer (checked: seq, caret, the candidate window's fields, no control characters; `proto::out_ok`).
     Out(Out),
@@ -73,6 +164,7 @@ pub enum Reply {
 
 // ---- this process ----
 
+#[cfg(windows)]
 struct Me {
     facts: Facts,
     /// The pipe name, NUL-terminated.
@@ -83,6 +175,7 @@ struct Me {
     may_launch: bool,
 }
 
+#[cfg(windows)]
 fn me() -> Option<&'static Me> {
     static ME: OnceLock<Option<Me>> = OnceLock::new();
     ME.get_or_init(|| {
@@ -105,35 +198,45 @@ fn me() -> Option<&'static Me> {
 }
 
 /// Milliseconds since this process first asked (for the process-wide deadlines below, kept in atomics, and for the poll timer of `tip.rs`).
+#[cfg(windows)]
 pub fn now_ms() -> u64 {
     static BASE: OnceLock<Instant> = OnceLock::new();
     BASE.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
 
+#[cfg(windows)]
 fn later(d: Duration) -> u64 {
     now_ms() + d.as_millis() as u64
 }
 
 /// `Refuse { 1 }`: a host of another protocol version; only restarting the app helps (§5.6).
+#[cfg(windows)]
 static PERMANENT: AtomicBool = AtomicBool::new(false);
+#[cfg(windows)]
 static BREAKER_UNTIL: AtomicU64 = AtomicU64::new(0);
+#[cfg(windows)]
 static COOLDOWN_UNTIL: AtomicU64 = AtomicU64::new(0);
+#[cfg(windows)]
 static TIMEOUTS: AtomicU32 = AtomicU32::new(0);
 /// A connection (with its thread timer and thread-local destructor) has existed in this process.
+#[cfg(windows)]
 static ATTEMPTED: AtomicBool = AtomicBool::new(false);
 
 /// Every key passes through: the circuit breaker, the permanent pass-through or the `Refuse { 3 }` cool-down (§5.4). The only
 /// connection state `OnTestKeyDown` looks at.
+#[cfg(windows)]
 pub fn blocked() -> bool {
     let now = now_ms();
     PERMANENT.load(Ordering::Acquire) || now < BREAKER_UNTIL.load(Ordering::Acquire) || now < COOLDOWN_UNTIL.load(Ordering::Acquire)
 }
 
 /// The DLL must stay loaded: a thread timer or a thread-local destructor of this DLL may exist.
+#[cfg(windows)]
 pub fn attempted() -> bool {
     ATTEMPTED.load(Ordering::Acquire)
 }
 
+#[cfg(windows)]
 fn failed(code: u32) {
     timing::diag_value(timing::EV_IO_FAILED, u64::from(code));
     if code == ERR_TIMEOUT {
@@ -146,11 +249,13 @@ fn failed(code: u32) {
     }
 }
 
+#[cfg(windows)]
 fn passed(reason: u64) {
     timing::diag_value(timing::EV_PASS, reason);
 }
 
 /// Any answer but the one wanted (§5.6): the reason is noted and its rule applied.
+#[cfg(windows)]
 fn refused(m: &ServerMsg) {
     TIMEOUTS.store(0, Ordering::Release);
     passed(match m {
@@ -172,6 +277,7 @@ fn refused(m: &ServerMsg) {
 
 // ---- the connection of this thread ----
 
+#[cfg(windows)]
 struct Link {
     pipe: Pipe,
     seq: u64,
@@ -184,8 +290,11 @@ struct Link {
     config: ClientConfig,
     /// The polls and config refreshes of this connection whose answers are still to come after a timeout; gone with the connection.
     late: Late,
+    /// True when `Welcome.build_hash != proto::BUILD_HASH` (old DLL talking to upgraded host, or vice versa).
+    version_mismatch: bool,
 }
 
+#[cfg(windows)]
 impl Drop for Link {
     fn drop(&mut self) {
         if self.timer != 0 {
@@ -197,10 +306,12 @@ impl Drop for Link {
     }
 }
 
+#[cfg(windows)]
 thread_local! {
     static LINK: RefCell<Option<Link>> = const { RefCell::new(None) };
 }
 
+#[cfg(windows)]
 impl Link {
     fn send(&mut self, m: &ClientMsg, deadline: Instant) -> Result<u64, u32> {
         self.seq += 1;
@@ -238,6 +349,7 @@ impl Link {
 }
 
 /// How a key exchange ended without an `Out`.
+#[cfg(windows)]
 enum Step {
     /// The host did not get the key (§5.4: reconnect once, send once more).
     Write(u32),
@@ -249,6 +361,7 @@ enum Step {
 /// Sends `T_GET_CONFIG` on `link` with a 40 ms deadline (`POLL_MS`). Never trips the key circuit breaker.
 /// Returns `true` if the connection remains usable (updated or timed out cleanly before any byte arrived),
 /// or `false` if the stream was cut / malformed / broken and the connection must close.
+#[cfg(windows)]
 fn get_config_on(link: &mut Link) -> bool {
     let deadline = Instant::now() + Duration::from_millis(POLL_MS);
     let note = |code: u32| timing::diag_value(timing::EV_IO_FAILED, u64::from(code));
@@ -261,7 +374,7 @@ fn get_config_on(link: &mut Link) -> bool {
     };
     match link.answer_counted(seq, deadline) {
         Ok(ServerMsg::Config(cfg)) => {
-            link.config = cfg;
+            link.config = if link.version_mismatch { sanitize_mismatched_config(cfg) } else { cfg };
             link.last = Instant::now();
             true
         }
@@ -276,15 +389,19 @@ fn get_config_on(link: &mut Link) -> bool {
     }
 }
 
+#[cfg(windows)]
 fn call(link: &mut Link, ctx: u64, k: Key) -> Result<(Out, bool), Step> {
     let deadline = Instant::now() + REPLY;
     let seq = link.send(&ClientMsg::Key { ctx, key: k, allow_learning: false, left_context: Vec::new() }, deadline).map_err(Step::Write)?;
     let t0 = timing::now_us();
     match link.answer(seq, deadline) {
-        Ok(ServerMsg::Out(o)) => {
+        Ok(ServerMsg::Out(mut o)) => {
             timing::record(timing::EV_WAIT, t0, timing::now_us());
             TIMEOUTS.store(0, Ordering::Release);
             link.last = Instant::now();
+            if link.version_mismatch {
+                sanitize_mismatched_out(&mut o);
+            }
             link.composing = !o.preedit.is_empty();
             let keep = if o.config_gen != link.config.config_gen { get_config_on(link) } else { true };
             Ok((o, keep))
@@ -296,6 +413,7 @@ fn call(link: &mut Link, ctx: u64, k: Key) -> Result<(Out, bool), Step> {
 
 /// One key for `ctx` (this thread's context; its meaning stays inside this connection). `composing`: this instance has a composition
 /// open; then a failed write is not sent again, because the host's state for that composition is gone (§5.6, first row).
+#[cfg(windows)]
 pub fn key(ctx: u64, k: Key, composing: bool) -> Reply {
     if blocked() {
         return Reply::Pass;
@@ -344,6 +462,7 @@ pub fn key(ctx: u64, k: Key, composing: bool) -> Reply {
 /// Refreshes this thread's cached `ClientConfig` from the host if already connected (WIN-W1 §1.2, W1-05).
 /// Called from `OnSetThreadFocus` and `OnSetFocus` when no composition is open. 40 ms timeout; never opens
 /// a new connection, never starts the host, and never trips the key circuit breaker.
+#[cfg(windows)]
 pub fn get_config() {
     if blocked() {
         return;
@@ -362,6 +481,7 @@ pub fn get_config() {
 /// - No byte of the answer within `POLL_MS`: `TimedOut`. The connection stays, the circuit breaker does not count it, the late answer is dropped later.
 /// - The answer cut off part-way, a failed write, a malformed message, a broken pipe, an answer of another type: `Failed`, the connection is closed.
 /// The snapshot's own checks (`proto::snapshot_ok`) are the caller's (`poll::Poller::session`).
+#[cfg(windows)]
 pub fn poll(ctx: u64, acked: u64) -> Asked {
     const NOTHING: Asked = Asked::Idle { pending: false };
     if blocked() {
@@ -379,6 +499,7 @@ pub fn poll(ctx: u64, acked: u64) -> Asked {
     .unwrap_or(NOTHING)
 }
 
+#[cfg(windows)]
 fn poll_on(link: &mut Link, ctx: u64, acked: u64) -> Asked {
     let deadline = Instant::now() + Duration::from_millis(POLL_MS);
     // A poll's failures are noted (event 62) but never counted by the circuit breaker: that is for keys.
@@ -396,7 +517,22 @@ fn poll_on(link: &mut Link, ctx: u64, acked: u64) -> Asked {
                 return Asked::Failed;
             }
             match p.what {
-                PollResult::Snapshot { snap, out } => Asked::Snapshot { snap, out, pending: p.pending },
+                PollResult::Snapshot { snap, mut out } => {
+                    if !proto::snapshot_ok(&out) {
+                        return Asked::Failed;
+                    }
+                    if link.version_mismatch {
+                        // Passive prediction rows are not supported when mismatched; clear candidates
+                        // before sanitizing so poll::session's snapshot_ok check keeps passing.
+                        out.candidates.clear();
+                        out.candidate_first = 0;
+                        out.candidate_total = 0;
+                        out.candidate_columns = 0;
+                        out.candidate_vertical = 0;
+                        sanitize_mismatched_out(&mut out);
+                    }
+                    Asked::Snapshot { snap, out, pending: p.pending }
+                }
                 PollResult::Idle => Asked::Idle { pending: p.pending },
                 PollResult::Running => Asked::Running,
             }
@@ -420,6 +556,7 @@ fn poll_on(link: &mut Link, ctx: u64, acked: u64) -> Asked {
 /// starting the host when the pipe is missing and this process may) as `key` would. `false` means the key must pass through, and
 /// `OnTestKeyDown` must say so itself: in an IMM32 (CUAS) host such as the Run dialog, a key `OnTestKeyDown` claimed reaches the app
 /// as `VK_PROCESSKEY` and is lost when `OnKeyDown` then lets it go (seen in the VM: the passed-through `s` never appeared).
+#[cfg(windows)]
 pub fn ready() -> bool {
     if blocked() {
         return false;
@@ -442,17 +579,20 @@ pub fn ready() -> bool {
 }
 
 /// The key scheme of this thread's live connection (from its `Welcome` or latest `T_CONFIG`), or `None` when not connected.
+#[cfg(windows)]
 #[allow(dead_code)]
 pub fn scheme() -> Option<u8> {
     LINK.try_with(|cell| cell.try_borrow().ok().and_then(|slot| slot.as_ref().map(|l| l.config.key_scheme))).ok().flatten()
 }
 
 /// The latest `ClientConfig` cached on this thread's live connection (for W2–W8 consumers).
+#[cfg(windows)]
 pub fn config() -> Option<ClientConfig> {
     LINK.try_with(|cell| cell.try_borrow().ok().and_then(|slot| slot.as_ref().map(|l| l.config))).ok().flatten()
 }
 
 /// A message without an answer (`Release`, `Reset`); a failed write closes the connection.
+#[cfg(windows)]
 fn tell(m: ClientMsg) {
     let _ = LINK.try_with(|cell| {
         let Ok(mut slot) = cell.try_borrow_mut() else { return };
@@ -473,18 +613,21 @@ fn tell(m: ClientMsg) {
 
 /// This instance's composition in `ctx` ended (focus moved, `Deactivate`, the app ended it, a failed edit): the host drops it if this
 /// connection and `ctx` still own its engine.
+#[cfg(windows)]
 pub fn release(ctx: u64) {
     tell(ClientMsg::Release { ctx });
 }
 
 /// After a caught panic: the host resets whatever this connection owns, and the connection is closed (an exchange may have been cut
 /// in the middle).
+#[cfg(windows)]
 pub fn reset_after_panic() {
     tell(ClientMsg::Reset { ctx: 0 });
     close();
 }
 
 /// `Deactivate`: this thread's connection closes.
+#[cfg(windows)]
 pub fn close() {
     let _ = LINK.try_with(|cell| {
         if let Ok(mut slot) = cell.try_borrow_mut() {
@@ -495,6 +638,7 @@ pub fn close() {
 
 /// The idle check (a thread timer: it runs on this UI thread, from its message loop). It never waits and never runs inside a key's
 /// exchange (the link is borrowed then).
+#[cfg(windows)]
 unsafe extern "system" fn idle_tick(_hwnd: HWND, _msg: u32, id: usize, _time: u32) {
     guard::run(
         (),
@@ -524,12 +668,39 @@ unsafe extern "system" fn idle_tick(_hwnd: HWND, _msg: u32, id: usize, _time: u3
 // ---- connecting ----
 
 /// Opens the pipe exactly as §5.5 items 2 and 3 say (access and impersonation level). The Win32 code on failure.
+#[cfg(windows)]
 pub fn open(name: &[u16]) -> Result<Pipe, u32> {
     // SAFETY: `name` is NUL-terminated.
     let h = unsafe { CreateFileW(PCWSTR(name.as_ptr()), PIPE_ACCESS, FILE_SHARE_MODE(0), None, OPEN_EXISTING, PIPE_FLAGS, None) }.map_err(|e| pipeio::win32(&e))?;
     Pipe::new(h).ok_or(ERR_BAD_DATA)
 }
 
+#[cfg(windows)]
+fn handshake(link: &mut Link, pid: u32, tid: u32) -> bool {
+    let deadline = Instant::now() + REPLY;
+    let hello = ClientMsg::Hello { build_hash: proto::BUILD_HASH, pid, tid, app_id: Vec::new() };
+    match link.send(&hello, deadline).and_then(|seq| link.answer(seq, deadline)) {
+        Ok(ServerMsg::Welcome { build_hash, config }) => {
+            let (cfg, mismatch) = apply_welcome(build_hash, config);
+            link.version_mismatch = mismatch;
+            link.config = cfg;
+            if mismatch {
+                emit_build_mismatch_diag();
+            }
+            true
+        }
+        Ok(m) => {
+            refused(&m);
+            false
+        }
+        Err(e) => {
+            failed(e);
+            false
+        }
+    }
+}
+
+#[cfg(windows)]
 fn connect(me: &Me) -> Option<Link> {
     if !me.may_connect {
         passed(pass::NO_CONNECT);
@@ -555,33 +726,21 @@ fn connect(me: &Me) -> Option<Link> {
         passed(pass::SERVER_CHECK);
         return None;
     }
-    let mut link = Link { pipe, seq: 0, last: Instant::now(), composing: false, timer: 0, config: ClientConfig::default(), late: Late::default() };
-    let deadline = Instant::now() + REPLY;
+    let mut link = Link { pipe, seq: 0, last: Instant::now(), composing: false, timer: 0, config: ClientConfig::default(), late: Late::default(), version_mismatch: false };
     // SAFETY: plain queries.
     let (pid, tid) = unsafe { (GetCurrentProcessId(), GetCurrentThreadId()) };
-    let hello = ClientMsg::Hello { build_hash: proto::BUILD_HASH, pid, tid, app_id: Vec::new() };
-    match link.send(&hello, deadline).and_then(|seq| link.answer(seq, deadline)) {
-        // A build hash that differs is allowed (a development build); the timing file has no event for it (numbers only, §5.8).
-        Ok(ServerMsg::Welcome { config, .. }) => {
-            link.config = config;
-            TIMEOUTS.store(0, Ordering::Release);
-            ATTEMPTED.store(true, Ordering::Release);
-            // SAFETY: a thread timer; its procedure is guarded and this DLL never unloads once `attempted`.
-            link.timer = unsafe { SetTimer(None, 0, IDLE_TICK_MS, Some(idle_tick)) };
-            Some(link)
-        }
-        Ok(m) => {
-            refused(&m);
-            None
-        }
-        Err(e) => {
-            failed(e);
-            None
-        }
+    if !handshake(&mut link, pid, tid) {
+        return None;
     }
+    TIMEOUTS.store(0, Ordering::Release);
+    ATTEMPTED.store(true, Ordering::Release);
+    // SAFETY: a thread timer; its procedure is guarded and this DLL never unloads once `attempted`.
+    link.timer = unsafe { SetTimer(None, 0, IDLE_TICK_MS, Some(idle_tick)) };
+    Some(link)
 }
 
 /// The pipe's owner SID, from the handle alone.
+#[cfg(windows)]
 fn pipe_owner(h: HANDLE) -> Option<Vec<u8>> {
     let mut owner = PSID::default();
     let mut sd = PSECURITY_DESCRIPTOR::default();
@@ -600,6 +759,7 @@ fn pipe_owner(h: HANDLE) -> Option<Vec<u8>> {
 /// (b) outside an AppContainer, the server process's token is this user at exactly Medium, not an AppContainer, not restricted; (c)
 /// its image is the `shanjie-host.exe` beside this DLL, as a supplement. An AppContainer cannot open the server process, so it gets
 /// (a) only: the residual risk §5.5 item 1 accepts.
+#[cfg(windows)]
 fn server_ok(me: &Me, h: HANDLE) -> bool {
     let mut session = u32::MAX;
     // SAFETY: valid out pointer.
@@ -625,6 +785,7 @@ fn server_ok(me: &Me, h: HANDLE) -> bool {
     ok
 }
 
+#[cfg(windows)]
 fn server_token_ok(me: &Me, p: HANDLE) -> bool {
     let mut t = HANDLE::default();
     // SAFETY: valid out pointer; the token is closed below.
@@ -640,6 +801,7 @@ fn server_token_ok(me: &Me, p: HANDLE) -> bool {
 }
 
 /// Win32 path, compared ordinally without case; a path that cannot be read fails.
+#[cfg(windows)]
 fn image_ok(me: &Me, p: HANDLE) -> bool {
     let mut buf = vec![0u16; 32_768];
     let mut n = buf.len() as u32;
@@ -654,6 +816,7 @@ fn image_ok(me: &Me, p: HANDLE) -> bool {
 
 // ---- starting the host (§5.2) ----
 
+#[cfg(windows)]
 struct Launched {
     at: Instant,
     /// The process handle (as a number, so the state can sit in a static) of a start that succeeded.
@@ -661,10 +824,12 @@ struct Launched {
     noted_missing: bool,
 }
 
+#[cfg(windows)]
 static LAUNCH: Mutex<Option<Launched>> = Mutex::new(None);
 
 /// The pipe is not there. Starts the host when this process may, without waiting: this key passes through either way. One start at a
 /// time per process (`try_lock`), at most one per 10 s.
+#[cfg(windows)]
 fn launch(me: &Me) {
     if !me.may_launch {
         passed(pass::NOT_ELIGIBLE);
@@ -702,11 +867,13 @@ fn launch(me: &Me) {
     *g = Some(Launched { at: Instant::now(), process, noted_missing: false });
 }
 
+#[cfg(windows)]
 fn wide_nul(s: &std::ffi::OsStr) -> Vec<u16> {
     s.encode_wide().chain([0]).collect()
 }
 
 /// `SystemRoot=<Windows folder>` and nothing else: no `PATH`, `__COMPAT_LAYER` or `RUST_*` of the host app reaches the host.
+#[cfg(windows)]
 fn minimal_environment() -> Option<Vec<u16>> {
     let mut dir = vec![0u16; 512];
     // SAFETY: `dir` is a live buffer.
@@ -724,6 +891,7 @@ fn minimal_environment() -> Option<Vec<u16>> {
 /// as the working directory, the minimal environment, only an inheritable NUL handle as the three standard handles (the handle list
 /// lets nothing else through), no window, detached, out of the app's job: a job that refuses breakaway makes this fail, and then the
 /// host is not started at all. The process handle on success.
+#[cfg(windows)]
 fn spawn(me: &Me) -> Option<isize> {
     let app = wide_nul(me.host.as_os_str());
     let quote = u16::from(b'"');
@@ -772,7 +940,7 @@ fn spawn(me: &Me) -> Option<isize> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(windows, test))]
 mod tests {
     //! §5.5 item 3 (§5.11 item 10): a test server impersonates a client opened with the production `open`, and the
     //! impersonation level it gets is `SecurityIdentification`.
@@ -891,7 +1059,7 @@ mod tests {
     }
 
     fn link(pipe: Pipe) -> super::Link {
-        super::Link { pipe, seq: 0, last: Instant::now(), composing: true, timer: 0, config: super::ClientConfig::default(), late: super::Late::default() }
+        super::Link { pipe, seq: 0, last: Instant::now(), composing: true, timer: 0, config: super::ClientConfig::default(), late: super::Late::default(), version_mismatch: false }
     }
 
     /// docs/spec/windows-tip.md §5.6: a poll whose answer has not begun to arrive in 40 ms keeps the connection and is not counted by the circuit breaker; its late answer is
@@ -976,5 +1144,155 @@ mod tests {
         let before = super::TIMEOUTS.load(std::sync::atomic::Ordering::Acquire);
         assert!(super::get_config_on(&mut l), "0-byte timeout keeps link alive");
         assert!(super::TIMEOUTS.load(std::sync::atomic::Ordering::Acquire) == before, "circuit breaker not tripped by get_config");
+    }
+
+    #[test]
+    fn handshake_with_mismatched_build_hash_marks_mismatch_and_sanitizes() {
+        use super::{proto, ClientConfig, Key, ServerMsg};
+        let (server, client) = pair("mismatch");
+        let mut l = link(client);
+        let mismatched_hash = proto::BUILD_HASH ^ 0xDEAD_BEEF_CAFE_BABEu64;
+        let raw_cfg = ClientConfig {
+            config_gen: 7,
+            key_scheme: 0,
+            layout: 1,
+            candidate_vertical: false,
+            prediction: true,
+            english: true,
+            ..ClientConfig::default()
+        };
+        server.write_all(&proto::encode_server(1, &ServerMsg::Welcome { build_hash: mismatched_hash, config: raw_cfg }).unwrap(), soon()).expect("welcome written");
+        assert!(super::handshake(&mut l, 100, 200));
+        assert!(l.version_mismatch, "mismatched build_hash must mark version_mismatch");
+        assert!(l.config.candidate_vertical && !l.config.prediction && !l.config.english);
+        assert!(l.config.key_scheme == 0 && l.config.layout == 1 && l.config.config_gen == 7);
+
+        let mut expanded = composition("你", false);
+        expanded.config_gen = 7;
+        expanded.pred_pending = true;
+        expanded.candidate_vertical = 0;
+        expanded.candidate_columns = 3;
+        expanded.candidate_selected = 15;
+        expanded.candidate_total = 27;
+        expanded.candidates = (0..27).map(|i| vec![0x4E00 + i as u16]).collect();
+        expanded.english_run_utf16_len = 1;
+        expanded.active_span_utf16_len = 1;
+        server.write_all(&proto::encode_server(2, &ServerMsg::Out(expanded)).unwrap(), soon()).expect("out written");
+        let Ok((o, keep)) = super::call(&mut l, 7, Key { kind: 1, ch: 's' as u32, modifiers: 0 }) else { panic!("key call") };
+        assert!(keep);
+        assert!(o.candidate_vertical == 1 && o.candidate_columns == 1);
+        assert!(o.candidates.len() == 9 && o.candidate_selected == 8);
+        assert!(!o.pred_pending && o.english_run_utf16_len == 0 && o.active_span_utf16_len == 0);
+    }
+}
+
+#[cfg(test)]
+mod guard_tests {
+    use super::*;
+    use shanjie_win_proto as proto;
+
+    fn sample_out() -> Out {
+        Out {
+            config_gen: 3,
+            ran: true,
+            core_error: false,
+            took_over: false,
+            handled: true,
+            pending: false,
+            pred_pending: true,
+            commit: vec![],
+            preedit: vec![0x4F60, 0x597D],
+            cursor_utf16: 2,
+            candidate_selected: 15,
+            candidate_first: 0,
+            candidate_total: 27,
+            candidate_vertical: 0,
+            candidate_columns: 3,
+            english_run_utf16_start: 0,
+            english_run_utf16_len: 2,
+            active_span_utf16_start: 1,
+            active_span_utf16_len: 1,
+            candidates: (0..27).map(|i| vec![0x4E00 + i as u16]).collect(),
+        }
+    }
+
+    #[test]
+    fn sanitize_mismatched_out_clamps_grid_and_clears_new_fields() {
+        for vertical in [0u8, 2u8] {
+            let mut out = sample_out();
+            out.candidate_vertical = vertical;
+            sanitize_mismatched_out(&mut out);
+            assert_eq!(out.candidate_vertical, 1);
+            assert_eq!(out.candidate_columns, 1);
+            assert_eq!(out.candidates.len(), 9);
+            assert_eq!(out.candidate_selected, 8);
+            assert!(!out.pred_pending);
+            assert_eq!(out.english_run_utf16_len, 0);
+            assert_eq!(out.active_span_utf16_len, 0);
+        }
+
+        // Passive prediction row (-1 selection, non-empty candidates) is also clamped safely.
+        let mut pred = sample_out();
+        pred.candidate_selected = -1;
+        pred.candidates = (0..12).map(|i| vec![0x4E00 + i as u16]).collect();
+        sanitize_mismatched_out(&mut pred);
+        assert_eq!(pred.candidate_vertical, 1);
+        assert_eq!(pred.candidate_columns, 1);
+        assert_eq!(pred.candidates.len(), 9);
+        assert_eq!(pred.candidate_selected, -1);
+        assert!(!pred.pred_pending);
+        assert_eq!(pred.english_run_utf16_len, 0);
+        assert_eq!(pred.active_span_utf16_len, 0);
+    }
+
+    #[test]
+    fn sanitize_mismatched_config_clamps_ui_flags_and_preserves_composition_fields() {
+        let cfg = ClientConfig {
+            config_gen: 42,
+            key_scheme: 0,
+            layout: 1,
+            candidate_vertical: false,
+            prediction: true,
+            english: true,
+            shift_toggle: true,
+            browser_first_syllable: true,
+            abbreviation: true,
+            cjk_spacing: true,
+            ..ClientConfig::default()
+        };
+        let sanitized = sanitize_mismatched_config(cfg);
+        assert!(sanitized.candidate_vertical);
+        assert!(!sanitized.prediction);
+        assert!(!sanitized.english);
+        assert!(!sanitized.shift_toggle);
+        assert!(!sanitized.browser_first_syllable);
+        assert!(!sanitized.abbreviation);
+        assert!(!sanitized.cjk_spacing);
+        assert_eq!(sanitized.key_scheme, 0);
+        assert_eq!(sanitized.layout, 1);
+        assert_eq!(sanitized.config_gen, 42);
+    }
+
+    #[test]
+    fn apply_welcome_detects_mismatch_and_sanitizes_config() {
+        let cfg = ClientConfig {
+            config_gen: 9,
+            key_scheme: 0,
+            layout: 1,
+            candidate_vertical: false,
+            prediction: true,
+            ..ClientConfig::default()
+        };
+        let (matched_cfg, matched_flag) = apply_welcome(proto::BUILD_HASH, cfg);
+        assert!(!matched_flag);
+        assert!(matched_cfg == cfg);
+
+        let (mismatched_cfg, mismatch_flag) = apply_welcome(proto::BUILD_HASH ^ 1, cfg);
+        assert!(mismatch_flag);
+        assert!(mismatched_cfg.candidate_vertical);
+        assert!(!mismatched_cfg.prediction);
+        assert_eq!(mismatched_cfg.key_scheme, 0);
+        assert_eq!(mismatched_cfg.layout, 1);
+        assert_eq!(mismatched_cfg.config_gen, 9);
     }
 }

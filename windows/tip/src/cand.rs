@@ -12,60 +12,108 @@
 //! text rectangle inside one), under `guard::run` (a panic must not leave the window procedure). The Direct2D and DirectWrite factories are
 //! one pair per process, made on a background thread by the first key the TIP eats (`prewarm`; every GUI process loads the TIP, most never type). The render target is a
 //! software one (no GPU driver loaded into every app, no device loss) and is made again for each drawing.
+#[cfg(windows)]
 use crate::candlayout::{self, Metrics, Rect};
+#[cfg(windows)]
 use crate::dll;
+#[cfg(windows)]
 use crate::guard;
+#[cfg(windows)]
 use crate::timing;
+#[cfg(windows)]
 use shanjie_win_proto::Out;
+#[cfg(windows)]
 use std::ffi::c_void;
+#[cfg(windows)]
 use std::sync::atomic::{AtomicBool, AtomicI8, Ordering};
+#[cfg(windows)]
 use std::sync::{Mutex, Once, PoisonError};
+#[cfg(windows)]
 use std::cell::RefCell;
+#[cfg(windows)]
 use windows::core::{w, BOOL, PCWSTR};
+#[cfg(windows)]
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+#[cfg(windows)]
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F};
+#[cfg(windows)]
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Factory, ID2D1SolidColorBrush, D2D1_DEBUG_LEVEL_NONE, D2D1_DRAW_TEXT_OPTIONS, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
     D2D1_FACTORY_OPTIONS, D2D1_FACTORY_TYPE_MULTI_THREADED, D2D1_FEATURE_LEVEL_DEFAULT, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_RENDER_TARGET_USAGE_NONE,
     D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
+#[cfg(windows)]
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_NORMAL,
     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_METRICS, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
 };
+#[cfg(windows)]
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+#[cfg(windows)]
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetMonitorInfoW, MonitorFromRect, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION,
     DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
+#[cfg(windows)]
 use windows::Win32::System::Com::CoTaskMemFree;
+#[cfg(windows)]
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+#[cfg(windows)]
 use windows::Win32::System::Threading::GetCurrentThreadId;
+#[cfg(windows)]
 use windows::Win32::UI::Accessibility::NotifyWinEvent;
+#[cfg(windows)]
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
+#[cfg(windows)]
 use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
+#[cfg(windows)]
 use windows::Win32::UI::TextServices::{ITfContext, ITfInputScope, GUID_PROP_INPUTSCOPE, IS_PASSWORD, InputScope};
+#[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetAncestor, GetWindowThreadProcessId, IsWindow, KillTimer, RegisterClassExW, SetTimer, SetWindowPos, ShowWindow, UpdateLayeredWindow,
     EVENT_OBJECT_IME_CHANGE, EVENT_OBJECT_IME_HIDE, EVENT_OBJECT_IME_SHOW, GA_ROOT, MA_NOACTIVATE, OBJID_CLIENT, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOREDRAW, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
     HWND_TOPMOST, ULW_ALPHA, USER_TIMER_MINIMUM, WM_MOUSEACTIVATE, WM_NCDESTROY, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_POPUP,
 };
+#[cfg(windows)]
 use windows_core::Interface;
+
+/// Maximum rows shown in the single-column candidate window (digits 1–9).
+pub(crate) const MAX_VISIBLE_ROWS: usize = 9;
+
+/// Single UTF-16 digit shortcut label (`'1'`..`'9'`) for candidate index `0..9`,
+/// or `None` for `idx >= 9` so indices beyond 9 never overflow ASCII into `':'`..`'K'`.
+pub(crate) fn candidate_digit_label(idx: usize) -> Option<[u16; 1]> {
+    (idx < MAX_VISIBLE_ROWS).then(|| [u16::from(b'1') + idx as u16])
+}
+
+/// Bounds a single-column candidate list to at most `MAX_VISIBLE_ROWS` rows and clamps `selected` into `0..count`.
+pub(crate) fn visible_bounds(len: usize, selected: usize) -> Option<(usize, usize)> {
+    let count = len.min(MAX_VISIBLE_ROWS);
+    if count == 0 {
+        return None;
+    }
+    Some((count, selected.min(count - 1)))
+}
 
 // ---- sizes and colours (docs/spec/windows-tip.md §4.3) ----
 
 /// The window class: the acceptance run finds the window by this name.
+#[cfg(windows)]
 const CLASS_NAME: PCWSTR = w!("ShanjieDevCandidate");
 /// The font: the system UI font of Traditional Chinese Windows, taken from the system collection only (no font file loader, no path, no variable).
+#[cfg(windows)]
 const FONT: PCWSTR = w!("Microsoft JhengHei UI");
+#[cfg(windows)]
 const LOCALE: PCWSTR = w!("zh-TW");
 /// A text wider than the window is cut at a character with an ellipsis.
+#[cfg(windows)]
 const TRIM: DWRITE_TRIMMING = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 };
 
 /// Window, border, selected row, selection bar, candidate text, number (and the number on the selected row). 24-bit values of Microsoft Zhuyin's
 /// candidate window in the test VM (Notepad, 100 %, docs/spec/windows-tip.md §4.3 "顏色（24 位元）"); the RGB565 readings of §4.3 had a colour cast
 /// (white with a pink tint, dark grey with a green one) that the real neutral greys do not have.
+#[cfg(windows)]
 struct Theme {
     window: u32,
     border: u32,
@@ -76,34 +124,42 @@ struct Theme {
     number_selected: u32,
 }
 
+#[cfg(windows)]
 const LIGHT: Theme = Theme { window: 0xF9F9F9, border: 0xEAEAEA, selected: 0xF0F0F0, bar: 0x0067C0, text: 0x1A1A1A, number: 0x5F5F5F, number_selected: 0x5B5B5B };
+#[cfg(windows)]
 const DARK: Theme = Theme { window: 0x2C2C2C, border: 0x1F1F1F, selected: 0x383838, bar: 0x4CC2FF, text: 0xFFFFFF, number: 0xCFCFCF, number_selected: 0xD2D2D2 };
 
+#[cfg(windows)]
 fn color(rgb: u32) -> D2D1_COLOR_F {
     let c = |shift: u32| ((rgb >> shift) & 0xFF) as f32 / 255.0;
     D2D1_COLOR_F { r: c(16), g: c(8), b: c(0), a: 1.0 }
 }
 
+#[cfg(windows)]
 fn rect_f(r: Rect) -> D2D_RECT_F {
     D2D_RECT_F { left: r.left as f32, top: r.top as f32, right: r.right as f32, bottom: r.bottom as f32 }
 }
 
 /// The point `DrawTextLayout` wants is a `windows_numerics::Vector2`: two `f32`, `repr(C)`, X then Y. The `windows` crate does not re-export that type, and naming it
 /// would add a dependency edge to the lock, so the value is made from its layout; the target type is inferred from the call, and `transmute` checks the size.
+#[cfg(windows)]
 fn origin<T>(x: f32, y: f32) -> T {
     const { assert!(std::mem::size_of::<T>() == 8) };
     // SAFETY: `T` is that vector type at every call site (the parameter of `DrawTextLayout`); eight bytes of two floats, no padding, no invalid values.
     unsafe { std::mem::transmute_copy(&[x, y]) }
 }
 
+#[cfg(windows)]
 fn rounded(r: Rect, radius: i32) -> D2D1_ROUNDED_RECT {
     D2D1_ROUNDED_RECT { rect: rect_f(r), radiusX: radius.max(0) as f32, radiusY: radius.max(0) as f32 }
 }
 
 /// `AppsUseLightTheme` of `HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize`: -1 not read yet, 0 dark, 1 light. Read when the first
 /// window is drawn and again after the next `WM_SETTINGCHANGE` of `ImmersiveColorSet`; a key that cannot be read (a sandboxed app) is light.
+#[cfg(windows)]
 static LIGHT_THEME: AtomicI8 = AtomicI8::new(-1);
 
+#[cfg(windows)]
 fn light_theme() -> bool {
     match LIGHT_THEME.load(Ordering::Relaxed) {
         -1 => {
@@ -132,6 +188,7 @@ fn light_theme() -> bool {
 // ---- what the key handler hands over ----
 
 /// One update of the window, built inside the edit session (`capture`) and drawn after it. No `Debug`: it holds candidate text.
+#[cfg(windows)]
 pub struct Show {
     /// The composition's text rectangle, in the screen coordinates `ITfContextView::GetTextExt` gave.
     pub rect: RECT,
@@ -145,8 +202,10 @@ pub struct Show {
 
 /// Read inside the edit session of the key: the rectangle of the composition, its view's window and the candidates of `out`. `None` when there
 /// is nothing to draw: the context is a password field (input scope `IS_PASSWORD`), the rectangle cannot be read, or the answer has no window.
+#[cfg(windows)]
 pub fn capture(ec: u32, ctx: &ITfContext, composition: &windows::Win32::UI::TextServices::ITfComposition, out: &Out, t_out: u64) -> Option<Show> {
     let selected = usize::try_from(out.candidate_selected).ok()?;
+    let (count, selected) = visible_bounds(out.candidates.len(), selected)?;
     // SAFETY: live interfaces; the out parameters are locals.
     unsafe {
         let range = composition.GetRange().ok()?;
@@ -158,7 +217,7 @@ pub fn capture(ec: u32, ctx: &ITfContext, composition: &windows::Win32::UI::Text
         let mut clipped = BOOL(0);
         view.GetTextExt(ec, &range, &mut rect, &mut clipped).ok()?;
         let owner = view.GetWnd().unwrap_or_default();
-        Some(Show { rect, owner, items: out.candidates.clone(), selected, t_out })
+        Some(Show { rect, owner, items: out.candidates[..count].to_vec(), selected, t_out })
     }
 }
 
@@ -166,6 +225,7 @@ pub fn capture(ec: u32, ctx: &ITfContext, composition: &windows::Win32::UI::Text
 ///
 /// # Safety
 /// `ec` is the cookie of the running edit session and `range` belongs to `ctx`.
+#[cfg(windows)]
 unsafe fn is_password(ec: u32, ctx: &ITfContext, range: &windows::Win32::UI::TextServices::ITfRange) -> bool {
     // SAFETY: caller contract; `scopes` is CoTaskMem memory of the scope list, freed once after the read.
     unsafe {
@@ -186,38 +246,48 @@ unsafe fn is_password(ec: u32, ctx: &ITfContext, range: &windows::Win32::UI::Tex
 
 // ---- the window of this thread ----
 
+#[cfg(windows)]
 struct State {
     hwnd: HWND,
     owner: HWND,
     shown: bool,
 }
 
+#[cfg(windows)]
 thread_local! {
     static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
 }
 
+#[cfg(windows)]
 static CLASS: Once = Once::new();
+#[cfg(windows)]
 static CLASS_OK: AtomicBool = AtomicBool::new(false);
 /// The first window of the process has been made (event 67 is written once).
+#[cfg(windows)]
 static FIRST_DONE: AtomicBool = AtomicBool::new(false);
 /// The timer of a hide asked for from inside an edit session (`hide_later`).
+#[cfg(windows)]
 const HIDE_TIMER: usize = 1;
 
 /// The class has been registered (or the attempt failed): the DLL has a window procedure that windows may still use, so it must not unload.
+#[cfg(windows)]
 pub fn attempted() -> bool {
     CLASS.is_completed()
 }
 
 /// A window of this thread that still exists.
+#[cfg(windows)]
 fn mine(h: HWND) -> bool {
     // SAFETY: plain queries on a handle that may be stale; both calls fail cleanly on one.
     unsafe { !h.0.is_null() && IsWindow(Some(h)).as_bool() && GetWindowThreadProcessId(h, None) == GetCurrentThreadId() }
 }
 
+#[cfg(windows)]
 fn state() -> Option<(HWND, HWND, bool)> {
     STATE.with(|s| s.try_borrow().ok().and_then(|g| g.as_ref().map(|st| (st.hwnd, st.owner, st.shown))))
 }
 
+#[cfg(windows)]
 fn set_shown(shown: bool) {
     STATE.with(|s| {
         if let Ok(mut g) = s.try_borrow_mut() {
@@ -229,6 +299,7 @@ fn set_shown(shown: bool) {
 }
 
 /// Takes the window out of `STATE` and destroys it (state first: `DestroyWindow` sends `WM_NCDESTROY` to the procedure, which touches `STATE`).
+#[cfg(windows)]
 fn destroy_window() {
     let taken = STATE.with(|s| s.try_borrow_mut().ok().and_then(|mut g| g.take()));
     if let Some(st) = taken {
@@ -244,6 +315,7 @@ fn destroy_window() {
 
 /// The owner of the window: the view's window, else the root of the focus window, each only when it belongs to this thread (an owner of
 /// another thread would tie input queues together, and one of another process is out of reach for a Medium window); else none.
+#[cfg(windows)]
 fn pick_owner(hint: HWND) -> HWND {
     let root = |h: HWND| -> HWND {
         if h.0.is_null() {
@@ -267,8 +339,10 @@ fn pick_owner(hint: HWND) -> HWND {
 
 /// Per-Monitor V2 awareness for this thread while it lives, the previous context put back on every path (a panic included). The DLL declares
 /// no awareness of its own (the host app's choice stands); the window and the monitor queries need the real pixels.
+#[cfg(windows)]
 struct DpiScope(DPI_AWARENESS_CONTEXT);
 
+#[cfg(windows)]
 impl DpiScope {
     fn enter() -> Self {
         // SAFETY: no preconditions; returns the previous context (null on failure).
@@ -276,6 +350,7 @@ impl DpiScope {
     }
 }
 
+#[cfg(windows)]
 impl Drop for DpiScope {
     fn drop(&mut self) {
         if !self.0 .0.is_null() {
@@ -285,6 +360,7 @@ impl Drop for DpiScope {
     }
 }
 
+#[cfg(windows)]
 fn register_class() -> bool {
     CLASS.call_once(|| {
         let wc = WNDCLASSEXW {
@@ -302,6 +378,7 @@ fn register_class() -> bool {
 
 /// Only what the window uses: it takes no activation, forgets its handle when it is destroyed (with its owner, the system destroys it too), hides on
 /// the timer of `hide_later` and re-reads the colour theme when Windows says the colours changed. No message carries a pointer of ours.
+#[cfg(windows)]
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     guard::run(
         LRESULT(0),
@@ -341,6 +418,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
 }
 
 /// `lparam` of `WM_SETTINGCHANGE` is a string pointer or null: it is read for at most 32 units, up to the first NUL, and compared with the name.
+#[cfg(windows)]
 fn is_immersive_color_set(lparam: LPARAM) -> bool {
     const NAME: [u16; 17] = utf16(*b"ImmersiveColorSet");
     let p = lparam.0 as *const u16;
@@ -357,6 +435,7 @@ fn is_immersive_color_set(lparam: LPARAM) -> bool {
     unsafe { *p.add(NAME.len()) == 0 }
 }
 
+#[cfg(windows)]
 const fn utf16<const N: usize>(s: [u8; N]) -> [u16; N] {
     let mut o = [0u16; N];
     let mut i = 0;
@@ -369,14 +448,17 @@ const fn utf16<const N: usize>(s: [u8; N]) -> [u16; N] {
 
 // ---- the process's factories ----
 
+#[cfg(windows)]
 struct Factories {
     d2d: ID2D1Factory,
     dw: IDWriteFactory,
 }
 
+#[cfg(windows)]
 static FACTORIES: Mutex<Option<Factories>> = Mutex::new(None);
 
 /// One pair per process, made by `prewarm` (or by the first window if that has not run yet); a failed attempt is made again by the next caller.
+#[cfg(windows)]
 fn factories() -> Option<(ID2D1Factory, IDWriteFactory)> {
     let mut g = FACTORIES.lock().unwrap_or_else(PoisonError::into_inner);
     if g.is_none() {
@@ -394,6 +476,7 @@ fn factories() -> Option<(ID2D1Factory, IDWriteFactory)> {
 
 // ---- warming up ----
 
+#[cfg(windows)]
 static PREWARM: Once = Once::new();
 
 /// Started by the first key the TIP eats (once per process, on a background thread). That key went through a connection to the host, so
@@ -401,6 +484,7 @@ static PREWARM: Once = Once::new();
 /// path that runs before a connection was attempted (for example `ActivateEx`). It makes the factories and has DirectWrite load the system
 /// font collection and the UI font once, so the first window does not pay for it on the key that opens it. Only fixed text is laid out here;
 /// nothing of the user's.
+#[cfg(windows)]
 pub fn prewarm() {
     PREWARM.call_once(|| {
         let _ = std::thread::Builder::new().name("shanjie-cand-warm".into()).spawn(|| {
@@ -409,6 +493,7 @@ pub fn prewarm() {
     });
 }
 
+#[cfg(windows)]
 fn warm() {
     const SAMPLE: [u16; 5] = [0x7684, 0x4E00, 0x662F, 0x6E2C, 0x8A66]; // 的一是測試, fixed text
     let Some((_, dw)) = factories() else { return };
@@ -423,6 +508,7 @@ fn warm() {
 // ---- drawing ----
 
 /// The two text formats of one size pair, made once per UI thread and reused by every update (a format holds no text).
+#[cfg(windows)]
 struct Formats {
     text_px: i32,
     number_px: i32,
@@ -430,10 +516,12 @@ struct Formats {
     number: IDWriteTextFormat,
 }
 
+#[cfg(windows)]
 thread_local! {
     static FORMATS: RefCell<Option<Formats>> = const { RefCell::new(None) };
 }
 
+#[cfg(windows)]
 fn formats(dw: &IDWriteFactory, m: &Metrics) -> Option<(IDWriteTextFormat, IDWriteTextFormat)> {
     FORMATS.with(|c| {
         let mut c = c.borrow_mut();
@@ -446,6 +534,7 @@ fn formats(dw: &IDWriteFactory, m: &Metrics) -> Option<(IDWriteTextFormat, IDWri
 }
 
 /// A 32 bpp top-down DIB selected into a memory DC; released (the bitmap is deleted) when it goes out of scope, so no candidate pixel outlives one update.
+#[cfg(windows)]
 struct Frame {
     dc: HDC,
     bitmap: HBITMAP,
@@ -454,6 +543,7 @@ struct Frame {
     h: i32,
 }
 
+#[cfg(windows)]
 impl Frame {
     fn new(w: i32, h: i32) -> Option<Self> {
         if w <= 0 || h <= 0 {
@@ -488,6 +578,7 @@ impl Frame {
     }
 }
 
+#[cfg(windows)]
 impl Drop for Frame {
     fn drop(&mut self) {
         // SAFETY: the DC and bitmap made in `new`, released once, the old bitmap selected back first.
@@ -499,6 +590,7 @@ impl Drop for Frame {
     }
 }
 
+#[cfg(windows)]
 fn format(dw: &IDWriteFactory, px: i32) -> Option<IDWriteTextFormat> {
     // SAFETY: plain DirectWrite calls with live arguments; the size is in device-independent pixels, which the render target makes equal to pixels.
     unsafe {
@@ -512,6 +604,7 @@ fn format(dw: &IDWriteFactory, px: i32) -> Option<IDWriteTextFormat> {
     }
 }
 
+#[cfg(windows)]
 fn layout(dw: &IDWriteFactory, text: &[u16], f: &IDWriteTextFormat, max_w: i32, max_h: i32) -> Option<IDWriteTextLayout> {
     // SAFETY: plain call with live arguments.
     unsafe { dw.CreateTextLayout(text, f, max_w.max(0) as f32, max_h.max(0) as f32).ok() }
@@ -519,12 +612,15 @@ fn layout(dw: &IDWriteFactory, text: &[u16], f: &IDWriteTextFormat, max_w: i32, 
 
 /// Lays the texts out (the widest sets the window's width), then draws the window: border, background, the selected row's block and bar, the
 /// numbers 1 to 9 and the texts. `work_w` is the width of the monitor's work area.
+#[cfg(windows)]
 fn draw(d2d: &ID2D1Factory, dw: &IDWriteFactory, m: &Metrics, items: &[Vec<u16>], selected: usize, light: bool, work_w: i32) -> Option<Frame> {
+    let (count, selected) = visible_bounds(items.len(), selected)?;
+    let visible = &items[..count];
     let theme = if light { &LIGHT } else { &DARK };
     let (text_format, number_format) = formats(dw, m)?;
     // The most a text may take is what a window of half the work area leaves it; the layouts trim there.
     let cap = m.text_width(work_w / 2);
-    let layouts: Vec<IDWriteTextLayout> = items.iter().map(|t| layout(dw, t, &text_format, cap, m.row)).collect::<Option<_>>()?;
+    let layouts: Vec<IDWriteTextLayout> = visible.iter().map(|t| layout(dw, t, &text_format, cap, m.row)).collect::<Option<_>>()?;
     let mut widest = 0i32;
     for l in &layouts {
         let mut tm = DWRITE_TEXT_METRICS::default();
@@ -533,7 +629,7 @@ fn draw(d2d: &ID2D1Factory, dw: &IDWriteFactory, m: &Metrics, items: &[Vec<u16>]
         widest = widest.max(tm.widthIncludingTrailingWhitespace.ceil() as i32);
     }
     let width = m.width(widest, work_w);
-    let height = m.height(items.len());
+    let height = m.height(visible.len());
     let frame = Frame::new(width, height)?;
     let props = D2D1_RENDER_TARGET_PROPERTIES {
         r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
@@ -571,10 +667,11 @@ fn draw(d2d: &ID2D1Factory, dw: &IDWriteFactory, m: &Metrics, items: &[Vec<u16>]
                 rt.FillRoundedRectangle(&rounded(bar, m.bar_w / 2), &brush);
             }
             let top = m.row_top(i) as f32;
-            let digit = [u16::from(b'1') + i as u16];
-            if let Some(n) = layout(dw, &digit, &number_format, m.text_x - m.number_x, m.row) {
-                brush.SetColor(&color(if on { theme.number_selected } else { theme.number }));
-                rt.DrawTextLayout(origin((block.left + m.number_x) as f32, top), &n, &brush, opts);
+            if let Some(digit) = candidate_digit_label(i) {
+                if let Some(n) = layout(dw, &digit, &number_format, m.text_x - m.number_x, m.row) {
+                    brush.SetColor(&color(if on { theme.number_selected } else { theme.number }));
+                    rt.DrawTextLayout(origin((block.left + m.number_x) as f32, top), &n, &brush, opts);
+                }
             }
             brush.SetColor(&color(theme.text));
             rt.DrawTextLayout(origin((block.left + m.text_x) as f32, top), l, &brush, opts);
@@ -585,6 +682,7 @@ fn draw(d2d: &ID2D1Factory, dw: &IDWriteFactory, m: &Metrics, items: &[Vec<u16>]
 }
 
 /// Hands `frame` to the layered window at (`x`, `y`).
+#[cfg(windows)]
 fn present(hwnd: HWND, frame: &Frame, x: i32, y: i32) -> bool {
     let dst = POINT { x, y };
     let size = SIZE { cx: frame.w, cy: frame.h };
@@ -596,6 +694,7 @@ fn present(hwnd: HWND, frame: &Frame, x: i32, y: i32) -> bool {
 
 // ---- show and hide ----
 
+#[cfg(windows)]
 fn announce(hwnd: HWND, event: u32) {
     // SAFETY: a plain notification for a window of this thread (the light dismiss of the Microsoft IME guidelines); no text goes with it.
     unsafe { NotifyWinEvent(event, hwnd, OBJID_CLIENT.0, 0) };
@@ -603,6 +702,7 @@ fn announce(hwnd: HWND, event: u32) {
 
 /// Makes or finds this thread's window for `owner`; one with another owner is destroyed first (an owner cannot be changed later). New windows
 /// start at (`x`, `y`), 1 x 1, hidden, so their DPI is the DPI of the monitor they will open on.
+#[cfg(windows)]
 fn ensure_window(owner: HWND, x: i32, y: i32) -> Option<HWND> {
     if let Some((h, o, _)) = state() {
         if mine(h) && o == owner {
@@ -625,6 +725,7 @@ fn ensure_window(owner: HWND, x: i32, y: i32) -> Option<HWND> {
 }
 
 /// Draws `v` and shows the window (or moves and redraws it). Any failure leaves no window; the keys still work.
+#[cfg(windows)]
 pub fn show(v: Show) {
     // A window that cannot be redrawn is hidden, so it never keeps the rows of an earlier page while the core is on a new one.
     if !guard::run(false, || show_inner(v), hide_now) {
@@ -632,6 +733,7 @@ pub fn show(v: Show) {
     }
 }
 
+#[cfg(windows)]
 fn show_inner(v: Show) -> bool {
     // A hide asked for inside an edit session must not take the new content down.
     if let Some((h, _, _)) = state() {
@@ -688,10 +790,12 @@ fn show_inner(v: Show) -> bool {
 }
 
 /// Hides the window and empties its surface.
+#[cfg(windows)]
 pub fn hide() {
     guard::run((), hide_now, || {})
 }
 
+#[cfg(windows)]
 fn hide_now() {
     let Some((h, _, shown)) = state() else { return };
     if !shown || !mine(h) {
@@ -709,6 +813,7 @@ fn hide_now() {
     announce(h, EVENT_OBJECT_IME_HIDE);
 }
 
+#[cfg(windows)]
 fn present_blank(h: HWND, blank: &Frame) -> bool {
     let size = SIZE { cx: blank.w, cy: blank.h };
     let src = POINT { x: 0, y: 0 };
@@ -719,6 +824,7 @@ fn present_blank(h: HWND, blank: &Frame) -> bool {
 
 /// A hide for a place that runs inside an edit session (`OnCompositionTerminated`): the window is not touched there; a timer of the window itself
 /// hides it a few milliseconds later, from the message loop.
+#[cfg(windows)]
 pub fn hide_later() {
     if let Some((h, _, true)) = state() {
         if mine(h) {
@@ -731,6 +837,7 @@ pub fn hide_later() {
 }
 
 /// The text service is deactivated: hide and destroy this thread's window.
+#[cfg(windows)]
 pub fn destroy() {
     guard::run((), || {
         hide_now();
@@ -739,7 +846,32 @@ pub fn destroy() {
 }
 
 /// For the R2 test: this thread's window, if it exists.
-#[cfg(test)]
+#[cfg(all(windows, test))]
 pub fn window_for_test() -> Option<(HWND, bool)> {
     state().map(|(h, _, s)| (h, s))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn digit_label_is_bounded_to_1_through_9() {
+        for idx in 0..=8 {
+            let expected = [u16::from(b'1') + idx as u16];
+            assert_eq!(candidate_digit_label(idx), Some(expected));
+        }
+        for idx in 9..=30 {
+            assert_eq!(candidate_digit_label(idx), None, "idx {idx} must not overflow ASCII");
+        }
+        assert_eq!(candidate_digit_label(usize::MAX), None);
+    }
+
+    #[test]
+    fn visible_bounds_caps_rows_and_clamps_selection() {
+        assert_eq!(visible_bounds(0, 0), None);
+        assert_eq!(visible_bounds(5, 2), Some((5, 2)));
+        assert_eq!(visible_bounds(5, 10), Some((5, 4)));
+        assert_eq!(visible_bounds(27, 15), Some((9, 8)));
+    }
 }
