@@ -476,7 +476,7 @@ jobs:
   # The Windows installer (windows/installer/shanjie.wxs, windows/installer-ca): the release-identity tests, the binaries, three MSIs and
   # scripts/windows/check-msi.ps1 on the shipped one. A ships; T (A plus a deferred action that fails on WIXFAILWHENDEFERRED=1) and C (version
   # N+1, binaries built again with another SHANJIE_BUILD_ID so their bytes differ) are for the VM acceptance runs only. The check must also fail
-  # on five broken copies of A and on T, each at the place broken. Skipped exactly when `core` is. The two signing steps are empty: certificates
+  # on twelve broken copies of A and on T, each at the place broken. Skipped exactly when `core` is. The two signing steps are empty: certificates
   # live only in the release workflow's protected environment, never in pull_request CI.
   windows-msi:
     needs: changes
@@ -552,7 +552,7 @@ jobs:
 
       # Each broken copy changes one place of A's source (the text to change must occur exactly once) and is built without ICE validation
       # (light -sval; never for a package). check-msi.ps1 must fail on it, name the place (the marker), and every failure it adds beyond
-      # A's own must be in that place's area. T must fail on its extra action. Runs even when "Check A" failed, so one run shows both.
+      # A's own must be in that place's expected area(s). T must fail on its extra action. Runs even when "Check A" failed, so one run shows both.
       - name: The check fails on the broken copies and on T
         if: ${{ !cancelled() && steps.msis.outcome == 'success' }}
         run: |
@@ -575,8 +575,23 @@ jobs:
                With = '<InstallUISequence><Custom Action="StartHost" After="ExecuteAction">NOT Installed</Custom></InstallUISequence><UI Id="ShanjieDialogs">' },
             @{ Name = 'register-ignores-failure'; Area = 'FAIL [CustomAction Register]'; Marker = 'Return is ignore'
                Find = '/s &quot;[#FTipDll]&quot;" Execute="deferred" Impersonate="no" Return="check" />'; With = '/s &quot;[#FTipDll]&quot;" Execute="deferred" Impersonate="no" Return="ignore" />' },
-            @{ Name = 'missing-settings'; Area = 'FAIL [Files]'; Marker = 'missing shanjie-settings.exe'
-               Find = '<Component Id="CSettings" Directory="InstallDir" Guid="*"><File Id="FSettings" Source="$(var.Bin)\shanjie-settings.exe" KeyPath="yes" /></Component>'; With = '' }
+            @{ Name = 'missing-settings'; Areas = @('FAIL [Files]', 'FAIL [Shortcut]'); Marker = 'missing shanjie-settings.exe'
+               Find = '<Component Id="CSettings" Directory="InstallDir" Guid="*"><File Id="FSettings" Source="$(var.Bin)\shanjie-settings.exe" KeyPath="yes"><Shortcut Id="StartMenuSettings" Directory="ProgramMenuFolder" Name="善解輸入法設定" WorkingDirectory="InstallDir" Advertise="no" /></File></Component>'; With = '' },
+            @{ Name = 'missing-shortcut'; Area = 'FAIL [Shortcut]'; Marker = 'expected 1 Shortcut'
+               Find = '<Shortcut Id="StartMenuSettings" Directory="ProgramMenuFolder" Name="善解輸入法設定" WorkingDirectory="InstallDir" Advertise="no" />'; With = '' },
+            @{ Name = 'shortcut-arguments'; Area = 'FAIL [Shortcut]'; Marker = "unexpected attribute 'Arguments'"
+               Find = 'Name="善解輸入法設定" WorkingDirectory="InstallDir" Advertise="no" />'
+               With = 'Name="善解輸入法設定" WorkingDirectory="InstallDir" Advertise="no" Arguments="--bad" />' },
+            @{ Name = 'shortcut-advertised'; Area = 'FAIL [Shortcut]'; Marker = "Advertise is 'yes'"
+               Find = 'Name="善解輸入法設定" WorkingDirectory="InstallDir" Advertise="no" />'
+               With = 'Name="善解輸入法設定" WorkingDirectory="InstallDir" Advertise="yes" />' },
+            @{ Name = 'program-menu-override'; Area = 'FAIL [Directory]'; Marker = "Directory 'ProgramMenuFolder' has Name 'Shanjie'"
+               Find = '<Directory Id="ProgramMenuFolder" />'; With = '<Directory Id="ProgramMenuFolder" Name="Shanjie" />' },
+            @{ Name = 'missing-allusers'; Areas = @('FAIL [Property]', 'FAIL [Package]'); Marker = 'ALLUSERS'
+               Find = 'InstallScope="perMachine" '; With = '' },
+            @{ Name = 'weak-launch-condition'; Area = 'FAIL [LaunchCondition]'; Marker = 'Installed OR (ALLUSERS="1" AND MSIINSTALLPERUSER<>1)'
+               Find = 'Installed OR (ALLUSERS="1" AND MSIINSTALLPERUSER&lt;&gt;1)'
+               With = 'Installed OR MSIINSTALLPERUSER&lt;&gt;1' }
           )
           New-Item -ItemType Directory -Force build/msi/broken | Out-Null
           $env:SHANJIE_VERSION = "0.0.$env:RUN"
@@ -589,10 +604,13 @@ jobs:
             ./scripts/windows/build-msi.ps1 msi -Bin build/msi/a/bin -Source $src -SkipValidation -Out "build/msi/broken/$($b.Name).msi"
             $r = Fails "build/msi/broken/$($b.Name).msi"
             $new = @($r.Lines | Where-Object { $a.Lines -notcontains $_ })
+            $areas = if ($b.ContainsKey('Areas')) { $b.Areas } else { @($b.Area) }
             Write-Host "---- $($b.Name): exit $($r.Rc)"; $new | ForEach-Object { Write-Host "  $_" }
+            $matched = @($new | Where-Object { $line = $_; (@($areas | Where-Object { $line.StartsWith($_) }).Count -gt 0) -and $line.Contains($b.Marker) })
+            $outside = @($new | Where-Object { $line = $_; @($areas | Where-Object { $line.StartsWith($_) }).Count -eq 0 })
             if ($r.Rc -eq 0) { $bad += "$($b.Name): the check passed" }
-            elseif (-not ($new | Where-Object { $_.StartsWith($b.Area) -and $_.Contains($b.Marker) })) { $bad += "$($b.Name): no '$($b.Area) ... $($b.Marker)'" }
-            elseif ($new | Where-Object { -not $_.StartsWith($b.Area) }) { $bad += "$($b.Name): failures outside $($b.Area)" }
+            elseif ($matched.Count -eq 0) { $bad += "$($b.Name): no '$($areas -join ' | ') ... $($b.Marker)'" }
+            elseif ($outside.Count -gt 0) { $bad += "$($b.Name): failures outside $($areas -join ', ')" }
           }
           $t = Fails "build/msi/out/bopomola-0.0.$env:RUN-x64-test-fail.msi"
           Write-Host "---- T: exit $($t.Rc)"; $t.Lines | ForEach-Object { Write-Host "  $_" }

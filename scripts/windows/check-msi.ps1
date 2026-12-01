@@ -3,7 +3,7 @@
 Checks a built installer against the installer contract: decompiles it with WiX's dark.exe (-sras: every action with its sequence number;
 -x: the installed files and the Binary table extracted) and reads that XML, then the extracted files with dumpbin. Prints every row it
 reads, one line per finding, and exits 1 when anything differs. Every failure line starts with "FAIL [<area>]" so a broken copy can be
-matched to the place it was broken (ci.yml's windows-msi job builds five broken copies and the test package T and expects each to fail).
+matched to the place it was broken (ci.yml's windows-msi job builds twelve broken copies and the test package T and expects each to fail).
 
   check-msi.ps1 -Msi <file.msi> [-Work <dir>]
 
@@ -91,14 +91,88 @@ Section 'Binary'
 Nodes '//w:Binary' | ForEach-Object { Write-Host $_.OuterXml }
 Section 'Upgrade'
 Nodes '//w:Upgrade' | ForEach-Object { Write-Host $_.OuterXml }
+Section 'Package'
+$pkgNodes = @(Nodes '/w:Wix/w:Product/w:Package')
+if ($pkgNodes.Count -ne 1) {
+    Fail 'Package' "expected 1 Package element, found $($pkgNodes.Count)"
+} else {
+    $pkg = $pkgNodes[0]
+    Write-Host $pkg.OuterXml
+    $plat = Attr $pkg 'Platforms'
+    if (-not $plat) { $plat = Attr $pkg 'Platform' }
+    $scope = Attr $pkg 'InstallScope'
+    $priv = Attr $pkg 'InstallPrivileges'
+    if ($plat -cne 'x64') { Fail 'Package' "Platforms/Platform is '$plat', expected 'x64'" }
+    if ($scope -and $scope -cne 'perMachine') { Fail 'Package' "InstallScope is '$scope', expected absent or 'perMachine'" }
+    if ($priv -cne 'elevated') { Fail 'Package' "InstallPrivileges is '$priv', expected 'elevated'" }
+}
+
+Section 'Directory'
+$allDirs = @(Nodes '//w:Directory')
+$allDirs | ForEach-Object {
+    $pId = if ($_.ParentNode.LocalName -eq 'Directory') { Attr $_.ParentNode 'Id' } else { '(root)' }
+    Write-Host "  $(Attr $_ 'Id')  Parent=$pId  Name=$(Attr $_ 'Name')"
+}
+$expectedDirs = [ordered]@{
+    TARGETDIR            = @{ Parent = $null;                  Name = 'SourceDir'; ExactName = $true }
+    ProgramFiles64Folder = @{ Parent = 'TARGETDIR';            Name = '.';         ExactName = $false }
+    ProgramMenuFolder    = @{ Parent = 'TARGETDIR';            Name = '.';         ExactName = $false }
+    InstallDir           = @{ Parent = 'ProgramFiles64Folder'; Name = 'Shanjie';   ExactName = $true }
+    DataDir              = @{ Parent = 'InstallDir';           Name = 'data';      ExactName = $true }
+    LexiconDir           = @{ Parent = 'DataDir';              Name = 'lexicon';   ExactName = $true }
+    PacksDir             = @{ Parent = 'DataDir';              Name = 'packs';     ExactName = $true }
+    LmDir                = @{ Parent = 'DataDir';              Name = 'lm';        ExactName = $true }
+    LicensesDir          = @{ Parent = 'InstallDir';           Name = 'LICENSES';  ExactName = $true }
+}
+$seenDirs = @{}
+foreach ($d in $allDirs) {
+    $id = Attr $d 'Id'
+    if (-not $id) { Fail 'Directory' "Directory without Id: $($d.OuterXml)"; continue }
+    if ($seenDirs.ContainsKey($id)) { Fail 'Directory' "duplicate Directory Id '$id'"; continue }
+    $seenDirs[$id] = $d
+    if (-not $expectedDirs.Contains($id)) {
+        Fail 'Directory' "unexpected Directory '$id' (Name='$(Attr $d 'Name')')"
+        continue
+    }
+    $spec = $expectedDirs[$id]
+    $parentId = if ($d.ParentNode.LocalName -eq 'Directory') { Attr $d.ParentNode 'Id' } else { $null }
+    if ($parentId -cne $spec.Parent) {
+        Fail 'Directory' "Directory '$id' has parent '$parentId', expected '$($spec.Parent)'"
+    }
+    $name = Attr $d 'Name'
+    if ($spec.ExactName) {
+        if ($name -cne $spec.Name) {
+            Fail 'Directory' "Directory '$id' has Name '$name', expected '$($spec.Name)'"
+        }
+    } else {
+        if ($null -ne $name -and $name -cne '.') {
+            Fail 'Directory' "Directory '$id' has Name '$name', expected absent or '.'"
+        }
+    }
+}
+foreach ($id in $expectedDirs.Keys) {
+    if (-not $seenDirs.ContainsKey($id)) {
+        Fail 'Directory' "missing expected Directory '$id'"
+    }
+}
+if ($seenDirs.ContainsKey('ProgramMenuFolder')) {
+    $pmf = $seenDirs['ProgramMenuFolder']
+    $pmfChildDirs = @(Nodes 'w:Directory' $pmf)
+    $pmfChildComps = @(Nodes 'w:Component' $pmf)
+    if ($pmfChildDirs.Count -gt 0) {
+        Fail 'Directory' "ProgramMenuFolder has $($pmfChildDirs.Count) child Directory element(s)"
+    }
+    if ($pmfChildComps.Count -gt 0) {
+        Fail 'Directory' "ProgramMenuFolder has $($pmfChildComps.Count) child Component element(s)"
+    }
+}
+
 Section 'Files (id, install path, extracted as)'
 
 # ---- the install folder and the files ----
-$installDir = @(Nodes "//w:Directory[@Id='ProgramFiles64Folder']/w:Directory[@Name='Shanjie']")
 $installId = $null
-if ($installDir.Count -ne 1) { Fail 'Directory' "expected one folder Shanjie under ProgramFiles64Folder, found $($installDir.Count)" }
-else {
-    $installId = Attr $installDir[0] 'Id'
+if ($seenDirs.ContainsKey('InstallDir')) {
+    $installId = Attr $seenDirs['InstallDir'] 'Id'
     if ($installId -cnotmatch '[a-z]') { Fail 'Directory' "the install folder's id $installId has no lower-case letter (a public property can be set from the command line)" }
 }
 $expectedFiles = @(
@@ -350,6 +424,11 @@ function Entries([string]$Seq) {
 foreach ($seq in 'InstallUISequence', 'AdminExecuteSequence', 'AdminUISequence', 'AdvertiseExecuteSequence') {
     foreach ($e in @(Entries $seq | Where-Object Custom)) { Fail $seq "has the custom action $($e.Name); custom actions are only in InstallExecuteSequence (and StartHost on the exit dialog)" }
 }
+foreach ($e in @(Entries 'AdvertiseExecuteSequence' | Where-Object { -not $_.Custom })) {
+    if ($e.Name -ceq 'CreateShortcuts') {
+        Fail 'Shortcut' 'AdvertiseExecuteSequence schedules CreateShortcuts (advertised shortcut)'
+    }
+}
 $exec = @(Entries 'InstallExecuteSequence')
 foreach ($e in $exec) { if (-not $e.Sequence) { Fail 'InstallExecuteSequence' "$($e.Name) has no sequence number" } }
 $exec = @($exec | Where-Object Sequence | Sort-Object { [int]$_.Sequence })
@@ -415,8 +494,96 @@ $optional = @(Nodes "//w:Dialog[@Id='ExitDialog']/w:Control[@Id='OptionalText']"
 if ($optional.Count -ne 1) { Fail 'Dialogs' 'ExitDialog has no OptionalText control' }
 elseif (-not (@(Nodes "w:Condition[@Action='show']" $optional[0]) | Where-Object { $_.InnerText.Trim() -ceq 'WIXUI_EXITDIALOGOPTIONALTEXT AND NOT Installed' })) { Fail 'Dialogs' 'ExitDialog/OptionalText is not shown only when NOT Installed' }
 
-# ---- no COM classes, file associations, self-registration, shortcuts; no files or folders made or removed outside the install ----
-foreach ($t in 'Class', 'Extension', 'Shortcut', 'RemoveFile', 'RemoveFolder', 'CreateFolder') {
+# ---- components: closed-world scope and KeyPath audit (no overlap with [Registry] on CRun or [Shortcut] on CSettings) ----
+Section 'Component'
+$installSubtree = @('InstallDir', 'DataDir', 'LexiconDir', 'PacksDir', 'LmDir', 'LicensesDir')
+$allComponents = @(Nodes '//w:Component')
+foreach ($c in $allComponents) {
+    $cid = Attr $c 'Id'
+    $ancDirs = [Collections.Generic.List[string]]::new()
+    for ($p = $c.ParentNode; $p -is [Xml.XmlElement]; $p = $p.ParentNode) {
+        if ($p.LocalName -eq 'Directory') { $ancDirs.Add((Attr $p 'Id')) }
+    }
+    $inInstallSubtree = $false
+    if ($ancDirs.Count -gt 0) {
+        if ($installId -and ($ancDirs -ccontains $installId)) { $inInstallSubtree = $true }
+    } else {
+        $dirAttr = Attr $c 'Directory'
+        if ($dirAttr -and ($installSubtree -ccontains $dirAttr)) { $inInstallSubtree = $true }
+    }
+    if (-not $inInstallSubtree) {
+        Fail 'Component' "Component '$cid' is outside the InstallDir subtree"
+    }
+    if ((Attr $c 'Win64') -cne 'yes') {
+        Fail 'Component' "Component '$cid' has Win64='$(Attr $c 'Win64')', expected explicit 'yes'"
+    }
+    if ((Attr $c 'KeyPath') -ceq 'yes') {
+        Fail 'Component' "Component '$cid' must not set KeyPath='yes' on Component"
+    }
+    if ($cid -cne 'CRun') {
+        $regNodes = @(Nodes './/w:RegistryValue|.//w:RegistryKey' $c)
+        if ($regNodes.Count -gt 0) {
+            Fail 'Component' "Component '$cid' has $($regNodes.Count) registry element(s) (only CRun may)"
+        }
+    }
+    if ($cid -cne 'CSettings') {
+        $scNodes = @(Nodes './/w:Shortcut' $c)
+        if ($scNodes.Count -gt 0) {
+            Fail 'Component' "Component '$cid' has $($scNodes.Count) Shortcut element(s) (only CSettings may)"
+        }
+    }
+    $compFiles = @(Nodes 'w:File' $c)
+    if ($cid -ceq 'CRun') {
+        if ($compFiles.Count -ne 0) {
+            Fail 'Component' "CRun has $($compFiles.Count) File element(s), expected 0"
+        }
+    } else {
+        $kpFiles = @($compFiles | Where-Object { (Attr $_ 'KeyPath') -ceq 'yes' })
+        if ($compFiles.Count -ne 1 -or $kpFiles.Count -ne 1) {
+            Fail 'Component' "Component '$cid' has $($compFiles.Count) File(s) ($($kpFiles.Count) with KeyPath='yes'), expected 1 File with KeyPath='yes'"
+        }
+    }
+}
+Write-Host "Checked $($allComponents.Count) Component element(s)"
+
+# ---- shortcut: exact 1 per-machine non-advertised Start Menu shortcut under CSettings ----
+Section 'Shortcut'
+$shortcuts = @(Nodes '//w:Shortcut')
+$shortcuts | ForEach-Object { Write-Host $_.OuterXml }
+if ($shortcuts.Count -ne 1) {
+    Fail 'Shortcut' "expected 1 Shortcut element, found $($shortcuts.Count)"
+} else {
+    $sc = $shortcuts[0]
+    $p = $sc.ParentNode
+    $parentOk = ($p.LocalName -eq 'Component' -and (Attr $p 'Id') -ceq 'CSettings') -or
+                ($p.LocalName -eq 'File' -and (Attr $p 'Id') -ceq 'FSettings' -and $p.ParentNode.LocalName -eq 'Component' -and (Attr $p.ParentNode 'Id') -ceq 'CSettings')
+    if (-not $parentOk) {
+        Fail 'Shortcut' "Shortcut parent is $($p.LocalName)[@Id='$(Attr $p 'Id')'], expected Component[@Id='CSettings'] or File[@Id='FSettings'] inside CSettings"
+    }
+    $allowedShortcutAttrs = @('Id', 'Directory', 'Name', 'ShortName', 'Target', 'WorkingDirectory', 'Advertise')
+    foreach ($a in $sc.Attributes) {
+        if ($allowedShortcutAttrs -cnotcontains $a.Name) {
+            Fail 'Shortcut' "unexpected attribute '$($a.Name)'='$($a.Value)' on Shortcut"
+        }
+    }
+    if ((Attr $sc 'Id') -cne 'StartMenuSettings') { Fail 'Shortcut' "Id is '$(Attr $sc 'Id')', expected 'StartMenuSettings'" }
+    if ((Attr $sc 'Directory') -cne 'ProgramMenuFolder') { Fail 'Shortcut' "Directory is '$(Attr $sc 'Directory')', expected 'ProgramMenuFolder'" }
+    if ((Attr $sc 'Name') -cne '善解輸入法設定') { Fail 'Shortcut' "Name is '$(Attr $sc 'Name')', expected '善解輸入法設定'" }
+    $sn = Attr $sc 'ShortName'
+    if ($null -ne $sn -and $sn -cnotmatch '^[A-Za-z0-9_~-]{1,8}(\.[A-Za-z0-9_~-]{1,3})?$') {
+        Fail 'Shortcut' "ShortName '$sn' does not match 8.3 pattern"
+    }
+    if ((Attr $sc 'Target') -cne '[#FSettings]') { Fail 'Shortcut' "Target is '$(Attr $sc 'Target')', expected '[#FSettings]'" }
+    if (-not $installId -or (Attr $sc 'WorkingDirectory') -cne $installId) { Fail 'Shortcut' "WorkingDirectory is '$(Attr $sc 'WorkingDirectory')', expected '$installId'" }
+    $adv = Attr $sc 'Advertise'
+    if ($null -ne $adv -and $adv -cne 'no') { Fail 'Shortcut' "Advertise is '$adv', expected absent or 'no'" }
+}
+
+# ---- no COM classes, file associations, self-registration, or other forbidden tables; no files or folders made or removed outside the install ----
+foreach ($t in 'Class', 'Extension', 'RemoveFile', 'RemoveFolder', 'CreateFolder',
+               'CopyFile', 'IniFile', 'RemoveIniFile', 'Environment', 'ServiceInstall', 'ServiceControl',
+               'LockPermission', 'Permission', 'ShortcutProperty', 'Icon', 'ProgId', 'MIME', 'Verb',
+               'TypeLib', 'AppId', 'PublishComponent', 'ReserveCost', 'Registry') {
     $n = @(Nodes "//w:$t")
     if ($n.Count -gt 0) { Fail $t "$($n.Count) $t element(s): $($n[0].OuterXml)" }
 }
@@ -447,6 +614,9 @@ function PropertyValue([string]$Id) {
     if ($null -eq $v -and $n[0].InnerText) { $v = $n[0].InnerText }
     $v
 }
+$allUsersNodes = @(Nodes "//w:Property[@Id='ALLUSERS']")
+if ($allUsersNodes.Count -ne 1 -or (PropertyValue 'ALLUSERS') -cne '1') { Fail 'Property' "ALLUSERS is '$(PropertyValue 'ALLUSERS')' (count=$($allUsersNodes.Count)), expected exactly '1'" }
+if (@(Nodes "//w:Property[@Id='MSIINSTALLPERUSER']").Count -gt 0) { Fail 'Property' 'MSIINSTALLPERUSER property must not be defined' }
 if ((PropertyValue 'MSIRESTARTMANAGERCONTROL') -cne 'Disable') { Fail 'Property' 'MSIRESTARTMANAGERCONTROL is not Disable' }
 if ((PropertyValue 'REBOOT') -cne 'ReallySuppress') { Fail 'Property' 'REBOOT is not ReallySuppress' }
 foreach ($p in 'KEEPSETTINGS', 'KEEPMEMORY') { $v = PropertyValue $p; if ($v) { Fail 'Property' "$p has a value ($v): it must stay undefined unless given" } }
@@ -456,15 +626,20 @@ foreach ($n in Nodes '//w:Property[@Secure="yes"]') { $null = $secure.Add((Attr 
 $scp = PropertyValue 'SecureCustomProperties'
 if ($scp) { foreach ($s in $scp -split ';') { if ($s) { $null = $secure.Add($s) } } }
 $upgradeProps = @(Nodes '//w:UpgradeVersion' | ForEach-Object { Attr $_ 'Property' } | Where-Object { $_ })
+$forbiddenSecure = @('ALLUSERS', 'MSIINSTALLPERUSER', 'ProgramMenuFolder', 'InstallDir')
 # MajorUpgrade's two action properties; the first CI run's decompiled source showed them as secure properties and no UpgradeVersion element
-$allowedSecure = @('KEEPSETTINGS', 'KEEPMEMORY', 'WIX_UPGRADE_DETECTED', 'WIX_DOWNGRADE_DETECTED') + $upgradeProps
+$allowedSecure = @(@('KEEPSETTINGS', 'KEEPMEMORY', 'WIX_UPGRADE_DETECTED', 'WIX_DOWNGRADE_DETECTED') + $upgradeProps | Where-Object { $forbiddenSecure -cnotcontains $_ })
 Write-Host "Secure: $(@($secure) -join ';')  (upgrade properties: $($upgradeProps -join ';'))"
-foreach ($s in $secure) { if ($allowedSecure -cnotcontains $s) { Fail 'Property' "$s is secure (only the two KEEP properties and the upgrade properties may be)" } }
+foreach ($s in $secure) {
+    if ($forbiddenSecure -ccontains $s -or $allowedSecure -cnotcontains $s) {
+        Fail 'Property' "$s is secure (only the two KEEP properties and the upgrade properties may be)"
+    }
+}
 foreach ($s in 'KEEPSETTINGS', 'KEEPMEMORY') { if (-not $secure.Contains($s)) { Fail 'Property' "$s is not secure" } }
 
-# ---- launch condition: no per-user install ----
-$lc = @(Nodes '/w:Wix/w:Product/w:Condition' | Where-Object { $_.InnerText.Trim() -ceq 'Installed OR MSIINSTALLPERUSER<>1' })
-if ($lc.Count -ne 1) { Fail 'LaunchCondition' "no launch condition 'Installed OR MSIINSTALLPERUSER<>1'" }
+# ---- launch condition: strict per-machine install (blocks ALLUSERS="" / ALLUSERS=2 / MSIINSTALLPERUSER=1) ----
+$lc = @(Nodes '/w:Wix/w:Product/w:Condition' | Where-Object { $_.InnerText.Trim() -ceq 'Installed OR (ALLUSERS="1" AND MSIINSTALLPERUSER<>1)' })
+if ($lc.Count -ne 1) { Fail 'LaunchCondition' "no launch condition 'Installed OR (ALLUSERS=`"1`" AND MSIINSTALLPERUSER<>1)'" }
 
 Write-Host ''
 if ($script:failures.Count -gt 0) {

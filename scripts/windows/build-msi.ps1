@@ -4,16 +4,17 @@ Builds the Windows installer (windows/installer/shanjie.wxs) in two stages, so t
 that calls this script (ci.yml's windows-msi job; later the release workflow). The signing steps themselves are not in this script.
 
   build-msi.ps1 binaries -Out <dir> [-Timing]
-      cargo builds shanjie-tip and shanjie-host with the release identity (`release-ids`; `-Timing` adds `timing`, for the marker check only,
-      never for a package) and shanjie-installer-ca, in <dir>\cargo (its own --target-dir), then copies the three files a package takes to
-      <dir>\bin: shanjie_tip.dll, shanjie-host.exe, installer-ca.dll. SHANJIE_BUILD_ID, when the caller sets it, goes into the build hash.
+      cargo builds shanjie-tip, shanjie-host and shanjie-settings with the release identity (`release-ids`; `-Timing` adds `timing`, for the marker check only,
+      never for a package) and shanjie-installer-ca, in <dir>\cargo (its own --target-dir), then copies the four files a package takes to
+      <dir>\bin: shanjie_tip.dll, shanjie-host.exe, shanjie-settings.exe, installer-ca.dll. SHANJIE_BUILD_ID, when the caller sets it, goes into the build hash.
       It also builds the evaluation CLI (shanjie-eval, in the repository's own target folder, where check-msi.ps1 finds the same binary) and with it
       <dir>\bin\lexicon-core.sjlx from data\lexicon (docs/spec/lexicon-binary.md §7): data, not a program, so nothing signs it.
 
   build-msi.ps1 msi -Bin <dir> -Out <file.msi> [-Variant A|T] [-Source <wxs>] [-SkipValidation]
       Prints and checks the WiX version (the runner's WiX 3, at least 3.14.1), writes the generated file (CC-BY-SA-4.0-attribution.txt;
-      the dialog bitmaps and icons are WiX's own) next to the output, and runs candle and light (zh-TW, every ICE on). The version is SHANJIE_VERSION and nothing else (MAJOR.MINOR.PATCH within the MSI limits 255.255.65535); without it
-      the build fails. A light output naming ICE63 fails the build. -Source and -SkipValidation (light -sval) are for the check's broken
+      the dialog bitmaps and icons are WiX's own) next to the output, and runs candle and light (zh-TW, -sice:ICE43 -sice:ICE57 for the per-machine
+      Start Menu shortcut; every other ICE on). The version is SHANJIE_VERSION and nothing else (MAJOR.MINOR.PATCH within the MSI limits 255.255.65535); without it
+      the build fails. When -SkipValidation is not set, any ICE\d+ warning other than ICE61 fails the build. -Source and -SkipValidation (light -sval) are for the check's broken
       copies only (ci.yml), never for a package.
 
 Runs in PowerShell 7 on Windows with cargo, and WiX 3 under %WIX%.
@@ -137,12 +138,19 @@ if ($attribution -match 'Sparkle') { throw 'the attribution text names Sparkle, 
 $ext = @('-ext', 'WixUIExtension')
 $wixobj = Join-Path $work 'shanjie.wixobj'
 Invoke-Checked $candle (@('-nologo', '-arch', 'x64') + $ext + @("-dVariant=$Variant", "-dVersion=$version", "-dRepo=$Repo", "-dBin=$binDir", "-dGen=$gen", '-out', $wixobj, $Source))
-$lightArgs = @('-nologo') + $ext + @('-cultures:zh-TW')
+# WiX 3.14 darice.cub classifies ProgramMenuFolder as a per-user directory regardless of InstallScope="perMachine", so a per-machine
+# non-advertised Start Menu shortcut with zero HKCU registry rows triggers ICE43 and ICE57. Suppress only those two (never -sval on
+# shipping builds); check-msi.ps1 enforces the closed-world Directory/Component/Shortcut/Package/Property backstop.
+$lightArgs = @('-nologo') + $ext + @('-cultures:zh-TW', '-sice:ICE43', '-sice:ICE57')
 if ($SkipValidation) { $lightArgs += '-sval' }
 $lightOut = & $light @($lightArgs + @('-out', $msi, $wixobj)) 2>&1
 $lightRc = $LASTEXITCODE
 $lightOut | ForEach-Object { Write-Host $_ }
 if ($lightRc -ne 0) { throw "light exited with $lightRc" }
-# ICE61 (same-version upgrade) is expected. ICE63 would mean an action sits between InstallInitialize and RemoveExistingProducts.
-if (($lightOut | Out-String) -match 'ICE63') { throw 'light reported ICE63' }
+# ICE61 (same-version upgrade) is the only expected ICE warning. Fail on any other ICE\d+ warning (e.g. ICE63/ICE64/ICE69/ICE91).
+if (-not $SkipValidation) {
+    $lightText = $lightOut | Out-String
+    $badIces = @([regex]::Matches($lightText, '\bICE(?!61\b)\d+\b') | ForEach-Object { $_.Value } | Sort-Object -Unique)
+    if ($badIces.Count -gt 0) { throw "light reported unexpected ICE warning(s): $($badIces -join ', ')" }
+}
 Write-Host ('{0}  {1}  (Variant {2}, version {3})' -f (Get-Sha256 $msi), [IO.Path]::GetFileName($msi), $Variant, $version)
