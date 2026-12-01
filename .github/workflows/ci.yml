@@ -484,7 +484,8 @@ jobs:
     needs: changes
     if: needs.changes.outputs.run == 'true'
     runs-on: windows-2025
-    timeout-minutes: 45
+    # Raised from 45 after W9 (14 broken copies + update-test) hit the 45m timeout and ahead of upcoming W4/W10/W11 additions.
+    timeout-minutes: 60
     defaults:
       run:
         shell: pwsh
@@ -604,23 +605,77 @@ jobs:
                With = '<File Id="FTipDll" Name="shanjie_tip.dll" Source="$(var.Bin)\shanjie-settings.exe" KeyPath="yes" />' }
           )
           New-Item -ItemType Directory -Force build/msi/broken | Out-Null
-          $env:SHANJIE_VERSION = "0.0.$env:RUN"
-          $bad = @()
+          $ver = "0.0.$env:RUN"
+          $env:SHANJIE_VERSION = $ver
+          $repoDir = (Get-Location).Path
+          $aLines = @($a.Lines)
           foreach ($b in $broken) {
             $count = [regex]::Matches($wxs, [regex]::Escape($b.Find)).Count
             if ($count -ne 1) { throw "$($b.Name): the text to change occurs $count times" }
             $src = "build/msi/broken/$($b.Name).wxs"
             [IO.File]::WriteAllText($src, $wxs.Replace($b.Find, $b.With), [Text.UTF8Encoding]::new($false))
-            ./scripts/windows/build-msi.ps1 msi -Bin build/msi/a/bin -Source $src -SkipValidation -Out "build/msi/broken/$($b.Name).msi"
-            $r = Fails "build/msi/broken/$($b.Name).msi"
-            $new = @($r.Lines | Where-Object { $a.Lines -notcontains $_ })
-            $areas = if ($b.ContainsKey('Areas')) { $b.Areas } else { @($b.Area) }
-            Write-Host "---- $($b.Name): exit $($r.Rc)"; $new | ForEach-Object { Write-Host "  $_" }
-            $matched = @($new | Where-Object { $line = $_; (@($areas | Where-Object { $line.StartsWith($_) }).Count -gt 0) -and $line.Contains($b.Marker) })
-            $outside = @($new | Where-Object { $line = $_; @($areas | Where-Object { $line.StartsWith($_) }).Count -eq 0 })
-            if ($r.Rc -eq 0) { $bad += "$($b.Name): the check passed" }
-            elseif ($matched.Count -eq 0) { $bad += "$($b.Name): no '$($areas -join ' | ') ... $($b.Marker)'" }
-            elseif ($outside.Count -gt 0) { $bad += "$($b.Name): failures outside $($areas -join ', ')" }
+          }
+          $results = @($broken | ForEach-Object -ThrottleLimit 4 -Parallel {
+            $b = $_
+            $baseLines = @($using:aLines)
+            $ver = $using:ver
+            $repoDir = $using:repoDir
+            Set-StrictMode -Version Latest
+            $ErrorActionPreference = 'Stop'
+            Set-Location -LiteralPath $repoDir
+            $env:SHANJIE_VERSION = $ver
+            $src = "build/msi/broken/$($b.Name).wxs"
+            $msi = "build/msi/broken/$($b.Name).msi"
+            $buildLines = [Collections.Generic.List[string]]::new()
+            try {
+              $global:LASTEXITCODE = 0
+              & ./scripts/windows/build-msi.ps1 msi -Bin build/msi/a/bin -Source $src -SkipValidation -Out $msi *>&1 | ForEach-Object { [void]$buildLines.Add("$_") }
+              if ($LASTEXITCODE -ne 0) { throw "build-msi.ps1 exited with $LASTEXITCODE" }
+              $out = pwsh -NoProfile -File scripts/windows/check-msi.ps1 -Msi $msi -Work "$msi.check" 2>&1 | Out-String
+              $rc = $LASTEXITCODE
+              $lines = @($out -split "`r?`n" | Where-Object { $_.StartsWith('FAIL [') })
+              $new = @($lines | Where-Object { $baseLines -notcontains $_ })
+              $areas = if ($b.ContainsKey('Areas')) { $b.Areas } else { @($b.Area) }
+              $matched = @($new | Where-Object { $line = $_; (@($areas | Where-Object { $line.StartsWith($_) }).Count -gt 0) -and $line.Contains($b.Marker) })
+              $outside = @($new | Where-Object { $line = $_; @($areas | Where-Object { $line.StartsWith($_) }).Count -eq 0 })
+              $err = $null
+              if ($rc -eq 0) { $err = "$($b.Name): the check passed" }
+              elseif ($matched.Count -eq 0) { $err = "$($b.Name): no '$($areas -join ' | ') ... $($b.Marker)'" }
+              elseif ($outside.Count -gt 0) { $err = "$($b.Name): failures outside $($areas -join ', ')" }
+              [pscustomobject]@{
+                Name = $b.Name
+                Rc = $rc
+                New = $new
+                Error = $err
+                BuildLog = if ($err) { $buildLines -join "`n" } else { $null }
+                CheckOut = if ($err) { $out } else { $null }
+              }
+            } catch {
+              [pscustomobject]@{
+                Name = $b.Name
+                Rc = -1
+                New = @()
+                Error = "$($b.Name): build-msi/check-msi failed: $_"
+                BuildLog = ($buildLines -join "`n")
+                CheckOut = $null
+              }
+            }
+          })
+          $byName = @{}
+          foreach ($r in $results) { $byName[$r.Name] = $r }
+          $bad = @()
+          foreach ($b in $broken) {
+            if (-not $byName.ContainsKey($b.Name)) {
+              $bad += "$($b.Name): missing parallel result"
+              continue
+            }
+            $r = $byName[$b.Name]
+            Write-Host "---- $($r.Name): exit $($r.Rc)"; $r.New | ForEach-Object { Write-Host "  $_" }
+            if ($r.Error) {
+              if ($r.BuildLog) { Write-Host $r.BuildLog }
+              if ($r.CheckOut) { Write-Host $r.CheckOut }
+              $bad += $r.Error
+            }
           }
           $t = Fails "build/msi/out/bopomola-0.0.$env:RUN-x64-test-fail.msi"
           Write-Host "---- T: exit $($t.Rc)"; $t.Lines | ForEach-Object { Write-Host "  $_" }
