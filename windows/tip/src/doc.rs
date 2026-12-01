@@ -134,23 +134,74 @@ fn ending(ec: u32, c: &Comp, f: impl FnOnce() -> Result<()>) -> Result<()> {
     r
 }
 
+/// The two `TfGuidAtom`s registered for our composition display attributes (WIN-W8 §1.5).
+#[derive(Clone, Copy, Default)]
+pub struct Atoms {
+    /// Dashed underline (`DISPLAY_ATTR_COMPOSING`) applied to the entire composition.
+    pub composing: u32,
+    /// Solid underline + system highlight (`DISPLAY_ATTR_ACTIVE`) applied to the active word/span or open English run.
+    pub active: u32,
+}
+
+/// Computes the valid UTF-16 `(start, len)` subrange to highlight with `DISPLAY_ATTR_ACTIVE`, if any.
+/// Prefers an open English run (`english_run_utf16_*`) when present, else `active_span_utf16_*`.
+pub(crate) fn highlight_span(out: &Out) -> Option<(u32, u32)> {
+    let pre_len = out.preedit.len() as u64;
+    let valid = |start: u32, len: u32| -> Option<(u32, u32)> {
+        (len > 0 && u64::from(start) + u64::from(len) <= pre_len).then_some((start, len))
+    };
+    valid(out.english_run_utf16_start, out.english_run_utf16_len)
+        .or_else(|| valid(out.active_span_utf16_start, out.active_span_utf16_len))
+}
+
+/// Applies `DISPLAY_ATTR_COMPOSING` across the whole composition `range`, then overlays `DISPLAY_ATTR_ACTIVE`
+/// on the valid `[start .. start + len)` subrange when `highlight_span(out)` is `Some`.
+///
+/// # Safety
+/// `ec` is the running edit cookie; `ctx` and `range` are live TSF interfaces.
+unsafe fn apply_attrs(ec: u32, ctx: &ITfContext, range: &ITfRange, atoms: Atoms, out: &Out) -> Result<()> {
+    // SAFETY: caller contract; `TfGuidAtom` is passed as `VT_I4`.
+    unsafe {
+        let prop = ctx.GetProperty(&GUID_PROP_ATTRIBUTE)?;
+        prop.SetValue(ec, range, &VARIANT::from(atoms.composing as i32))?;
+        if let Some((start, len)) = highlight_span(out) {
+            if atoms.active != 0 {
+                if let Ok(sub) = range.Clone() {
+                    if sub.Collapse(ec, TF_ANCHOR_START).is_ok() {
+                        let end_off = i32::try_from(start.saturating_add(len)).unwrap_or(i32::MAX);
+                        let start_off = i32::try_from(start).unwrap_or(i32::MAX);
+                        let mut moved = 0i32;
+                        if sub.ShiftEnd(ec, end_off, &mut moved, ptr::null()).is_ok()
+                            && sub.ShiftStart(ec, start_off, &mut moved, ptr::null()).is_ok()
+                            && sub.IsEmpty(ec).is_ok_and(|empty| !empty.as_bool())
+                        {
+                            let _ = prop.SetValue(ec, &sub, &VARIANT::from(atoms.active as i32));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// The composition after a rerank (docs/spec/windows-tip.md §5.4), in an edit session on `c`'s own context: the text of the open composition `c`, its underline and the
 /// caret, nothing else. It never starts a composition, never inserts at the selection and never ends anything: the caller has checked that `out` commits
 /// nothing and has a composition (`proto::snapshot_ok`) and that `c` is the composition it asked about.
-pub fn apply_snapshot(ec: u32, c: &Comp, atom: u32, out: &Out) -> Result<()> {
-    // SAFETY: live interfaces; the attribute value is a TfGuidAtom as VT_I4.
+pub fn apply_snapshot(ec: u32, c: &Comp, atoms: Atoms, out: &Out) -> Result<()> {
+    // SAFETY: live interfaces; the attribute values are TfGuidAtoms as VT_I4.
     unsafe {
         let range = c.composition.GetRange()?;
         range.SetText(ec, 0, &out.preedit)?;
-        c.ctx.GetProperty(&GUID_PROP_ATTRIBUTE)?.SetValue(ec, &range, &VARIANT::from(atom as i32))?;
+        apply_attrs(ec, &c.ctx, &range, atoms, out)?;
         caret_at(ec, &c.ctx, &range, out.cursor_utf16)
     }
 }
 
 /// `OnKeyDown` step 3 (docs/spec/windows-tip.md §3.7), in this order: `commit` replaces the composition range (or goes in at the selection) and ends the
-/// composition; `preedit` starts or continues one, with the underline and the caret; nothing at all with a composition open empties the
+/// composition; `preedit` starts or continues one, with the underline + active-span highlight and the caret; nothing at all with a composition open empties the
 /// range first and then ends it. A composition that stays in `slot` when this fails is ended by the caller.
-pub fn apply(ec: u32, ctx: &ITfContext, slot: &CompSlot, sink: &ITfCompositionSink, atom: u32, out: &Out) -> Result<()> {
+pub fn apply(ec: u32, ctx: &ITfContext, slot: &CompSlot, sink: &ITfCompositionSink, atoms: Atoms, out: &Out) -> Result<()> {
     if !out.commit.is_empty() {
         let open = slot.borrow_mut().take();
         let text = &out.commit;
@@ -181,11 +232,11 @@ pub fn apply(ec: u32, ctx: &ITfContext, slot: &CompSlot, sink: &ITfCompositionSi
                 c
             }
         };
-        // SAFETY: live interfaces; the attribute value is a TfGuidAtom as VT_I4.
+        // SAFETY: live interfaces; the attribute values are TfGuidAtoms as VT_I4.
         unsafe {
             let range = c.composition.GetRange()?;
             range.SetText(ec, 0, &out.preedit)?;
-            ctx.GetProperty(&GUID_PROP_ATTRIBUTE)?.SetValue(ec, &range, &VARIANT::from(atom as i32))?;
+            apply_attrs(ec, ctx, &range, atoms, out)?;
             caret_at(ec, ctx, &range, out.cursor_utf16)?;
         }
     } else {
@@ -201,4 +252,57 @@ pub fn apply(ec: u32, ctx: &ITfContext, slot: &CompSlot, sink: &ITfCompositionSi
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base_out(preedit: &[u16]) -> Out {
+        Out {
+            config_gen: 1,
+            ran: true,
+            core_error: false,
+            took_over: false,
+            handled: true,
+            pending: false,
+            pred_pending: false,
+            commit: vec![],
+            preedit: preedit.to_vec(),
+            cursor_utf16: preedit.len() as u32,
+            candidate_selected: -1,
+            candidate_first: 0,
+            candidate_total: 0,
+            candidate_vertical: 0,
+            candidate_columns: 0,
+            english_run_utf16_start: 0,
+            english_run_utf16_len: 0,
+            active_span_utf16_start: 0,
+            active_span_utf16_len: 0,
+            candidates: vec![],
+        }
+    }
+
+    #[test]
+    fn highlight_span_validates_bounds_and_prefers_english_run() {
+        let pre: Vec<u16> = "你好世界".encode_utf16().collect();
+        let mut o = base_out(&pre);
+        assert_eq!(highlight_span(&o), None);
+
+        o.active_span_utf16_start = 2;
+        o.active_span_utf16_len = 2;
+        assert_eq!(highlight_span(&o), Some((2, 2)));
+
+        // Out-of-bounds span (including u32 overflow) is safely rejected.
+        o.active_span_utf16_start = u32::MAX;
+        o.active_span_utf16_len = 2;
+        assert_eq!(highlight_span(&o), None);
+
+        // English run overrides when valid.
+        o.active_span_utf16_start = 0;
+        o.active_span_utf16_len = 2;
+        o.english_run_utf16_start = 1;
+        o.english_run_utf16_len = 3;
+        assert_eq!(highlight_span(&o), Some((1, 3)));
+    }
 }

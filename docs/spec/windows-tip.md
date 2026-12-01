@@ -23,10 +23,11 @@
 - TSF 文字服務可在測試 VM 的記事本與「執行」對話框打出一句注音並送出，送出的字和 Mac 上 `shanjie-replay`（完整五詞包見 §3.4；早先驗收時僅帶 `acg,it`）用同一串鍵解出的字逐字相同。
 - 模型只在常駐程序裡載一份；DLL 每按一鍵經 named pipe 同步問常駐程序（§5）。
 - 語意校正預設開（標準強度，會意只看組字區裡的字，沒有前文）：按鍵先顯示 n-gram 的字，重排在常駐程序的背景執行緒算，DLL 用計時器來問、算完就換上（§5.2、§5.4）。選字和 Mac 開語意校正、沒有前文時相同；開關與強度可在設定程式調整並熱套用。
-- 組字中按空白鍵或 ↓ 開出直排候選窗（每頁 9 列、編號 1–9），數字鍵、Enter 選字，Esc 關窗；窗在 DLL 裡畫，所以開始功能表與 Windows 搜尋也看得到（§3.15）。
-- 有設定程式（`shanjie-settings.exe`，6 頁原生 Win32 ComCtl v6，§7），由 MSI 於每機開始功能表建立唯一一份捷徑（`%ProgramData%\Microsoft\Windows\Start Menu\Programs\善解輸入法設定.lnk`，§6.2），並實作 `ITfFnConfigure::Show` 供標準 TSF COM 呼叫端啟動（Windows 11 現代「設定」`SettingsHandlers_Language.dll` 實測寫死微軟內建輸入法 CLSID、不查詢第三方 `IID_ITfFnConfigure`，見 §3.5 與 §7）；常駐程序監視 HKCU 熱重載，其中 `KeyScheme`（預設 1 微軟注音，0 改回 Mac 版規則）、`Layout`（0 標準／1 倚天，預設 0）、`PunctLayout`（0 蘋果／1 小麥，預設 0）、`HalfPunct`＋`HalfPunctMask`（27 位元半形標點自訂）、`FuzzyFlags`（6 位元模糊輸入）、`Tone3Sandhi`（變調與口語讀音）、`Abbreviation`（可省略韻母，待預測列開啟後完整出詞）、`DemoteSensitive`、`Rerank`、`RerankLevel`、`Packs`（遮罩 `0x1F`，預設 `29`＝ACG｜IT｜迷因｜美妝，經典台詞預設關）均於冷啟動與熱重載即時生效；其餘欄位先保存於 HKCU 供後續階段啟用。中英切換不做（§3.14）。
+- 即時預測預設開（§3.4、§3.15、§5.2）：按鍵與背景重排後在常駐程序的背景預測執行緒計算預測列，經 `Out` 與 `Poll` 送到 DLL 顯示（被動列首格帶 `⇥`，`Tab`／`→` 進入可 1–9 選，亦支援滑鼠點選，並支援橫排／直排預測列、100 ms 慣性保留、`BrowserFirstSyllable` 瀏覽器首音節隱藏與密碼／PIN 欄抑制）；開關可在設定程式熱套用。
+- 組字中按空白鍵或 ↓ 開出候選窗，支援直排 1×9、直排 3×9 展開（習慣 1 預設啟用 `set_vertical_expand(1)`，Tab／→ 展開）、橫排 1×9 與橫排 5×9 展開（依 HKCU `CandidateVertical` 熱切換），含底部列（▲▼／◀▶ 翻頁鈕送 `T_PAGE`、展開鈕、與 `ITfFnConfigure::Show` 共用同一權杖白名單與 2 秒節流之設定齒輪鈕）、右側捲動點、滑鼠點選（`T_PICK`）與滾輪翻頁（`T_PAGE`），並實作 `ITfCandidateListUIElement`（UILess 模式）與組字目前詞段／英文 run 反白底色標示（§3.10、§3.15）。
+- 有設定程式（`shanjie-settings.exe`，6 頁原生 Win32 ComCtl v6，§7），由 MSI 於每機開始功能表建立唯一一份捷徑（`%ProgramData%\Microsoft\Windows\Start Menu\Programs\善解輸入法設定.lnk`，§6.2），並實作 `ITfFnConfigure::Show` 供標準 TSF COM 呼叫端或候選窗設定齒輪鈕啟動（Windows 11 現代「設定」`SettingsHandlers_Language.dll` 實測寫死微軟內建輸入法 CLSID、不查詢第三方 `IID_ITfFnConfigure`，見 §3.5 與 §7）；常駐程序監視 HKCU 熱重載，其中 `KeyScheme`（預設 1 微軟注音，0 改回 Mac 版規則）、`Layout`（0 標準／1 倚天，預設 0）、`PunctLayout`（0 蘋果／1 小麥，預設 0）、`HalfPunct`＋`HalfPunctMask`（27 位元半形標點自訂）、`FuzzyFlags`（6 位元模糊輸入）、`Tone3Sandhi`（變調與口語讀音）、`Abbreviation`（可省略韻母）、`Prediction`、`CandidateVertical`、`DemoteSensitive`、`Rerank`、`RerankLevel`、`Packs`（遮罩 `0x1F`，預設 `29`＝ACG｜IT｜迷因｜美妝，經典台詞預設關）與 `BrowserFirstSyllable` 等客戶端設定均於冷啟動與熱重載即時生效；其餘欄位先保存於 HKCU 供後續階段啟用。中英切換不做（§3.14）。
 - 有安裝程式：一份每台機器安裝的 MSI，裝正式版身分（含 `shanjie-settings.exe` 與唯一一份每機開始功能表捷徑），和開發版身分可以並存（§6）。真的 MSI 在測試 VM 驗收過大部分的路（§6 寫「真的 MSI」「測試 VM」的那些）；標「推論」與「待驗收」的還沒在真的 MSI 上量過。
-- 沒有預測列、候選窗的底部列與滑鼠操作、學習檔、自動更新與簽章（§3.14）。
+- 沒有學習檔、自動更新與簽章（§3.14）。
 
 ## 2. 核心在 Windows
 
@@ -137,12 +138,12 @@ Linux `debug` job 在既有步驟之後加三步：
 ### 3.2 COM 進入點與註冊
 
 - 匯出：`DllMain`（只記下模組的 `HINSTANCE`，什麼都不做）、`DllGetClassObject`（只認這個建置的 CLSID，其他回 `CLASS_E_CLASSNOTAVAILABLE`）、`DllCanUnloadNow`、`DllRegisterServer`、`DllUnregisterServer`。`IClassFactory` 不支援聚合（`CLASS_E_NOAGGREGATION`）。
-- GUID 與名稱：值放在 `windows/proto/src/ids.rs` 的名稱表（開發版與正式版各一組，§6.1），`windows/tip/src/guids.rs` 取這個建置的那一組：CLSID、設定檔 GUID、顯示屬性 GUID，設定檔名稱（開發版「善解（開發版）」、正式版「善解」）；語言 0x0404（zh-TW）。
+- GUID 與名稱：值放在 `windows/proto/src/ids.rs` 的名稱表（開發版與正式版各一組，§6.1，兩邊共 10 個 GUID 兩兩零交集），`windows/tip/src/guids.rs` 取這個建置的那一組：CLSID、設定檔 GUID、組字虛線顯示屬性 GUID（`display_attr`）、目前詞段高亮顯示屬性 GUID（`display_attr_active`）、候選清單 UIElement GUID（`ui_element_cand`），以及設定檔名稱（開發版「善解（開發版）」、正式版「善解」）；語言 0x0404（zh-TW）。
 - 註冊（`DllRegisterServer`，需要系統管理員）：
   - `HKLM\SOFTWARE\Classes\CLSID\{CLSID}`：預設值為設定檔名稱；`InprocServer32` 預設值為 DLL 的完整路徑，`ThreadingModel` 為 `Apartment`。
   - `ITfInputProcessorProfileMgr::RegisterProfile`（語言 0x0404，啟用）。
-  - `ITfCategoryMgr::RegisterCategory` 登記四個類別：`GUID_TFCAT_TIP_KEYBOARD`、`GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT`、`GUID_TFCAT_TIPCAP_COMLESS`、`GUID_TFCAT_DISPLAYATTRIBUTEPROVIDER`。
-  - **不**登記 `TIPCAP_UIELEMENTENABLED`：候選窗是 DLL 自己畫的（§3.15），沒有 `ITfCandidateListUIElement`，不能宣稱支援 UILess。也不登記 `TIPCAP_SECUREMODE`（安全桌面）：要登記得先過資安審查。
+  - `ITfCategoryMgr::RegisterCategory` 登記五個類別（註冊與取消註冊共用 `CATEGORIES` 陣列）：`GUID_TFCAT_TIP_KEYBOARD`、`GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT`、`GUID_TFCAT_TIPCAP_COMLESS`、`GUID_TFCAT_DISPLAYATTRIBUTEPROVIDER`、`GUID_TFCAT_TIPCAP_UIELEMENTENABLED`（UILess 候選清單 `ITfCandidateListUIElement`）。
+  - 明確**不**登記 `TIPCAP_SECUREMODE`（安全桌面）。
 - 取消註冊（`DllUnregisterServer`）：逐個 `UnregisterCategory`、`UnregisterProfile`、`ITfInputProcessorProfiles::Unregister`（盡力而為，結果忽略），再 `RegDeleteTree` 刪 CLSID 鍵（鍵不存在不算錯）；回傳值只看登錄刪除的結果。只呼叫前兩個時，`HKLM\SOFTWARE\Microsoft\CTF\TIP\{CLSID}`（含 `Category`、`LanguageProfile` 子鍵）會留下（測試 VM 量到，2026-11-21 第 4 時段）；補上 `Unregister` 之後（MSI 0.0.264，2026-11-21 第 5 時段）：無介面安裝後這個鍵在、無介面解除安裝後不在、重開機後仍不在，和裝之前的乾淨機器相同（U6）；開發版與正式版並存時解除安裝正式版，只拿掉正式版的鍵，開發版的鍵與設定檔照舊（D1）。
 - 驗證：`regsvr32 /s <dll>` 結束碼 0、讀登錄核對 CLSID 與設定檔鍵存在；`regsvr32 /s /u <dll>` 後鍵不在（含 `CTF\TIP\{CLSID}`）、輸入法清單沒有善解。
 
@@ -157,8 +158,8 @@ Linux `debug` job 在既有步驟之後加三步：
 
 - 引擎只在常駐程序裡、只有一個（§5）。DLL 不載入任何模型。
 - 常駐程序先建好 pipe 再載模型（§5.2）。啟動時依 HKCU 的 `Layout`（0 標準／1 倚天）以 `shanjie_engine_new_packs` 建初始引擎並載入全部模型，接著呼叫 `shanjie_engine_share` 抽出共用只讀資產 handle（`ShanjieShared`，由單一設定監視執行緒持有）；日後詞包或鍵盤排列熱重載時在鎖外以 `shanjie_engine_new_shared(<shared>, layout, <data>\packs, packs & 0x1F)` 重建引擎，不必重複載入模型檔。目前引擎設定邊界：
-  1. **已接入冷啟動與熱生效**：`Layout`（0 標準／1 倚天，預設 0，透過 `ShanjieShared` 背景重建與空閒切換）、`set_key_scheme`（`KeyScheme`，0 或 1，預設 1）、`set_demote`（`DemoteSensitive`，預設 1）、`set_rerank`（`Rerank`，預設 1）、`set_rerank_level`（`RerankLevel`，0..=2，預設 1）、`set_fuzzy`（`FuzzyFlags` 6 位元 `0..=63`，預設 0）、`set_tone3`（`Tone3Sandhi`，預設 1）、`set_abbreviation`（`Abbreviation`，預設 0；完整縮寫預測出詞待預測列接通）、`set_punct_layout`（`PunctLayout`，0 蘋果／1 小麥，預設 0）、`set_half_punct`（`HalfPunct` 為 1 時送 `HalfPunctMask & 0x07FFFFFF`，否則 `0`）、完整五詞包遮罩 `packs & 0x1F`（`SHANJIE_PACK_ACG` (`1`)、`SHANJIE_PACK_QUOTES` (`2`)、`SHANJIE_PACK_IT` (`4`)、`SHANJIE_PACK_MEME` (`8`)、`SHANJIE_PACK_BEAUTY` (`16`)；預設遮罩 `29` = `1|4|8|16`，動漫、資訊、迷因與美妝預設開，經典台詞預設關，與 Mac 一致）；
-  2. **先存於 HKCU、於引擎暫時固定**：`set_prediction(0)`、`set_english(0)`、`set_candidate_vertical(1)`（候選窗一律直排，§3.15）、`set_learning(0)`、`shanjie_engine_set_punctuation`（寫入 Windows 內建公開標點候選表，見下）、`profile = 0`（聊天）、不呼叫 `set_left_context`、`learning_open`。各 setter 回傳的快照立刻釋放。
+  1. **已接入冷啟動與熱生效**：`Layout`（0 標準／1 倚天，預設 0，透過 `ShanjieShared` 背景重建與空閒切換）、`set_key_scheme`（`KeyScheme`，0 或 1，預設 1）、`set_demote`（`DemoteSensitive`，預設 1）、`set_rerank`（`Rerank`，預設 1）、`set_rerank_level`（`RerankLevel`，0..=2，預設 1）、`set_prediction`（`Prediction`，0 或 1，預設 1）並固定啟用非同步預測 `set_pred_async(1)`、`set_candidate_vertical`（`CandidateVertical`，0 橫排／1 直排，預設 1）並固定啟用直排三欄展開 `set_vertical_expand(1)`、`set_fuzzy`（`FuzzyFlags` 6 位元 `0..=63`，預設 0）、`set_tone3`（`Tone3Sandhi`，預設 1）、`set_abbreviation`（`Abbreviation`，預設 0）、`set_punct_layout`（`PunctLayout`，0 蘋果／1 小麥，預設 0）、`set_half_punct`（`HalfPunct` 為 1 時送 `HalfPunctMask & 0x07FFFFFF`，否則 `0`）、完整五詞包遮罩 `packs & 0x1F`（`SHANJIE_PACK_ACG` (`1`)、`SHANJIE_PACK_QUOTES` (`2`)、`SHANJIE_PACK_IT` (`4`)、`SHANJIE_PACK_MEME` (`8`)、`SHANJIE_PACK_BEAUTY` (`16`)；預設遮罩 `29` = `1|4|8|16`，動漫、資訊、迷因與美妝預設開，經典台詞預設關，與 Mac 一致）；
+  2. **先存於 HKCU、於引擎暫時固定**：`set_english(0)`、`set_learning(0)`、`shanjie_engine_set_punctuation`（寫入 Windows 內建公開標點候選表，見下）、`profile = 0`（聊天）、不呼叫 `set_left_context`、`learning_open`。各 setter 回傳的快照立刻釋放。
 - **內建標點候選表**：常駐程序在 `engine::load_with_settings` 與 `engine::rebuild_from_shared` 初始化新引擎時，皆以 `shanjie_engine_set_punctuation` 寫入內建公開標點表（`WINDOWS_PUNCT_TABLE_CSTR`，UTF-8 以 `\n` 分行、`\t` 分欄；回傳非 `0` 視為載入／重建失敗，依 R2 不記內容）。Mac 殼在啟動時讀本機 macOS 私有框架的標點檔，Windows 沒有該系統檔，因此由常駐程序改以純公開表供應擴充候補：完整保留核心 `DEFAULT_PUNCT`（`docs/spec/keys-and-composition.md` §8.3）全部 10 列（`，`、`。`、`：`、`「`、`」`、`、`、`『`、`』`、`‘`、`“`），並僅從 MIT 授權的小麥注音詞庫 `data/lexicon/mcbpmf-data.txt`（`_punctuation__` 的 `…`、`—`）擴充 `。`（附加 `……` U+2026 U+2026、`⋯⋯` U+22EF U+22EF）、`、`（附加 `——` U+2014 U+2014），以及新增 `～`（`——` U+2014 U+2014），共 11 列、零蘋果資料。核心預設表 `DEFAULT_PUNCT` 與 `set_punct_layout` 不變。
 - **按鍵習慣、鍵盤排列與設定熱重載**：設定存在 `HKCU\<這個建置的設定機碼>`（開發版 `Software\shanjie-dev`、正式版 `Software\Shanjie`，路徑取自名稱表 `ids.rs`，§6.1）。常駐程序啟動時以防 symlink 方式讀入一次（§5.2），`engine::load_with_settings` 本身不讀登錄，所以測試不受跑測試那台機器的登錄影響。背景監視執行緒偵測 HKCU 變更後即時套用：
   - 只需 setter 的欄位直接更新目前引擎 `g.eng` 與待換引擎 `pending_eng`（若正排隊），並在 `pending_eng` 換入 `g.eng` 前重新套用最新非重建 `Settings`，確保切換後不遺失設定。
@@ -169,7 +170,7 @@ Linux `debug` job 在既有步驟之後加三步：
 - 載入失敗或引擎的鎖 poisoned：常駐程序結束（§5.2），不留任何錯誤文字（`shanjie.h` 規定不能記 LM 路徑）。
 - 引擎指標需要 `unsafe impl Send`；旁邊有編譯期斷言「核心的引擎型別本身是 `Send`」，斷言不成立就不可寫這行 `unsafe impl`。
 - **組字的擁有者**：好幾個 App、`explorer.exe` 這類程序的好幾個 UI 執行緒共用這個引擎。常駐程序記下目前組字的擁有者 `(連線 ID, ctx)`（§5.3）。別的擁有者送來按鍵時，先 `reset(mode 1)`（丟掉，**不能用 mode 0**：那會把前一個視窗的字送進這個視窗），擁有者換成新的，再照常處理，回應帶 `took_over`。DLL 在 `OnSetFocus`、`OnKillThreadFocus`、`Deactivate`、`OnCompositionTerminated` 與文件改動失敗時送 `Release`，panic 之後送 `Reset` 並關連線；常駐程序只在擁有者相符時 reset。
-- 輸出開了候選窗（`candidate_selected >= 0`）時，常駐程序在同一個鎖內把可見的列、選取、`candidate_first`、`candidate_total` 複製進 `Out`（§5.3）；不補任何按鍵。`candidate_selected` 是 −1 時一律不複製候選（核心在 −1 而數量大於 0 的是預測列，Windows 版的預測關著）。候選窗的狀態在核心裡，窗開著時下一個按鍵照常進核心。
+- 輸出開了候選窗或已進入的預測列（`candidate_selected >= 0`），以及未進入的被動預測列（`candidate_selected == -1 && candidate_count > 0`）時，常駐程序在同一個 `SHARED` 鎖內把可見的列、`candidate_selected`、`candidate_first`、`candidate_total`、`candidate_vertical`、`candidate_columns` 與 `pred_pending` 複製進 `Out`（§5.3）；不補任何按鍵。候選窗／預測列的狀態在核心裡，開著時下一個按鍵或 `T_PICK`（§5.2）照常進核心。
 - 驗證：兩個視窗不串字（§3.13 (e2)），§5.11 第 10 點的單元測試。
 
 ### 3.5 TIP 實例與 TSF 介面
@@ -181,22 +182,22 @@ Linux `debug` job 在既有步驟之後加三步：
 - 實作的 sink 與用途：`OnTestKeyDown`／`OnKeyDown`（`OnKeyUp`、`OnTestKeyUp`、`OnPreservedKey` 一律不吃）、`OnCompositionTerminated`、`ITfThreadMgrEventSink::OnSetFocus`（換文件時結束組字，非組字且啟用中時經 `T_GET_CONFIG` 同步設定）、`ITfThreadFocusSink::OnSetThreadFocus`（非組字且啟用中時經 `T_GET_CONFIG` 同步設定）、`ITfThreadFocusSink::OnKillThreadFocus`（換到別的執行緒時結束組字）。
 - **設定入口**（`ITfFunctionProvider` + `ITfFnConfigure::Show`，包在 `guard::com`）：標準 TSF COM 呼叫端（或 Windows 10 傳統介面）呼叫 `Show` 時，DLL 先檢查目前程序權杖（必須非工作階段 0、非 SYSTEM／服務帳號、非 AppContainer、非提升權限、非受限權杖、完整性剛好是 Medium，否則回 `E_ACCESSDENIED`），套用每程序 2 秒節流，再以 `CreateProcessW` 啟動同資料夾的 `shanjie-settings.exe`（`bInheritHandles = FALSE`、乾淨使用者環境區塊 `CreateEnvironmentBlock(TOKEN_QUERY | TOKEN_DUPLICATE, FALSE)`、優先以 `CREATE_UNICODE_ENVIRONMENT | CREATE_BREAKAWAY_FROM_JOB` 啟動；若呼叫端身處未開放脫離的 Job Object 而使第一次呼叫回傳 `ERROR_ACCESS_DENIED`（5），則保留乾淨環境與套件脫離屬性並移除 `CREATE_BREAKAWAY_FROM_JOB` 重試一次，其餘錯誤碼一律不重試；若呼叫端有套件身分則兩次嘗試皆帶 `EXTENDED_STARTUPINFO_PRESENT` 並以 `UpdateProcThreadAttribute(PROC_THREAD_ATTRIBUTE_DESKTOP_APP_POLICY, PROCESS_CREATION_DESKTOP_APP_BREAKAWAY_OVERRIDE = 4)` 脫離套件環境；失敗不拋窗、只回 HRESULT）。`ITfFunctionProvider` 只在 `GUID_NULL`（或本機 CLSID）+ `IID_ITfFnConfigure`／`IID_ITfFunction`／`IID_IUnknown` 時回傳自身介面，不另外建立子物件。Windows 11 25H2（build 26200.8037）實測顯示現代「設定」之 `SettingsHandlers_Language.dll` 不連結 `msctf.dll`、不查詢 `IID_ITfFnConfigure`，僅對內建微軟輸入法 CLSID 顯示「鍵盤選項」（第三方 TIP 在語言選項下僅顯示「移除」）；使用者於 Windows 11 的設定入口由每機開始功能表捷徑（§6.2、§7）與後續工作列輸入指示器選單承接。
 - **鍵盤開關隔間**（`GUID_COMPARTMENT_KEYBOARD_OPENCLOSE`）：`ActivateEx` 時設成開；每一份文件（document manager）**第一次**拿到焦點時（`OnSetFocus`、`OnSetThreadFocus`）也設成開，因為 Windows 的開關狀態跟著視窗走，新開的視窗可能是關的；之後回到同一份文件時保留當下的值，不覆蓋使用者自己改的狀態，與微軟注音的中英模式各視窗分開記一致。這個隔間為關時，`OnTestKeyDown`、`OnKeyDown` 一律直通。TIP 不做自己的中英切換（§3.14），所以預設一直是中文模式。
-- 停用的 context：`GUID_COMPARTMENT_KEYBOARD_DISABLED` 或 `GUID_COMPARTMENT_EMPTYCONTEXT` 為真時（例如密碼欄這類 context），`OnTestKeyDown`、`OnKeyDown` 都直通。輸入範圍含 `IS_PASSWORD` 的 context 不開候選窗（§3.15）；按鍵與組字的處理不變。
+- 停用的 context：`GUID_COMPARTMENT_KEYBOARD_DISABLED` 或 `GUID_COMPARTMENT_EMPTYCONTEXT` 為真時（例如密碼欄這類 context），`OnTestKeyDown`、`OnKeyDown` 都直通。輸入範圍含 `IS_PASSWORD`、`IS_NUMERIC_PASSWORD`、`IS_NUMERIC_PIN`、`IS_ALPHANUMERIC_PIN` 或 `IS_ALPHANUMERIC_PIN_SET` 的 context 不開候選窗也不開預測列（§3.15）；按鍵與組字的處理不變。
 - 這個實例未啟用（`ActivateEx` 之前、`Deactivate` 之後、安全模式）、或客戶端被擋住（斷路器、`Refuse { 1 }` 之後、`Refuse { 3 }` 的冷卻，或組字區空時連不上常駐程序，§5.4）時，同樣直通。
 
 ### 3.6 按鍵對應與 `OnTestKeyDown`
 
 - 虛擬鍵碼換成 `ShanjieKey`：`VK_SPACE` 2、`VK_RETURN` 3、`VK_BACK` 4、`VK_DELETE` 5、`VK_ESCAPE` 6、`VK_LEFT` 7、`VK_RIGHT` 8、`VK_UP` 9、`VK_DOWN` 10、`VK_HOME` 11、`VK_END` 12、`VK_TAB` 13。
-- `VK_PRIOR`（kind 14）、`VK_NEXT`（kind 15）**只在候選窗開著、而且沒有任何修飾鍵（含 Caps Lock）時**才換成按鍵：核心只在直排候選窗開著且沒有修飾鍵時收這兩個鍵（`shanjie.h`）。「候選窗開著」是這個 TIP 實例上一個 `Out` 的 `candidate_selected >= 0`；它在組字結束的每一條路（直通、`took_over`、`Release`、換焦點、停用、`OnCompositionTerminated`、改文件失敗、panic）都清掉，窗關了就不再認這兩個鍵。表外的鍵（功能鍵、數字鍵盤、`VK_PROCESSKEY` 等）換不出來，直通。
+- `VK_PRIOR`（kind 14）、`VK_NEXT`（kind 15）**只在直排一般候選窗開著（`page_keys_open = (candidate_vertical == 1 && candidate_selected >= 0)`）、而且沒有任何修飾鍵（含 Caps Lock）時**才換成按鍵：核心只在直排候選窗開著且沒有修飾鍵時收這兩個鍵（`shanjie.h`）。被動預測列與已進入的直排／橫排預測列（`candidate_vertical ∈ {0, 2}`）上 `page_keys_open` 一律為假，所以 `PageUp`／`PageDown` 不會被吞掉。TIP 實例另外追蹤 `sel_open = (candidate_selected >= 0)` 供 `may_eat` 與 `Poller::tick` 判定是否開窗／已進入列（不同於可見性與 100 ms 慣性）；兩者皆在組字結束的每一條路（直通、`took_over`、`Release`、換焦點、停用、`OnCompositionTerminated`、改文件失敗、panic）清掉。表外的鍵（功能鍵、數字鍵盤、`VK_PROCESSKEY` 等）換不出來，直通。
 - 字元鍵（`0`–`9`、`A`–`Z`、`VK_OEM_1`–`VK_OEM_7`、`VK_OEM_PLUS`、`VK_OEM_MINUS`、`VK_OEM_COMMA`、`VK_OEM_PERIOD`）送 kind 1，`ch` 是美式鍵盤上該鍵**不按 Shift** 的字元（`a`、`1`、`,`、`;`、`` ` ``、`\` …）。標準注音排列依實體鍵位，與目前的鍵盤配置無關，所以用固定的表，不呼叫 `ToUnicode`。
 - 修飾鍵：Shift → bit0、Ctrl → bit1，Caps Lock 為開時帶 bit4（`GetKeyState` 的 toggle 位元；核心第 1 條直通）。帶 Alt 或 Win 的鍵（含 AltGr＝Ctrl+Alt）不送核心，`pfEaten = FALSE`。
-- **`OnTestKeyDown` 不推進引擎**，只回答「可能會吃」，函式是 `may_eat(&cfg, composing, window, key)`：這個實例有開著的組字時，任何換得出來的鍵都回 TRUE；沒有組字時，剛好是核心在組字區空時會處理的鍵才回 TRUE（中英混打、預測關），依 `ClientConfig` 的 `key_scheme`、`layout`、`punct_layout` 與 `half_punct_mask`：
+- **`OnTestKeyDown` 不推進引擎**，只回答「可能會吃」，函式是 `may_eat(&cfg, composing, sel_open, key)`：這個實例有開著的組字時，任何換得出來的鍵都回 TRUE；沒有組字時，剛好是核心在組字區空時會處理的鍵才回 TRUE（中英混打關），依 `ClientConfig` 的 `key_scheme`、`layout`、`punct_layout` 與 `half_punct_mask`：
   - 無修飾鍵的字元鍵：標準排列（`layout != 1`）一律回 TRUE（注音、聲調、標點鍵，規則 2、14、22a）；**倚天排列（`layout == 1`）時 `5` 與 `6` 既非注音、非聲調、亦非 `PLAIN_PUNCT`，核心會直接直通（`handled = 0`），因此必須回 FALSE**，其餘 45 個字元鍵回 TRUE；
   - `MOD_SHIFT`：先檢查 `half_punct_mask`（bits 0..=20，於規則 2m 之前生效，含 `Shift+,`/`Shift+.`/`Shift+-`/`Shift+2..8` 等）；若未命中，則依 `SHIFT_PUNCT`（`key_scheme == 1` 時排除 `Shift+,` 與 `Shift+.`），且 `punct_layout == 1`（小麥）額外納入 `Shift+2..8`；
   - `MOD_CONTROL`：Ctrl+\（核心第 1 條的例外，修飾位元恰為 Ctrl），`key_scheme == 1` 時另含 Ctrl+, 與 Ctrl+.（規則 1m）；
-  - 其他回 FALSE，鍵直接交給 App，包括核心會直通的空白鍵、Shift＋英文字母與 Caps Lock 開著時的鍵（規則 1、22）。理由見 §5.4：IMM32 宿主裡 `OnTestKeyDown` 回 TRUE 而 `OnKeyDown` 放行的鍵會消失（特別是倚天 S0 的 `5`/`6` 不會在「執行」對話框被吞成 `VK_PROCESSKEY`）。**候選窗開著時**照「有組字」算（`composing || window`）：換得出來的鍵都回 TRUE，其中核心規則 3v–8 要吃的鍵一個都不漏；Page Up、Page Down 在窗沒開著時不換成按鍵，所以那時回 FALSE。
+  - 其他回 FALSE，鍵直接交給 App，包括核心會直通的空白鍵、Shift＋英文字母與 Caps Lock 開著時的鍵（規則 1、22）。理由見 §5.4：IMM32 宿主裡 `OnTestKeyDown` 回 TRUE 而 `OnKeyDown` 放行的鍵會消失（特別是倚天 S0 的 `5`/`6` 不會在「執行」對話框被吞成 `VK_PROCESSKEY`）。**候選窗開著或已進入預測列（`sel_open == true`）時**照「有組字」算（`composing || sel_open`）：換得出來的鍵都回 TRUE，其中核心要吃的鍵（數字 1–9、↑↓←→、Tab、空白、Enter、Esc、Backspace、直排一般候選窗的 Page Up／Page Down）一個都不漏；Page Up、Page Down 在 `page_keys_open == false`（含未開窗、被動與已進入預測列）時不換成按鍵，所以回 FALSE。
 - **`ClientConfig` 只來自這條連線的 `Welcome` 與 `T_CONFIG`**（§5.3），DLL 不讀登錄：`client::config()` 回這個執行緒目前連線快取的 `ClientConfig`，沒有連線時是 `None`。收到 `Out` 或 `Polled` 時若 `config_gen` 不同，或在 `OnSetThreadFocus`／`OnSetFocus`（非組字）時，DLL 送 `T_GET_CONFIG` 刷新快取的 `ClientConfig`（§5.4）。組字區空而還不知道 `ClientConfig` 時：任何有效組合下都回 FALSE 的鍵（`may_eat_either`）不連線、直接回 FALSE；其他鍵先 `client::ready()`（連上，§5.4），再用連線的 `ClientConfig` 判斷（含倚天連上後拒絕 `5`/`6`）。組字中與窗開著時照上面，換得出來的鍵都回 TRUE。
-- 驗證：`keys::tests`（各平台都跑，含 `eten_punct_layout_and_half_punct_rules`）；常駐程序 crate 的 `window_keys_match_the_core`（雙按鍵習慣 × 雙鍵盤排列）與 `may_eat_matches_the_core_in_both_schemes` 對真的核心逐組合核對 `(scheme ∈ {0, 1}) × (layout ∈ {0, 1}) × (punct_layout ∈ {0, 1}) × (half_punct_mask ∈ {0, 0x006099FF, 0x07FFFFFF})`，乘上每個虛擬鍵與 Shift、Ctrl、Caps Lock 的每種組合（Alt、Win 不送）。組字區空：雙向，0 漏吃、0 誤吃，並明確斷言倚天 S0 的 `5`/`6` 回 FALSE；有未完成音節、組字中與窗開著：核對「核心處理的鍵 `may_eat` 都回 TRUE」。
+- 驗證：`keys::tests`（各平台都跑，含 `eten_punct_layout_and_half_punct_rules`、`entered_and_passive_prediction_rows_do_not_claim_page_keys`）；常駐程序 crate 的 `window_keys_match_the_core`（雙按鍵習慣 × 雙鍵盤排列）與 `may_eat_matches_the_core_in_both_schemes` 對真的核心逐組合核對 `(scheme ∈ {0, 1}) × (layout ∈ {0, 1}) × (punct_layout ∈ {0, 1}) × (half_punct_mask ∈ {0, 0x006099FF, 0x07FFFFFF})`，乘上每個虛擬鍵與 Shift、Ctrl、Caps Lock 的每種組合（Alt、Win 不送）。組字區空：雙向，0 漏吃、0 誤吃，並明確斷言倚天 S0 的 `5`/`6` 回 FALSE；有未完成音節、組字中與窗開著：核對「核心處理的鍵 `may_eat` 都回 TRUE」。
 
 ### 3.7 `OnKeyDown` 與文件的改動
 
@@ -207,7 +208,7 @@ Linux `debug` job 在既有步驟之後加三步：
    - `preedit` 非空：沒有組字就在選取處開始組字（`InsertTextAtSelection(TF_IAS_QUERYONLY)` 取範圍再 `StartComposition`）；把組字範圍的文字設成 `preedit`、套上底線屬性（`GUID_PROP_ATTRIBUTE` 的值為顯示屬性 atom，`VT_I4`）、選取（游標）設在 `cursor_utf16`（核心與 TSF range 都以 UTF-16 單位計）。
    - `preedit` 為空且仍有開著的組字（例如組字中 Backspace 刪光、Esc 清空）：先清底線屬性，把組字範圍設成空字串，再結束組字；不先清空的話，結束組字會把範圍裡的文字留在文件裡。
 4. `handled = 1`：`pfEaten = TRUE`。`handled = 0`：做完第 3 步（先插入 `commit`）之後 `pfEaten = FALSE`，App 接著收到這個鍵（「先送出組字再把按鍵交給 App」）。核心回非 0（`Out` 的 `core_error`）：當成 `handled = 0`、不改文件。
-5. 輸出開了候選窗（`candidate_selected >= 0`）時，edit session 裡再用 `ITfContextView::GetTextExt` 讀組字範圍的矩形、用 `GetWnd` 取視窗，連同 `Out` 的候選字複製出來（`cand::capture`）；窗本身在 edit session **之後**才建、畫、顯示、移動或隱藏（§3.15）。這個 TIP 實例記下「窗開著」（§3.6）。沒有候選窗的輸出隱藏窗並清掉這個記錄。
+5. 輸出帶可見清單（一般候選窗 `candidate_selected >= 0`、或通過密碼／PIN 與 `BrowserFirstSyllable` 檢查的被動預測列）時，edit session 裡再用 `ITfContextView::GetTextExt` 讀組字範圍的矩形、用 `GetWnd` 取視窗，連同 `Out` 的候選字與模式複製出來（`cand::capture`）；窗本身在 edit session **之後**才建、畫、顯示、移動或隱藏（§3.15）。TIP 實例分別更新 `page_keys_open`（`candidate_vertical == 1 && candidate_selected >= 0`）與 `sel_open`（`candidate_selected >= 0`），並依 `(candidates.is_empty(), pred_pending)` 三路規則立即顯示、立即隱藏、或保留畫面上的被動預測列進入 100 ms 慣性等待（`waiting = true`，拒絕滑鼠點選）。滑鼠點選預測列格子時經同一條同步 edit session 流程送 `T_PICK`（`client::pick`，失敗不重試）並套用回傳 `Out`。
 6. 常駐程序在同一個呼叫裡複製完要用的欄位就 `shanjie_output_free`。
 7. 文件改動失敗：結束手上的組字（每一條錯誤路徑都先結束取出的組字，§5.7）、送 `Release`（雙方都丟掉，避免文件與引擎狀態不一致）；edit session 的工作沒做完（例如 panic）同樣清掉。
 8. 如果這個實例留著組字、但回應說擁有者換過（`took_over`）：先結束那個組字（同一 context 在目前的 edit session 內結束；不同 context 則排進非同步 edit session），再處理這個鍵。引擎狀態已經丟掉的組字不能沿用，否則會把使用者看得到的字換成新的 `preedit`。
@@ -230,10 +231,11 @@ Linux `debug` job 在既有步驟之後加三步：
 
 ### 3.10 顯示：組字底線與介面層級
 
-- 組字底線用 TSF 的顯示屬性（`ITfDisplayAttributeProvider`、`IEnumTfDisplayAttributeInfo`、`ITfDisplayAttributeInfo`）：`lsStyle = TF_LS_DASH`（虛線）、文字／背景／線條顏色皆 `TF_CT_NONE`（由 App 照文字顏色畫）、`bAttr = TF_ATTR_INPUT`。虛線與微軟注音的量測一致（§4.4）。
-- 組字底線屬於「系統原生元件」這一級；輸入法清單裡的名稱與切換方式都是系統的。
-- 候選窗屬於「自己做、外觀與行為接近原生」這一級（§3.15）：Windows 沒有讓第三方 TIP 交出候選清單、由系統畫出的元件；XAML 介面自己畫的候選清單只在那個介面裡（UILess），一般 Win32 App 不畫。WinUI 3 控制項要把 .NET 與 Windows App SDK 載進每一個 App，不可行；獨立程序的視窗（WinUI 3 或純 Win32）疊不上開始功能表與 Windows 搜尋的介面，所以用 Win32 popup 加 Direct2D 與 DirectWrite 畫在 DLL 裡，和 App 同一個程序。
-- 組字中「目前詞段」的藍底標示（微軟注音有，§4.4）與像素級的外觀尚未實作。
+- 組字底線與目前詞段標示使用 TSF 原生顯示屬性（`ITfDisplayAttributeProvider`、`IEnumTfDisplayAttributeInfo`、`ITfDisplayAttributeInfo`），提供兩組屬性：
+  - `DISPLAY_ATTR_COMPOSING`（`IDS.display_attr`）：`lsStyle = TF_LS_DASH`（虛線）、顏色皆 `TF_CT_NONE`、`bAttr = TF_ATTR_INPUT`，套於整段組字，與微軟注音量測一致（§4.4）。
+  - `DISPLAY_ATTR_ACTIVE`（`IDS.display_attr_active`）：`lsStyle = TF_LS_SOLID`、系統選取反白色彩（`TF_CT_SYSCOLOR`：`COLOR_HIGHLIGHTTEXT`／`COLOR_HIGHLIGHT`）、`bAttr = TF_ATTR_TARGET_CONVERTED`，套於有效 `[start .. start + len)` 子範圍（`english_run_utf16_*` 或 `active_span_utf16_*`），對齊 §4.4 目前詞段藍底標示；組字結束時清掉整段組字的 `GUID_PROP_ATTRIBUTE`。
+- 組字顯示屬性與 UILess 介面（`ITfCandidateListUIElement`）屬於「系統原生元件」這一級；輸入法清單裡的名稱與切換方式都是系統的。
+- 自繪候選窗屬於「自己做、外觀與行為接近原生」這一級（§3.15）：UILess 宿主自行繪製候選清單時回 `pbShow = FALSE` 由宿主接手，一般 Win32 App 或 fallback 時由 DLL 以 Win32 layered popup 加 Direct2D／DirectWrite 在同程序內繪製。
 
 ### 3.11 計時檔（量測用）
 
@@ -273,43 +275,43 @@ VM 實測（常駐程序加上的步驟見 §5.11；Hyper-V、zh-TW Windows 11 �
 ### 3.14 已知限制與範圍外
 
 - 按鍵行為由核心的按鍵習慣（`set_key_scheme`，§3.4）決定：預設 1（微軟注音的做法，§4.6 的差異表），可在設定程式（§7）或登錄值 `KeyScheme` 設 0 改回 Mac 版的做法並熱生效。單按 Shift 切中英、Ctrl+Space、各視窗各自記中英模式都不做；Caps Lock 開著時打字母，核心照規則 1 直通（§3.6）；測試 VM 量到大寫字母直通（§6.10，E 項）。組字中核心照規則 21 送出組字再直通的鍵（兩種 `scheme` 都有：例如不在 `docs/spec/keys-and-composition.md` §8.1 的 Shift＋數字鍵、Shift+-；`scheme` 0 另有 Shift＋字母、Tab、Shift+Tab），在「執行」對話框這類 IMM32 宿主裡會被吞掉（`OnTestKeyDown` 回 TRUE 而 `OnKeyDown` 放行的鍵會消失，§5.4，已接受的限制）。
-- 沒有預測列、UILess（`ITfCandidateListUIElement`）、完整的 UIA 候選清單（候選窗只送 `EVENT_OBJECT_IME_*`）；候選窗沒有底部列（▲▼、兩個圖示）、捲動點、展開成三欄與滑鼠點選（§3.15、§4.6）。
+- 即時預測列（直排／橫排外觀、100 ms 慣性、滑鼠點選與 `BrowserFirstSyllable`）與完整候選窗（直排 1×9／3×9 展開、橫排 1×9／5×9 展開、底部列、捲動點、滑鼠點選與滾輪翻頁、`ITfCandidateListUIElement` UILess 與目前詞段藍底標示）已啟用；不做完整 UIA 候選節點樹（仍以 `NotifyWinEvent` `EVENT_OBJECT_IME_*` 搭配 `ITfCandidateListUIElement`，§3.15）。
 - 語意校正只看組字區裡的字：不傳前文（`set_left_context` 不呼叫），開關（`Rerank`）與強度（`RerankLevel` 0..=2，預設 1 標準）可在設定程式熱調整。重排算完之前按 Enter，最多等 100 ms（§5.2），等不到就送出 n-gram 的字。常駐程序的限制與範圍外見 §5.2、§5.12。
-- 沒有學習檔（§2.5，設定程式「選字記憶」頁與 `T_CLEAR_LEARNING` 已就位，W1 回 `ok = false`）、語言列或工作列的模式圖示；設定程式裡其餘尚未接入的功能（中英混打、預測列與依賴預測列之縮寫候選列輸出、情境與各 App 例外、其餘詞包與直／橫排切換）先保存於 HKCU（§3.4）。
+- 沒有學習檔（§2.5，設定程式「選字記憶」頁與 `T_CLEAR_LEARNING` 已就位，回 `ok = false`）、語言列或工作列的模式圖示；設定程式裡其餘尚未接入的功能（中英混打、情境與各 App 例外、其餘詞包）先保存於 HKCU（§3.4）。
 - 安裝程式見 §6；沒有自動更新與簽章，DLL、常駐程序與 MSI 都未簽章（建置流程留了簽章步驟的位置，§6.9）。給使用者的建置不能開 `timing`（每個按鍵的時間戳就是打字節奏），要用看得到的方式驗證：feature 開著時多匯出一個符號（`SjMarkTiming`），`check-msi.ps1` 核對 MSI 裡的 DLL 與 exe 沒有它（§6.9），而不是掃原始碼。
 - 只出 x64；x86、ARM64 的 TIP、Chrome、Office、遊戲等其他宿主的相容性尚未驗證；CI 裡沒有離螢幕的 TSF 測試宿主。
-- 組字外觀的像素對照與「目前詞段」標示尚未實作。
 - 候選窗（§3.15）在測試 VM 沒量到的宿主：小算盤（AppContainer，切不到善解）、以系統管理員身分執行的記事本與密碼欄（量測時宿主沒有跑到前景）；密碼欄不開窗是程式的行為，在 VM 裡沒有核對到。
 - 候選窗的其他限制：`GetTextExt` 讀不到組字矩形時（例如 `TS_E_NOLAYOUT`），候選窗是開著的狀態但不顯示，只能盲選；`core_error` 時 DLL 收起窗，核心那邊的窗可能還開著；DPI 不感知的 App 在 150% 時 `GetTextExt` 的座標可能是虛擬化後的邏輯座標，窗會偏位（沒有換算，沒量到）；候選窗開著時，核心不處理但 `OnTestKeyDown` 回 TRUE 的鍵（例如 Ctrl＋字母）在 IMM32 宿主裡會被吞掉，和組字中相同（§5.4）。
 - 有記憶體上限的程序裡配置失敗會直接 abort，crash dump 內會含組字；這是所有輸入法共有的限制。
 - 顯示比例切換之後的慢鍵（原因未查明，候選窗之後那一片待查）：測試 VM 的驗收裡，顯示比例從 100% 切到 150% 再切回之後，記事本第一輪重播有 6 個鍵的 DLL 端事件 3 超過 15 ms（最慢 308.6 ms），記事本三輪合計的 p95 是 17.6 ms；接著量的「執行」對話框 p95 是 2.0 ms。準備完就重播的對照量測（這一版與前一版的建置各兩趟、交替）四趟的 p95 都在 2.5 ms 以內、最慢的鍵 9.3 ms，但沒有重做縮放，所以沒有重現，也沒有排除。
 
-### 3.15 候選窗（`windows/tip/src/cand.rs`、`candlayout.rs`）
+### 3.15 候選窗與 UILess（`windows/tip/src/{cand.rs,candlayout.rs,uielem.rs}`）
 
-DLL 在 App 自己的程序裡畫候選窗：Win32 popup 加 Direct2D 與 DirectWrite。窗**只顯示**：候選字、選取列、第一列在全部清單裡的位置都是核心在常駐程序裡算好、經 `Out` 送來的（§5.3）；DLL 不挑字、不改順序、不從 `candidates` 送出任何字。選字一律把按鍵送給常駐程序，由核心決定 `commit`；之後的滑鼠點選也只能送列的位置，不能送字串。
+DLL 在 App 自己的程序裡畫候選窗與即時預測列（Win32 layered popup 加 Direct2D 與 DirectWrite），並透過 `ITfCandidateListUIElement`（`uielem.rs`）支援 UILess 宿主。窗**只顯示**：候選字、選取列、欄數、第一列在全部清單裡的位置、直／橫排模式都是核心在常駐程序裡算好、經 `Out` 與 `PollResult::Snapshot` 送來的（§5.3）；DLL 不挑字、不改順序、不從 `candidates` 送出任何字。鍵盤選字一律把按鍵送給常駐程序；滑鼠點選候選／預測格只經 `T_PICK` 送出索引，翻頁鈕與滾輪一律經 `T_PAGE`（`delta ∈ {-1, 1}`）翻頁（絕不送 `PAGE_UP`/`PAGE_DOWN` 鍵），展開鈕依方向送 `Tab`（直排嚴格限 `key_scheme == 1 && candidate_total > 9`）或 `↓`（橫排），設定齒輪鈕與 `ITfFnConfigure::Show` 共用單一 `launch_settings()`（完整套用權杖白名單與 2 秒節流，資格不符時隱藏）。
 
-- **視窗**：
-  - 每條 UI 執行緒最多一個。狀態放 `thread_local!`，用 `HWND` 比對；不把任何指標放進 `GWLP_USERDATA` 或 `cbWndExtra`（沙箱 App 的 Low 完整性視窗可被別的 Low 程序跨程序改寫）。
-  - 建立時用 `ITfContextView::GetWnd` 取得 owner（取 `GA_ROOT`），**只有**它屬於目前執行緒（`GetWindowThreadProcessId`）才用；否則用 `GetFocus` 的 root（一樣要屬於目前執行緒），再不行就不設 owner。owner 在 `CreateWindowExW` 的 `hWndParent` 給；owner 換了就銷毀重建（owner 不能事後移轉）。對視窗呼叫 API 前先確認 `IsWindow` 而且屬於這條執行緒；`WM_NCDESTROY` 清掉存下的 `HWND`（owner 被毀時系統連帶毀掉候選窗）。
-  - `WS_POPUP`；`WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_LAYERED`；類別名稱 `ShanjieDevCandidate`，不設標題。`WM_MOUSEACTIVATE` 回 `MA_NOACTIVATE`；顯示用 `SetWindowPos(HWND_TOPMOST, SWP_SHOWWINDOW | SWP_NOACTIVATE)`（不用 `ShowWindow`：程序第一次的 `ShowWindow` 可能被父程序在 STARTUPINFO 裡給的顯示狀態蓋掉），移動不帶啟用。
-  - 視窗程序整段包 `guard::run`；只處理 `WM_MOUSEACTIVATE`、`WM_NCDESTROY`、`WM_SETTINGCHANGE`（lParam 非 null 才讀、最多讀到名稱加結尾 NUL）與自己的 `WM_TIMER`，其餘交給 `DefWindowProcW`（`WM_GETOBJECT` 也是）；不處理帶指標的 `WM_USER`／`WM_APP` 自訂訊息、不用 `SetProp`。
-  - 視窗類別在第一次建窗時用 `Once` 註冊（DLL 自己的 `HINSTANCE`、不用 `CS_GLOBALCLASS`），不取消註冊，也不在 `DllMain` 呼叫 user32（§3.2）；註冊過之後 `DllCanUnloadNow` 一律回 `S_FALSE`（視窗程序在這個 DLL 裡）。
-  - 建窗、顯示、`UpdateLayeredWindow` 都在 edit session **之後**做（避免在 edit session 裡處理訊息而重入 TSF）；edit session 裡只讀 `GetTextExt` 的矩形，把矩形與候選字複製出來。`OnCompositionTerminated` 在 edit session 裡執行，窗不在那裡動：它用視窗自己的計時器（`WM_TIMER`，不帶指標）在訊息迴圈裡隱藏。
-  - 建窗前後用 `SetThreadDpiAwarenessContext` 切到 Per-Monitor V2、再切回原值，RAII 包住，任何路徑（含 panic）都還原；DLL 本身不宣告 DPI 感知。
-- **畫法**：
-  - `ID2D1DCRenderTarget`，類型 `D2D1_RENDER_TARGET_TYPE_SOFTWARE`（不把 GPU 驅動載進每個 App、沒有裝置遺失），每次更新現建；畫進 32 bpp 的 DIB（預乘 alpha、灰階文字抗鋸齒），用 `UpdateLayeredWindow`（`ULW_ALPHA`）送上去，圓角才有每像素 alpha。render target 建不起來就不開窗，按鍵照常處理。
-  - 文字用 DirectWrite 的系統字型集合，字型 Microsoft JhengHei UI、地區 zh-TW；不用自訂的 font file loader、不從路徑或環境變數載字型。`DWRITE_WORD_WRAPPING_NO_WRAP` 加字元截斷（省略號）；視窗寬度上限是所在螢幕工作區寬度的一半。
-  - Direct2D factory（multi-threaded、`D2D1_DEBUG_LEVEL_NONE`，所有建置都一樣）與 DirectWrite shared factory 整個程序各一份，由**第一個被吃掉的鍵**在背景執行緒建好，並排版一段固定文字讓系統字型集合與 UI 字型先載入（預熱；每個 GUI 程序都會載 TIP，多數不打字，所以不在 `ActivateEx` 建）。預熱只在連上常駐程序之後才會發生，那時 DLL 已不會卸載（§3.2），所以執行緒不會比模組活得久。候選字與編號的兩個文字格式每條 UI 執行緒建一次、之後每次更新重用（只依字級重建）。
-  - 尺寸與顏色是 §4.3 的值，放在 `candlayout.rs`（尺寸）與 `cand.rs`（顏色）的具名常數，註解寫那一列；像素尺寸依視窗所在螢幕的 DPI 縮放（100% 是 96、150% 是 144；寬度在兩個量到的點之間直線內插），去掉底部列的外框是 142 × 294（100%）與 215 × 442（150%）。§4.3 沒量到的是：字型大小（候選字 16 px、編號 14 px，100%）、編號與文字在列內的位置、選取色塊的圓角（4 px），它們是暫定值，要照並排截圖校正。顏色用 §4.3 的 24 位元值，選取條高 14 px。
-  - 列數是這一頁的候選數（以 `MAX_VISIBLE_ROWS = 9` 為上限，窗高隨可見列數，多出 9 項時於擷取與排版／繪製安全截斷並將選取索引夾限在 `0..count`），編號只由 `candidate_digit_label(idx)` 為索引 `0..9` 產生 `'1'`–`'9'`、`idx >= 9` 回傳 `None`（不畫數字標籤、絕不溢位成 `':'`..`'K'`），選取列有底色塊與左側選取條。沒有捲動點、底部列、展開成三欄。
-- **主題**：讀 `HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize` 的 `AppsUseLightTheme`（讀不到，例如沙箱 App 被拒，就用淺色、不當錯誤），收到 `WM_SETTINGCHANGE`（`ImmersiveColorSet`）時重讀，下一次畫就換色。和微軟注音一樣跟 App 模式（§4.3）。
-- **位置**（`candlayout::place`，純函式、飽和運算，各平台單元測試）：窗的左上角放在組字範圍 `GetTextExt` 矩形的左下角（左緣對齊組字起點）；下方放不下（超出那個螢幕的工作區）就改放在矩形上方（窗的下緣在矩形的上緣）；不超出工作區上緣；左右超出就往內推（窗比工作區寬時左緣優先）。螢幕與工作區用 `MonitorFromRect`、`GetMonitorInfoW`，DPI 用窗在組字位置時的 `GetDpiForWindow`。矩形用 `GetTextExt` 給的座標，不另外換算 DPI 虛擬化。
-- **顯示與隱藏**：
-  - 每次 `Out` 回來：`candidate_selected >= 0` 就更新內容並顯示（先 `UpdateLayeredWindow` 換上新內容、再顯示，不閃出上一個欄位的候選）；畫不出來（factory、建窗、螢幕資訊、排版或 `UpdateLayeredWindow` 任何一步失敗）就隱藏，不留著上一頁的候選；−1 就隱藏。組字結束、`OnSetFocus` 換文件、`OnKillThreadFocus`、`OnCompositionTerminated`、改文件失敗、panic 之後都隱藏；`Deactivate` 銷毀。
-  - 顯示、隱藏、內容變更時用 `NotifyWinEvent` 送 `EVENT_OBJECT_IME_SHOW`、`EVENT_OBJECT_IME_HIDE`、`EVENT_OBJECT_IME_CHANGE`（微軟輸入法規範的 light dismiss；窗不收輸入）。完整的 UIA 候選清單不做。
-  - 密碼欄：context 的輸入範圍（`GUID_PROP_INPUTSCOPE`）含 `IS_PASSWORD` 時不開窗（組字與按鍵照常）。
-  - 私人資料：輸入範圍含 `IS_PRIVATE`（61，Windows 10 起；瀏覽器的私密視窗會設）時照常開窗。這個值要文字服務不學習、不留下紀錄（Firefox 在私密視窗設它，是為了不讓輸入法學到私密視窗裡打的字；Windows 的 Recall 也照它不存紀錄），不是不顯示候選字；候選窗只顯示正在打的字，和組字底線一樣，關掉它私密視窗裡就打不了中文。Windows 版目前完全不學習（§2.5、§3.4），沒有要關的東西；之後 Windows 版開學習時，`IS_PRIVATE` 的 context 不學，寫進那一片的契約。
-- **候選字的保存與清除**：`Out.candidates` 畫進 DIB 後就丟，不留到下一次重畫；DIB 與 DC 在窗收下之後立刻釋放，隱藏時先換上 1 × 1 的透明內容再 `SW_HIDE`；`Show` 不 derive `Debug`。R2：候選字不進任何 log、計時檔、錯誤訊息、視窗標題、視窗屬性、`OutputDebugString`；範圍涵蓋 DIB 與 `NotifyWinEvent`。崩潰傾印裡可能有候選字（和組字同一類，§3.14）。
+- **視窗與安全邊界**：
+  - 每條 UI 執行緒最多一個。狀態放 `thread_local!`（`STATE`），用 `HWND` 比對；守 `GWLP_USERDATA == 0`、`cbWndExtra == 0`、零 `SetPropW`，絕不呼叫 `ChangeWindowMessageFilter(Ex)`，不處理帶指標之 `WM_USER`/`WM_APP`。
+  - 建立時用 `ITfContextView::GetWnd` 取得 owner（取 `GA_ROOT`），**只有**它屬於目前執行緒（`GetWindowThreadProcessId`）才用；否則用 `GetFocus` 的 root（一樣要屬於目前執行緒），再不行就不設 owner。owner 在 `CreateWindowExW` 的 `hWndParent` 給；owner 換了就銷毀重建。對視窗呼叫 API 前先確認 `IsWindow` 而且屬於這條執行緒；`WM_NCDESTROY` 立即歸零快取並清除狀態。
+  - `WS_POPUP`；`WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_LAYERED`；類別名稱 `ShanjieDevCandidate`，不設標題。`WM_MOUSEACTIVATE` 回 `MA_NOACTIVATE`；顯示用 `SetWindowPos(HWND_TOPMOST, SWP_SHOWWINDOW | SWP_NOACTIVATE)`。
+  - 視窗程序整段包 `guard::run`；處理 `WM_MOUSEACTIVATE`、`WM_MOUSEMOVE`（啟動 `TrackMouseEvent(TME_LEAVE)` 更新 hover 高亮）、`WM_MOUSELEAVE`（清 hover）、`WM_LBUTTONDOWN`／`WM_LBUTTONUP`（僅在 `shown && !waiting` 且同格 `HitTarget` 配對時觸發一次）、`WM_MOUSEWHEEL`（有號 `i16 -> i32` 飽和累積，單則訊息至多發射 1 次 `T_PAGE`）、`WM_CANCELMODE`／`WM_CAPTURECHANGED`（清按下／hover／滾輪狀態）、`WM_NCDESTROY`、`WM_SETTINGCHANGE`；派發任何回呼或 `launch_settings()` 前必先釋放 `STATE` `RefCell` 借用並加 `Cell<bool>` 重入防護鎖。
+  - 視窗類別在第一次建窗時用 `Once` 註冊（DLL 自己的 `HINSTANCE`、不用 `CS_GLOBALCLASS`），不取消註冊，也不在 `DllMain` 呼叫 user32（§3.2）；註冊過之後 `DllCanUnloadNow` 一律回 `S_FALSE`。
+  - 所有建窗、顯示、`UpdateLayeredWindow` 以及 `ITfUIElementMgr::BeginUIElement`/`UpdateUIElement`/`EndUIElement` 皆在 edit session **之後**且無任何 `RefCell` 借用下進行；`OnCompositionTerminated` 與 `PollSession::give_up` 呼叫 `cand::hide_later()`：同步立即歸零 UILess 與 D2D 快取，並以無 `HWND` 依賴且帶單調遞增世代計數器之 `SetTimer(None, ...)` 排程於 edit session 外恰呼一次 `EndUIElement`（並視需要隱藏 D2D 窗），任何較新 `show`/`BeginUIElement`/`hide_now`/`destroy` 皆遞增世代並取消舊計時器。
+  - 建窗前後用 `SetThreadDpiAwarenessContext` 切到 Per-Monitor V2、再切回原值，RAII 包住，任何路徑（含 panic）都還原。
+- **畫法與六種顯示模式**：
+  - `ID2D1DCRenderTarget`（`D2D1_RENDER_TARGET_TYPE_SOFTWARE`）畫進 32 bpp DIB（尺寸上限嚴格夾於工作區且 `<= 8192` px），`UpdateLayeredWindow(ULW_ALPHA)` 呈現。所有數字快捷鍵標籤皆經 `candidate_digit_label`（`MAX_VISIBLE_ROWS = 9`）夾限為 `'1'`–`'9'`（超出回 `None`，絕不溢位成 `':'`..`'K'`）；單欄列表亦以 `visible_bounds` 夾限至多 9 列。
+  - 六種模式由 `(candidate_vertical, candidate_columns, candidate_selected)` 決定（`candlayout::mode_of`）：
+    1. `VerticalCand`（`vertical == 1, columns == 0, selected >= 0`）：直排 1×9 含 28/42 px 底部列與 1/2 px 分隔線（淺 `#EFEBEF`／深 `#393C39`），外框對齊 §4.3（100% 142×323、150% 215×486），底部列有 ▲▼ 翻頁鈕、展開鈕（限 `key_scheme == 1 && total > 9`）、設定齒輪鈕（限權杖合規），多頁時右側畫捲動點。
+    2. `VerticalCandExpand`（`vertical == 1, columns == 3, selected >= 0`）：直排 3×9 展開（最多 27 項，100% 306×323、150% 461×486），選取底色僅蓋目前格、目前欄顯示 1–9，底部列翻頁鈕換 ◀▶。
+    3. `HorizontalCand`（`vertical == 0, columns == 0, selected >= 0`）：橫排 1×9 單列，含 1–9 編號、選取底色與右側控制列（多頁 ◀▶、展開 ▼、設定齒輪）。
+    4. `HorizontalCandExpand`（`vertical == 0, columns == 9, selected >= 0`）：橫排 5×9 展開網格（最多 45 項，目前列顯示 1–9）與底部列（◀▶ 與設定齒輪）及右側捲動點。
+    5. `VerticalPred`（`vertical == 2`）：直排預測列（被動首格 `⇥`、已進入 1–9）。
+    6. `HorizontalPred`（`vertical == 0, selected == -1`）：橫排被動預測列（首格 `⇥`）。
+- **UILess（`uielem.rs`）**：
+  - 僅於通過共享密碼／PIN 閘門（`o.show.is_some()`，涵蓋 `IS_PASSWORD`/`IS_NUMERIC_PASSWORD`/`IS_NUMERIC_PIN`/`IS_ALPHANUMERIC_PIN`/`IS_ALPHANUMERIC_PIN_SET`）且 `candidate_selected >= 0` 時觸發（絕不對被動預測列 `candidate_selected == -1` 呼叫 `BeginUIElement`）。
+  - 呼叫 `BeginUIElement` 前預填 `bshow = TRUE`、`elem_id = TF_INVALID_UIELEMENTID`；失敗或回無效 ID 時立即歸零快取、退回 DLL D2D 窗且絕不對無效 ID 呼 `Update`/`End`；`bshow == FALSE` 時隱藏 D2D 窗由宿主繪製；每次更新送 `UpdateUIElement`；每條關閉路徑必送一次 `EndUIElement`。
+  - `GetDescription` 固定回 `"Shanjie Candidates"`；`GetCount` 回可見頁項數；`GetString` 驗界並以安全 `SysAllocStringLen`（OOM 回 `E_OUTOFMEMORY`）；`GetPageIndex` 驗 `pupagecnt`、支援 `pindex == NULL` 查長度、逐格 `.add(i).write(...)` 寫入至多 5 頁起點；`SetPageIndex` 回 `E_NOTIMPL`。所有 COM 方法皆包 `guard::com_with(..., clear_cache)`。
+- **主題與位置**：照 `AppsUseLightTheme` 與 `WM_SETTINGCHANGE` 切換淺／深色；`candlayout::place` 飽和計算組字下方／上方擺位。
+- **候選字的保存與歸零（R2）**：`Show`、D2D hover 重畫快取與 UILess `Cache` 皆禁 derive `Debug`，於 `hide`、`hide_later`（同步立即，不等 timer）、`destroy`、`WM_NCDESTROY`、`Deactivate`、`OnKillThreadFocus`、`OnSetFocus`、`OnCompositionTerminated`、`PollSession::give_up`、`show_inner` 失敗、`Drop` 與 panic 全路徑以 `write_volatile` 逐元覆寫 `0u16` 並釋放；隱藏 D2D 窗時先換上 1×1 透明內容再 `SW_HIDE`。候選字不進任何 log、計時檔、錯誤訊息、視窗標題、視窗屬性、`OutputDebugString` 或 `GetDescription`。
 - **計時事件**（DLL，只有 Medium 程序寫，§3.11）：66 一次候選窗更新（開始＝`Out` 到手，結束＝`UpdateLayeredWindow` 回來）；67 程序裡第一個窗的建立（開始＝取得 Direct2D 與 DirectWrite factory 之前，結束＝`CreateWindowExW` 之後；factory 通常已由預熱建好，所以多半不含建 factory 的時間，和預熱加入前的數字不能直接比）；68 每次顯示的位置，連續六行、兩欄相同、各是一個 `i32` 的 `u32` 表示（負的座標用二補數）：組字矩形的 left、top、right、bottom，然後窗左上角的 x、y（螢幕像素）。只有數字。
 - **驗證**：
   - 單元測試：`candlayout::tests`（尺寸、寬度、擺位與極端值，各平台）；`window_keys_match_the_core`（§3.6）；常駐程序 crate 的 `the_window_the_host_sends_is_the_one_the_core_gives`（對直接呼叫核心）、`a_connection_never_gets_the_candidates_of_a_window_it_does_not_own`（兩條連線）、`replay_keys_vertical`（一串鍵，從開窗、↓、數字選、Enter 選到送出，算出的字等於寫定的預期字；預期字由 `print_replay_keys_vertical` 產生）；R2 子程序（§3.13）。
@@ -362,7 +364,7 @@ DLL 在 App 自己的程序裡畫候選窗：Win32 popup 加 Direct2D 與 Direct
 | Ctrl+Space | 切英文 | 清掉 ㄋ、切英文 | 切英文，組字留著 | 關窗、切英文，組字留著 |
 | Win+Space | 不動作（只有一個輸入法） | 不動作 | 不動作 | 不動作 |
 
-Windows 版的按鍵預設照這張表（核心的按鍵習慣 1，`docs/spec/keys-and-composition.md` §4.1.1 的 `m` 規則）。習慣 1 下不照微軟的只有 §4.6「不照微軟的列」那張表：S2 ↑ 與 ↓ 窗裡多字詞的排法、組字區上限、S3 Tab 與 → 的展開、S1 聲調鍵，加上不做的單按 Shift、Ctrl+Space（上表的「單按 Shift」「Ctrl+Space」兩列），以及候選窗的底部列、捲動點、三欄展開、滑鼠點選（§3.15）。把登錄值 `KeyScheme` 設成 0 時，Windows 版照核心現行的規則（Mac 版）：直排窗用規則 3v–5p（§4.6 的左右欄對照）。
+Windows 版的按鍵預設照這張表（核心的按鍵習慣 1，`docs/spec/keys-and-composition.md` §4.1.1 的 `m` 規則），並固定啟用直排三欄展開 `set_vertical_expand(1)`（`total > 9` 時 S3 按 `Tab`、`Shift+Tab` 或 `→` 展開成 3×9）與候選窗底部列、捲動點、滑鼠點選（`T_PICK`）、滾輪翻頁（`T_PAGE`）、設定齒輪鈕、UILess（`ITfCandidateListUIElement`）及目前詞段反白底色（§3.15）。習慣 1 下仍不照微軟的項目見 §4.6「不照微軟的列」：S2 ↑ 與 ↓ 窗裡多字詞的排法、組字區上限（128 個單位整段送出）、S1 聲調鍵、標點鍵（規則 2），加上不做的單按 Shift、Ctrl+Space（上表的「單按 Shift」「Ctrl+Space」兩列），以及 `total <= 9` 時 S3 的 `Tab`／`→` 維持未展開吃掉。把登錄值 `KeyScheme` 設成 0 時，Windows 版照核心現行的規則（Mac 版）：直排窗用規則 3v–5p，橫排窗（`CandidateVertical = 0`）用規則 3–8（§4.6 的左右欄對照）。
 
 送出「你」之後（S4）和一般打字相同：空白、Enter、Tab、方向鍵、Home、End 交給記事本；注音鍵、數字鍵、`,` `.` 開新的組字；Shift+A、Shift+, Shift+. 直接送出；Ctrl+, 開組字放標點。
 
@@ -467,7 +469,7 @@ Windows 版的按鍵預設照這張表（核心的按鍵習慣 1，`docs/spec/ke
 | 情境 | 微軟注音 | 善解 Mac 版 |
 |---|---|---|
 | 候選窗預設 | 直排、每頁 9 個 | 橫排（設定「直排」預設關） |
-| 候選窗的底部列（▲▼、兩個圖示）、捲動點、展開成三欄、滑鼠點選 | 有 | Windows 版現在都沒有（§3.15）；Mac 版有自己的橫排、直排與展開 |
+| 候選窗的底部列（▲▼、兩個圖示）、捲動點、展開成三欄、滑鼠點選 | 有 | Mac 版有自己的橫排、直排、橫排網格展開與滑鼠點選，無微軟式底部列（▲▼、圖示）、捲動點與直排三欄展開（Windows 版兩者皆已實作，見 §3.15） |
 | S1 Enter | 不動作，ㄋ 留著 | 送出畫面上的整串，含未完成的符號 |
 | S1 Shift＋字母 | 丟掉 ㄋ、送出那個字母 | 忽略（中英混打關著時） |
 | S2 空白 | 在組字裡接一個空白 | 開候選窗 |
@@ -494,10 +496,10 @@ Windows 版的按鍵預設照這張表（核心的按鍵習慣 1，`docs/spec/ke
 |---|---|---|
 | S2 ↑ 換字、S2 ↓ 開窗的清單 | 窗只列游標前那個字的單字，目前的字排第一 | 照規則 16u、15d（`docs/spec/keys-and-composition.md` §4.1.1）：換字的序號、第三次開窗、目前的字排第一都照微軟；窗照 §6.1 先列多字詞，所以排第一的是「和顯示的那一段相同」的項目（「我們」按 ↓ 時是「我們」）。換字在核心裡等於改選，學習規則相同，但 Windows 版的引擎關掉學習（§3.4 的 `set_learning(0)`、沒有學習檔，§2.5），所以目前不會學；單字清單的字和順序來自善解的詞庫，所以換出來的字可能不同（ㄨㄛˇ 是 婐、䂺，微軟是 捰、婐） |
 | 組字區上限 | 31 個音節，第 32 個起把前段送出 | 128 個單位，到了整段送出（核心沒有「送出前段」的機制） |
-| S3 Tab、→ | 候選窗展開成三欄 | 吃掉、不動作，窗開著（展開成三欄在候選窗那一片，§3.15） |
+| S3 Tab、→ | 候選窗展開成三欄 | 已實作（`set_vertical_expand(1)`：`total > 9` 時 `Tab`、`Shift+Tab`、`→` 展開為直排 3×9；`total <= 9` 時吃掉、維持未展開；見 §3.15 與 `docs/spec/keys-and-composition.md` §4.1.1 規則 8m） |
 | S1 聲調鍵 | ㄋ＋聲調，整段反藍、不成字 | 照規則 10（完成音節，詞庫沒有的音節不收） |
 | 單按 Shift、Ctrl+Space | 切中英（各視窗各自記） | 不做 |
-| 候選窗底部列（▲▼、圖示）、捲動點、展開成三欄、滑鼠點選 | 有 | 都沒有（§3.15） |
+| 一般候選窗底部列（▲▼／◀▶、圖示）、捲動點、展開成三欄、滑鼠點選與滾輪翻頁 | 有 | 已實作（§3.15：支援直排 1×9／3×9 與橫排 1×9／5×9 展開、底部列 ▲▼／◀▶ 翻頁鈕與滾輪 `T_PAGE`、展開鈕、設定齒輪鈕、右側捲動點與 `T_PICK` 滑鼠點選；僅細部圖示與像素間距依本機 Direct2D 繪製） |
 | 組字中或窗開著時的標點鍵（`[`、`]`、`\`、`'`、`=`、`` ` ``、Shift+/、Shift+1、Ctrl+\ 等，規則 2） | 沒有量 | 照規則 2：關窗（若有）、丟掉未完成音節，插入全形標點；與微軟注音是否相同沒有量 |
 
 Windows 版標點候選註記（`docs/spec/keys-and-composition.md` §8.3）：Windows 沒有 macOS 的系統標點表，常駐程序於載入與詞包熱重建時主動呼叫 `shanjie_engine_set_punctuation` 安裝內建公開標點表（§3.4，保留 `DEFAULT_PUNCT` 10 列並以 MIT 來源的 `data/lexicon/mcbpmf-data.txt` 補上 `……`、`⋯⋯`、`——`）。按 `Ctrl+.`（習慣 1）或 `Shift+.`（習慣 0）打「。」再按 `↓` 可選 `……` 與 `⋯⋯`；按 `\` 或 `Ctrl+\` 打「、」，以及按 Shift+`` ` ``（`Shift+~`）打「～」，再按 `↓` 皆可選 `——`。
@@ -526,7 +528,7 @@ Windows 版標點候選註記（`docs/spec/keys-and-composition.md` §8.3）：W
 - **HKCU 設定讀取與背景熱重載**（`windows/host/src/settings_reg.rs`、`windows/proto/src/settings.rs`）：
   - 載模型之前以防 symlink 方式讀一次 `HKCU\<這個建置的設定機碼>`（開發版身分 `Software\shanjie-dev`、正式版身分 `Software\Shanjie`，路徑取自名稱表 `ids.rs`，§6.1）。流程使用 `RegOpenCurrentUser` 開啟使用者 hive，再逐層以 `REG_OPTION_OPEN_LINK` 開啟機碼（不跟隨 `REG_LINK`），開啟後查 `SymbolicLinkValue` 確認型別不是 `REG_LINK`；任一層為連結就立即拒絕並退回預設值。所有 `REG_DWORD` 值在 `Settings::from_lookup` 依契約範圍夾限或退回預設值，`AppProfiles` 子機碼上限 256 筆且檔名只接受 ASCII `[A-Za-z0-9._-]`（1..=128）。事件 71、76（§5.8）仍記啟動時讀到的 `KeyScheme` 與 `Rerank` 來源。
   - **監視執行緒**：`install()` 之後啟動背景監視執行緒，獨立持有 `ShanjieShared` handle（`SharedHandle`）。設定機碼存在時，**先**呼叫 `RegNotifyChangeKeyValue(bWatchSubtree = true, REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET)` 掛上事件再讀值（避免漏通知）；機碼不存在時絕不建立機碼，改以非遞迴（`bWatchSubtree = false`, `REG_NOTIFY_CHANGE_NAME`）監視 `HKCU\Software`，待設定機碼出現再切換監視；收到 `ERROR_KEY_DELETED` 時關閉 handle、以預設值熱套用並回到監視 `HKCU\Software`。
-  - **防抖、差異與重建**：變更通知做 200 ms 去抖動（debounce）並與上次套用的 `Settings` 做差異比對：無實質差異不做任何引擎操作；只影響 `DiagLog` 時清緩衝並遞增 `clear_gen`；只影響非重建 setter（`KeyScheme`、`DemoteSensitive`、`Rerank`、`RerankLevel`、`FuzzyFlags`、`Tone3Sandhi`、`Abbreviation`、`PunctLayout`、`HalfPunct`/`HalfPunctMask`）時在 `SHARED` 鎖內即時更新目前引擎與待換引擎（`pending_eng`），並於 `Rerank 0 -> 1` 時以 `Once` 懶啟動重排執行緒；若影響重建項目（`Packs & 0x1F` 或 `Layout`），則套用 500 ms 重建冷卻時間（`REBUILD_COOLDOWN`），在 `SHARED` 鎖外以 `shanjie_engine_new_shared` 重建引擎：成功時空閒立即切換，組字中則暫存於 `pending_eng` 等空閒邊界（`release`、`drop_connection`、組字結束、核心錯誤重設）切換並於換入前重套最新非重建設定，且僅在 `g.eng` 實際置換時原子同步 `ClientConfig.layout` 與遞增 `config_gen`；被換下的舊引擎一律在 `SHARED` 鎖外釋放；重建失敗（例如詞包檔損毀／無法讀取）時保留原本正常運作的引擎、原五詞包狀態與 `ClientConfig.layout`。遭遇非預期錯誤時休眠 500 ms 退避（不忙等）。
+  - **防抖、差異與重建**：變更通知做 200 ms 去抖動（debounce）並與上次套用的 `Settings` 做差異比對：無實質差異不做任何引擎操作；只影響 `DiagLog` 時清緩衝並遞增 `clear_gen`；只影響非重建 setter（`KeyScheme`、`DemoteSensitive`、`Rerank`、`RerankLevel`、`Prediction`、`CandidateVertical`、`FuzzyFlags`、`Tone3Sandhi`、`Abbreviation`、`PunctLayout`、`HalfPunct`/`HalfPunctMask`）或 `ClientConfig` 欄位（如 `BrowserFirstSyllable`）時在 `SHARED` 鎖內即時更新目前引擎與待換引擎（`pending_eng`），於 `Rerank 0 -> 1` 時以 `Once` 懶啟動重排執行緒、於 `Prediction 0 -> 1` 時以 `Once` 懶啟動預測執行緒、`Prediction 1 -> 0` 時清空 `PRED` 槽並清除非重排產生的 `g.snap`（`!s.from_rerank`）；若影響重建項目（`Packs & 0x1F` 或 `Layout`），則套用 500 ms 重建冷卻時間（`REBUILD_COOLDOWN`），在 `SHARED` 鎖外以 `shanjie_engine_new_shared` 重建引擎（固定啟用 `set_pred_async(1)`、`set_english(0)`、`set_vertical_expand(1)` 與最新非重建設定含 `CandidateVertical`、`Prediction`）：成功時空閒立即切換，組字進行中則暫存於 `pending_eng` 等空閒邊界（`release`、`drop_connection`、組字結束、核心錯誤重設）切換並於換入前重套最新非重建設定且清除舊 `RR`／`PRED` 槽，並僅在 `g.eng` 實際置換時原子同步 `ClientConfig.layout` 與遞增 `config_gen`；被換下的舊引擎一律在 `SHARED` 鎖外釋放；重建失敗（例如詞包檔損毀／無法讀取）時保留原本正常運作的引擎、原五詞包狀態與 `ClientConfig.layout`。遭遇非預期錯誤時休眠 500 ms 退避（不忙等）。
   - **無 UAF 的 `catch_up` 與 `key`**：`catch_up()` 與 `key()` 在 `Enter` 等候重排期間放開 `SHARED` 鎖時，絕不跨鎖保存裸 `*mut ShanjieEngine`；重拿 `SHARED` 鎖後先核對 `owner` 與引擎世代號 `eng_gen` 均未變更，再重新讀取 `g.eng`。
   - **記憶體內診斷緩衝**（`windows/host/src/diag.rs`）：常駐程序內維護兩個固定上限的環形緩衝區（`SHIFT_CAP = 200`、`OTHER_CAP = 800`），完全不寫磁碟、不 derive `Debug`。只記錄主機端可驗證的純事件（切換焦點 App 的主機查詢基底檔名、設定熱重載差異、日後的 Shift 偵錯事件），絕不記錄任何按鍵、組字、候選字、送出文字或 `Hello.app_id`。切換 `DiagLog` 任一方向（1→0 或 0→1）立即清空兩個緩衝區並遞增 `clear_gen`。
   - 信任邊界：寫得進 `HKCU\Software` 的只有同一個使用者的 Medium 以上程序，它們本來就能影響常駐程序（§5.5 第 1、5 點已接受），加上防 `REG_LINK` 檢查，避免透過登錄符號連結導向其他機碼。
@@ -542,6 +544,11 @@ Windows 版標點候選註記（`docs/spec/keys-and-composition.md` §8.3）：W
   - **工作的釋放**：每個工作恰好釋放一次（`engine::Job` 在 `Drop` 裡 `rerank_free`，一個工作同時只在一個地方：排隊格、重排執行緒手上、跑完格）。正在跑的只由重排執行緒釋放；其餘（沒開始跑的、跑完的，不論套用過沒有）由連線執行緒在重排鎖裡釋放：被新工作取代、換擁有者、`Release`／`Reset`、斷線、組字結束、套用之後。
   - **核心回 4**（`rerank_take` 或 `rerank_apply` 攔下 panic，引擎已自己重設）：擁有者清成沒有，下一個鍵照換擁有者處理（客戶端收到 `took_over`，結束手上的組字、字留著）。
   - 狀態全部是單格（一個排隊、一個在跑、一個跑完、一份快照、一個擁有者副本），不按 `(連線, ctx)` 開表。
+- **即時預測背景計算與滑鼠點選**（`windows/host/src/pred.rs`、`engine.rs`、`docs/spec/prediction.md` §12）：
+  - **重用狀態機與鎖序**：`pred.rs` 直接重用 `rerank::Slots<PredJob>` 與獨立的 `PRED` 鎖；`Once` 懶啟動一條 `THREAD_PRIORITY_BELOW_NORMAL` 的 `pred_thread`（失敗或異常結束以 `EXIT_PRED = 10` 離開）。鎖序嚴格遵守 `SHARED -> RR` 與 `SHARED -> PRED`（兩者絕不巢狀，背景執行緒絕不碰 `SHARED`）；每個 `shanjie_engine_pred_take` 取出的 `PredJob` 都在 `Drop` 裡呼叫 `shanjie_pred_free` 恰好一次，並在 `Prediction 1 -> 0`、`ShanjieShared` 重建切換、換擁有者、`Release`、`Reset`、斷線與組字結束時清除。
+  - **三處 `pred_take`**：`engine::key`、`engine::pick`（與 `rerank_take` 一起），以及 `engine::poll` 裡 `shanjie_engine_rerank_apply` 回傳 `rc == 0` 之後（仍在 `SHARED` 鎖內），皆呼叫 `shanjie_engine_pred_take` 更新或清掉 `PRED`。
+  - **`Poll` 順序與條件**：`engine::poll` 先查 `RR` 再查 `PRED`；任一進行中（或 `shanjie_engine_pred_pending != 0`）即回傳 `Running` 並帶 `pending`、`pred_pending`；`shanjie_engine_pred_apply` 回傳 `rc == 0`（含 0 個候選清空或結束慣性的結果）皆當作 `PollResult::Snapshot` 遞送；回 `SHANJIE_NO_CHANGE`（5）直接忽略而不中止等候；回 `4` 時清除擁有者、`RR` 與 `PRED` 並回空閒。
+  - **`T_PICK`（`engine::pick`）**：**絕不**呼叫 `catch_up()`。`g.owner != Some(me)` 時不觸碰引擎或任何槽位，直接回傳 `Out { ran: true, core_error: true, took_over: true, handled: false, .. }`；`g.owner == Some(me)` 時清掉 `g.snap` 並在 `SHARED` 鎖內直接呼叫 `shanjie_engine_pick`：`rc == 0` 更新 `g.window`／`g.composing` 並呼叫 `rerank_take` 與 `pred_take`、`rc == 2` 不重設引擎且回 `core_error: true, handled: false`、`rc == 4` 清除擁有者與 `RR`／`PRED` 並回 `core_error: true`。
 - **誰啟動**：DLL 連線得到 `ERROR_FILE_NOT_FOUND`，而且呼叫端同時符合以下全部條件時，才 `CreateProcessW`；`ERROR_PIPE_BUSY` 不啟動、直通。
   - 呼叫端完整性剛好是 Medium、不是 AppContainer、不是提升權限、不是受限權杖、工作階段不是 0、使用者不是 SYSTEM／LocalService／NetworkService、沒有套件身分（`GetCurrentPackageFullName` 回 `APPMODEL_ERROR_NO_PACKAGE`；封裝 App 開的子程序會留在它的套件執行環境裡）。
   - 不等：送出 `CreateProcessW` 就讓這一鍵直通，不在 `OnKeyDown` 或 `ActivateEx` 裡等 pipe 出現。每個程序同時只啟動一次；啟動後 10 秒內不再啟動，期間的鍵直通。啟動 15 秒後、或它啟動的常駐程序已經結束，連線仍是 `ERROR_FILE_NOT_FOUND`，記一次「啟動後仍找不到」（事件 63 原因 5），照退避重試；永久直通只由 `Refuse { 1 }` 觸發。
@@ -562,16 +569,16 @@ Windows 版標點候選註記（`docs/spec/keys-and-composition.md` §8.3）：W
   - `Release { ctx }`、`Reset { ctx }`（DLL 接住 panic 後送出並關連線）；
   - `Poll { ctx, snap }`（固定 16 位元組，解碼不配置記憶體）；
   - `GetConfig`（無 payload，請求最新 `ClientConfig`）；
-  - `Pick { ctx, index }`（候選點選，W1 預留回空 `Out`）；
-  - `SetAscii { ctx, ascii }`（中英模式同步，W1 預留回空 `Out`）；
+  - `Pick { ctx, index }`（候選／預測點選，轉進 `engine::pick`，非擁有者或 `rc == 2` 回 `core_error = true, handled = false`；不呼叫 `catch_up()`）；
+  - `SetAscii { ctx, ascii }`（中英模式同步，目前回傳預留空 `Out`，待 W3 接通核心）；
   - `GetDiag`（無 payload，僅限授權的 `shanjie-settings.exe`，§5.5）；
-  - `ClearLearning`（無 payload，僅限授權的非沙箱非受限 Medium 以上客戶端，W1 回 `Cleared { ok: false }`）；
-  - `Page { ctx, delta }`（`delta` 僅收 `-1` 或 `+1`，候選翻頁，W1 預留回空 `Out`）。
+  - `ClearLearning`（無 payload，僅限授權的非沙箱非受限 Medium 以上客戶端，目前回 `Cleared { ok: false }`）；
+  - `Page { ctx, delta }`（`delta` 僅收 `-1` 或 `+1`，候選翻頁，轉進 `engine::page` 呼叫 `shanjie_engine_page`；非擁有者回 `core_error = true, took_over = true, handled = false`，未開窗時回 `handled = false` 不重設組字，`rc == 2` 回 `core_error = true, handled = false` 且不重設狀態，`rc == 4` 清除擁有者與 `RR`／`PRED` 並於鎖外切換 `pending_eng`）。
 - 常駐程序 → 客戶端：
   - `Welcome { build_hash, config: ClientConfig }`（`ClientConfig` 為固定寬度零字串結構：`config_gen: u64`、`key_scheme`、`layout`、`shift_toggle`、`shift_side`、`prediction`、`english`、`candidate_vertical`、`rerank`、`rerank_level`、`rerank_levels_mask`、`learning_status_flags`、`punct_layout`、`half_punct`、`half_punct_mask`、`flags_reserved`，每個欄位嚴格檢核範圍與保留位元為 0）；
   - `Refuse { reason }`（1 協定版本不同、2 連線數已滿、3 客戶端核對不過；格式在任何版本都不變）；
   - `NotReady`、`Busy`；
-  - `Out { config_gen, ran, core_error, took_over, handled, pending, pred_pending, commit, preedit, cursor_utf16, candidate_selected, candidate_first, candidate_total, candidate_vertical, candidate_columns, english_run_utf16_start, english_run_utf16_len, active_span_utf16_start, active_span_utf16_len, candidates }`（`candidates` 上限 `CAND_MAX = 45` 項以容納日後 3 欄展開；W1 `pred_pending = false`、`candidate_vertical = 1`、`candidate_columns` 開窗為 1／空為 0、英文字段與 active span 為 0）；
+  - `Out { config_gen, ran, core_error, took_over, handled, pending, pred_pending, commit, preedit, cursor_utf16, candidate_selected, candidate_first, candidate_total, candidate_vertical, candidate_columns, english_run_utf16_start, english_run_utf16_len, active_span_utf16_start, active_span_utf16_len, candidates }`（`candidates` 上限 `CAND_MAX = 45` 項以容納橫排 5×9 展開 45 項與直排 3×9 展開 27 項；`pred_pending`、`candidate_vertical ∈ {0, 1, 2}`、`candidate_columns ∈ {0, 3, 9}`（收合一般候選窗／預測列／無候選為 `0`、直排 3×9 展開為 `3`、橫排 5×9 展開為 `9`）與 `active_span_utf16_start`／`active_span_utf16_len` 皆實線傳遞；`english_run_utf16_*` 目前仍為 `0`）；
   - `Polled { config_gen, kind, pending, pred_pending, … }`（`kind` 0「沒有變化」、1「還在跑」、2「快照」附 `snap: u64` 與 `Out`）；
   - `Config(ClientConfig)`（`GetConfig` 的回應）；
   - `Diag { clear_gen, empty, text }`（`text` 上限 `DIAG_MAX_UTF16 = 16384`，`empty == true` 時 `text` 必為空，文字僅允許 printable ASCII 與 `\n`）；
@@ -586,7 +593,7 @@ Windows 版標點候選註記（`docs/spec/keys-and-composition.md` §8.3）：W
   - 任何一條不符就斷線、不回應。
   - 候選清單在解碼時就拒絕超過 `CAND_MAX`（45）項（不先配置）。
   - 快照裡的 `Out` 客戶端另外核對（`snapshot_ok`）：通過 `out_ok`、`ran` 為真、不是 `core_error`、不是 `took_over`、`commit` 為空、`preedit` 非空、`candidate_selected == -1`（允許 `candidate_selected == -1` 的被動預測列）。
-  - 客戶端另外核對（`out_ok`，所有加法先轉 `u64` 防溢位）：`seq` 等於送出的那一則；`ran` 為真；`cursor_utf16`、`english_run_utf16_start + english_run_utf16_len`、`active_span_utf16_start + active_span_utf16_len` 均不大於 `preedit` 長度；`commit`、`preedit` 不含 C0、C1 控制字元與落單代理字元；`candidate_vertical <= 2`、`candidate_columns ∈ {0, 1, 3, 9}`；候選為空時 `candidate_selected == -1`、`candidate_first == 0`、`candidate_total == 0`、`candidate_columns == 0`；候選非空時每項皆須通過 `cand_ok`（非空、≤ `CAND_MAX_UTF16`、無控制／落單代理／U+2028／U+2029／雙向控制字元），若為一般候選窗（`candidate_selected >= 0`）須滿足 `0 <= candidate_selected < len <= CAND_MAX`、`preedit` 非空、`candidate_first + len <= candidate_total`、`candidate_columns > 0`；若為被動預測列（`candidate_selected == -1` 且 `candidates` 非空）同樣每項檢查 `cand_ok` 並要求 `candidate_first + len <= candidate_total`。
+  - 客戶端另外核對（`out_ok`，所有加法先轉 `u64` 防溢位）：`ran` 為真（`client` 同步呼叫另核對 `seq` 等於送出的那一則）；`cursor_utf16`、`english_run_utf16_start + english_run_utf16_len`、`active_span_utf16_start + active_span_utf16_len` 均不大於 `preedit` 長度；`commit`、`preedit` 不含 C0、C1 控制字元與落單代理字元；`candidate_vertical <= 2`、`candidate_columns ∈ {0, 3, 9}`；候選為空時 `candidate_selected == -1`、`candidate_first == 0`、`candidate_total == 0`、`candidate_columns == 0`；候選非空時每項皆須通過 `cand_ok`（非空、≤ `CAND_MAX_UTF16`、無控制／落單代理／U+2028／U+2029／雙向控制字元），若為被動預測列（`candidate_selected == -1`）須滿足 `1 <= len <= 9`、`candidate_first == 0`、`candidate_total == len`、`candidate_columns == 0`、`candidate_vertical ∈ {0, 2}`、`preedit` 非空；若為一般候選窗或已進入預測列（`candidate_selected >= 0`）須滿足 `0 <= candidate_selected < len <= CAND_MAX`、`preedit` 非空、`candidate_first + len <= candidate_total`（收合一般候選窗與已進入預測列之 `candidate_columns` 為 `0`，展開窗為 `3` 或 `9`）。
 - 驗證：`shanjie-win-proto` 的單元測試與 fuzz 測試（PROTO 5 每個訊息往返、PROTO 4 ↔ 5 `Refuse { 1 }`、`T_PUSHED` 拒絕、`ClientConfig` 範圍與保留位元拒絕、`out_ok` 的 `u64` 溢位／被動預測列／空候選 `candidate_columns`／45 與 46 項邊界、`Page` 壞 `delta`、`Diag` 壞字元與超長、`settings.rs` 預設值／夾限／`AppProfiles` 上限與清洗）；CI 在 Linux 與 Windows 跑，本機 macOS 的 `make test-rust` 也跑。
 
 ### 5.4 通訊
@@ -600,11 +607,12 @@ Windows 版標點候選註記（`docs/spec/keys-and-composition.md` §8.3）：W
 - 寫入失敗：組字區是空的時候重連一次、重送一次；組字開著時照 §5.6 第一列。寫完之後讀取失敗或逾時不重送。
 - **斷路器**：連續兩次逾時，這個程序 10 秒內不再連線、直通。
 - **Enter 的等待**：有重排工作還沒跑完時，常駐程序處理 Enter 最多多等 100 ms（§5.2），在 200 ms 的期限之內。
-- **問重排結果**（`poll.rs` 是規則，`tip.rs` 接計時器與 edit session，`client::poll` 是一次交換）：
-  - **計時器**：任何 `Key` 的回應帶 `pending` 而且組字開著，DLL 就開這個 UI 執行緒的計時器（`SetTimer` 的執行緒計時器，30 ms 一次，從宿主的訊息迴圈觸發；已開就續用），並從這個回應起算 600 ms；每個帶旗標的 `Key` 回應重新起算，`Poll` 的回應不重新起算。停的時機：組字結束、焦點離開、任何回應的旗標是 0、600 ms 到了、一次 `Poll` 逾時（停到下一個帶旗標的 `Key` 回應）。**下一個按鍵不取消**：不重新解碼的鍵讓工作維持有效（`shanjie.h`）。候選窗開著時不問（核心不會套用），計時器照跑。
-  - **問與寫在同一個非同步 edit session**（`TF_ES_ASYNCDONTCARE | TF_ES_READWRITE`，對組字所在的 context 要）：計時器觸發時只要一個 edit session，記下當下的世代號（每個按鍵、組字結束、焦點改變都加一）與組字物件；上一個要來的 session 還沒跑時不再要。session 執行時，**送出 `Poll` 之前**核對：仍有組字、是同一個組字物件（比指標）、世代號沒變；任一不符就不問、不寫、不開新組字。核對通過才送 `Poll`（帶 `ctx` 與上一次寫入的快照號），拿到快照就在同一個 session 裡寫入並記下快照號。問與寫之間 UI 執行緒沒有放開，所以快照不會比組字舊。
-  - **寫入**（`doc::apply_snapshot`）：只對原本那個組字物件設文字、底線與游標；不開組字、不插入、不結束組字。
-  - **期限 40 ms**（寫入與讀取共用，`POLL_MS`），不是按鍵的 200 ms：它在 UI 執行緒上、不在任何按鍵裡。**斷路器不算 `Poll`**：`Poll` 的逾時與失敗只記事件 62，不計入「連續兩次逾時」。`Poll` 不連線、不啟動常駐程序：沒有連線或客戶端被擋住時不問、計時器停，由下一個按鍵照 §5.6 處理。
+- **問背景重排與預測結果**（`poll.rs` 是規則，`tip.rs` 接計時器與 edit session，`client::poll` 是一次交換）：
+  - **計時器**：任何 `Key`、`Pick`、`Page` 或 `Expand` 的回應帶 `pending || pred_pending` 而且組字開著，DLL 就開這個 UI 執行緒的計時器（`SetTimer` 的執行緒計時器，30 ms 一次，從宿主的訊息迴圈觸發；已開就續用），並從這個回應起算 600 ms；每個帶旗標的這類回應重新起算，`Poll` 的回應不重新起算。停的時機：組字結束、焦點離開、任何回應兩個旗標都是 0、600 ms 到了、一次 `Poll` 逾時（停到下一個帶旗標的回應）。**下一個按鍵不取消**：不重新解碼的鍵讓重排工作維持有效（`shanjie.h`）。`Poller::tick` 以 `sel_open = (candidate_selected >= 0)` 判斷：候選窗開著或已進入預測列時不問，被動預測列期間（`sel_open == false`）仍正常輪詢。
+  - **問與寫在同一個非同步 edit session**（`TF_ES_ASYNCDONTCARE | TF_ES_READWRITE`，對組字所在的 context 要）：計時器觸發時只要一個 edit session，記下當下的世代號（每個按鍵、`Pick`／`Page`／`Expand`、組字結束、焦點改變都加一）與組字物件；上一個要來的 session 還沒跑時不再要。session 執行時，**送出 `Poll` 之前**核對：仍有組字、是同一個組字物件（比指標）、世代號沒變；任一不符就不問、不寫、不開新組字。核對通過才送 `Poll`（帶 `ctx` 與上一次寫入的快照號），拿到快照就在同一個 session 裡寫入並記下快照號，同時於 session 內擷取 `Option<cand::Show>`（`GetTextExt`、密碼／PIN 與 `BrowserFirstSyllable`），**不在 `DoEditSession` 裡動視窗**，改以世代號保護的 `SetTimer(None, ...)` 在 edit session 外套用視覺狀態與 100 ms 慣性。被動預測列快照不變更組字文字時不觸發 `EV_RERANK_SHOWN` 計時事件。
+  - **寫入**（`doc::apply_snapshot`）：只對原本那個組字物件設文字、底線、目前詞段反白（`DISPLAY_ATTR_ACTIVE`）與游標；不開組字、不插入、不結束組字。
+  - **滑鼠點選、翻頁與展開鈕（`T_PICK`、`T_PAGE`、展開）**：點選候選窗／預測列格子送 `client::pick(ctx, index)`（`T_PICK`）、點選底部翻頁鈕或滑鼠滾輪（`WM_MOUSEWHEEL` 單則訊息至多一次）送 `client::page(ctx, delta)`（`T_PAGE`）、點選展開鈕送 `Tab`（直排嚴格限 `key_scheme == 1`）或 `↓`（橫排），皆透過同步 `TF_ES_SYNC | TF_ES_READWRITE` edit session 檢查仍有組字（200 ms 期限，失敗不重試）；拿回 `Out` 後若 `core_error && !took_over` 或 `T_PAGE` 回 `!handled`（為真則不改文件並保留候選 UI 與輪詢狀態），其餘照 §3.7 更新文件、目前詞段反白（`DISPLAY_ATTR_ACTIVE`）、視覺狀態與 `Poller`；設定齒輪鈕不開 edit session，直接呼叫 `launch_settings()`。
+  - **期限 40 ms**（寫入與讀取共用，`POLL_MS`），不是按鍵／點選的 200 ms：它在 UI 執行緒上、不在任何按鍵裡。**斷路器不算 `Poll`**：`Poll` 的逾時與失敗只記事件 62，不計入「連續兩次逾時」。`Poll` 不連線、不啟動常駐程序：沒有連線或客戶端被擋住時不問、計時器停，由下一個按鍵照 §5.6 處理。
   - **遲到的回應**：`Poll` 在讀到任何位元組之前逾時，連線不關，客戶端在連線物件裡記下它的 `seq`；之後讀回應時，先丟掉 `seq` 小於或等於記下那個值的回應，丟的則數不超過還沒收到回應的逾時 `Poll` 數，丟完就清掉紀錄。介於紀錄與目前 `seq` 之間的 `seq` 照舊是格式錯誤。紀錄跟著連線消失。常駐程序若已套用，快照留著（§5.2），下一個 `Poll` 或下一個 `Key` 的回應會帶回來。
   - **讀到一半**：逾時的當下已經從 pipe 讀走位元組（`pipeio` 在取消之後回報實際讀到的位元組數；取消輸給完成的那一次讀取算完成），串流不在訊息邊界上，照讀寫錯誤處理（關連線，§5.6）。
 - **同步設定（`T_GET_CONFIG`）**：DLL 在 `OnSetThreadFocus`、`OnSetFocus`（啟用中且非組字），以及收到 `Out`／`Polled` 的 `config_gen` 與目前快取不同時呼叫 `client::get_config()`。期限固定 40 ms（同 `Poll`）、不連線、不啟動常駐程序、不計入斷路器；讀到 0 位元組逾時保留連線並記遲到 `seq`，讀到一半或格式錯誤才關連線。
@@ -703,10 +711,17 @@ Windows 版標點候選註記（`docs/spec/keys-and-composition.md` §8.3）：W
     - 客戶端（`poll::tests`，各平台；用模擬的常駐程序與文件驅動同一份規則）：旗標→計時器→session 裡問→寫入；工作進行中送不重新解碼的鍵，之後仍拿到快照；session 執行前有按鍵就不問，下一次觸發寫入；組字結束或換了組字的 session 不問、不寫、不開組字；600 ms 內持續問、之後停、下一個帶旗標的回應重開，`Poll` 的回應不重新起算；常駐程序已套用而 `Poll` 逾時：計時器停、連線留著，下一個帶旗標的按鍵回應之後寫入；失敗的 `Poll` 結束組字、關連線；快照帶 `commit`、沒有組字或開著窗都不改文件；遲到回應的 `seq` 等於記下的值時丟掉、不多丟；讀到一半就關連線；三個計時事件的時刻與內容。對測試 pipe（Windows，`client::tests`）：逾時而沒讀到位元組時連線留著、不計入斷路器、遲到的回應被丟掉而下一鍵的組字正確、紀錄不跟到新連線；讀到一半逾時關連線；推送型別是格式錯誤。
     - 測試 VM（這一片的 MSI）：三句在記事本與「執行」對話框打完、Enter，讀回的字等於上面「開」的結果（最後一鍵後停 1 秒再 Enter；連打後立刻 Enter 時是「開」或「關」的結果，照記）；`Rerank` 設 0、重新登入後等於「關」的結果。延遲的門檻：非送出鍵的事件 3 在 `Rerank` 1 時 p95 < 16 ms，而且比 `Rerank` 0 多不超過 2 ms（同一台 VM、同一串鍵、按鍵間隔 60 ms、交替兩輪，事件 74 的次數大於 0）；Enter 的最大值 ≤ 130 ms；事件 72 的 p95 ≤ 5 ms、最大值 ≤ 30 ms；事件 73 報 p50、p95、最大值；常駐程序的 CPU 與工作集照報。這一項還沒有量測結果。
 
+13. **即時預測列**：
+    - 常駐程序（`rerank_tests`、`settings_reg`、`tests`）：`Prediction` 熱重載（`0 -> 1` 懶啟動 `pred_thread`、`1 -> 0` 清 `PRED` 槽與釋放工作、`ShanjieShared` 重建保留 `Prediction` 與 `set_pred_async(1)`）；三處 `pred_take`（`key`、`pick`、`rerank_apply` 成功後）；`poll` 先 `RR` 後 `PRED`、僅 `PRED` 執行中回 `Running`、`pred_apply` 回 `0`（含 0 候選）照常回傳 `Snapshot`、回 `SHANJIE_NO_CHANGE` 不中止等待；`engine::pick`（`T_PICK`）絕不呼叫 `catch_up()`、非擁有者回 `core_error + took_over, handled=false`、超出範圍 `rc == 2` 不重設組字；`PageUp`/`PageDown` 在直排／橫排預測列（`page_keys_open == false`）不被吃掉。
+    - 客戶端（`candlayout::tests`、`keys::tests`、`poll::tests`、`client::tests`、`r2_tests`）：直排／橫排預測列與一般候選窗的幾何排版與 `hit_test`、水滿溢上限、`Poller` 雙旗標啟動與 `EV_RERANK_SHOWN` 分離、世代號保護延遲呈現、`(empty, pred_pending)` 三路顯示與 100 ms 慣性保留、`BrowserFirstSyllable` 瀏覽器首音節抑制、`T_PICK` 失敗不重試、六種顯示模式與 UILess R2 子程序驗證。
+14. **完整候選窗、UILess 與目前詞段反白（W8）**：
+    - 常駐程序（`settings_reg`、`tests`、`shanjie-win-proto`）：`CandidateVertical` 冷啟動、熱重載（`1 -> 0 -> 1`）與 `ShanjieShared` 背景重建保留 `CandidateVertical` 及 `set_vertical_expand(1)`（`candidate_vertical_cold_hot_reload_and_shared_rebuild_and_vertical_expand`、`reload_driver_propagates_candidate_vertical_toggle`）；直排 3×9 展開（`Tab`／`Shift+Tab`／`→`）；`T_PAGE`（`engine::page`）在四種幾何形態（直排 1×9／3×9、橫排 1×9／5×9）翻頁、雙連線非擁有者隔離、關窗／越界不重設引擎且 `free == take` 平衡（`t_page_four_geometries_isolation_and_no_reset_over_pipe`）；`T_PAGE` 壞 `delta` 編／解碼拒絕與 `out_ok`（`candidate_columns ∈ {0, 3, 9}`）；`active_span_utf16_{start,len}` 隨鍵、游標移動與重排快照傳遞（`active_span_utf16_forwarded_on_keys_and_rerank_snapshot`）。
+    - 客戶端（`candlayout::tests`、`cand::tests`、`uielem::tests`、`display::tests`、`doc::tests`、`tip::tests`、`dll::tests`、`r2_tests`）：六種模式（`mode_of`）與四種候選窗幾何、底部列／捲動點／8192 px 上限、`GWLP_USERDATA == 0` 與 `GCL_CBWNDEXTRA == 0`、滑鼠按放配對與跨頁清除、`WM_MOUSEWHEEL` 單則至多 1 次 `Page` 飽和累積、`ITfCandidateListUIElement`（`GetCount`／`GetString`／`GetPageIndex` 兩階段長度查詢與 canary 邊界／`SetPageIndex` 回 `E_NOTIMPL`）、`DISPLAY_ATTR_ACTIVE` 邊界檢核與系統選取色、`CATEGORIES` 含 `TIPCAP_UIELEMENTENABLED` 與不含 `TIPCAP_SECUREMODE`、`launch_settings` 六類未授權權杖拒絕、六種顯示模式與 UILess R2 歸零子程序驗證。
+
 ### 5.12 範圍外
 
 - 自動更新、簽章。安裝與解除安裝見 §6；登入時預先啟動用 Run 值，不用排程工作（§6.4）。
-- 學習檔（含 AppContainer 客戶端的學習政策，以及輸入範圍含 `IS_PRIVATE` 的 context 不學，§3.15）；語意校正的前文（經 TSF 取 App 的文字、傳給常駐程序）與強度設定；推送型別的實際使用（號碼保留）；預測列；候選窗的底部列、捲動點、展開成三欄與滑鼠點選；聊天／書面、分級等設定。
+- 學習檔（含 AppContainer 客戶端的學習政策，以及輸入範圍含 `IS_PRIVATE` 的 context 不學，§3.15）；語意校正的前文（經 TSF 取 App 的文字、傳給常駐程序）與強度設定；推送型別的實際使用（號碼保留）；聊天／書面、分級等設定。
 - x86、ARM64 的 DLL 與 ARM64 的常駐程序；每個客戶端一個引擎；可 mmap 的零拷貝模型格式；常駐程序在沒有連線時自己結束。
 - 之後新增送往常駐程序的資料（前文回傳、學習的查詢）時，要重審 §5.5 第 1、5 點與 AppContainer 客戶端的政策。
 

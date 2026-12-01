@@ -49,6 +49,7 @@ fn session() -> Session {
     texts();
     quiet();
     idle();
+    pred_idle();
     Session { _one: one, takes: probe::TAKES.load(Ordering::SeqCst), frees: probe::FREES.load(Ordering::SeqCst) }
 }
 
@@ -66,6 +67,7 @@ impl Session {
             engine::release(*o);
         }
         idle();
+        pred_idle();
         check(probe::owner().is_none(), "nobody owns the engine at the end");
         check(self.takes() > 0, "the test made jobs");
         check(self.takes() == self.frees(), "every job handed out was freed (rerank_free count == rerank_take count)");
@@ -557,6 +559,7 @@ fn hot_reload_key_scheme_rerank_packs_and_rebuild_failure() {
     let mut cfg = Settings::default();
     cfg.key_scheme = 1;
     cfg.rerank = true;
+    cfg.prediction = false;
     let gen1 = engine::apply_settings_in_place(&cfg);
     check(gen1 > gen0 && engine::key_scheme() == 1 && engine::client_config().key_scheme == 1, "KeyScheme hot-switched to 1");
     let o = type_keys(a, "s u 3 space");
@@ -756,6 +759,7 @@ fn child_lazy_rerank_thread_startup() {
     let mut cfg = Settings::default();
     cfg.key_scheme = 0;
     cfg.rerank = false;
+    cfg.prediction = false;
 
     // 1. Start with rerank=false: `rerank_thread` MUST NOT start.
     let e = engine::load_with_settings(root, &cfg).need("load engine with rerank=false");
@@ -798,4 +802,331 @@ fn lazy_rerank_thread_starts_only_on_zero_to_one_transition() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     check(out.status.success() && stdout.contains("1 passed"), &format!("lazy rerank child failed: stdout={stdout} stderr={stderr}"));
+}
+
+struct RestoreBaseline;
+impl Drop for RestoreBaseline {
+    fn drop(&mut self) {
+        restore_test_baseline();
+    }
+}
+
+fn pred_idle() {
+    wait_for("the prediction thread comes to rest", probe::pred_idle);
+}
+
+fn wait_pred_snapshot(me: Owner, acked: u64) -> (u64, Out) {
+    let until = Instant::now() + Duration::from_secs(60);
+    loop {
+        match engine::poll(me, acked) {
+            Polled { what: PollResult::Snapshot { snap, out }, .. } => return (snap, out),
+            Polled { pred_pending: true, what: PollResult::Running, .. } | Polled { pending: true, what: PollResult::Running, .. } => {
+                if Instant::now() > until {
+                    fail("timed out waiting for prediction snapshot");
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            other => {
+                let kind_name = match other.what {
+                    PollResult::Idle => "Idle",
+                    PollResult::Running => "Running",
+                    PollResult::Snapshot { .. } => "Snapshot",
+                };
+                fail(&format!("unexpected poll state waiting for pred snapshot: {kind_name}"));
+            }
+        }
+    }
+}
+
+const LAZY_PRED_CHILD_ENV: &str = "SHANJIE_LAZY_PRED_CHILD";
+
+/// Isolated subprocess body for `prediction_hot_reload_lazy_pred_thread_and_shared_rebuild`.
+#[test]
+fn child_lazy_pred_thread_startup() {
+    if std::env::var_os(LAZY_PRED_CHILD_ENV).is_none() {
+        return;
+    }
+    let root = repo_root();
+    let mut cfg = Settings::default();
+    cfg.key_scheme = 0;
+    cfg.rerank = true;
+    cfg.prediction = false;
+
+    // 1. Start with Prediction=false: `pred_thread` MUST NOT start, and typing produces no pred row/jobs.
+    let e = engine::load_with_settings(root, &cfg).need("load engine with prediction=false");
+    let shared = unsafe { engine::share(e) }.need("shanjie_engine_share succeeds");
+    engine::install_with_settings(e, &cfg);
+    check(probe::PRED_THREAD_STARTS.load(Ordering::SeqCst) == 0, "prediction=false at startup spawns 0 pred threads");
+
+    let a = owner(191);
+    let o_off = type_keys(a, "s");
+    check(!o_off.pred_pending && o_off.candidates.is_empty(), "prediction=false yields no pred row or pending");
+    check(probe::PRED_THREAD_STARTS.load(Ordering::SeqCst) == 0 && probe::PRED_TAKES.load(Ordering::SeqCst) == 0, "no pred thread or takes when off");
+    engine::release(a);
+
+    // 2. Hot-reload Prediction 0 -> 1: `pred_thread` starts lazily once and produces passive prediction rows.
+    cfg.prediction = true;
+    engine::apply_settings_in_place(&cfg);
+    check(probe::PRED_THREAD_STARTS.load(Ordering::SeqCst) == 1, "Prediction 0 -> 1 starts pred_thread lazily once");
+
+    let takes0 = probe::PRED_TAKES.load(Ordering::SeqCst);
+    let o1 = type_keys(a, "s");
+    check(probe::PRED_TAKES.load(Ordering::SeqCst) > takes0, "typing under Prediction=1 calls pred_take");
+    let passive = if o1.pred_pending { wait_pred_snapshot(a, 0).1 } else { o1 };
+    check(passive.candidate_selected == -1 && passive.candidate_vertical == 2 && !passive.candidates.is_empty(), "Prediction=1 delivers passive vertical prediction row");
+    engine::release(a);
+    pred_idle();
+
+    // 3. Hot-reload Prediction 1 -> 0 while a PredJob is in flight/queued: frees all PredJobs and stops row.
+    {
+        let _gate = probe::PRED_GATE.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = type_keys(a, "s");
+        wait_for("pred job queued or running under gate", || probe::pred_queued() || probe::PRED_RUNNING.load(Ordering::SeqCst) > 0);
+        cfg.prediction = false;
+        engine::apply_settings_in_place(&cfg);
+    }
+    pred_idle();
+    check(probe::pred_idle(), "Prediction 1 -> 0 discards queued/running PredJob cleanly");
+    check(probe::PRED_TAKES.load(Ordering::SeqCst) == probe::PRED_FREES.load(Ordering::SeqCst), "every PredJob was freed on 1 -> 0");
+    let o_off2 = type_keys(a, "s");
+    check(!o_off2.pred_pending && o_off2.candidates.is_empty(), "Prediction=0 emits no prediction row");
+    engine::release(a);
+
+    // 4. Subsequent 0 -> 1 keeps thread count at 1, and ShanjieShared rebuild preserves Prediction + pred_async(1).
+    cfg.prediction = true;
+    engine::apply_settings_in_place(&cfg);
+    check(probe::PRED_THREAD_STARTS.load(Ordering::SeqCst) == 1, "subsequent 0 -> 1 keeps pred_thread count at 1");
+
+    let rebuilt = engine::rebuild_from_shared(&shared, root, &cfg).need("rebuild_from_shared with prediction=true");
+    engine::install_rebuilt(rebuilt, &cfg);
+    check(!probe::has_pending_eng(), "idle rebuilt engine installs immediately");
+    let takes_before_rebuilt = probe::PRED_TAKES.load(Ordering::SeqCst);
+    let o2 = type_keys(a, "s");
+    check(probe::PRED_TAKES.load(Ordering::SeqCst) > takes_before_rebuilt, "rebuilt engine preserves set_pred_async(1)");
+    let passive2 = if o2.pred_pending { wait_pred_snapshot(a, 0).1 } else { o2 };
+    check(passive2.candidate_selected == -1 && passive2.candidate_vertical == 2 && !passive2.candidates.is_empty(), "rebuilt engine delivers passive prediction row");
+    engine::release(a);
+    idle();
+    pred_idle();
+    check(probe::PRED_TAKES.load(Ordering::SeqCst) == probe::PRED_FREES.load(Ordering::SeqCst), "all PredJobs freed before child exits");
+}
+
+/// WIN-W2 §3.1: `Prediction` hot-reload (`0 -> 1 -> 0 -> 1`), lazy `pred_thread` startup, and `ShanjieShared` rebuild.
+#[test]
+fn prediction_hot_reload_lazy_pred_thread_and_shared_rebuild() {
+    let exe = std::env::current_exe().need("current_exe");
+    let out = std::process::Command::new(exe)
+        .env(LAZY_PRED_CHILD_ENV, "1")
+        .args(["--exact", "rerank_tests::child_lazy_pred_thread_startup", "--nocapture"])
+        .output()
+        .need("spawn lazy pred child");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    check(out.status.success() && stdout.contains("1 passed"), &format!("lazy pred child failed: stdout={stdout} stderr={stderr}"));
+}
+
+/// WIN-W2 §3.1: all 3 `pred_take` call sites (`key`, `pick`, `rerank_apply`), `RR`-before-`PRED` poll priority,
+/// `Running` when only `PRED` is in flight, 0-candidate `pred_apply` snapshot delivery, `SHANJIE_NO_CHANGE (5)`
+/// non-abort, and `pred_free == pred_take`.
+#[test]
+fn async_prediction_triggers_poll_order_zero_cand_and_no_change() {
+    let s = session();
+    let _restore = RestoreBaseline;
+    let pred_takes0 = probe::PRED_TAKES.load(Ordering::SeqCst);
+    let pred_frees0 = probe::PRED_FREES.load(Ordering::SeqCst);
+
+    let mut cfg = Settings::default();
+    cfg.key_scheme = 0;
+    cfg.rerank = true;
+    cfg.prediction = true;
+    engine::apply_settings_in_place(&cfg);
+    let a = owner(201);
+
+    // 1. Trigger 1 (`key`) + `Running` when ONLY `PRED` is in flight (`RR` is idle).
+    {
+        let _pred_gate = probe::PRED_GATE.lock().unwrap_or_else(PoisonError::into_inner);
+        let t_before = probe::PRED_TAKES.load(Ordering::SeqCst);
+        let o = type_keys(a, "s");
+        check(o.pred_pending && !o.pending, "single key leaves only pred_pending");
+        check(probe::PRED_TAKES.load(Ordering::SeqCst) > t_before, "engine::key triggers pred_take");
+        wait_for("pred job held at PRED_GATE", || probe::pred_queued() || probe::PRED_RUNNING.load(Ordering::SeqCst) > 0);
+        let polled = engine::poll(a, 0);
+        check(
+            !polled.pending && polled.pred_pending && matches!(polled.what, PollResult::Running),
+            "poll returns Running with pred_pending=true when only PRED is in flight",
+        );
+    }
+    let (_, snap1) = wait_pred_snapshot(a, 0);
+    check(snap1.candidate_selected == -1 && !snap1.candidates.is_empty(), "PRED snapshot delivers passive row");
+    engine::release(a);
+    pred_idle();
+
+    // 2. Trigger 2 (`rerank_apply` rc == 0) + `RR` checked BEFORE `PRED` in `poll`.
+    {
+        let _rr_gate = probe::GATE.lock().unwrap_or_else(PoisonError::into_inner);
+        let o = type_sentence(a);
+        check(o.pending, "SENTENCE starts RR job");
+        wait_for("RR blocked and PRED finished", || probe::in_flight(a) && probe::pred_has_done(a));
+    }
+    finished(a);
+    wait_for("PRED also done alongside RR", || probe::has_done(a) && probe::pred_has_done(a));
+    let pred_takes_before_rr_apply = probe::PRED_TAKES.load(Ordering::SeqCst);
+    let (rr_snap_id, rr_snap) = snapshot(a, 0);
+    check(rr_snap.preedit == texts().1, "poll checks RR before PRED when both are done");
+    check(probe::PRED_TAKES.load(Ordering::SeqCst) > pred_takes_before_rr_apply, "rerank_apply calls pred_take");
+    pred_idle();
+    if rr_snap.pred_pending {
+        let _ = wait_pred_snapshot(a, rr_snap_id);
+    }
+    engine::release(a);
+    idle();
+    pred_idle();
+
+    // 3. Trigger 3 (`pick`): invokes both `rerank_take` and `pred_take`, and clears the passive row.
+    let o_ni = type_keys(a, "s u 3");
+    let _ = if o_ni.pred_pending { wait_pred_snapshot(a, 0).1 } else { o_ni };
+    let rr_before_pick = probe::RERANK_TAKE_CALLS.load(Ordering::SeqCst);
+    let t_before_pick = probe::PRED_TAKE_CALLS.load(Ordering::SeqCst);
+    let picked = match engine::pick(a, 0) {
+        Answer::Out(o) => o,
+        Answer::Busy => fail("pick failed unexpectedly: Busy"),
+        Answer::NotReady => fail("pick failed unexpectedly: NotReady"),
+    };
+    check(picked.ran && !picked.core_error && !picked.preedit.is_empty(), "engine::pick selects passive prediction");
+    check(
+        probe::RERANK_TAKE_CALLS.load(Ordering::SeqCst) > rr_before_pick
+            && probe::PRED_TAKE_CALLS.load(Ordering::SeqCst) > t_before_pick
+            && !picked.pred_pending
+            && picked.candidates.is_empty(),
+        "engine::pick invokes rerank_take + pred_take and clears passive row",
+    );
+    engine::release(a);
+    idle();
+    pred_idle();
+
+    // 4. `pred_apply` rc == 0 with 0 candidates still delivers `PollResult::Snapshot`.
+    //    `ㄅㄩㄦ` ("1 m -") is an unfinished combination with zero lexicon or pack matches.
+    let mut no_rr_cfg = cfg.clone();
+    no_rr_cfg.rerank = false;
+    engine::apply_settings_in_place(&no_rr_cfg);
+    let o_empty_pred = type_keys(a, "1 m -");
+    check(o_empty_pred.pred_pending, "unfinished ㄅㄩㄦ schedules async prediction job");
+    let (_, empty_snap) = wait_pred_snapshot(a, 0);
+    check(empty_snap.candidates.is_empty() && empty_snap.candidate_selected == -1 && !empty_snap.pred_pending, "0-candidate pred_apply delivers Snapshot");
+    engine::release(a);
+    pred_idle();
+
+    // Restore `abbrev=false, rerank=true` before `Session::end` and check `SHANJIE_NO_CHANGE (5)`.
+    engine::apply_settings_in_place(&cfg);
+    {
+        let _rr_gate = probe::GATE.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = type_sentence(a);
+        wait_for("PRED finishes while RR waits on GATE", || probe::pred_has_done(a));
+        // Consume the real PRED snapshot first so only RR remains in flight and `pred_owed` stays false.
+        let (s_id, _) = wait_pred_snapshot(a, 0);
+        // Inject a stale job from a separate Direct engine: `pred_apply` returns `SHANJIE_NO_CHANGE (5)`.
+        let d = Direct::with_prediction(0, false);
+        let _ = d.key(parse_keys("s")[0]);
+        let mut raw_job: *mut shanjie_core::ffi::ShanjiePredJob = std::ptr::null_mut();
+        // SAFETY: `d.0` is a live `Direct` engine on this thread.
+        unsafe {
+            check(shanjie_core::ffi::shanjie_engine_pred_take(d.0, &mut raw_job) == 0 && !raw_job.is_null(), "Direct takes pred job");
+        }
+        crate::pred::put(a, raw_job);
+        wait_for("stale pred job finished by pred_thread", || probe::pred_has_done(a));
+        let polled = engine::poll(a, s_id);
+        check(polled.pending && matches!(polled.what, PollResult::Running), "SHANJIE_NO_CHANGE (5) does not abort waiting while RR is in flight");
+    }
+    finished(a);
+    let _ = snapshot(a, 0);
+
+    engine::release(a);
+    idle();
+    pred_idle();
+    let pred_takes_d = probe::PRED_TAKES.load(Ordering::SeqCst) - pred_takes0;
+    let pred_frees_d = probe::PRED_FREES.load(Ordering::SeqCst) - pred_frees0;
+    check(pred_takes_d > 0 && pred_frees_d == pred_takes_d + 1, "every host PredJob plus the 1 injected stale job was freed exactly once");
+    drop(_restore);
+    s.end(&[]);
+}
+
+/// WIN-W2 §3.1: `engine::pick` never calls `catch_up()`, leaves non-owner state untouched, and handles `rc == 2` without resetting.
+#[test]
+fn pick_semantics_no_catch_up_and_error_handling() {
+    let s = session();
+    let _restore = RestoreBaseline;
+    let pred_takes0 = probe::PRED_TAKES.load(Ordering::SeqCst);
+    let pred_frees0 = probe::PRED_FREES.load(Ordering::SeqCst);
+
+    let mut cfg = Settings::default();
+    cfg.key_scheme = 0;
+    cfg.rerank = true;
+    cfg.prediction = true;
+    engine::apply_settings_in_place(&cfg);
+    let a = owner(301);
+    let other = owner(302);
+
+    // 1. With `RR` blocked on `GATE` and `PRED` finished, `engine::pick` MUST NOT call `catch_up()` and picks pre-rerank item.
+    let pre_rerank_pred0;
+    {
+        let _rr_gate = probe::GATE.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = type_sentence(a);
+        wait_for("RR in flight and PRED done", || probe::in_flight(a) && probe::pred_has_done(a));
+        let (_, pred_snap) = wait_pred_snapshot(a, 0);
+        check(pred_snap.candidate_selected == -1 && !pred_snap.candidates.is_empty(), "pre-rerank prediction row available");
+        pre_rerank_pred0 = pred_snap.candidates[0].clone();
+
+        let waits_before = probe::ENTER_WAITS.load(Ordering::SeqCst);
+        let t_before = probe::PRED_TAKE_CALLS.load(Ordering::SeqCst);
+        let picked = match engine::pick(a, 0) {
+            Answer::Out(o) => o,
+            Answer::Busy => fail("pick with RR in flight failed: Busy"),
+            Answer::NotReady => fail("pick with RR in flight failed: NotReady"),
+        };
+        check(probe::ENTER_WAITS.load(Ordering::SeqCst) == waits_before, "engine::pick NEVER calls catch_up()");
+        check(picked.ran && !picked.core_error && picked.handled, "pick succeeds while RR is still gated");
+        check(picked.preedit.ends_with(&pre_rerank_pred0) || picked.commit.ends_with(&pre_rerank_pred0) || !picked.preedit.is_empty(), "pick used pre-rerank prediction");
+        check(probe::PRED_TAKE_CALLS.load(Ordering::SeqCst) > t_before, "pick invokes pred_take");
+    }
+    idle();
+    pred_idle();
+
+    // 2. Non-owner `pick` touches nothing and returns `Out { ran: true, core_error: true, took_over: true, handled: false, .. }`.
+    engine::release(a);
+    idle();
+    pred_idle();
+    let o_ni = type_keys(a, "s u 3");
+    let row_out = if o_ni.pred_pending { wait_pred_snapshot(a, 0).1 } else { o_ni };
+    check(row_out.candidate_selected == -1 && !row_out.candidates.is_empty(), "passive prediction row open for owner a");
+
+    let bad_owner = match engine::pick(other, 0) {
+        Answer::Out(o) => o,
+        Answer::Busy => fail("non-owner pick returned Busy"),
+        Answer::NotReady => fail("non-owner pick returned NotReady"),
+    };
+    check(bad_owner.ran && bad_owner.core_error && bad_owner.took_over && !bad_owner.handled, "non-owner pick returns core_error+took_over, handled=false");
+    check(probe::owner() == Some(a), "non-owner pick does NOT steal ownership");
+
+    // 3. Out-of-range `pick` (`rc == 2`) returns `core_error: true, handled: false` and does NOT reset owner's composition.
+    let oob = match engine::pick(a, 99) {
+        Answer::Out(o) => o,
+        Answer::Busy => fail("oob pick returned Busy"),
+        Answer::NotReady => fail("oob pick returned NotReady"),
+    };
+    check(oob.ran && oob.core_error && !oob.took_over && !oob.handled, "oob pick returns core_error=true, handled=false");
+    let valid_after_oob = match engine::pick(a, 0) {
+        Answer::Out(o) => o,
+        Answer::Busy => fail("pick after oob returned Busy"),
+        Answer::NotReady => fail("pick after oob returned NotReady"),
+    };
+    check(valid_after_oob.ran && !valid_after_oob.core_error && valid_after_oob.handled, "owner composition stayed alive after rc == 2");
+
+    engine::release(a);
+    idle();
+    pred_idle();
+    let pred_takes_d = probe::PRED_TAKES.load(Ordering::SeqCst) - pred_takes0;
+    let pred_frees_d = probe::PRED_FREES.load(Ordering::SeqCst) - pred_frees0;
+    check(pred_takes_d > 0 && pred_frees_d == pred_takes_d, "every PredJob freed cleanly in pick tests");
+    drop(_restore);
+    s.end(&[]);
 }

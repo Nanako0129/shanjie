@@ -14,7 +14,7 @@ use windows::Win32::System::Registry::{RegCloseKey, RegCreateKeyExW, RegDeleteTr
 use windows::Win32::UI::Input::KeyboardAndMouse::HKL;
 use windows::Win32::UI::TextServices::{
     CLSID_TF_CategoryMgr, CLSID_TF_InputProcessorProfiles, ITfCategoryMgr, ITfInputProcessorProfileMgr, ITfInputProcessorProfiles, GUID_TFCAT_DISPLAYATTRIBUTEPROVIDER, GUID_TFCAT_TIPCAP_COMLESS,
-    GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT, GUID_TFCAT_TIP_KEYBOARD,
+    GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT, GUID_TFCAT_TIPCAP_UIELEMENTENABLED, GUID_TFCAT_TIP_KEYBOARD,
 };
 use windows_core::{implement, Error, IUnknown, Interface, Ref, Result};
 
@@ -171,8 +171,15 @@ fn register_com() -> Result<()> {
     r
 }
 
-/// The four categories of docs/spec/windows-tip.md §3.2. `TIPCAP_UIELEMENTENABLED` (no candidate UI yet) and `TIPCAP_SECUREMODE` are not claimed.
-const CATEGORIES: [GUID; 4] = [GUID_TFCAT_TIP_KEYBOARD, GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT, GUID_TFCAT_TIPCAP_COMLESS, GUID_TFCAT_DISPLAYATTRIBUTEPROVIDER];
+/// The five categories of docs/spec/windows-tip.md §3.2 (shared by register and unregister, W8-06).
+/// `TIPCAP_UIELEMENTENABLED` is claimed for UILess (`ITfCandidateListUIElement`); `TIPCAP_SECUREMODE` is explicitly NEVER claimed.
+pub(crate) const CATEGORIES: [GUID; 5] = [
+    GUID_TFCAT_TIP_KEYBOARD,
+    GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT,
+    GUID_TFCAT_TIPCAP_COMLESS,
+    GUID_TFCAT_DISPLAYATTRIBUTEPROVIDER,
+    GUID_TFCAT_TIPCAP_UIELEMENTENABLED,
+];
 
 /// Runs `f` with COM initialised on this thread (regsvr32 already did; this is for any other caller).
 fn with_com<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
@@ -244,4 +251,18 @@ pub extern "system" fn DllRegisterServer() -> HRESULT {
 #[no_mangle]
 pub extern "system" fn DllUnregisterServer() -> HRESULT {
     guard::com(unregister_all).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::UI::TextServices::GUID_TFCAT_TIPCAP_SECUREMODE;
+
+    /// W8-06: shared `CATEGORIES` includes `TIPCAP_UIELEMENTENABLED` and NEVER includes `TIPCAP_SECUREMODE`.
+    #[test]
+    fn categories_include_uielement_and_exclude_securemode() {
+        assert!(CATEGORIES.contains(&GUID_TFCAT_TIPCAP_UIELEMENTENABLED), "UIELEMENTENABLED must be registered");
+        assert!(!CATEGORIES.contains(&GUID_TFCAT_TIPCAP_SECUREMODE), "SECUREMODE must never be registered");
+        assert_eq!(CATEGORIES.len(), 5);
+    }
 }

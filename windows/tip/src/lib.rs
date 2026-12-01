@@ -34,6 +34,8 @@ mod timing;
 mod tip;
 #[cfg(windows)]
 mod token;
+#[cfg(windows)]
+mod uielem;
 
 #[cfg(all(windows, test))]
 mod r2_tests;

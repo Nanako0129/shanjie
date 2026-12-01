@@ -6,6 +6,8 @@ use shanjie_win_proto::ids::IDS;
 pub const EXIT_POISONED: i32 = 6;
 /// The rerank thread could not be started, or ended (it never returns: a panic).
 pub const EXIT_RERANK: i32 = 9;
+/// The prediction thread could not be started, or ended (it never returns: a panic).
+pub const EXIT_PRED: i32 = 10;
 
 pub fn exit(code: i32) -> ! {
     std::process::exit(code)
