@@ -6,6 +6,7 @@ mod winres;
 
 fn main() {
     println!("cargo:rerun-if-env-changed=SHANJIE_VERSION");
+    println!("cargo:rerun-if-env-changed=SHANJIE_PRODUCT_NAME");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=shanjie-settings.manifest");
     println!("cargo:rerun-if-changed=../proto/src/winres.rs");
@@ -30,11 +31,7 @@ fn main() {
                 println!("cargo:rustc-link-arg-bins=/EXPORT:{symbol}");
             }
         }
-        let product_name = if std::env::var_os("CARGO_FEATURE_RELEASE_IDS").is_some() {
-            "善解輸入法"
-        } else {
-            "善解輸入法（開發版）"
-        };
+        let product_name = winres::env_product_name(std::env::var_os("CARGO_FEATURE_RELEASE_IDS").is_some());
         let out_dir = std::path::PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
         let res = winres::write_version_res(
             &out_dir,
@@ -42,7 +39,7 @@ fn main() {
                 version: ver_tuple,
                 version_str: &ver_str,
                 is_dll: false,
-                product_name,
+                product_name: &product_name,
                 file_description: "善解輸入法設定",
                 internal_name: "shanjie-settings.exe",
                 original_filename: "shanjie-settings.exe",

@@ -9,6 +9,7 @@ mod winres;
 
 fn main() {
     println!("cargo:rerun-if-env-changed=SHANJIE_VERSION");
+    println!("cargo:rerun-if-env-changed=SHANJIE_PRODUCT_NAME");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=../proto/src/winres.rs");
 
@@ -19,6 +20,7 @@ fn main() {
         println!(
             "cargo:rustc-cdylib-link-arg=/MANIFESTDEPENDENCY:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'"
         );
+        let product_name = winres::env_product_name(true);
         let out_dir = std::path::PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
         let res = winres::write_version_res(
             &out_dir,
@@ -26,7 +28,7 @@ fn main() {
                 version: ver_tuple,
                 version_str: &ver_str,
                 is_dll: true,
-                product_name: "善解輸入法",
+                product_name: &product_name,
                 file_description: "善解輸入法安裝程式動作",
                 internal_name: "installer-ca.dll",
                 original_filename: "installer-ca.dll",

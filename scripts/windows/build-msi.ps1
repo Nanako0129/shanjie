@@ -60,9 +60,15 @@ function Get-EvalCli([string]$Root) {
 
 if ($Stage -eq 'binaries') {
     $version = Get-ValidatedVersion
+    if (-not $env:SHANJIE_PRODUCT_NAME) {
+        [xml]$wxsXml = Get-Content -LiteralPath (Join-Path $Repo 'windows\installer\shanjie.wxs') -Raw -Encoding UTF8
+        $wxsProductName = $wxsXml.Wix.Product.Name
+        if (-not $wxsProductName) { throw 'windows/installer/shanjie.wxs is missing Product/@Name' }
+        $env:SHANJIE_PRODUCT_NAME = $wxsProductName
+    }
     $outDir = [IO.Path]::GetFullPath($Out, (Get-Location).Path)
     $features = if ($Timing) { 'release-ids,timing' } else { 'release-ids' }
-    Write-Host "SHANJIE_VERSION=$version SHANJIE_BUILD_ID=$($env:SHANJIE_BUILD_ID) features=$features target-dir=$outDir\cargo"
+    Write-Host "SHANJIE_VERSION=$version SHANJIE_PRODUCT_NAME=$($env:SHANJIE_PRODUCT_NAME) SHANJIE_BUILD_ID=$($env:SHANJIE_BUILD_ID) features=$features target-dir=$outDir\cargo"
     # One cargo call: the features apply to shanjie-tip, shanjie-host and shanjie-settings (shanjie-installer-ca has none and always uses the release identity's table).
     Invoke-Checked 'cargo' @('build', '--release', '--locked', '--target-dir', "$outDir\cargo", '-p', 'shanjie-tip', '-p', 'shanjie-host', '-p', 'shanjie-settings', '-p', 'shanjie-installer-ca', '--features', $features)
     $binDir = Join-Path $outDir 'bin'
