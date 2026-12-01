@@ -180,6 +180,11 @@ impl Direct {
         Direct(engine::load(repo_root(), scheme, rerank).need("the engine loads from data/ (scripts/fetch-models.sh)"))
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn with_settings(s: &shanjie_win_proto::settings::Settings) -> Direct {
+        Direct(engine::load_with_settings(repo_root(), s).need("the engine loads from data/ (scripts/fetch-models.sh)"))
+    }
+
     pub fn key(&self, k: Key) -> Snap {
         let mut o: *mut ShanjieOutput = ptr::null_mut();
         // SAFETY: a live engine of this struct; `o` is a valid out pointer.

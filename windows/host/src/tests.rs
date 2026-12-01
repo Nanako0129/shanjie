@@ -402,91 +402,143 @@ fn open_window(core: &Direct) {
     check(o.selected >= 0 && !o.candidates.is_empty(), "the window opens");
 }
 
-/// docs/spec/windows-tip.md §3.6: the text service's key predicate against the real core, with a candidate window open, in both key schemes. Every virtual key of the mapping
+/// The composition ㄋㄧˇ (你) on ETen layout.
+fn open_composition_eten(core: &Direct) {
+    core.reset();
+    for c in ['n', 'e', '3'] {
+        core.key(chr(c));
+    }
+}
+
+/// An unfinished syllable ㄋ on ETen layout.
+fn open_syllable_eten(core: &Direct) {
+    core.reset();
+    core.key(chr('n'));
+}
+
+/// Opens the window of ㄋㄧˇ on ETen layout.
+fn open_window_eten(core: &Direct) {
+    core.reset();
+    for c in ['n', 'e', '3'] {
+        core.key(chr(c));
+    }
+    let o = core.key(kind(DOWN));
+    check(o.selected >= 0 && !o.candidates.is_empty(), "the ETen window opens");
+}
+
+/// docs/spec/windows-tip.md §3.6: the text service's key predicate against the real core, with a candidate window open, in both key schemes and both layouts. Every virtual key of the mapping
 /// table, the digits, letters and punctuation keys, the page keys, and the unmapped ones, with every Shift, Ctrl and Caps Lock combination
 /// (Alt and Win keys are never sent): whenever the core handles the key, `OnTestKeyDown` must say it may be eaten, and the page keys map only with no modifier.
 #[test]
 fn window_keys_match_the_core() {
     use crate::keys::{map_key, may_eat, Mods};
+    use shanjie_win_proto::settings::Settings;
     let vks = all_vks();
-    for scheme in [0u32, 1] {
-        let core = Direct::with_scheme(scheme);
-        let (mut combos, mut handled_n) = (0u32, 0u32);
-        for &vk in &vks {
-            for bits in 0..8u32 {
-                let mods = Mods { shift: bits & 1 != 0, ctrl: bits & 2 != 0, caps: bits & 4 != 0, ..Mods::default() };
-                let page = vk == 0x21 || vk == 0x22;
-                let k = map_key(vk, mods, true);
-                if page {
-                    check(k.is_some() == (bits == 0), &format!("vk {vk:#x} mods {bits}: a page key maps only with no modifier"));
-                    check(map_key(vk, mods, false).is_none(), &format!("vk {vk:#x} mods {bits}: a page key never maps without a window"));
-                }
-                let Some(k) = k else { continue };
-                open_window(&core);
-                let s = core.key(k);
-                combos += 1;
-                if s.handled {
-                    handled_n += 1;
-                    check(may_eat(scheme as u8, false, true, &k), &format!("scheme {scheme} vk {vk:#x} mods {bits}: the core handles it, OnTestKeyDown must say TRUE"));
-                }
-                if page {
-                    check(s.handled, &format!("vk {vk:#x}: the core handles a page key with a window open"));
-                }
-            }
-        }
-        // The keys of rules 3v-8 are handled and may be eaten.
-        for c in '1'..='9' {
-            open_window(&core);
-            check(core.key(chr(c)).handled && may_eat(scheme as u8, false, true, &chr(c)), "a digit");
-        }
-        for k in [SPACE, ENTER, ESC, 4, DOWN, 9, 7, 8, 14, 15] {
-            open_window(&core);
-            check(core.key(kind(k)).handled && may_eat(scheme as u8, false, true, &kind(k)), "a window key");
-        }
-        println!("scheme {scheme}: {combos} combinations with a window open, {handled_n} handled by the core, 0 where the core handles a key OnTestKeyDown refuses");
-    }
-}
-
-/// docs/spec/windows-tip.md §3.6 (A3): `may_eat(scheme, composing, window, key)` against the real core, both schemes, every virtual key of the table with every Shift, Ctrl and
-/// Caps Lock combination. With an empty composition both ways: no key `may_eat` says TRUE for that the core passes on (not handled, nothing committed), and no key the core
-/// takes (handled, or something committed) that it says FALSE for. With an unfinished syllable, a composition or a window open: only the way "the core takes it, so `may_eat` is TRUE".
-#[test]
-fn may_eat_matches_the_core_in_both_schemes() {
-    use crate::keys::{map_key, may_eat, may_eat_either, Mods};
-    let vks = all_vks();
-    for scheme in [0u32, 1] {
-        let core = Direct::with_scheme(scheme);
-        let sc = scheme as u8;
-        let states: [(&str, fn(&Direct), bool, bool); 4] = [
-            ("empty", Direct::reset, false, false),
-            ("syllable", open_syllable, true, false),
-            ("composition", open_composition, true, false),
-            ("window", open_window, true, true),
-        ];
-        let (mut combos, mut eaten, mut taken) = (0u32, 0u32, 0u32);
-        for (name, prepare, composing, window) in states {
+    for layout in [0u8, 1] {
+        for scheme in [0u8, 1] {
+            let mut s = Settings::default();
+            s.key_scheme = scheme;
+            s.layout = layout;
+            let core = Direct::with_settings(&s);
+            let cfg = s.to_client_config(1, 0, shanjie_win_proto::LEARNING_STATUS_UNAVAILABLE);
+            let prep = if layout == 0 { open_window } else { open_window_eten };
+            let (mut combos, mut handled_n) = (0u32, 0u32);
             for &vk in &vks {
                 for bits in 0..8u32 {
                     let mods = Mods { shift: bits & 1 != 0, ctrl: bits & 2 != 0, caps: bits & 4 != 0, ..Mods::default() };
-                    let Some(k) = map_key(vk, mods, window) else { continue };
-                    prepare(&core);
-                    let s = core.key(k);
-                    let core_takes = s.handled || !s.commit.is_empty();
-                    let eat = may_eat(sc, composing, window, &k);
+                    let page = vk == 0x21 || vk == 0x22;
+                    let k = map_key(vk, mods, true);
+                    if page {
+                        check(k.is_some() == (bits == 0), &format!("vk {vk:#x} mods {bits}: a page key maps only with no modifier"));
+                        check(map_key(vk, mods, false).is_none(), &format!("vk {vk:#x} mods {bits}: a page key never maps without a window"));
+                    }
+                    let Some(k) = k else { continue };
+                    prep(&core);
+                    let snap = core.key(k);
                     combos += 1;
-                    eaten += u32::from(eat);
-                    taken += u32::from(core_takes);
-                    let what = format!("scheme {scheme}, {name}, vk {vk:#x}, mods {bits}");
-                    check(!core_takes || eat, &format!("{what}: the core takes the key, OnTestKeyDown must say TRUE"));
-                    if !composing && !window {
-                        check(!eat || core_takes, &format!("{what}: OnTestKeyDown says TRUE, the core passes the key on (an IMM32 host would lose it)"));
-                        // A thread with no connection yet refuses without connecting exactly the keys neither scheme takes.
-                        check(may_eat_either(&k) || !eat, &format!("{what}: may_eat_either is TRUE whenever the scheme's answer is"));
+                    if snap.handled {
+                        handled_n += 1;
+                        check(may_eat(&cfg, false, true, k), &format!("layout {layout} scheme {scheme} vk {vk:#x} mods {bits}: the core handles it, OnTestKeyDown must say TRUE"));
+                    }
+                    if page {
+                        check(snap.handled, &format!("vk {vk:#x}: the core handles a page key with a window open"));
                     }
                 }
             }
+            // The keys of rules 3v-8 are handled and may be eaten.
+            for c in '1'..='9' {
+                prep(&core);
+                check(core.key(chr(c)).handled && may_eat(&cfg, false, true, chr(c)), "a digit");
+            }
+            for k in [SPACE, ENTER, ESC, 4, DOWN, 9, 7, 8, 14, 15] {
+                prep(&core);
+                check(core.key(kind(k)).handled && may_eat(&cfg, false, true, kind(k)), "a window key");
+            }
+            println!("layout {layout} scheme {scheme}: {combos} combinations with a window open, {handled_n} handled by the core, 0 where the core handles a key OnTestKeyDown refuses");
         }
-        println!("scheme {scheme}: {combos} combinations, {eaten} eaten by may_eat, {taken} taken by the core, 0 disagreements");
+    }
+}
+
+/// docs/spec/windows-tip.md §3.6, WIN-W7 §1.2 / §3.1: `may_eat(&cfg, composing, window, key)` against the real core across the full matrix
+/// `(scheme ∈ {0, 1}) × (layout ∈ {0, 1}) × (punct_layout ∈ {0, 1}) × (half_punct_mask ∈ {0, 0x006099FF, 0x07FFFFFF}) × all VKs × all modifiers`.
+/// With an empty composition both ways: 0 misses and 0 false eats (explicitly verifying ETen S0 `5`/`6` -> `false`).
+/// With an unfinished syllable, a composition or a window open: 0 misses.
+#[test]
+fn may_eat_matches_the_core_in_both_schemes() {
+    use crate::keys::{map_key, may_eat, may_eat_either, Mods};
+    use shanjie_win_proto::settings::{Settings, HALF_PUNCT_ALL_MASK, HALF_PUNCT_DEFAULT_MASK};
+    let vks = all_vks();
+    for scheme in [0u8, 1] {
+        for layout in [0u8, 1] {
+            for punct_layout in [0u8, 1] {
+                for hp_mask in [0u32, HALF_PUNCT_DEFAULT_MASK, HALF_PUNCT_ALL_MASK] {
+                    let mut s = Settings::default();
+                    s.key_scheme = scheme;
+                    s.layout = layout;
+                    s.punct_layout = punct_layout;
+                    s.half_punct = hp_mask != 0;
+                    s.half_punct_mask = hp_mask;
+                    let core = Direct::with_settings(&s);
+                    let cfg = s.to_client_config(1, 0, shanjie_win_proto::LEARNING_STATUS_UNAVAILABLE);
+                    if layout == 1 {
+                        check(!may_eat(&cfg, false, false, chr('5')) && !may_eat(&cfg, false, false, chr('6')), "ETen S0 5 and 6 must return false");
+                    }
+                    let states: [(&str, fn(&Direct), bool, bool); 4] = if layout == 0 {
+                        [("empty", Direct::reset, false, false), ("syllable", open_syllable, true, false), ("composition", open_composition, true, false), ("window", open_window, true, true)]
+                    } else {
+                        [
+                            ("empty", Direct::reset, false, false),
+                            ("syllable", open_syllable_eten, true, false),
+                            ("composition", open_composition_eten, true, false),
+                            ("window", open_window_eten, true, true),
+                        ]
+                    };
+                    let (mut combos, mut eaten, mut taken) = (0u32, 0u32, 0u32);
+                    for (name, prepare, composing, window) in states {
+                        for &vk in &vks {
+                            for bits in 0..8u32 {
+                                let mods = Mods { shift: bits & 1 != 0, ctrl: bits & 2 != 0, caps: bits & 4 != 0, ..Mods::default() };
+                                let Some(k) = map_key(vk, mods, window) else { continue };
+                                prepare(&core);
+                                let snap = core.key(k);
+                                let core_takes = snap.handled || !snap.commit.is_empty();
+                                let eat = may_eat(&cfg, composing, window, k);
+                                combos += 1;
+                                eaten += u32::from(eat);
+                                taken += u32::from(core_takes);
+                                let what = format!("scheme {scheme}, layout {layout}, punct {punct_layout}, hp {hp_mask:#x}, {name}, vk {vk:#x}, mods {bits}");
+                                check(!core_takes || eat, &format!("{what}: the core takes the key, OnTestKeyDown must say TRUE"));
+                                if !composing && !window {
+                                    check(!eat || core_takes, &format!("{what}: OnTestKeyDown says TRUE, the core passes the key on (an IMM32 host would lose it)"));
+                                    check(may_eat_either(k) || !eat, &format!("{what}: may_eat_either is TRUE whenever any config eats"));
+                                }
+                            }
+                        }
+                    }
+                    println!("scheme {scheme} layout {layout} punct {punct_layout} hp {hp_mask:#x}: {combos} combos, {eaten} eaten, {taken} taken, 0 disagreements");
+                }
+            }
+        }
     }
 }
 
@@ -1149,6 +1201,348 @@ fn pipe_server_default_mask_29_and_quotes_hot_reload() {
 
     check(driver.apply(initial), "ReloadDriver restores default mask 29");
     check(type_word(&mut c, QUOTES_KEYS) != w("馬冬梅"), "pipe restored mask 29 turns quotes off");
+    restore_test_baseline();
+}
 
+/// WIN-W7 §1.1 (a) / §3.1: cold-start `engine::load_with_settings` from HKCU `Layout = 1` + all W7 options
+/// and `warm_with` / `warmed_with_settings` on `Layout = 1`.
+#[test]
+fn cold_start_layout_1_and_warm_with() {
+    use crate::settings_reg;
+    use shanjie_win_proto::settings::{self, HALF_PUNCT_DEFAULT_MASK};
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegSetValueExW, HKEY, KEY_READ, KEY_WRITE, REG_DWORD, REG_OPTION_VOLATILE};
+
+    let pid = std::process::id();
+    let hkcu = settings_reg::open_hkcu(KEY_READ | KEY_WRITE).need("RegOpenCurrentUser");
+    let rel = format!(r"Software\shanjie-w7-test-cold-{pid}");
+    let rel_w: Vec<u16> = rel.encode_utf16().chain([0]).collect();
+
+    let mut h = HKEY::default();
+    // SAFETY: volatile test key under current user's HKCU, deleted below.
+    unsafe {
+        check(RegCreateKeyExW(hkcu.0, PCWSTR(rel_w.as_ptr()), None, PCWSTR::null(), REG_OPTION_VOLATILE, KEY_WRITE, None, &mut h, None) == ERROR_SUCCESS, "create cold key");
+        for (name, val) in [
+            (settings::VAL_KEY_SCHEME, 0u32),
+            (settings::VAL_LAYOUT, 1),
+            (settings::VAL_PUNCT_LAYOUT, 1),
+            (settings::VAL_HALF_PUNCT, 1),
+            (settings::VAL_HALF_PUNCT_MASK, HALF_PUNCT_DEFAULT_MASK),
+            (settings::VAL_ABBREVIATION, 1),
+            (settings::VAL_FUZZY_FLAGS, 1),
+            (settings::VAL_TONE3_SANDHI, 0),
+        ] {
+            let nw: Vec<u16> = name.encode_utf16().chain([0]).collect();
+            let bytes = val.to_le_bytes();
+            check(RegSetValueExW(h, PCWSTR(nw.as_ptr()), None, REG_DWORD, Some(&bytes)) == ERROR_SUCCESS, "write cold DWORD");
+        }
+        let _ = RegCloseKey(h);
+    }
+
+    let got = settings_reg::read_settings_from_key(hkcu.0, &rel);
+    // SAFETY: clean up volatile key.
+    unsafe {
+        let _ = RegDeleteTreeW(hkcu.0, PCWSTR(rel_w.as_ptr()));
+    }
+
+    check(got.settings.layout == 1 && got.settings.abbreviation && got.settings.fuzzy_flags == 1 && !got.settings.tone3_sandhi, "HKCU W7 values parsed");
+    check(got.settings.punct_layout == 1 && got.settings.half_punct && got.settings.half_punct_mask == HALF_PUNCT_DEFAULT_MASK, "HKCU punct/half-punct parsed");
+
+    let root = crate::testkit::repo_root();
+    let e = engine::load_with_settings(root, &got.settings).need("cold-start load_with_settings Layout=1");
+    let e = engine::warmed_with_settings(root, &got.settings, e).need("warmed_with_settings Layout=1");
+    // Explicit warm_with check on Layout=1 leaves zero state behind.
+    // SAFETY: `e` is uniquely owned by this test.
+    check(unsafe { engine::warm_with(e, &engine::WARM_KEYS) }, "warm_with on Layout=1 succeeds");
+    let core = Direct(e);
+    let after_warm = core.key(kind(ENTER));
+    check(after_warm.commit.is_empty() && after_warm.preedit.is_empty() && after_warm.selected == -1, "warm_with leaves no trace on Layout=1");
+
+    // Verify all W7 cold-start options took effect on `e`:
+    // 1. ETen `5`/`6` pass through, ETen `n e 3` -> `你`.
+    for d in ['5', '6'] {
+        let s = core.key(chr(d));
+        check(!s.handled && s.commit.is_empty() && s.preedit.is_empty(), "ETen cold-start 5/6 pass through");
+    }
+    check(core.typed("n e 3").1 == w("你"), "ETen cold-start types 你");
+    // 2. HalfPunct default mask: Shift+1 -> !; PunctLayout=1 + bit 17 off: Shift+' -> ；.
+    check(core.typed("S+1").1 == w("!"), "cold-start HalfPunct Shift+1 -> !");
+    check(core.typed("S+'").1 == w("；"), "cold-start PunctLayout=1 Shift+' -> ；");
+    // 3. Fuzzy bit 0 (ㄣ/ㄥ): ETen `p 9 2 e y 3` (ㄆㄣˊ ㄧㄡˇ) -> 朋友.
+    check(core.typed("p 9 2 e y 3").1 == w("朋友"), "cold-start Fuzzy bit 0 ㄣ/ㄥ -> 朋友");
+    // 4. Tone3Sandhi=0: ETen `x o 2` (ㄨㄛˊ) is refused (unfinished ㄨㄛ stays).
+    core.reset();
+    for k in parse_keys("x o 2") {
+        core.key(k);
+    }
+    check(core.key(kind(ENTER)).commit == w("ㄨㄛ"), "cold-start Tone3Sandhi=0 refuses ㄨㄛˊ");
+    // 5. Abbreviation setter succeeds even with prediction=0.
+    let mut o: *mut ShanjieOutput = ptr::null_mut();
+    // SAFETY: live engine handle owned by `core`.
+    let rc = unsafe { core_ffi::shanjie_engine_set_abbreviation(core.0, 1, &mut o) };
+    if !o.is_null() {
+        // SAFETY: output from core.
+        unsafe { core_ffi::shanjie_output_free(o) };
+    }
+    check(rc == 0, "set_abbreviation succeeds cleanly when prediction=0");
+}
+
+/// WIN-W7 §1.1 (b), (c) & §3.1:
+/// - `ClientConfig.layout` stays at the live `g.eng`'s layout while `pending_eng` is queued and on rebuild failure;
+/// - Non-rebuild setters arriving while `pending_eng` is queued survive the swap into `g.eng`;
+/// - `ClientConfig.layout` and `Out.config_gen` update atomically on swap (both commit-end and `Release`).
+#[test]
+fn layout_hot_swap_invariants_and_pending_setter_retention() {
+    use crate::settings_reg::ReloadDriver;
+    use crate::testkit::restore_test_baseline;
+    use shanjie_win_proto::settings::{Settings, HALF_PUNCT_DEFAULT_MASK};
+
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    server_name();
+    quiet();
+    let root = crate::testkit::repo_root();
+    let src = Direct::with(0, true);
+    // SAFETY: `src.0` is live and exclusive to this thread.
+    let shared = unsafe { engine::share(src.0) }.need("share succeeds");
+    let shared_for_fail = unsafe { engine::share(src.0) }.need("second share succeeds");
+    drop(src);
+
+    let mut c = Client::welcomed();
+    let ctx = 77;
+    // Start active composition on Standard layout (0).
+    c.key(ctx, 's');
+    c.key(ctx, 'u');
+    let comp = c.key(ctx, '3');
+    check(comp.preedit == w("你"), "active composition started on Standard");
+    check(engine::client_config().layout == 0, "live ClientConfig.layout is 0");
+
+    // 1. Rebuild Layout=1 outside SHARED and install while composition is active -> parked in pending_eng.
+    let mut cfg1 = Settings::default();
+    cfg1.key_scheme = 0;
+    cfg1.layout = 1;
+    cfg1.rerank = true;
+    let eng_eten = engine::rebuild_from_shared(&shared, root, &cfg1).need("rebuild Layout=1");
+    let gen_parked = engine::install_rebuilt(eng_eten, &cfg1);
+    check(engine::probe::has_pending_eng(), "Layout=1 engine parked in pending_eng while composing");
+    check(engine::client_config().layout == 0, "Invariant (b): ClientConfig.layout stays 0 while pending_eng is queued");
+    match c.call(&ClientMsg::GetConfig) {
+        ServerMsg::Config(wire_cfg) => check(wire_cfg.layout == 0 && wire_cfg.config_gen == gen_parked, "pipe GetConfig sees layout 0 while parked"),
+        _ => fail("GetConfig did not return Config"),
+    }
+
+    // 2. Apply non-rebuild W7 setters while pending_eng is queued -> must apply to pending_eng AND keep ClientConfig.layout == 0!
+    let mut cfg_mid = cfg1.clone();
+    cfg_mid.key_scheme = 1;
+    cfg_mid.fuzzy_flags = 1;
+    cfg_mid.tone3_sandhi = false;
+    cfg_mid.abbreviation = true;
+    cfg_mid.punct_layout = 1;
+    cfg_mid.half_punct = true;
+    cfg_mid.half_punct_mask = HALF_PUNCT_DEFAULT_MASK;
+    cfg_mid.demote_sensitive = false;
+    let gen_mid = engine::apply_settings_in_place(&cfg_mid);
+    check(gen_mid > gen_parked, "non-rebuild setters bumped config_gen");
+    let mid_cc = engine::client_config();
+    check(mid_cc.layout == 0, "Invariant (b): ClientConfig.layout STILL 0 after in-place update while parked");
+    check(mid_cc.key_scheme == 1 && mid_cc.punct_layout == 1 && mid_cc.half_punct_mask == HALF_PUNCT_DEFAULT_MASK && mid_cc.abbreviation, "non-layout ClientConfig updated");
+
+    // Active g.eng still runs Standard layout (0): `j i 3` -> `我`.
+    c.key(ctx, 'j');
+    c.key(ctx, 'i');
+    let comp2 = c.key(ctx, '3');
+    check(comp2.preedit == w("你我") && comp2.config_gen == gen_mid, "active composition still uses Standard engine");
+
+    // 3. Ending composition promotes pending_eng atomically updating ClientConfig.layout=1 & Out.config_gen!
+    let committed = c.keyk(ctx, kind(ENTER));
+    check(committed.commit == w("你我") && committed.preedit.is_empty(), "Enter commits active composition");
+    check(!engine::probe::has_pending_eng(), "pending_eng promoted on composition end");
+    check(committed.config_gen > gen_mid && committed.config_gen == engine::config_gen(), "Out.config_gen bumped atomically at swap");
+    let live_cc = engine::client_config();
+    check(live_cc.layout == 1 && live_cc.key_scheme == 1 && live_cc.punct_layout == 1 && live_cc.half_punct_mask == HALF_PUNCT_DEFAULT_MASK && live_cc.abbreviation, "ClientConfig updated atomically on swap");
+    match c.call(&ClientMsg::GetConfig) {
+        ServerMsg::Config(wire_cfg) => check(wire_cfg == live_cc, "pipe GetConfig matches atomic swapped ClientConfig"),
+        _ => fail("GetConfig did not return Config"),
+    }
+
+    // 4. Verify Invariant (c): all setters applied while queued are active on the newly swapped ETen engine!
+    let pass5 = c.key(ctx, '5');
+    check(!pass5.handled && pass5.commit.is_empty(), "ETen 5 passes through after swap");
+    for k in parse_keys("n e 3 space") {
+        c.keyk(ctx, k);
+    }
+    let after_sp = c.keyk(ctx, kind(ENTER));
+    check(after_sp.commit == w("你 "), "ETen layout + KeyScheme=1 retained across pending_eng swap");
+    c.keyk(ctx, parse_keys("S+1")[0]);
+    c.keyk(ctx, parse_keys("S+'")[0]);
+    check(c.keyk(ctx, kind(ENTER)).commit == w("!；"), "HalfPunct=1 + PunctLayout=1 retained across swap");
+    for k in parse_keys("p 9 2 e y 3") {
+        c.keyk(ctx, k);
+    }
+    check(c.keyk(ctx, kind(ENTER)).commit == w("朋友"), "FuzzyFlags=1 retained across swap");
+    let mut xo2_last = c.keyk(ctx, chr('x'));
+    for ch in ['o', '2'] {
+        xo2_last = c.keyk(ctx, chr(ch));
+    }
+    check(xo2_last.preedit == w("ㄨㄛ"), "Tone3Sandhi=0 retained across swap (ㄨㄛˊ refused)");
+    check(c.keyk(ctx, kind(ESC)).preedit.is_empty(), "Esc clears unfinished ㄨㄛ");
+
+    // 5. Rebuild failure via ReloadDriver preserves live ClientConfig.layout == 1.
+    let bad_dir = std::env::temp_dir().join(format!("shanjie-w7-bad-layout-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&bad_dir);
+    let _ = std::fs::create_dir_all(bad_dir.join("data").join("packs").join("acg-add.tsv"));
+    let mut driver = ReloadDriver::new(bad_dir.clone(), Some(shared_for_fail), cfg_mid.clone());
+    let mut want_std = cfg_mid.clone();
+    want_std.layout = 0;
+    want_std.pack_acg = true;
+    check(driver.apply(want_std), "ReloadDriver processed diff");
+    let _ = std::fs::remove_dir_all(&bad_dir);
+    check(engine::client_config().layout == 1, "Invariant (b): rebuild failure keeps ClientConfig.layout=1");
+    for k in parse_keys("n e 3") {
+        c.keyk(ctx, k);
+    }
+    check(c.keyk(ctx, kind(ENTER)).commit == w("你"), "live ETen engine survives rebuild failure");
+
+    // 6. Also verify Release promotes queued pending_eng (switching back 1 -> 0) and updates ClientConfig atomically.
+    c.key(ctx, 'n');
+    c.key(ctx, 'e');
+    c.key(ctx, '3');
+    let mut back0 = Settings::default();
+    back0.key_scheme = 0;
+    back0.layout = 0;
+    back0.rerank = true;
+    let eng_std = engine::rebuild_from_shared(&shared, root, &back0).need("rebuild Layout=0");
+    let gen_parked_0 = engine::install_rebuilt(eng_std, &back0);
+    check(engine::probe::has_pending_eng() && engine::client_config().layout == 1, "Layout=0 parked while composing on ETen");
+    c.send(&ClientMsg::Release { ctx });
+    let until = Instant::now() + Duration::from_secs(3);
+    while engine::probe::has_pending_eng() {
+        check(Instant::now() < until, "Release promoted pending_eng");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    check(engine::client_config().layout == 0 && engine::config_gen() > gen_parked_0, "Release atomically updated layout=0 and config_gen");
+    restore_test_baseline();
+}
+
+/// WIN-W7 §3.1: fuzzy 4 pairs, adjacent-key (Standard on, ETen off), one-symbol (both layouts),
+/// tone3 on/off, ETen hot-swap typing, McBopomofo punct diff keys, half-punct default mask, and Abbreviation wiring.
+#[test]
+fn w7_input_options_behavior_and_combinations() {
+    use crate::settings_reg::ReloadDriver;
+    use crate::testkit::restore_test_baseline;
+    use shanjie_win_proto::settings::{Settings, HALF_PUNCT_DEFAULT_MASK};
+
+    // 1. Fuzzy 4 sound pairs (bits 0..=3): off differs, on matches.
+    let pair_cases: [(u32, &str, &str); 4] = [
+        (1 << 0, "q p 6 u . 3", "朋友"),      // ㄣ/ㄥ: ㄆㄣˊ ㄧㄡˇ -> 朋友
+        (1 << 1, "y space 2 l 4", "知道"),    // ㄓ/ㄗ: ㄗ ㄉㄠˋ -> 知道
+        (1 << 2, "h space z 0 4", "吃飯"),    // ㄔ/ㄘ: ㄘ ㄈㄢˋ -> 吃飯
+        (1 << 3, "n 4 f u / 6", "事情"),      // ㄕ/ㄙ: ㄙˋ ㄑㄧㄥˊ -> 事情
+    ];
+    for (bit, keys, want) in pair_cases {
+        let mut s_off = Settings::default();
+        s_off.key_scheme = 0;
+        s_off.fuzzy_flags = 0;
+        let off = Direct::with_settings(&s_off).typed(keys).1;
+        check(off != w(want), &format!("fuzzy bit {bit:#x} off differs from {want}"));
+
+        let mut s_on = s_off;
+        s_on.fuzzy_flags = bit;
+        let on = Direct::with_settings(&s_on).typed(keys).1;
+        check(on == w(want), &format!("fuzzy bit {bit:#x} on decodes {want}"));
+    }
+
+    // 2. Adjacent-key (bit 4): Standard accepts ㄅㄩ (`1 m space`), ETen ignores bit 4 (`b u space` stays ㄅㄩ).
+    let mut adj_std = Settings::default();
+    adj_std.key_scheme = 0;
+    adj_std.fuzzy_flags = 1 << 4;
+    let std_core = Direct::with_settings(&adj_std);
+    std_core.reset();
+    let std_out = parse_keys("1 m space").into_iter().map(|k| std_core.key(k)).last().need("keys");
+    check(std_out.preedit != w("ㄅㄩ") && !std_out.preedit.is_empty(), "Standard bit 4 accepts adjacent-key ㄅㄩ");
+
+    let mut adj_eten = adj_std;
+    adj_eten.layout = 1;
+    let eten_core = Direct::with_settings(&adj_eten);
+    eten_core.reset();
+    let eten_out = parse_keys("b u space").into_iter().map(|k| eten_core.key(k)).last().need("keys");
+    check(eten_out.preedit == w("ㄅㄩ"), "ETen ignores bit 4 adjacent-key");
+
+    // 3. One-symbol (bit 5): ㄨㄛˇ ㄒㄧㄟˇ ㄑㄩˋ -> 我想去 in BOTH Standard and ETen (and refused when off).
+    let mut one_std = Settings::default();
+    one_std.key_scheme = 0;
+    one_std.fuzzy_flags = 0;
+    let off_core = Direct::with_settings(&one_std);
+    off_core.reset();
+    for k in parse_keys("j i 3 v u o 3 f m 4") {
+        off_core.key(k);
+    }
+    check(off_core.key(kind(ENTER)).commit != w("我想去"), "bit 5 off refuses ㄒㄧㄟˇ");
+
+    one_std.fuzzy_flags = 1 << 5;
+    check(Direct::with_settings(&one_std).typed("j i 3 v u o 3 f m 4").1 == w("我想去"), "Standard bit 5 decodes 我想去");
+    let mut one_eten = one_std;
+    one_eten.layout = 1;
+    check(Direct::with_settings(&one_eten).typed("x o 3 c e q 3 7 u 4").1 == w("我想去"), "ETen bit 5 decodes 我想去");
+
+    // 4. Tone3 sandhi on vs off (ㄨㄛˊ = `j i 6` on Standard).
+    let mut t3_on = Settings::default();
+    t3_on.key_scheme = 0;
+    t3_on.tone3_sandhi = true;
+    check(Direct::with_settings(&t3_on).typed("j i 6").1 == w("我"), "tone3 on accepts ㄨㄛˊ as 我");
+    let mut t3_off = t3_on;
+    t3_off.tone3_sandhi = false;
+    check(Direct::with_settings(&t3_off).typed("j i 6").1 == w("ㄨㄛ"), "tone3 off refuses ㄨㄛˊ");
+
+    // 5. McBopomofo punct_layout (1) vs Apple (0) diff keys.
+    let mut pl0 = Settings::default();
+    pl0.key_scheme = 0;
+    pl0.punct_layout = 0;
+    let mut pl1 = pl0.clone();
+    pl1.punct_layout = 1;
+    let (c0, c1) = (Direct::with_settings(&pl0), Direct::with_settings(&pl1));
+    check(c0.typed("'").1 == w("‘") && c1.typed("'").1 == w("、"), "punct_layout ' diff");
+    check(c0.typed("S+'").1 == w("“") && c1.typed("S+'").1 == w("；"), "punct_layout Shift+' diff");
+    check(c0.typed("\\").1 == w("、") && c1.typed("\\").1 == w("＼"), "punct_layout \\ diff");
+    for (k, want) in [("S+2", "＠"), ("S+3", "＃"), ("S+4", "＄"), ("S+5", "％"), ("S+6", "︿"), ("S+7", "＆"), ("S+8", "＊")] {
+        c0.reset();
+        let s0 = c0.key(parse_keys(k)[0]);
+        check(!s0.handled && s0.commit.is_empty(), &format!("Apple {k} passes through"));
+        check(c1.typed(k).1 == w(want), &format!("McBopomofo {k} -> {want}"));
+    }
+
+    // 6. Half-width punctuation default mask (0x0060_99FF): ! / @ half-width, ， full-width, Down offers ！.
+    let mut hp = Settings::default();
+    hp.key_scheme = 0;
+    hp.half_punct = true;
+    hp.half_punct_mask = HALF_PUNCT_DEFAULT_MASK;
+    let hp_core = Direct::with_settings(&hp);
+    check(hp_core.typed("S+1 S+2 S+,").1 == w("!@，"), "half_punct default mask outputs !@，");
+    hp_core.reset();
+    hp_core.key(parse_keys("S+1")[0]);
+    let w_out = hp_core.key(kind(DOWN));
+    check(w_out.selected >= 0 && w_out.candidates.contains(&w("！")), "Down on half-width ! offers full-width ！ alternative");
+
+    // 7. ReloadDriver hot-reload for ETen typing + Abbreviation setter wiring on shared host.
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    server_name();
+    quiet();
+    let root = crate::testkit::repo_root();
+    let src = Direct::with(0, true);
+    // SAFETY: `src.0` is live and exclusive to this thread.
+    let shared = unsafe { engine::share(src.0) }.need("share succeeds");
+    drop(src);
+    let mut driver = ReloadDriver::new(root.to_path_buf(), Some(shared), Settings { key_scheme: 0, rerank: true, ..Settings::default() });
+    let mut eten_abbr = Settings { key_scheme: 0, layout: 1, abbreviation: true, rerank: true, ..Settings::default() };
+    check(driver.apply(eten_abbr.clone()), "ReloadDriver applies ETen + Abbreviation");
+    check(engine::client_config().layout == 1 && engine::client_config().abbreviation, "ClientConfig reflects ETen + Abbreviation");
+    let mut cli = Client::welcomed();
+    for k in parse_keys("m e - 2 t e 8 space") {
+        cli.keyk(51, k);
+    }
+    check(cli.keyk(51, kind(ENTER)).commit == w("明天"), "ETen hot-swap types 明天");
+    // Switch back to Standard baseline.
+    eten_abbr.layout = 0;
+    eten_abbr.abbreviation = false;
+    check(driver.apply(eten_abbr), "ReloadDriver restores Standard");
     restore_test_baseline();
 }

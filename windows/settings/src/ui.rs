@@ -36,7 +36,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
 use windows::Win32::UI::Controls::{
-    InitCommonControlsEx, SetScrollInfo, TaskDialog, BST_CHECKED, ICC_LINK_CLASS, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX, TDCBF_NO_BUTTON, TDCBF_YES_BUTTON,
+    InitCommonControlsEx, SetScrollInfo, TaskDialog, BST_CHECKED, EM_SETCUEBANNER, ICC_LINK_CLASS, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX, TDCBF_NO_BUTTON, TDCBF_YES_BUTTON,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
@@ -44,9 +44,9 @@ use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetDlgCtrlID, GetMessageW, GetScrollInfo, IsWindow, LoadCursorW, MoveWindow, PostQuitMessage,
     RegisterClassExW, ScrollWindowEx, SendMessageW, SetWindowTextW, ShowWindow, SystemParametersInfoW, TranslateMessage, BM_GETCHECK, BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX, BS_PUSHBUTTON,
-    CBN_SELCHANGE, CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CS_HREDRAW, CS_VREDRAW, HMENU, IDC_ARROW, IDYES, LBN_SELCHANGE, LBS_NOTIFY, LB_ADDSTRING, LB_GETCURSEL,
-    LB_GETTEXT, LB_GETTEXTLEN, LB_RESETCONTENT, LB_SETCURSEL, MSG, NONCLIENTMETRICSW, SB_LINEDOWN, SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP, SB_THUMBTRACK, SB_VERT, SCROLLBAR_COMMAND,
-    SCROLLINFO, SIF_ALL, SIF_POS, SPI_GETNONCLIENTMETRICS, SW_INVALIDATE, SW_SCROLLCHILDREN, SW_SHOW, SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WINDOW_STYLE, WM_ACTIVATE,
+    CBN_SELCHANGE, CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CS_HREDRAW, CS_VREDRAW, ES_AUTOHSCROLL, HMENU, IDC_ARROW, IDYES, LBN_SELCHANGE, LBS_NOTIFY, LB_ADDSTRING,
+    LB_GETCURSEL, LB_GETTEXT, LB_GETTEXTLEN, LB_RESETCONTENT, LB_SETCURSEL, MSG, NONCLIENTMETRICSW, SB_LINEDOWN, SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP, SB_THUMBTRACK, SB_VERT, SCROLLBAR_COMMAND,
+    SCROLLINFO, SIF_ALL, SIF_POS, SPI_GETNONCLIENTMETRICS, SW_HIDE, SW_INVALIDATE, SW_SCROLLCHILDREN, SW_SHOW, SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WINDOW_STYLE, WM_ACTIVATE,
     WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC, WM_DESTROY, WM_MOUSEWHEEL, WM_NCDESTROY, WM_SETFONT, WM_SIZE, WM_VSCROLL, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
     WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
@@ -87,6 +87,7 @@ const ID_HALF_PUNCT_RESET: usize = 205;
 const ID_PROFILE_MODE: usize = 206;
 const ID_APP_PROFILES_LIST: usize = 207;
 const ID_APP_PROFILES_REMOVE: usize = 208;
+const ID_HALF_PUNCT_ETEN_NOTE: usize = 209;
 const ID_HALF_PUNCT_BIT_BASE: usize = 220; // 220..=246 (27 bits)
 
 const ID_PREDICTION: usize = 301;
@@ -110,6 +111,7 @@ const ID_PACK_BEAUTY: usize = 318;
 const ID_PACK_ACG_DATE: usize = 319;
 const ID_FUZZY_BASE: usize = 320; // 320..=325 (6 bits)
 const ID_TONE3_SANDHI: usize = 326;
+const ID_ABBREVIATION_TRY: usize = 327;
 
 const ID_CAND_VERTICAL: usize = 401;
 
@@ -706,6 +708,36 @@ impl PaneBuilder {
             self.children.push((id, h));
         }
     }
+
+    fn add_edit(&mut self, cue: &str, x: i32, y: i32, w_px: i32, h_px: i32, id: usize) {
+        // SAFETY: child EDIT control owned by `self.pane`; zero `APP` borrow held.
+        let h = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                w!("EDIT"),
+                PCWSTR::null(),
+                WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+                x,
+                y,
+                w_px,
+                h_px,
+                Some(self.pane),
+                Some(HMENU(id as *mut c_void)),
+                Some(self.hinst),
+                None,
+            )
+            .unwrap_or_default()
+        };
+        if !h.0.is_null() {
+            let wc = wide_nul(cue);
+            // SAFETY: live EDIT control, font, and NUL-terminated cue banner string.
+            unsafe {
+                let _ = SendMessageW(h, WM_SETFONT, Some(WPARAM(self.font.0 as usize)), Some(LPARAM(1)));
+                let _ = SendMessageW(h, EM_SETCUEBANNER, Some(WPARAM(1)), Some(LPARAM(wc.as_ptr() as isize)));
+            }
+            self.children.push((id, h));
+        }
+    }
 }
 
 // ---- Borrow-safe UI operations (every Win32 call executes AFTER dropping `APP` borrow) ----
@@ -745,6 +777,7 @@ fn update_dynamic_controls() {
             let eten_blocked = s.layout == 1 && (*bit == 22 || *bit == 26);
             push(ID_HALF_PUNCT_BIT_BASE + idx, s.half_punct && !eten_blocked);
         }
+        let eten_note = st.pane_children.iter().find(|(cid, _)| *cid == ID_HALF_PUNCT_ETEN_NOTE).map(|(_, h)| (*h, s.layout == 1));
         // Page 1: Candidates
         push(ID_BROWSER_FIRST, s.prediction);
         push(ID_ABBREVIATION, s.prediction);
@@ -755,20 +788,23 @@ fn update_dynamic_controls() {
         push(ID_ENGLISH_OVERWRITE, std_layout && s.english);
         push(ID_SHIFT_SIDE, s.shift_toggle);
         push(ID_RERANK, s.demote_sensitive);
-        let levels_ok = st.host_cfg.map_or(true, |c| c.rerank_levels_mask == 0 || c.rerank_levels_mask == 7);
+        let levels_ok = st.host_cfg.map_or(true, |c| c.rerank_levels_mask == 0 || (c.rerank_levels_mask & 0b101) == 0b101);
         push(ID_RERANK_LEVEL, s.demote_sensitive && s.rerank && levels_ok);
         push(ID_FUZZY_BASE + 4, std_layout);
         // Page 3: Memory
         let mem_label = st.pane_children.iter().find(|(cid, _)| *cid == ID_MEMORY_STATUS).map(|(_, h)| (*h, memory_status_text(st.host_cfg)));
         // Page 4: Diagnostics
         push(ID_DIAG_COPY, s.diag_log && !st.diag_empty);
-        Some((enables, mem_label))
+        Some((enables, mem_label, eten_note))
     });
-    let Some((enables, mem_label)) = plan else { return };
+    let Some((enables, mem_label, eten_note)) = plan else { return };
     // SAFETY: live child controls; zero `APP` borrow held.
     unsafe {
         for (h, on) in enables {
             let _ = EnableWindow(h, on);
+        }
+        if let Some((h, show)) = eten_note {
+            let _ = ShowWindow(h, if show { SW_SHOW } else { SW_HIDE });
         }
         if let Some((h, text)) = mem_label {
             let w = wide_nul(text);
@@ -921,21 +957,34 @@ fn rebuild_pane() {
             b.add_combo(&["蘋果", "小麥"], usize::from(s.punct_layout.min(1)), ctl_x, y, ctl_w, scale(120, dpi), ID_PUNCT_LAYOUT);
             y += row + scale(8, dpi);
 
-            b.add_checkbox("部分符號使用半形", pad, y, scale(220, dpi), chk_h, ID_HALF_PUNCT, s.half_punct);
-            b.add_button("重設預設符號", pad + scale(230, dpi), y, scale(120, dpi), chk_h, ID_HALF_PUNCT_RESET);
+            b.add_checkbox("部分符號使用半形", pad, y, scale(200, dpi), chk_h, ID_HALF_PUNCT, s.half_punct);
+            b.add_button("恢復預設", pad + scale(210, dpi), y, scale(110, dpi), chk_h, ID_HALF_PUNCT_RESET);
             y += row + scale(4, dpi);
 
             let col_w = scale(205, dpi);
-            for (idx, (bit, label)) in HALF_PUNCT_ITEMS.iter().enumerate() {
-                let col = (idx % 2) as i32;
-                let cx = pad + scale(12, dpi) + col * col_w;
-                let on = (s.half_punct_mask >> u32::from(*bit)) & 1 == 1;
-                b.add_checkbox(label, cx, y, col_w - scale(8, dpi), chk_h, ID_HALF_PUNCT_BIT_BASE + idx, on);
-                if col == 1 || idx + 1 == HALF_PUNCT_ITEMS.len() {
-                    y += scale(24, dpi);
+            let groups: [(&str, usize, usize); 3] = [
+                ("程式與指令", 0, 14),
+                ("括號與引號", 14, 23),
+                ("中文句讀鍵位", 23, 27),
+            ];
+            for (title, start, end) in groups {
+                b.add_label(title, pad + scale(12, dpi), y, full_w, scale(20, dpi), 0);
+                y += scale(22, dpi);
+                let slice = &HALF_PUNCT_ITEMS[start..end];
+                for (offset, (bit, label)) in slice.iter().enumerate() {
+                    let idx = start + offset;
+                    let col = (offset % 2) as i32;
+                    let cx = pad + scale(12, dpi) + col * col_w;
+                    let on = (s.half_punct_mask >> u32::from(*bit)) & 1 == 1;
+                    b.add_checkbox(label, cx, y, col_w - scale(8, dpi), chk_h, ID_HALF_PUNCT_BIT_BASE + idx, on);
+                    if col == 1 || offset + 1 == slice.len() {
+                        y += scale(24, dpi);
+                    }
                 }
+                y += scale(4, dpi);
             }
-            y += scale(10, dpi);
+            b.add_label("倚天排列下 '、= 為注音鍵，維持注音。", pad + scale(12, dpi), y, full_w, scale(22, dpi), ID_HALF_PUNCT_ETEN_NOTE);
+            y += scale(26, dpi);
 
             b.add_label("聊天／書面", pad, y, full_w, chk_h, 0);
             y += row;
@@ -988,7 +1037,23 @@ fn rebuild_pane() {
             b.add_checkbox("在瀏覽器裡，第一個字不顯示預測", pad + scale(16, dpi), y, full_w, chk_h, ID_BROWSER_FIRST, s.browser_first_syllable);
             y += row;
             b.add_checkbox("可省略韻母", pad + scale(16, dpi), y, full_w, chk_h, ID_ABBREVIATION, s.abbreviation);
-            y += row + scale(4, dpi);
+            y += row;
+            b.add_label(
+                "只打聲母、不打聲調也能從預測列選詞，例如下面幾行。開著時中英混打不作用。",
+                pad + scale(32, dpi),
+                y,
+                full_w - scale(32, dpi),
+                scale(36, dpi),
+                0,
+            );
+            y += scale(38, dpi);
+            for line in ["ㄇ ㄊ → 明天", "ㄇ ㄅ ㄈ → 沒辦法", "ㄗㄨㄟ ㄐㄧㄣ → 最近"] {
+                b.add_label(line, pad + scale(32, dpi), y, full_w - scale(32, dpi), scale(20, dpi), 0);
+                y += scale(20, dpi);
+            }
+            y += scale(4, dpi);
+            b.add_edit("在這裡試打", pad + scale(32, dpi), y, full_w - scale(32, dpi), scale(26, dpi), ID_ABBREVIATION_TRY);
+            y += scale(34, dpi);
 
             b.add_checkbox("中英混打", pad, y, full_w, chk_h, ID_ENGLISH, s.english);
             y += row;
@@ -1894,6 +1959,133 @@ mod tests {
         ] {
             let doc = format!(r#"{{"latest_source_revision":"{ts}"}}"#);
             assert_eq!(parse_acg_data_date_from_json(&doc).as_deref(), Some(want));
+        }
+    }
+
+    #[test]
+    fn settings_w7_grey_out_half_punct_reset_and_try_box() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+        use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongPtrW, GWL_STYLE};
+
+        let me = token::process_facts().expect("own token");
+        // SAFETY: hidden test windows created and destroyed cleanly on this thread.
+        unsafe {
+            let hinst = HINSTANCE(GetModuleHandleW(None).expect("hmod").0);
+            let (hwnd, sidebar, pane, font) = create_main_windows(hinst, false).expect("create hidden settings windows");
+            let mut s = Settings::default();
+            s.half_punct = false;
+            s.half_punct_mask = 0x07FF_FFFF;
+            s.abbreviation = true;
+            s.english = true;
+            s.rerank = true;
+            APP.with(|cell| {
+                *cell.borrow_mut() = Some(AppState {
+                    me: rc_facts(&me),
+                    hinst,
+                    hwnd,
+                    sidebar,
+                    pane,
+                    font,
+                    dark: false,
+                    page: 0,
+                    settings: s,
+                    host_cfg: None,
+                    diag_empty: true,
+                    acg_data_date: None,
+                    pane_children: Vec::new(),
+                    scroll_y: 0,
+                    content_h: 0,
+                });
+            });
+            rebuild_pane();
+
+            // Page 0: HalfPunct=0 greys out all 27 checkboxes + reset button; ETen note hidden on Standard.
+            assert!(!IsWindowEnabled(find_ctrl(ID_HALF_PUNCT_RESET).unwrap()).as_bool());
+            for idx in 0..HALF_PUNCT_ITEMS.len() {
+                assert!(!IsWindowEnabled(find_ctrl(ID_HALF_PUNCT_BIT_BASE + idx).unwrap()).as_bool());
+            }
+            // Bit 7 (`&（Shift+7）`) must have `&` escaped to `&&` so Win32 BUTTON renders `&` literally.
+            let amp_idx = HALF_PUNCT_ITEMS.iter().position(|(b, _)| *b == 7).unwrap();
+            let amp_h = find_ctrl(ID_HALF_PUNCT_BIT_BASE + amp_idx).unwrap();
+            let mut amp_buf = [0u16; 64];
+            let amp_len = windows::Win32::UI::WindowsAndMessaging::GetWindowTextW(amp_h, &mut amp_buf) as usize;
+            assert_eq!(String::from_utf16_lossy(&amp_buf[..amp_len]), "&&（Shift+7）");
+            let note_h = find_ctrl(ID_HALF_PUNCT_ETEN_NOTE).unwrap();
+            assert_eq!(GetWindowLongPtrW(note_h, GWL_STYLE) as u32 & WS_VISIBLE.0, 0, "ETen note hidden on Standard");
+
+            // Turn HalfPunct on + switch to ETen: bits 22 ('=') and 26 ('\'') greyed, other 25 enabled, ETen note shown, mask preserved.
+            APP.with(|cell| {
+                let mut g = cell.borrow_mut();
+                let st = g.as_mut().unwrap();
+                st.settings.half_punct = true;
+                st.settings.layout = 1;
+            });
+            update_dynamic_controls();
+            assert!(IsWindowEnabled(find_ctrl(ID_HALF_PUNCT_RESET).unwrap()).as_bool());
+            assert_ne!(GetWindowLongPtrW(note_h, GWL_STYLE) as u32 & WS_VISIBLE.0, 0, "ETen note shown on ETen");
+            for (idx, (bit, _)) in HALF_PUNCT_ITEMS.iter().enumerate() {
+                let en = IsWindowEnabled(find_ctrl(ID_HALF_PUNCT_BIT_BASE + idx).unwrap()).as_bool();
+                assert_eq!(en, *bit != 22 && *bit != 26, "bit {bit} enable on ETen");
+            }
+
+            // Reset button restores HALF_PUNCT_DEFAULT_MASK (0x006099FF) and updates checkbox checks.
+            let (checks, restored_mask) = APP.with(|cell| {
+                let mut g = cell.borrow_mut();
+                let st = g.as_mut().unwrap();
+                st.settings.half_punct_mask = HALF_PUNCT_DEFAULT_MASK;
+                let checks: Vec<(HWND, bool)> = HALF_PUNCT_ITEMS
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, (bit, _))| {
+                        let h = st.pane_children.iter().find(|(cid, _)| *cid == ID_HALF_PUNCT_BIT_BASE + idx).unwrap().1;
+                        (h, (HALF_PUNCT_DEFAULT_MASK >> u32::from(*bit)) & 1 == 1)
+                    })
+                    .collect();
+                (checks, st.settings.half_punct_mask)
+            });
+            assert_eq!(restored_mask, 0x0060_99FF);
+            for (h, want) in checks {
+                let _ = SendMessageW(h, BM_SETCHECK, Some(WPARAM(if want { BST_CHECKED.0 as usize } else { 0 })), Some(LPARAM(0)));
+            }
+            for (idx, (bit, _)) in HALF_PUNCT_ITEMS.iter().enumerate() {
+                assert_eq!(is_checked(ID_HALF_PUNCT_BIT_BASE + idx), (0x0060_99FFu32 >> u32::from(*bit)) & 1 == 1);
+            }
+
+            // Page 1: ETen greys fuzzy bit 4 & English group; Prediction=0 greys Abbreviation (preserving value); Demote=0 greys Rerank/RerankLevel; try-box exists.
+            APP.with(|cell| {
+                let mut g = cell.borrow_mut();
+                let st = g.as_mut().unwrap();
+                st.page = 1;
+                st.settings.prediction = false;
+                st.settings.demote_sensitive = false;
+                st.settings.layout = 1;
+            });
+            rebuild_pane();
+
+            assert!(!IsWindowEnabled(find_ctrl(ID_ABBREVIATION).unwrap()).as_bool(), "Prediction=0 greys Abbreviation");
+            assert!(is_checked(ID_ABBREVIATION), "Abbreviation value preserved while greyed");
+            assert!(!IsWindowEnabled(find_ctrl(ID_FUZZY_BASE + 4).unwrap()).as_bool(), "ETen greys fuzzy bit 4");
+            for bit in [0usize, 1, 2, 3, 5] {
+                assert!(IsWindowEnabled(find_ctrl(ID_FUZZY_BASE + bit).unwrap()).as_bool(), "fuzzy bit {bit} stays enabled on ETen");
+            }
+            for id in [ID_ENGLISH, ID_ENGLISH_KEY_ORDER, ID_ENGLISH_REV_GUARD, ID_ENGLISH_OVERWRITE] {
+                assert!(!IsWindowEnabled(find_ctrl(id).unwrap()).as_bool(), "ETen greys English control {id}");
+            }
+            assert!(!IsWindowEnabled(find_ctrl(ID_RERANK).unwrap()).as_bool(), "DemoteSensitive=0 greys Rerank");
+            assert!(!IsWindowEnabled(find_ctrl(ID_RERANK_LEVEL).unwrap()).as_bool(), "DemoteSensitive=0 greys RerankLevel");
+            assert!(find_ctrl(ID_ABBREVIATION_TRY).is_some(), "Abbreviation try-box EDIT control exists");
+            assert_eq!(GetWindowLongPtrW(hwnd, GWLP_USERDATA), 0);
+            assert_eq!(GetWindowLongPtrW(pane, GWLP_USERDATA), 0);
+
+            let _ = SendMessageW(hwnd, WM_CLOSE, Some(WPARAM(0)), Some(LPARAM(0)));
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, None, WM_QUIT, WM_QUIT, PM_REMOVE).as_bool() {}
+            APP.with(|cell| {
+                *cell.borrow_mut() = None;
+            });
+            if !font.0.is_null() {
+                let _ = DeleteObject(HGDIOBJ(font.0));
+            }
         }
     }
 }
