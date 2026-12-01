@@ -3,16 +3,18 @@
 //! Opens `HKCU` via `RegOpenCurrentUser`, traverses every subkey layer using `REG_OPTION_OPEN_LINK`,
 //! and rejects any layer carrying a `SymbolicLinkValue` of type `REG_LINK` before reading or writing.
 
+use crate::updater::{UpdateState, UpdateStatus};
 use shanjie_win_proto::ids::IDS;
 use shanjie_win_proto::settings::{self, Settings};
+use shanjie_win_proto::winres::parse_version;
 use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, ERROR_UNSUPPORTED_TYPE,
 };
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegEnumValueW, RegOpenCurrentUser, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY, KEY_CREATE_SUB_KEY, KEY_QUERY_VALUE,
-    KEY_READ, KEY_SET_VALUE, KEY_WRITE, REG_CREATE_KEY_DISPOSITION, REG_DWORD, REG_LINK, REG_OPENED_EXISTING_KEY, REG_OPTION_NON_VOLATILE, REG_OPTION_OPEN_LINK, REG_SAM_FLAGS,
-    REG_VALUE_TYPE,
+    KEY_READ, KEY_SET_VALUE, KEY_WRITE, REG_CREATE_KEY_DISPOSITION, REG_DWORD, REG_LINK, REG_OPENED_EXISTING_KEY, REG_OPTION_NON_VOLATILE, REG_OPTION_OPEN_LINK, REG_QWORD, REG_SAM_FLAGS,
+    REG_SZ, REG_VALUE_TYPE,
 };
 
 const MAX_ENUM_VALUES: u32 = 2048;
@@ -245,6 +247,165 @@ pub fn is_dark_mode() -> bool {
     rc == ERROR_SUCCESS.0 && data == 0
 }
 
+// ---- Update subkey (`HKCU\<IDS.settings_key>\Update`, anti-symlink, NEVER stores URLs, W9-02) ----
+
+pub const SUBKEY_UPDATE: &str = "Update";
+pub const VAL_UPDATE_AUTO_CHECK: &str = "UpdateAutoCheck";
+pub const VAL_UPDATE_NOTIFY: &str = "UpdateNotify";
+pub const VAL_UPDATE_LAST_CHECK: &str = "UpdateLastCheck";
+pub const VAL_UPDATE_STATUS: &str = "UpdateStatus";
+pub const VAL_UPDATE_AVAILABLE_VERSION: &str = "UpdateAvailableVersion";
+pub const VAL_UPDATE_CHECKED_BY_VERSION: &str = "UpdateCheckedByVersion";
+
+fn query_qword(key: HKEY, name: &str) -> (u32, u64) {
+    let wname = wide_nul(name);
+    let mut ty = REG_VALUE_TYPE::default();
+    let mut data = 0u64;
+    let mut cb = std::mem::size_of::<u64>() as u32;
+    // SAFETY: `data` is 8 bytes; `wname` is NUL-terminated.
+    let rc = unsafe { RegQueryValueExW(key, PCWSTR(wname.as_ptr()), None, Some(&mut ty), Some((&mut data as *mut u64).cast::<u8>()), Some(&mut cb)) };
+    if rc != ERROR_SUCCESS {
+        return (rc.0, 0);
+    }
+    if ty != REG_QWORD || cb != 8 {
+        return (ERROR_UNSUPPORTED_TYPE.0, 0);
+    }
+    (ERROR_SUCCESS.0, data)
+}
+
+fn query_sz_bounded(key: HKEY, name: &str, max_bytes: u32) -> Option<String> {
+    let wname = wide_nul(name);
+    let mut ty = REG_VALUE_TYPE::default();
+    let mut cb = 0u32;
+    // SAFETY: querying value type and byte length first.
+    let rc = unsafe { RegQueryValueExW(key, PCWSTR(wname.as_ptr()), None, Some(&mut ty), None, Some(&mut cb)) };
+    if rc != ERROR_SUCCESS || ty != REG_SZ || cb == 0 || cb > max_bytes || cb % 2 != 0 {
+        return None;
+    }
+    let mut buf = vec![0u16; (cb / 2) as usize];
+    // SAFETY: `buf` holds `cb` bytes.
+    let rc2 = unsafe { RegQueryValueExW(key, PCWSTR(wname.as_ptr()), None, Some(&mut ty), Some(buf.as_mut_ptr().cast::<u8>()), Some(&mut cb)) };
+    if rc2 != ERROR_SUCCESS || ty != REG_SZ {
+        return None;
+    }
+    while buf.last() == Some(&0) {
+        buf.pop();
+    }
+    String::from_utf16(&buf).ok()
+}
+
+fn write_qword_key(key: HKEY, name: &str, val: u64) -> Result<(), u32> {
+    let wname = wide_nul(name);
+    let bytes = val.to_le_bytes();
+    // SAFETY: 8-byte QWORD slice and NUL-terminated name.
+    let rc = unsafe { RegSetValueExW(key, PCWSTR(wname.as_ptr()), None, REG_QWORD, Some(&bytes)) };
+    if rc == ERROR_SUCCESS {
+        Ok(())
+    } else {
+        Err(rc.0)
+    }
+}
+
+fn write_dword_key(key: HKEY, name: &str, val: u32) -> Result<(), u32> {
+    let wname = wide_nul(name);
+    let bytes = val.to_le_bytes();
+    // SAFETY: 4-byte DWORD slice and NUL-terminated name.
+    let rc = unsafe { RegSetValueExW(key, PCWSTR(wname.as_ptr()), None, REG_DWORD, Some(&bytes)) };
+    if rc == ERROR_SUCCESS {
+        Ok(())
+    } else {
+        Err(rc.0)
+    }
+}
+
+fn write_sz_key(key: HKEY, name: &str, val: &str) -> Result<(), u32> {
+    let wname = wide_nul(name);
+    let wval: Vec<u8> = wide_nul(val).into_iter().flat_map(u16::to_le_bytes).collect();
+    // SAFETY: NUL-terminated UTF-16LE REG_SZ bytes.
+    let rc = unsafe { RegSetValueExW(key, PCWSTR(wname.as_ptr()), None, REG_SZ, Some(&wval)) };
+    if rc == ERROR_SUCCESS {
+        Ok(())
+    } else {
+        Err(rc.0)
+    }
+}
+
+fn update_subkey_path() -> String {
+    format!(r"{}\{SUBKEY_UPDATE}", IDS.settings_key)
+}
+
+/// Reads update state from `HKCU\<IDS.settings_key>\Update` without following symlinks.
+/// If `UpdateCheckedByVersion` does not match the running `APP_VERSION_STR`, stale status and
+/// available version are discarded (WIN-W9 §1.5).
+pub fn read_update_state_under(root: HKEY, subkey_path: &str, current_version_str: &str) -> UpdateState {
+    let mut st = UpdateState::default();
+    let Ok(key) = open_path_nolink(root, subkey_path, KEY_READ) else {
+        return st;
+    };
+    let (rc_auto, auto) = query_dword(key.0, VAL_UPDATE_AUTO_CHECK);
+    if rc_auto == ERROR_SUCCESS.0 {
+        st.auto_check = auto != 0;
+    }
+    let (rc_notify, notify) = query_dword(key.0, VAL_UPDATE_NOTIFY);
+    if rc_notify == ERROR_SUCCESS.0 {
+        st.notify = notify != 0;
+    }
+    let (rc_last, last) = query_qword(key.0, VAL_UPDATE_LAST_CHECK);
+    if rc_last == ERROR_SUCCESS.0 {
+        st.last_check_unix = last;
+    }
+    let checked_by = query_sz_bounded(key.0, VAL_UPDATE_CHECKED_BY_VERSION, 64);
+    if checked_by.as_deref() != Some(current_version_str) {
+        // Stale check from another installed version: clear cached status/available version.
+        st.status = UpdateStatus::Never;
+        st.available_version = None;
+        return st;
+    }
+    let (rc_status, status_raw) = query_dword(key.0, VAL_UPDATE_STATUS);
+    if rc_status == ERROR_SUCCESS.0 {
+        st.status = UpdateStatus::from_u32(status_raw);
+    }
+    if st.status == UpdateStatus::Available {
+        st.available_version = query_sz_bounded(key.0, VAL_UPDATE_AVAILABLE_VERSION, 64).and_then(|s| parse_version(&s).ok());
+        if st.available_version.is_none() {
+            st.status = UpdateStatus::Never;
+        }
+    }
+    st
+}
+
+pub fn read_update_state() -> UpdateState {
+    match open_hkcu(KEY_READ) {
+        Ok(hkcu) => read_update_state_under(hkcu.0, &update_subkey_path(), shanjie_win_proto::APP_VERSION_STR),
+        Err(_) => UpdateState::default(),
+    }
+}
+
+pub fn write_update_auto_check(on: bool) -> Result<(), u32> {
+    let hkcu = open_hkcu(KEY_READ | KEY_WRITE)?;
+    write_dword_under(hkcu.0, &update_subkey_path(), VAL_UPDATE_AUTO_CHECK, u32::from(on))
+}
+
+pub fn write_update_notify(on: bool) -> Result<(), u32> {
+    let hkcu = open_hkcu(KEY_READ | KEY_WRITE)?;
+    write_dword_under(hkcu.0, &update_subkey_path(), VAL_UPDATE_NOTIFY, u32::from(on))
+}
+
+/// Persists update check results under `HKCU\<IDS.settings_key>\Update` (anti-symlink; strictly numeric version, NEVER a URL).
+pub fn write_update_result(last_check_unix: u64, status: UpdateStatus, available: Option<(u16, u16, u16)>) -> Result<(), u32> {
+    let hkcu = open_hkcu(KEY_READ | KEY_WRITE)?;
+    let key = create_or_open_path_nolink(hkcu.0, &update_subkey_path(), KEY_SET_VALUE)?;
+    write_qword_key(key.0, VAL_UPDATE_LAST_CHECK, last_check_unix)?;
+    write_dword_key(key.0, VAL_UPDATE_STATUS, status as u32)?;
+    let avail_str = match available {
+        Some((ma, mi, pa)) => format!("{ma}.{mi}.{pa}"),
+        None => String::new(),
+    };
+    write_sz_key(key.0, VAL_UPDATE_AVAILABLE_VERSION, &avail_str)?;
+    write_sz_key(key.0, VAL_UPDATE_CHECKED_BY_VERSION, shanjie_win_proto::APP_VERSION_STR)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -297,6 +458,51 @@ mod tests {
             let _ = RegCloseKey(h_link);
             let _ = RegDeleteKeyW(hkcu.0, PCWSTR(link_w.as_ptr()));
             let _ = RegDeleteTreeW(hkcu.0, PCWSTR(target_w.as_ptr()));
+        }
+    }
+
+    #[test]
+    fn update_state_clears_stale_version_and_rejects_url_in_available_version() {
+        let pid = std::process::id();
+        let hkcu = open_hkcu(KEY_READ | KEY_WRITE).expect("RegOpenCurrentUser");
+        let rel = format!(r"Software\shanjie-update-test-{pid}");
+        let rel_w = wide_nul(&rel);
+        let mut h = HKEY::default();
+        // SAFETY: volatile key under HKCU, deleted below.
+        assert_eq!(
+            unsafe { RegCreateKeyExW(hkcu.0, PCWSTR(rel_w.as_ptr()), None, PCWSTR::null(), REG_OPTION_VOLATILE, KEY_WRITE, None, &mut h, None) },
+            ERROR_SUCCESS
+        );
+        let key = RegKey(h);
+        assert!(write_dword_key(key.0, VAL_UPDATE_AUTO_CHECK, 1).is_ok());
+        assert!(write_dword_key(key.0, VAL_UPDATE_NOTIFY, 0).is_ok());
+        assert!(write_qword_key(key.0, VAL_UPDATE_LAST_CHECK, 1_700_000_000).is_ok());
+        assert!(write_dword_key(key.0, VAL_UPDATE_STATUS, UpdateStatus::Available as u32).is_ok());
+        assert!(write_sz_key(key.0, VAL_UPDATE_AVAILABLE_VERSION, "2.0.0").is_ok());
+        assert!(write_sz_key(key.0, VAL_UPDATE_CHECKED_BY_VERSION, "1.0.0").is_ok());
+
+        // Matching version reads Available(2.0.0).
+        let st_match = read_update_state_under(hkcu.0, &rel, "1.0.0");
+        assert!(st_match.auto_check);
+        assert!(!st_match.notify);
+        assert_eq!(st_match.status, UpdateStatus::Available);
+        assert_eq!(st_match.available_version, Some((2, 0, 0)));
+
+        // Mismatched running version clears stale status & available_version.
+        let st_stale = read_update_state_under(hkcu.0, &rel, "2.0.0");
+        assert_eq!(st_stale.status, UpdateStatus::Never);
+        assert_eq!(st_stale.available_version, None);
+
+        // Poisoned URL string in UpdateAvailableVersion is rejected (W9-02).
+        assert!(write_sz_key(key.0, VAL_UPDATE_AVAILABLE_VERSION, "https://evil.example/a.msi").is_ok());
+        let st_url = read_update_state_under(hkcu.0, &rel, "1.0.0");
+        assert_eq!(st_url.status, UpdateStatus::Never);
+        assert_eq!(st_url.available_version, None);
+
+        drop(key);
+        // SAFETY: volatile test key cleanup.
+        unsafe {
+            let _ = RegDeleteTreeW(hkcu.0, PCWSTR(rel_w.as_ptr()));
         }
     }
 }

@@ -58,6 +58,7 @@
       <Component Id="CHost" Directory="InstallDir" Guid="*"><File Id="FHost" Source="$(var.Bin)\shanjie-host.exe" KeyPath="yes" /></Component>
       <Component Id="CSettings" Directory="InstallDir" Guid="*"><File Id="FSettings" Source="$(var.Bin)\shanjie-settings.exe" KeyPath="yes"><Shortcut Id="StartMenuSettings" Directory="ProgramMenuFolder" Name="善解輸入法設定" WorkingDirectory="InstallDir" Advertise="no" /></File></Component>
       <Component Id="CLicense" Directory="InstallDir" Guid="*"><File Id="FLicense" Source="$(var.Repo)\LICENSE" KeyPath="yes" /></Component>
+      <Component Id="CModelsTsv" Directory="DataDir" Guid="*"><File Id="FModelsTsv" Source="$(var.Repo)\data\models.tsv" KeyPath="yes" /></Component>
 
       <Component Id="CLexMcbpmf" Directory="LexiconDir" Guid="*"><File Id="FLexMcbpmf" Source="$(var.Repo)\data\lexicon\mcbpmf-data.txt" KeyPath="yes" /></Component>
       <Component Id="CLexOverlay" Directory="LexiconDir" Guid="*"><File Id="FLexOverlay" Source="$(var.Repo)\data\lexicon\overlay-add.tsv" KeyPath="yes" /></Component>

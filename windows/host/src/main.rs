@@ -38,6 +38,8 @@ mod timing;
 #[allow(dead_code)]
 #[path = "../../tip/src/token.rs"]
 mod token;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod update_sched;
 
 // The text service's key predicate, built into the test binary only: `window_keys_match_the_core` checks it against the real core.
 #[cfg(all(windows, test))]

@@ -15,6 +15,24 @@
 
 pub mod ids;
 pub mod settings;
+pub mod winres;
+
+/// Embedded build version from `SHANJIE_VERSION` (WIN-W9 §1.3).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct AppVersion {
+    pub major: u16,
+    pub minor: u16,
+    pub patch: u16,
+    pub text: &'static str,
+}
+
+impl AppVersion {
+    pub const fn tuple(self) -> (u16, u16, u16) {
+        (self.major, self.minor, self.patch)
+    }
+}
+
+include!(concat!(env!("OUT_DIR"), "/version.rs"));
 
 /// 2: `Out` carries `candidate_first` and `candidate_total` and `candidates` is filled.
 /// 3: `Welcome` carries `key_scheme`.

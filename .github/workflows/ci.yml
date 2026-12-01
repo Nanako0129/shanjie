@@ -518,7 +518,9 @@ jobs:
 
       - name: Binaries (A; C's with another build id)
         run: |
+          $env:SHANJIE_VERSION = "0.0.$env:RUN"
           ./scripts/windows/build-msi.ps1 binaries -Out build/msi/a
+          $env:SHANJIE_VERSION = "0.0.$([int]$env:RUN + 1)"
           $env:SHANJIE_BUILD_ID = "msi-upgrade-test-$env:RUN"
           ./scripts/windows/build-msi.ps1 binaries -Out build/msi/c
 
@@ -593,7 +595,13 @@ jobs:
                Find = 'InstallScope="perMachine" '; With = '' },
             @{ Name = 'weak-launch-condition'; Area = 'FAIL [LaunchCondition]'; Marker = 'Installed OR (ALLUSERS="1" AND MSIINSTALLPERUSER<>1)'
                Find = 'Installed OR (ALLUSERS="1" AND MSIINSTALLPERUSER&lt;&gt;1)'
-               With = 'Installed OR MSIINSTALLPERUSER&lt;&gt;1' }
+               With = 'Installed OR MSIINSTALLPERUSER&lt;&gt;1' },
+            @{ Name = 'host-imports-winhttp'; Area = 'FAIL [Binaries]'; Marker = 'shanjie-host.exe imports forbidden network DLL winhttp.dll'
+               Find = '<File Id="FHost" Source="$(var.Bin)\shanjie-host.exe" KeyPath="yes" />'
+               With = '<File Id="FHost" Name="shanjie-host.exe" Source="$(var.Bin)\shanjie-settings.exe" KeyPath="yes" />' },
+            @{ Name = 'tip-imports-winhttp'; Area = 'FAIL [Binaries]'; Marker = 'shanjie_tip.dll imports forbidden network DLL winhttp.dll'
+               Find = '<File Id="FTipDll" Source="$(var.Bin)\shanjie_tip.dll" KeyPath="yes" />'
+               With = '<File Id="FTipDll" Name="shanjie_tip.dll" Source="$(var.Bin)\shanjie-settings.exe" KeyPath="yes" />' }
           )
           New-Item -ItemType Directory -Force build/msi/broken | Out-Null
           $env:SHANJIE_VERSION = "0.0.$env:RUN"
@@ -624,6 +632,7 @@ jobs:
       # A build with `timing` (its own target dir) carries the timing markers, so their absence in A means something.
       - name: The timing build has the timing markers
         run: |
+          $env:SHANJIE_VERSION = "0.0.$env:RUN"
           ./scripts/windows/build-msi.ps1 binaries -Out build/msi/timing -Timing
           $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
           $dumpbin = @(& $vswhere -latest -products '*' -find 'VC/Tools/MSVC/**/bin/Hostx64/x64/dumpbin.exe') | Select-Object -First 1
@@ -633,6 +642,41 @@ jobs:
             if (-not ($exports -match '\sSjMarkTiming$')) { throw "$f of the timing build has no SjMarkTiming export" }
             Write-Host "$f exports SjMarkTiming"
           }
+
+      # WIN-W9 §1.6 (W9-SP-04): positive + negative checks for the non-shipping `update-test` feature.
+      - name: The update-test build exports SjMarkUpdateTest and check-msi rejects it
+        run: |
+          $env:SHANJIE_VERSION = "0.0.$env:RUN"
+          [xml]$wxsXml = Get-Content -LiteralPath windows/installer/shanjie.wxs -Raw -Encoding UTF8
+          $env:SHANJIE_PRODUCT_NAME = $wxsXml.Wix.Product.Name
+          cargo build --release --locked --target-dir build/msi/update-test/cargo -p shanjie-settings --features release-ids,update-test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $exe = 'build/msi/update-test/cargo/release/shanjie-settings.exe'
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $dumpbin = @(& $vswhere -latest -products '*' -find 'VC/Tools/MSVC/**/bin/Hostx64/x64/dumpbin.exe') | Select-Object -First 1
+          $exports = @(& $dumpbin -nologo /exports $exe | ForEach-Object { $_.TrimEnd("`r") })
+          if ($LASTEXITCODE -ne 0) { throw "dumpbin exited with $LASTEXITCODE" }
+          if (-not ($exports -match '\sSjMarkUpdateTest(\s|$)')) { throw 'update-test shanjie-settings.exe has no SjMarkUpdateTest export' }
+          Write-Host 'shanjie-settings.exe (update-test) exports SjMarkUpdateTest'
+
+          New-Item -ItemType Directory -Force build/msi/update-test/bin | Out-Null
+          foreach ($item in Get-ChildItem -LiteralPath build/msi/a/bin -File) {
+            Copy-Item -LiteralPath $item.FullName -Destination (Join-Path build/msi/update-test/bin $item.Name) -Force
+          }
+          Copy-Item -LiteralPath $exe -Destination build/msi/update-test/bin/shanjie-settings.exe -Force
+          ./scripts/windows/build-msi.ps1 msi -Bin build/msi/update-test/bin -SkipValidation -Out build/msi/update-test/broken-update-test.msi
+          $out = pwsh -NoProfile -File scripts/windows/check-msi.ps1 -Msi build/msi/update-test/broken-update-test.msi -Work build/msi/update-test/check 2>&1 | Out-String
+          $rc = $LASTEXITCODE
+          $lines = @($out -split "`r?`n" | Where-Object { $_.StartsWith('FAIL [') })
+          Write-Host "---- update-test broken MSI: exit $rc"; $lines | ForEach-Object { Write-Host "  $_" }
+          if ($rc -eq 0) { throw 'check-msi passed on an update-test MSI' }
+          if (-not ($lines | Where-Object { $_.StartsWith('FAIL [Binaries]') -and $_.Contains('SjMarkUpdateTest') })) {
+            throw 'check-msi did not report FAIL [Binaries] ... SjMarkUpdateTest'
+          }
+          if ($lines | Where-Object { -not $_.StartsWith('FAIL [Binaries]') }) {
+            throw 'check-msi reported failures outside FAIL [Binaries] on update-test MSI'
+          }
+          exit 0
 
       - name: SHA-256 of A
         run: |

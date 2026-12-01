@@ -3,7 +3,7 @@
 Checks a built installer against the installer contract: decompiles it with WiX's dark.exe (-sras: every action with its sequence number;
 -x: the installed files and the Binary table extracted) and reads that XML, then the extracted files with dumpbin. Prints every row it
 reads, one line per finding, and exits 1 when anything differs. Every failure line starts with "FAIL [<area>]" so a broken copy can be
-matched to the place it was broken (ci.yml's windows-msi job builds twelve broken copies and the test package T and expects each to fail).
+matched to the place it was broken (ci.yml's windows-msi job builds fourteen broken copies and the test package T and expects each to fail).
 
   check-msi.ps1 -Msi <file.msi> [-Work <dir>]
 
@@ -182,7 +182,7 @@ if ($seenDirs.ContainsKey('InstallDir')) {
     if ($installId -cnotmatch '[a-z]') { Fail 'Directory' "the install folder's id $installId has no lower-case letter (a public property can be set from the command line)" }
 }
 $expectedFiles = @(
-    'shanjie_tip.dll', 'shanjie-host.exe', 'shanjie-settings.exe', 'LICENSE',
+    'shanjie_tip.dll', 'shanjie-host.exe', 'shanjie-settings.exe', 'LICENSE', 'data\models.tsv',
     'data\lexicon\mcbpmf-data.txt', 'data\lexicon\overlay-add.tsv', 'data\lexicon\sandhi-add.tsv', 'data\lexicon\names-add.tsv', 'data\lexicon\lexicon-core.sjlx', 'data\lexicon\demote.tsv',
     'data\lexicon\variant-order.tsv', 'data\lexicon\std-exempt.tsv', 'data\lexicon\rerank-protect.tsv', 'data\lexicon\word-boost.tsv', 'data\lexicon\digits.tsv', 'data\lexicon\mixed-words.tsv',
     'data\packs\acg-add.tsv', 'data\packs\acg-sources.tsv', 'data\packs\acg.json',
@@ -227,6 +227,26 @@ foreach ($rel in $hashFiles.Keys) {
     $got = (Get-FileHash -Algorithm SHA256 -LiteralPath $files[$rel]).Hash.ToLowerInvariant()
     Write-Host "$got  $rel (want $want)"
     if ($got -ne $want) { Fail 'Files' "$rel has SHA-256 $got, data/$($hashFiles[$rel]).sha256 says $want" }
+}
+
+# data\models.tsv equals the repository's data\models.tsv byte for byte, and every row's SHA-256 matches data\*.sha256 (WIN-W9 §1.6).
+Section 'data\models.tsv'
+if ($files.ContainsKey('data\models.tsv')) {
+    $repoModels = Join-Path $Repo 'data\models.tsv'
+    $gotHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $files['data\models.tsv']).Hash.ToLowerInvariant()
+    $wantHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $repoModels).Hash.ToLowerInvariant()
+    Write-Host "$gotHash  data\models.tsv (repo $wantHash)"
+    if ($gotHash -ne $wantHash) { Fail 'Files' 'data\models.tsv differs from repository data\models.tsv' }
+    $rows = @([IO.File]::ReadAllLines($files['data\models.tsv']) | Where-Object { $_ -and -not $_.StartsWith('#') })
+    if ($rows.Count -ne 7) { Fail 'Files' "data\models.tsv has $($rows.Count) rows, expected 7" }
+    foreach ($row in $rows) {
+        $cols = $row -split "`t"
+        if ($cols.Count -ne 4) { Fail 'Files' "data\models.tsv malformed row: $row"; continue }
+        $shaPath = Join-Path $Repo "data\$($cols[0]).sha256"
+        if (-not (Test-Path -LiteralPath $shaPath -PathType Leaf)) { Fail 'Files' "data\models.tsv references unknown model $($cols[0])"; continue }
+        $wantRow = ([IO.File]::ReadAllText($shaPath).Trim() -split '\s+')[0].ToLowerInvariant()
+        if ($cols[1].ToLowerInvariant() -ne $wantRow) { Fail 'Files' "data\models.tsv hash for $($cols[0]) is $($cols[1]), data/$($cols[0]).sha256 says $wantRow" }
+    }
 }
 
 # lexicon-core.sjlx (docs/spec/lexicon-binary.md §7) is optional for the core: rebuilt from the repository's data\lexicon by the same evaluation CLI
@@ -275,6 +295,42 @@ if ($files.ContainsKey('LICENSES\CC-BY-SA-4.0-attribution.txt')) {
 }
 
 # ---- the binaries ----
+$productNode = @(Nodes '/w:Wix/w:Product')
+$msiProductName = if ($productNode.Count -eq 1) { Attr $productNode[0] 'Name' } else { '' }
+$msiVersion = if ($productNode.Count -eq 1) { Attr $productNode[0] 'Version' } else { '' }
+Write-Host "MSI Product: Name='$msiProductName' Version='$msiVersion'"
+
+$forbiddenNetDlls = @(
+    'winhttp.dll', 'wininet.dll', 'ws2_32.dll', 'wsock32.dll', 'dnsapi.dll', 'urlmon.dll',
+    'iphlpapi.dll', 'mswsock.dll', 'cryptnet.dll', 'httpapi.dll', 'webservices.dll',
+    'secur32.dll', 'schannel.dll', 'wintrust.dll'
+)
+function Check-NetworkDlls([string]$Area, [string]$Label, [string[]]$Deps, [string[]]$Imports, [bool]$AllowWinHttp) {
+    $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($line in @($Deps) + @($Imports)) {
+        if ($line -match '(?i)^\s+(\S+\.dll)$') {
+            $null = $seen.Add($Matches[1].Trim().ToLowerInvariant())
+        }
+    }
+    foreach ($dll in $seen) {
+        if ($AllowWinHttp -and $dll -eq 'winhttp.dll') { continue }
+        if ($forbiddenNetDlls -contains $dll -or $dll -match '^api-ms-win-.*winhttp' -or $dll -match '^api-ms-win-net-') {
+            Fail $Area "$Label imports forbidden network DLL $dll"
+        }
+    }
+}
+function Check-PeVersionInfo([string]$Area, [string]$Label, [string]$Path, [string]$WantName, [string]$WantVersion) {
+    $vi = [Diagnostics.FileVersionInfo]::GetVersionInfo($Path)
+    $numFile = "$($vi.FileMajorPart).$($vi.FileMinorPart).$($vi.FileBuildPart)"
+    $numProd = "$($vi.ProductMajorPart).$($vi.ProductMinorPart).$($vi.ProductBuildPart)"
+    Write-Host "  $Label VERSIONINFO: ProductName='$($vi.ProductName)' ProductVersion='$($vi.ProductVersion)' FileVersion='$($vi.FileVersion)' NumFile=$numFile NumProd=$numProd"
+    if ($vi.ProductName -cne $WantName) { Fail $Area "$Label ProductName is '$($vi.ProductName)', expected '$WantName'" }
+    if ($vi.ProductVersion -cne $WantVersion) { Fail $Area "$Label ProductVersion is '$($vi.ProductVersion)', expected '$WantVersion'" }
+    if ($vi.FileVersion -cne $WantVersion) { Fail $Area "$Label FileVersion is '$($vi.FileVersion)', expected '$WantVersion'" }
+    if ($numFile -cne $WantVersion) { Fail $Area "$Label numeric FileVersion is '$numFile', expected '$WantVersion'" }
+    if ($numProd -cne $WantVersion) { Fail $Area "$Label numeric ProductVersion is '$numProd', expected '$WantVersion'" }
+}
+
 Section 'shanjie_tip.dll, shanjie-host.exe and shanjie-settings.exe'
 foreach ($rel in 'shanjie_tip.dll', 'shanjie-host.exe', 'shanjie-settings.exe') {
     if (-not $files.ContainsKey($rel)) { continue }
@@ -285,9 +341,12 @@ foreach ($rel in 'shanjie_tip.dll', 'shanjie-host.exe', 'shanjie-settings.exe') 
     if ($deps -match '(?i)delay load') { Fail 'Binaries' "$rel has delay-loaded imports" }
     $imports = Invoke-Dumpbin '/imports' $files[$rel]
     if ($imports -match '(?i)delay load') { Fail 'Binaries' "$rel has delay-loaded imports" }
+    Check-NetworkDlls 'Binaries' $rel $deps $imports ($rel -ceq 'shanjie-settings.exe')
     $exports = Invoke-Dumpbin '/exports' $files[$rel]
     if (-not ($exports -match '\sSjMarkReleaseIds$')) { Fail 'Binaries' "$rel has no SjMarkReleaseIds export (not a release-ids build)" }
     if ($exports -match '\sSjMarkTiming$') { Fail 'Binaries' "$rel exports SjMarkTiming (a timing build)" }
+    if ($exports -match '\sSjMarkUpdateTest$') { Fail 'Binaries' "$rel exports SjMarkUpdateTest (an update-test build)" }
+    Check-PeVersionInfo 'Binaries' $rel $files[$rel] $msiProductName $msiVersion
 }
 foreach ($rel in 'shanjie-host.exe', 'shanjie-settings.exe') {
     if (-not $files.ContainsKey($rel)) { continue }
@@ -389,8 +448,14 @@ else {
     if ($dlls.Count -eq 0) { Fail 'Binary' 'installer-ca.dll: no import list read' }
     foreach ($d in $dlls) { if ($allowedImports -notcontains $d -and $d -notmatch '^api-ms-win-') { Fail 'Binary' "installer-ca.dll imports $d, which is not in the list" } }
     if ($deps -match '(?i)delay load') { Fail 'Binary' 'installer-ca.dll has delay-loaded imports' }
+    $caImports = Invoke-Dumpbin '/imports' $caPath
+    if ($caImports -match '(?i)delay load') { Fail 'Binary' 'installer-ca.dll has delay-loaded imports' }
+    Check-NetworkDlls 'Binary' 'installer-ca.dll' $deps $caImports $false
     $exports = Invoke-Dumpbin '/exports' $caPath
     foreach ($e in 'AskKeep', 'KillHost', 'DeleteSettings') { if (-not ($exports -match "\s$e$")) { Fail 'Binary' "installer-ca.dll does not export $e" } }
+    if ($exports -match '\sSjMarkTiming$') { Fail 'Binary' 'installer-ca.dll exports SjMarkTiming (a timing build)' }
+    if ($exports -match '\sSjMarkUpdateTest$') { Fail 'Binary' 'installer-ca.dll exports SjMarkUpdateTest (an update-test build)' }
+    Check-PeVersionInfo 'Binary' 'installer-ca.dll' $caPath $msiProductName $msiVersion
 }
 foreach ($ca in Nodes '//w:CustomAction[@BinaryKey]') {
     if ((Attr $ca 'BinaryKey') -cne 'InstallerCa') { Fail "CustomAction $(Attr $ca 'Id')" "runs from Binary $(Attr $ca 'BinaryKey')" }
