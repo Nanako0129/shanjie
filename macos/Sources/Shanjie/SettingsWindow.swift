@@ -595,7 +595,7 @@ struct SettingsPageForm: View {
 /// decisions behind it (what the version reads, when a check runs, what the result says) are `Updates`, in ShanjieKit.
 private struct AboutSections: View {
     /// The site's front page, also the cask's homepage (packaging/Casks/bopomola.rb).
-    private static let site = URL(string: "https://bopomola.nyanako.com/")!
+    private static let site = URL(string: "https://bopomola.dev/")!
     /// The bundled models (docs/spec/models.md §1), read once; empty (no section) when models.tsv is missing or unreadable.
     private static let models = ModelList.load(from: Bundle.main.url(forResource: "models", withExtension: "tsv"))
     @ObservedObject var updates: Updates
@@ -637,7 +637,7 @@ private struct AboutSections: View {
             }
         }
         Section {
-            Link("bopomola.nyanako.com", destination: Self.site)
+            Link("bopomola.dev", destination: Self.site)
             Text("程式以 Apache-2.0 授權釋出，內含的 Sparkle 是 MIT；詞庫與模型的授權與出處在 App 的 Resources/LICENSES。")
                 .font(.caption).foregroundStyle(.secondary)
         }
