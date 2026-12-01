@@ -68,13 +68,12 @@ const DUMP_BEFORE: [(&str, &str, &str); 4] = [
     // (下一站是台北車站) differs, where candidates containing 臺北車站 entered below the first; every first candidate is unchanged.
     // Remade again when the issue #194 words entered overlay-manual.tsv and slang-add.tsv: only rows 93 and 94 differ, in candidates from the 14th on; every first
     // candidate is unchanged (was 1c78649a…, the value origin/main still gives).
-    ("chat", "dev302", "00c70bb6403a3cd567f80ceb56becd888d583fade89558a811a1f204e51eff64"),
-    ("chat", "typing76", "cb58ab34d6319882e7e1b448236895bf75e9bbd5f503254109b14b2af92842d5"),
-    // Remade again with the issue #194 words (formal dev302): only rows 93 and 94 differ, in candidates from the 12th on; every first candidate is unchanged
-    // (was c78cc23d…, the value origin/main still gives).
-    ("formal", "dev302", "a10e7e96b34a6e2d86bc44314834d4fb7cd39332246d8c3c41bb2b3f41331761"),
-    // Remade when the overlay lost its whole-word Simplified forms (docs/spec/lexicon-and-packs.md §2.3): row 66 held a candidate with 想象 (was fb7dcfce…); every first candidate is unchanged.
-    ("formal", "typing76", "8cefd23c0ad0fa750b0f11ea690e5910170b838a999c50714b0f99dd23d98b59"),
+    // Remade again when MOEDICT-OUT removed 萌典補詞 from overlay-add.tsv (was 00c70bb6… / cb58ab34… / a10e7e96… / 8cefd23c… on db5b8e06):
+    // lower-rank candidates with removed 萌典補詞 words disappeared (and dev302 row 151 老同學 now segments as 老 同學); every first candidate string is unchanged.
+    ("chat", "dev302", "e47b4ce59318b292ffbc503ddd13c27d1e78ca9fc5a8ea3774fb9942708cc592"),
+    ("chat", "typing76", "15afc3b6afbbc9b00209539c1ba591000cb43d341320db2c7ee0939fa73b723c"),
+    ("formal", "dev302", "c3a1482287591c4c91211a1f927a5a824cdf9414bc300342525eb26e1f83c389"),
+    ("formal", "typing76", "978db889b8bd79ec9bc29ce28285e0a6ddb070446522eeab1dd4f61126a1c6e8"),
 ];
 
 fn args<'a>(profile: &'a str, tinylm: bool, rows: &'a str) -> Vec<&'a str> {

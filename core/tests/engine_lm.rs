@@ -242,17 +242,18 @@ fn row_of(file: &str, n: usize) -> Syls {
 /// with a fixed word can score differently from the same string without one (trigram-core rule (a)): dev302 row 292 above does, by 9e-2, which is why it
 /// runs without the tables. These rows do not (measured 2026-10-27 on the 通語 SJ-LM-7-9.7M files: a search over every word of the top-1 path that the cap moves
 /// by more than 0.1 in eval/dev, acg and names found equal totals on many of them, among them the rows below, and differing ones such as row 292), spread over
-/// the sets and over the position of the word (it starts at syllable 0, 2 or 9). The premises are asserted: the chat profile has its
+/// the sets and over the position of the word (it starts at syllable 0 or 2). The premises are asserted: the chat profile has its
 /// table, the word is in the top-1 path, the cap moves it.
 #[test]
 fn fixed_overlay_word_total_equals_whole_sentence_top1_with_the_chat_table() {
     let s = shared();
     assert!(s.lm.uses_tri(s.lm.scoring(Profile::Chat)), "premise: the chat table is loaded");
+    // user-reported.txt row 182 (`寧錄`, wikt) replaced row 15 (`洛黨`, removed with 萌典補詞 in MOEDICT-OUT).
     let cases = [
         ("acg/characters.txt", 207, "紗夜"),
         ("acg/characters.txt", 211, "今井螢"),
         ("acg/works.txt", 99, "歲月流逝"),
-        ("user-reported.txt", 15, "洛黨"),
+        ("user-reported.txt", 182, "寧錄"),
         ("user-reported.txt", 161, "馬辣"),
         ("names/names.txt", 13, "大立光"),
     ];

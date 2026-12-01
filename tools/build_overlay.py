@@ -5,26 +5,20 @@
       python3 tools/build_overlay.py --check  重新產生並和 repo 裡的檔案比對，不同就 exit 1
 來源下載到 ~/.cache/shanjie/sources/，SHA-256 不符就中止。
 
-docs/spec/lexicon-and-packs.md §2.7, §2.8（都預設關，不加旗標時輸出和原來逐位元組相同）：
+docs/spec/lexicon-and-packs.md §2.8（預設關，不加旗標時輸出和原來逐位元組相同）：
       --moedict-readings          讀音依序：教育部《國語辭典簡編本》（CONCISED，SHANJIE_CONCISED 可改路徑）→ 萌典第一讀音 → tools/readings.py 的規則（Reader，規則 3b 開）；
                                   萌典路徑見 readings.MOEDICT（SHANJIE_MOEDICT）。簡編本的「變」輕聲與「語音」另寫第二列；讀音有輕聲的詞另寫輕聲換成本調的一列（排在前面）；
                                   詞裡有日文新字體（OpenCC JPShinjitaiCharacters.txt，字不在簡編本與萌典任何詞條）的詞不寫，記進 overlay-jp-removed.tsv。
                                   readings.py 判 CHECK（有歧義）或 GAP 的詞保留原本的讀音，印出個數；異體判斷用原讀音與新讀音兩個（任一個撞到就算）
       --reading-report PATH       （搭配上一個）把讀音和原本方法（基底最佳讀音＋normalize）不同的詞，以及 CHECK／GAP 而保留原讀音、暫定讀音不同的詞寫到 PATH：詞、原讀音、新讀音、依據
-      --moedict-supplement FILE…  來源「萌典補詞」：萌典有收、不在基底、疊加層、名單、任何詞包，而且在這些純文字檔（一行一段，.gz／.bz2 照副檔名）裡
-                                  子字串出現 ≥ 2 次的詞；讀音＝萌典第一讀音，分數＝同字數的 length_scores（不加手動詞的加分）。
-                                  先過和維基標題候選相同的過濾（每個字是基底單字詞、不含簡體專用字），再和它們一起走異體判斷（臺／台 這類
-                                  同讀音異體寫法拿掉，記進 overlay-variant-removed.tsv）
-      --jobs N                    萌典補詞數子字串用幾個程序
 
 加詞表（預設關，不加旗標時輸出和原來逐位元組相同；這份詞表要進計數詞表的詞也要在常開詞庫裡才打得出來）：
       --lexgap FILE               LEXGAP 詞表（overlay 格式四欄：讀音（音節用 - 連）、詞、分數、lexgap；變調列可以在也可以不在，會照 overlay_rows 重寫）。
-                                  讀音照詞表，分數＝同字數的 length_scores（不加手動詞的加分，詞表裡的分數不用），標籤 lexgap；列接在萌典補詞後面、手動詞前面
+                                  讀音照詞表，分數＝同字數的 length_scores（不加手動詞的加分，詞表裡的分數不用），標籤 lexgap；列接在維基來源的列後面、手動詞前面
                                   （--tails-only 重算檔尾時這些列留在產生的列裡）。詞在基底、疊加層前面的列、名單層或詞包、讀音有基底沒有的音節、
                                   或是同讀音基底詞（或前面的列）的異體寫法，就中止並指出行號（維基標題候選是靜默拿掉，這份詞表是固定的，所以中止）
 """
 import argparse
-import bz2
 import collections
 import glob
 import gzip
@@ -32,7 +26,6 @@ import hashlib
 import io
 import math
 import os
-import multiprocessing
 import re
 import sys
 import urllib.request
@@ -57,8 +50,7 @@ SANDHI_ADD = os.path.join(ROOT, "data", "lexicon", "sandhi-add.tsv")   # 手動�
 SLANG = os.path.join(ROOT, "data", "lexicon", "slang-add.tsv")   # 網路用語（docs/spec/lexicon-and-packs.md §2.10），接在手動詞後面（來源 slang）；沒有這個檔時輸出和以前相同
 PACKS = os.path.join(ROOT, "data", "packs")
 NAMES = os.path.join(ROOT, "data", "lexicon", "names-add.tsv")
-SUPPLEMENT_SRC = "萌典補詞"
-SUPPLEMENT_MIN = 2   # docs/spec/lexicon-and-packs.md §2.7：語料裡子字串出現的次數下限
+RETIRED_SRC = "萌典補詞"   # 已退場的來源標籤（docs/spec/lexicon-and-packs.md §2.7）：rebuild_tails 見到就丟，建置不再產生
 PACK = os.path.join(ROOT, "data", "packs", "acg-add.tsv")   # 手動詞也不能是詞包的詞：引擎把詞包接在疊加層後面，同詞同讀音重複就整個載入失敗
 IT_PACK = os.path.join(ROOT, "data", "packs", "it-add.tsv")
 # 手動詞的分數＝同字數的 length_scores ＋ 這個值（log10）。量過：書面設定下「米雅歌」輸給「米亞哥」0.25（加 0.25 仍輸，
@@ -162,8 +154,8 @@ def overlay_rows(w, syls, score, src):
 Info = collections.namedtuple("Info", "syls twin twin_reading tries extra")   # extra：第一個讀音 syls 之後同分的其他讀音們（--moedict-readings 才有）
 
 
-def build(moedict_readings=False, reading_report=None, supplement=None, jobs=1, lexgap=None):
-    """supplement：None，或萌典補詞要數的純文字檔路徑清單。lexgap：None，或 LEXGAP 詞表檔。其他參數見模組說明；預設值＝原本的輸出。回 (rows, removed, variant_removed, jp_removed)。"""
+def build(moedict_readings=False, reading_report=None, lexgap=None):
+    """lexgap：None，或 LEXGAP 詞表檔。其他參數見模組說明；預設值＝原本的輸出。回 (rows, removed, variant_removed, jp_removed)。"""
     base = ime.Lexicon(BASE)
     words = set(base.by_word)                       # 基底詞表＝解析後（套用 S0 的行過濾）的詞，不分讀音
     chars = {w for w in words if len(w) == 1}
@@ -197,18 +189,11 @@ def build(moedict_readings=False, reading_report=None, supplement=None, jobs=1, 
             w2 = bc.convert(w, *conv)
             if w2 != w:
                 target[w] = w2
-    moe_first = moe_primary_first() if (moedict_readings or supplement) else None
-    concised = load_concised() if (moedict_readings or supplement) else None
+    moe_first = moe_primary_first() if moedict_readings else None
+    concised = load_concised() if moedict_readings else None
     syllables = base_syllables(base)
     tones = base_tones() if concised is not None else None
     jp_drop = jp_drop_set({c for t in [*concised, *moe] for c in t}) if moedict_readings else frozenset()   # 日文新字體：字不在簡編本與萌典的任何詞條
-    sup_cand = set()
-    if supplement:                                  # 萌典補詞：先挑出來，再和維基標題一起走下面的異體／重複判斷（docs/spec/lexicon-and-packs.md §2.7）
-        # 候選的讀音＝簡編本 → 萌典（docs/spec/lexicon-and-packs.md §2.8 的順序）；音節條件對那個讀音檢查
-        dict_first = {w: p.syls for w in moe_first if (p := dict_pick(w, concised, moe_first, syllables, fold_w)).syls}
-        sup_cand = supplement_words(dict_first, words | cand | other_layers() | manual_words(), supplement, length_scores(base), syllables, jobs,
-                                    chars=chars, simp_only=simp_only)
-        cand |= sup_cand
     info = {}                                       # 詞 → Info(寫出的讀音, 同讀音的基底異體詞, 那個讀音, 異體判斷用的讀音們)
     pick = reading_picker(base, syllables, moe_first, concised, fold_w) if moedict_readings else None
     changed, kept_old, fell_same = [], set(), collections.Counter()
@@ -221,11 +206,7 @@ def build(moedict_readings=False, reading_report=None, supplement=None, jobs=1, 
                 jp_removed.append(f"{w}\t{'-'.join(syls)}\t{hit}\n")
                 continue
             extras = []                             # 字典來的第二列（簡編本的 變 輕聲、語音）
-            if w in sup_cand:
-                p = dict_pick(w, concised, moe_first, syllables, fold_w)   # 萌典補詞的讀音＝簡編本 → 萌典第一讀音（它沒有「現在的讀音」）
-                syls = old = normalize(w, p.syls)
-                extras = [e for e in (normalize(w, x) for x in p.extras) if e != syls]
-            elif pick:
+            if pick:
                 p = pick(w)
                 new = p.syls
                 if p.how in ("CHECK", "GAP"):        # readings.py is not sure (CHECK) or its reading is not in the lexicon (GAP): the word keeps its reading
@@ -239,7 +220,7 @@ def build(moedict_readings=False, reading_report=None, supplement=None, jobs=1, 
                         fell_same[p.fell] += 1
                     syls, extras = new, p.extras
             tone = None
-            if pick or w in sup_cand:               # 第二列與輕聲的本調列（docs/spec/lexicon-and-packs.md §2.8）；只有新讀音的來源才有，單獨開萌典補詞時維基標題照舊
+            if pick:                                # 第二列與輕聲的本調列（docs/spec/lexicon-and-packs.md §2.8）；只有新讀音的來源才有
                 changed += [f"{w}\t{' '.join(syls)}\t{' '.join(v)}\t{tag}\n" for v, tag in p.listed]
                 changed += [f"{w}\t{' '.join(syls)}\t{' '.join(e)}\t第二列（簡編本變／語音）\n" for e in extras]
                 tone, how = tone_row(w, syls, tones, p.tone)
@@ -279,7 +260,6 @@ def build(moedict_readings=False, reading_report=None, supplement=None, jobs=1, 
         memo[x] = to
         return to
 
-    sup_rows, sup_scores = [], length_scores(base) if sup_cand else None
     for w in sorted(cand):                          # 依詞的 code point 排序；核心照檔案順序接在基底後面
         if w not in info:
             continue
@@ -294,12 +274,8 @@ def build(moedict_readings=False, reading_report=None, supplement=None, jobs=1, 
         if y:                                       # docs/spec/lexicon-and-packs.md §2.3 的延伸規則：只是基底詞或留下的疊加層詞的異體寫法，就拿掉
             variant_removed.append(f"{w}\t{to}\t{'-'.join(syls)}\n")
             continue
-        if w in sup_cand:                           # 分數＝同字數的 length_scores，沒有手動詞的加分；列接在產生的列後面、手動列前面
-            sup_rows += word_rows(w, [syls, *info[w].extra], sup_scores[len(w)], SUPPLEMENT_SRC)
-            continue
         src = "wikt" if w in wikt else "zhwiki"
         rows += word_rows(w, [syls, *info[w].extra], SCORE[len(w)], src)
-    rows += sup_rows
     if lexgap:
         rows += lexgap_rows(lexgap, words | {r.split("\t")[1] for r in rows} | other_layers(), length_scores(base), syllables, base.by_reading, fold_w,
                             [r.split("\t")[:2] for r in rows])
@@ -395,12 +371,12 @@ def prune(rows, twin):
 
 
 def rebuild_tails(out=OUT, refilter=False):
-    """保留 overlay-add.tsv 產生的列（標籤不是 manual、slang、colloq），套用 overlay-drop.tsv（drop_list），再重算 colloq 列與檔尾（manual、slang）；
+    """保留 overlay-add.tsv 產生的列（標籤不是 manual、slang、colloq、已退場的萌典補詞），套用 overlay-drop.tsv（drop_list），再重算 colloq 列與檔尾（manual、slang）；
     給只改了手動詞、網路用語或 overlay-drop.tsv 時用，不必有 dump。
     refilter=True（--tails-only --refilter）另把完整建置才有的整詞簡體規則（phrase_twin，例外清單 overlay-twin-keep.tsv 裡的詞保留）套到留著的列：
     會呼叫 build_counts.load_conv() 與 moe_titles()，需要 OpenCC 表、tw-clean 表（或 SHANJIE_TW_CLEAN=off，見 docs/spec/models.md §9.8）與 SHANJIE_MOEDICT，缺了就中止。"""
     with open(out, encoding="utf-8") as f:
-        kept = [l for l in f if l.rstrip("\n").split("\t")[3] not in ("manual", "slang", "colloq")]
+        kept = [l for l in f if l.rstrip("\n").split("\t")[3] not in ("manual", "slang", "colloq", RETIRED_SRC)]   # 已退場的萌典補詞列在這裡丟掉（教育部辭典 CC BY-ND，docs/spec/lexicon-and-packs.md §2.7）
     base = ime.Lexicon(BASE)
     words, syllables = set(base.by_word), base_syllables(base)
     kept, _ = prune(kept, drop_list(words).get)     # 清單是 repo 裡的檔，不必有 dump：改了清單用 --tails-only 就生效
@@ -496,7 +472,7 @@ def moe_primary_first():
 
 
 def manual_words(paths=None):
-    """overlay-manual.tsv 與 slang-add.tsv 的詞（手動詞、網路用語都接在萌典補詞後面，不能同詞）。沒有網路用語檔時只讀手動詞。"""
+    """overlay-manual.tsv 與 slang-add.tsv 的詞（手動詞、網路用語都接在產生的列後面，不能同詞）。沒有網路用語檔時只讀手動詞。"""
     out = set()
     for path in paths or (MANUAL, SLANG):
         if os.path.exists(path):
@@ -714,80 +690,11 @@ def reading_picker(base, syllables, moe, concised, fold_w):
 
 
 def other_layers():
-    """名單與所有詞包的字串：萌典補詞不能和它們相交（pack-oov：詞包字串和各層沒有交集）。"""
+    """名單與所有詞包的字串：疊加層的詞不能和它們相交（pack-oov：詞包字串和各層沒有交集）。"""
     out = set()
     for p in [NAMES, *sorted(glob.glob(os.path.join(PACKS, "*-add.tsv")))]:
         out |= pack_words(p)
     return out
-
-
-def _open_text(path):
-    return (bz2.open(path, "rt", encoding="utf-8", errors="replace") if path.endswith(".bz2") else
-            gzip.open(path, "rt", encoding="utf-8", errors="replace") if path.endswith(".gz") else open(path, encoding="utf-8", errors="replace"))
-
-
-_CAND, _LENS, _FIRST = frozenset(), (), frozenset()
-
-
-def _count_chunk(lines):
-    n = collections.Counter()
-    for line in lines:
-        for i, c in enumerate(line):
-            if c in _FIRST:
-                for L in _LENS:
-                    if line[i:i + L] in _CAND:
-                        n[line[i:i + L]] += 1
-    return n
-
-
-def _init_count(cand, lens):
-    global _CAND, _LENS, _FIRST
-    _CAND, _LENS, _FIRST = cand, lens, frozenset(c[0] for c in cand)
-
-
-def _chunks(paths, size=5000):
-    buf = []
-    for p in paths:
-        with _open_text(p) as f:
-            for line in f:
-                buf.append(line.rstrip("\n"))
-                if len(buf) == size:
-                    yield buf
-                    buf = []
-    if buf:
-        yield buf
-
-
-def count_substrings(paths, candidates, jobs=1):
-    """candidates 在 paths（一行一段文字）裡的子字串出現次數（重疊也算，跨行不算）。"""
-    cand, lens = frozenset(candidates), tuple(sorted({len(c) for c in candidates}))
-    total = collections.Counter()
-    if jobs <= 1:
-        _init_count(cand, lens)
-        for c in _chunks(paths):
-            total.update(_count_chunk(c))
-        return total
-    with multiprocessing.Pool(jobs, initializer=_init_count, initargs=(cand, lens)) as pool:
-        for n in pool.imap_unordered(_count_chunk, _chunks(paths)):
-            total.update(n)
-    return total
-
-
-def supplement_words(moe, taken, corpus_paths, scores, syllables, jobs=1, chars=None, simp_only=()):
-    """來源「萌典補詞」的詞（docs/spec/lexicon-and-packs.md §2.7）：moe（詞 → 第一讀音）裡純漢字、字數在 scores 裡、不在 taken、音節數等於字數、音節基底都有的詞，
-    在 corpus_paths 裡子字串出現 >= SUPPLEMENT_MIN 次者。和其他疊加層候選同一組過濾：chars 不是 None 時每個字都要是基底的單字詞，
-    不含 simp_only 的字（build() 傳進來；之後的異體／重複判斷由 build() 對它們一起做）。"""
-    cand = {w for w, m in moe.items() if MANUAL_WORD.match(w) and len(w) in scores and w not in taken and len(m) == len(w) and all(s in syllables for s in m)
-            and (chars is None or all(c in chars for c in w)) and not any(c in simp_only for c in w)}
-    counts = count_substrings(corpus_paths, cand, jobs)
-    return {w for w in cand if counts[w] >= SUPPLEMENT_MIN}
-
-
-def supplement_rows(moe, taken, corpus_paths, scores, syllables, jobs=1, **filters):
-    """supplement_words 的列：讀音＝萌典第一讀音（normalize），分數＝scores[字數]，沒有手動詞的加分；詞的 code point 排序，
-    含「一」「不」的詞照 overlay_rows 附變調列。build() 另外讓這些詞走異體判斷，所以實際寫檔的列由 build() 產生。"""
-    return [r for w in sorted(supplement_words(moe, taken, corpus_paths, scores, syllables, jobs, **filters))
-            for r in overlay_rows(w, normalize(w, moe[w]), scores[len(w)], SUPPLEMENT_SRC)]
 
 
 def cantonese(w, headwords):
@@ -908,8 +815,6 @@ def main():
     ap.add_argument("--refilter", action="store_true", help="（搭配 --tails-only）留著的列也套整詞簡體規則；要 OpenCC 表、tw-clean 表（或 SHANJIE_TW_CLEAN=off）與 SHANJIE_MOEDICT")
     ap.add_argument("--moedict-readings", action="store_true")
     ap.add_argument("--reading-report", metavar="PATH")
-    ap.add_argument("--moedict-supplement", nargs="+", metavar="FILE")
-    ap.add_argument("--jobs", type=int, default=1)
     ap.add_argument("--lexgap", metavar="FILE")
     a = ap.parse_args()
     if a.reading_report and not a.moedict_readings:
@@ -927,7 +832,7 @@ def main():
         os.replace(OUT + ".tmp", OUT)
         print(f"wrote {len(rows)} rows to {os.path.relpath(OUT, ROOT)} (tails only)")
         return
-    rows, removed, variant_removed, jp_removed = build(a.moedict_readings, a.reading_report, a.moedict_supplement, a.jobs, a.lexgap)
+    rows, removed, variant_removed, jp_removed = build(a.moedict_readings, a.reading_report, a.lexgap)
     outputs = [(OUT, rows), (REMOVED, removed), (VARIANT_REMOVED, variant_removed)] + ([(JP_REMOVED, jp_removed)] if a.moedict_readings else [])   # 日文寫法檔只有 --moedict-readings 才有
     if a.check:
         # The shipped overlay must match; the removal reports live in build/overlay/ (untracked), so each is compared only when present.

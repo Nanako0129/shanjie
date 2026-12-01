@@ -147,7 +147,7 @@ class ColloqRows(unittest.TestCase):
 
 
 class LexgapRows(unittest.TestCase):
-    """--lexgap: a word list in overlay format, appended with the tag lexgap after the supplement rows and before the manual tail."""
+    """--lexgap: a word list in overlay format, appended with the tag lexgap after the generated rows and before the manual tail."""
     FOLD = {"臺": "台"}
     fold_w = staticmethod(lambda t: "".join(LexgapRows.FOLD.get(c, c) for c in t))
 
@@ -197,43 +197,29 @@ class LexgapRows(unittest.TestCase):
         self.assertEqual(len(self.rows("ㄐㄧㄚˇ-ㄧˇ\t臺乙\t0\tlexgap\n", by_reading={("ㄅㄧㄥˇ", "ㄧˇ"): [("台乙", -5.0)]})), 1)   # the same fold on another reading is no variant
 
 
-class MoedictSupplement(unittest.TestCase):
-    """docs/spec/lexicon-and-packs.md §2.7: the source 萌典補詞."""
-    MOE = {"甲乙": ("ㄐㄧㄚˇ", "ㄧˇ"), "丙丁": ("ㄅㄧㄥˇ", "ㄉㄧㄥ"), "戊己": ("ㄨˋ", "ㄍㄜ"), "庚辛": ("jia3", "ㄧˇ"), "壬癸": ("ㄨˋ", "ㄍㄜ")}
+class OtherLayersAndRetiredSupplement(unittest.TestCase):
+    """docs/spec/lexicon-and-packs.md §2.7: the source 萌典補詞 is retired; nothing builds it and --tails-only drops what an old file still has."""
 
     def setUp(self):
         self.d = tempfile.TemporaryDirectory(); self.addCleanup(self.d.cleanup)
 
-    def corpus(self, lines_a, lines_b=()):
-        a, b = os.path.join(self.d.name, "a.txt"), os.path.join(self.d.name, "b.txt.gz")
-        open(a, "w", encoding="utf-8").write("".join(l + "\n" for l in lines_a))
-        with gzip.open(b, "wt", encoding="utf-8") as f:
-            f.write("".join(l + "\n" for l in lines_b))
-        return [a, b]
+    def test_tails_only_drops_the_retired_rows_and_keeps_the_others(self):
+        base = ime.Lexicon(B.BASE)
+        chars = sorted(w for w in base.by_word if B.MANUAL_WORD.match(w) and len(w) == 1 and w not in "一不和")[:200]
+        taken = B.other_layers() | B.manual_words()
+        new = [a + b for a, b in itertools.product(chars, chars) if a + b not in base.by_word and a + b not in taken][:2]
+        row = lambda w, tag: f"{'-'.join(B.normalize(w, base.to_syllables(w)))}\t{w}\t-7.0\t{tag}\n"
+        old = os.path.join(self.d.name, "overlay-add.tsv")
+        open(old, "w", encoding="utf-8").write(row(new[0], "wikt") + row(new[1], B.RETIRED_SRC))
+        out = B.rebuild_tails(out=old)
+        self.assertEqual([r for r in out if r.split("\t")[1] in new], [row(new[0], "wikt")])
+        self.assertFalse([r for r in out if r.rstrip("\n").endswith(B.RETIRED_SRC)])
 
-    def rows(self, corpus, taken=(), jobs=1):
-        return B.supplement_rows(self.MOE, set(taken), corpus, SCORES, SYLLABLES, jobs)
-
-    def test_two_occurrences_in_one_out_a_pack_string_out_and_the_score_is_length_scores(self):
-        corpus = self.corpus(["甲乙在這裡", "丙丁只有一次", "戊己戊己", "庚辛庚辛", "壬癸壬癸"], ["另一個檔案裡的甲乙"])
-        rows = self.rows(corpus, taken={"壬癸"})      # 壬癸 is a pack string
-        # 甲乙: once in each file = 2 (in); 丙丁: once (out); 戊己: twice, overlapping counts are fine (in); 庚辛: unknown syllable (out)
-        self.assertEqual(rows, [f"ㄨˋ-ㄍㄜ\t戊己\t{SCORES[2]!r}\t萌典補詞\n", f"ㄐㄧㄚˇ-ㄧˇ\t甲乙\t{SCORES[2]!r}\t萌典補詞\n"])
-        self.assertTrue(all(r.split("\t")[2] == repr(SCORES[2]) for r in rows))    # no manual-word bonus
-        self.assertNotIn(B.MANUAL_BONUS, [SCORES[2] - float(r.split("\t")[2]) for r in rows])
-
-    def test_words_already_in_a_layer_or_too_long_for_the_scores_never_enter(self):
-        corpus = self.corpus(["甲乙甲乙"])
-        self.assertEqual(self.rows(corpus, taken={"甲乙"}), [])
-        self.assertEqual(B.supplement_rows({"甲乙": ("ㄐㄧㄚˇ", "ㄧˇ")}, set(), corpus, {3: -7.0}, SYLLABLES), [])
-
-    def test_the_count_is_the_same_with_several_processes(self):
-        lines = ["甲乙丙丁戊己" * 3] * 30
-        corpus = self.corpus(lines, lines)
-        cand = {"甲乙", "丙丁", "乙丙", "己甲"}
-        self.assertEqual(B.count_substrings(corpus, cand, 1), B.count_substrings(corpus, cand, 2))
-        self.assertEqual(B.count_substrings(corpus, cand)["甲乙"], 180)
-        self.assertEqual(B.count_substrings(corpus, cand)["己甲"], 120)      # across a repeat inside the line, not across lines
+    def test_the_supplement_flag_is_gone(self):
+        with mock.patch.object(sys, "argv", ["build_overlay.py", "--moedict-supplement", "x.txt"]), contextlib.redirect_stderr(io.StringIO()), \
+                self.assertRaises(SystemExit) as e:
+            B.main()
+        self.assertEqual(e.exception.code, 2)
 
     def test_names_and_every_pack_are_taken_layers(self):
         packs = os.path.join(self.d.name, "packs"); os.makedirs(packs)
@@ -253,10 +239,10 @@ class BuildFlags(unittest.TestCase):
         chars = sorted(w for w in cls.base.by_word if B.MANUAL_WORD.match(w) and len(w) == 1 and w not in "一不和")[:300]
         taken = B.other_layers() | B.manual_words()
         pairs = (a + b for a, b in itertools.product(chars, chars) if a + b not in cls.base.by_word and a + b not in taken)
-        # two wiktionary titles (their syllables differ pairwise so a reversed reading is a different reading) and one supplement word
+        # two wiktionary titles (their syllables differ pairwise so a reversed reading is a different reading)
         picked = [w for w in itertools.islice(pairs, 200) if len(set(cls.base.to_syllables(w))) == 2]
-        cls.title, cls.other, cls.sup = picked[0], picked[1], picked[2]
-        cls.words = picked[3:]                      # more candidates for the cases of docs/spec/lexicon-and-packs.md §2.8 (each has two different syllables, none is in a layer)
+        cls.title, cls.other = picked[0], picked[1]
+        cls.words = picked[2:]                      # more candidates for the cases of docs/spec/lexicon-and-packs.md §2.8 (each has two different syllables, none is in a layer)
         cls.chars = chars
         # a word with 不 that gets an automatic sandhi row (不 before a fourth tone), a word ending in 罷 (several non-neutral readings, one neutral)
         cls.bu = next(w for w in ("不" + c for c in chars) if w not in cls.base.by_word and w not in taken and cls.base.to_syllables(w)
@@ -265,7 +251,7 @@ class BuildFlags(unittest.TestCase):
 
     check, gap = (), ()
 
-    def build(self, *args, extra_moe=None, extra_corpus=(), simp=(), titles=(), concised=None, jp=(), tones=None, **kw):
+    def build(self, *args, extra_moe=None, simp=(), titles=(), concised=None, jp=(), tones=None, **kw):
         """concised: {word: B.Concised} for the mocked load_concised; jp: the Japanese-form drop set; tones: a replacement for B.base_tones."""
         d = tempfile.mkdtemp(); self.addCleanup(__import__("shutil").rmtree, d)
         wikt = os.path.join(d, "t.gz")
@@ -273,9 +259,7 @@ class BuildFlags(unittest.TestCase):
             f.write(f"{self.title}\n{self.other}\n" + "".join(f"{t}\n" for t in titles))
         empty = os.path.join(d, "e.gz")
         gzip.open(empty, "wt").close()
-        corpus = os.path.join(d, "c.txt")
-        open(corpus, "w", encoding="utf-8").write(f"{self.sup}和{self.sup}\n{self.other}\n" + "".join(f"{w}和{w}\n" for w in extra_corpus))
-        moe = {self.title: tuple(reversed(self.base.to_syllables(self.title))), self.sup: tuple(self.base.to_syllables(self.sup)), **(extra_moe or {})}
+        moe = {self.title: tuple(reversed(self.base.to_syllables(self.title))), **(extra_moe or {})}
         unsure = lambda w: w in self.check or w in self.gap                       # an unsure word gets a different tentative reading (reversed)
         stub = mock.Mock(); stub.read = lambda w: ((list(reversed(self.base.to_syllables(w))) if unsure(w) else list(self.base.to_syllables(w))),
                                                    ["unsure"] if w in self.check else [], ["gap"] if w in self.gap else [])
@@ -288,7 +272,7 @@ class BuildFlags(unittest.TestCase):
         with contextlib.ExitStack() as st, contextlib.redirect_stdout(io.StringIO()):
             for p in patches:
                 st.enter_context(p)
-            return B.build(*args, supplement=[corpus] if kw.get("sup") else None, reading_report=kw.get("report") and os.path.join(d, "r.tsv"), lexgap=kw.get("lexgap")), d
+            return B.build(*args, reading_report=kw.get("report") and os.path.join(d, "r.tsv"), lexgap=kw.get("lexgap")), d
 
     def row(self, rows, w):
         return [r for r in rows if r.split("\t")[1] == w]
@@ -337,13 +321,13 @@ class BuildFlags(unittest.TestCase):
                 B.main()
             self.assertEqual(e.exception.code, 2, argv)
 
-    def test_lexgap_rows_sit_after_the_supplement_rows_and_before_the_manual_tail(self):
+    def test_lexgap_rows_sit_after_the_generated_rows_and_before_the_manual_tail(self):
         w, bu = self.words[-1], self.bu
         text = "".join(f"{'-'.join(B.normalize(x, self.base.to_syllables(x)))}\t{x}\t-1.0\tlexgap\n" for x in (w, bu))
-        (rows, *_), _ = self.build(sup=True, lexgap=self.lexgap_file(text))
+        (rows, *_), _ = self.build(lexgap=self.lexgap_file(text))
         tags = [r.rstrip("\n").split("\t")[3] for r in rows]
         first, last = tags.index("lexgap"), len(tags) - 1 - tags[::-1].index("lexgap")
-        self.assertLess(tags.index("萌典補詞"), first)
+        self.assertLess(tags.index("wikt"), first)
         self.assertLess(last, tags.index("manual"))
         self.assertEqual(tags[first:last + 1], ["lexgap"] * (last - first + 1))
         score = B.length_scores(self.base)
@@ -388,40 +372,6 @@ class BuildFlags(unittest.TestCase):
             self.title = saved
         self.assertNotIn(variant, {r.split("\t")[1] for r in rows})
         self.assertIn(variant, {l.split("\t")[0] for l in vrem})
-
-    def test_supplement_words_pass_the_same_filters_as_every_other_candidate(self):
-        base = self.base
-        tai = next(w for w in sorted(base.by_word) if len(w) == 2 and "台" in w and B.MANUAL_WORD.match(w) and w.replace("台", "臺") not in base.by_word)
-        variant = tai.replace("台", "臺")                                       # 臺/台 variant of a base word with the same reading: the twin rule drops it
-        syls = base.by_word[tai][0]
-        unknown = next(chr(c) for c in range(0x4E00, 0xA000) if chr(c) not in base.by_word)    # a Han character that is not a base character
-        offbase = unknown + self.sup[1]
-        bad = self.sup[0]                                                      # declared simplified-only below; the supplement word itself is the trap
-        extra = {variant: syls, offbase: syls}
-        corpus = [variant, offbase]
-        (rows, _removed, variant_removed, _), _ = self.build(sup=True, extra_moe=extra, extra_corpus=corpus)
-        words = {r.split("\t")[1] for r in rows}
-        self.assertIn(self.sup, words)                                           # the control: an ordinary supplement word is written
-        self.assertNotIn(variant, words)
-        self.assertEqual([l.split("\t")[:2] for l in variant_removed if l.startswith(variant)], [[variant, tai]])    # recorded like any removed variant
-        self.assertNotIn(offbase, words)
-        (rows, _, _, _), _ = self.build(sup=True, simp={bad})
-        self.assertNotIn(self.sup, {r.split("\t")[1] for r in rows})            # a simplified-only character keeps a Moedict word out too
-
-    def test_supplement_skips_a_net_slang_word(self):
-        d = tempfile.mkdtemp(); self.addCleanup(__import__("shutil").rmtree, d)
-        slang = os.path.join(d, "slang-add.tsv")
-        open(slang, "w", encoding="utf-8").write(f"{self.sup}\t{' '.join(B.normalize(self.sup, self.base.to_syllables(self.sup)))}\ttest\n")
-        with mock.patch.object(B, "SLANG", slang):
-            (rows, _, _, _), _ = self.build(sup=True)
-        self.assertEqual(self.row(rows, self.sup), [])   # not a supplement word (the slang tail itself reads the committed file); before, it was, and the slang tail then aborted
-
-    def test_supplement_rows_sit_between_the_generated_rows_and_the_manual_tail(self):
-        (rows, _, _, _), _ = self.build(sup=True)
-        sup = [i for i, r in enumerate(rows) if r.endswith("萌典補詞\n")]
-        self.assertEqual([rows[i].split("\t")[1] for i in sup], [self.sup])
-        tags = [r.rstrip("\n").split("\t")[3] for r in rows]
-        self.assertTrue(tags.index("萌典補詞") > max(i for i, t in enumerate(tags) if t == "wikt") and tags.index("萌典補詞") < tags.index("manual"))
 
     # --- docs/spec/lexicon-and-packs.md §2.8: concised dictionary first, neutral tone kept twice, Japanese forms out ---
     NEUTRAL = "ㄇㄚ˙"
@@ -557,14 +507,6 @@ class BuildFlags(unittest.TestCase):
         (rows, _, _, _), _ = self.build(True, titles=[wv], concised={ws: B.Concised(new, [])})
         self.assertEqual(self.written(rows, wv), [("-".join(new), B.SCORE[2])])
         self.assertFalse(self.row(rows, ws))
-
-    def test_supplement_words_take_the_concised_reading_and_the_same_neutral_rows(self):
-        a = self.syls(self.ba)[0]
-        c = {self.sup: B.Concised(self.syls(self.sup)[::-1], [])}
-        (rows, _, _, _), _ = self.build(sup=True, extra_moe={self.ba: (a, "ㄅㄚ˙")}, extra_corpus=[self.ba], concised=c)
-        self.assertEqual(self.written(rows, self.sup), [("-".join(self.syls(self.sup)[::-1]), self.score(2))])      # Moedict says the base reading; concised wins
-        self.assertEqual(self.written(rows, self.ba), [(f"{a}-ㄅㄚˋ", self.score(2)), (f"{a}-ㄅㄚ˙", self.score(2))])
-        self.assertEqual(self.written(rows, self.title), [("-".join(self.syls(self.title)), B.SCORE[2])])           # without --moedict-readings the wiktionary titles keep today's reading
 
     def score(self, n):
         return B.length_scores(self.base)[n]
@@ -774,12 +716,12 @@ class Cantonese(unittest.TestCase):
 
     def test_the_shipped_overlay_keeps_only_these_cantonese_character_words(self):
         """The rule's observed result on the committed overlay (the build reads the MOE dictionary, which CI does not have): the
-        non-manual words with a CANTO_CHARS character are exactly these dictionary headwords. Regenerating with another rule or
+        non-manual words with a CANTO_CHARS character are exactly these dictionary headwords (the retired Moedict supplement, docs/spec/lexicon-and-packs.md §2.7, brought a tenth, 從諗, that is gone with it). Regenerating with another rule or
         dictionary changes this set and has to update it here on purpose."""
         with open(B.OUT, encoding="utf-8") as f:
             words = {l.split("\t")[1] for l in f if l.rstrip("\n").split("\t")[3] not in ("manual", "slang")}
         self.assertEqual({w for w in words if not B.CANTO_CHARS.isdisjoint(w)},
-                         {"付畀", "凝睇", "咿唔", "唔篤", "噏呷", "投畀豺虎", "曼睩", "睇眄", "迎睇", "從諗"})   # 從諗: a Moedict headword the 通語 SJ-LM-7-9.7M supplement brings in
+                         {"付畀", "凝睇", "咿唔", "唔篤", "噏呷", "投畀豺虎", "曼睩", "睇眄", "迎睇"})
 
 
 class ShippedOverlay(unittest.TestCase):
@@ -795,6 +737,7 @@ class ShippedOverlay(unittest.TestCase):
         taken = set(base.by_word) | {l.split("\t")[1] for l in lines[:tail]}
         self.assertEqual(lines[tail:], B.tail_rows(taken, B.length_scores(base), B.base_syllables(base), fixed=B.fixed_pairs(base)))
         self.assertEqual(lines, B.rebuild_tails())
+        self.assertNotIn(B.RETIRED_SRC, tags, "the retired source must not come back (docs/spec/lexicon-and-packs.md §2.7)")
 
     def test_no_slang_file_leaves_the_manual_tail_alone(self):
         base = ime.Lexicon(B.BASE)
