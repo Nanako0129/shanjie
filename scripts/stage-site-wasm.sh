@@ -104,7 +104,7 @@ if [ ! -d "$REPO_ROOT/site" ]; then
   exit 1
 fi
 
-# 1. Validate out_dir safety AND all 22 source inputs (existence, <=25 MiB cap,
+# 1. Validate out_dir safety AND all 23 source inputs (existence, <=25 MiB cap,
 #    and all 5 SHA-256 header bindings) strictly BEFORE any filesystem mutation.
 OUT_ABS="$(
   REPO_ROOT="$REPO_ROOT" \
@@ -172,6 +172,7 @@ lexicon_files = [
     'names-add.tsv',
     'variant-order.tsv',
     'rerank-protect.tsv',
+    'word-boost.tsv',
     'demote.tsv',
     'std-exempt.tsv',
     'digits.tsv',
@@ -291,6 +292,7 @@ LEXICON_FILES=(
   names-add.tsv
   variant-order.tsv
   rerank-protect.tsv
+  word-boost.tsv
   demote.tsv
   std-exempt.tsv
   digits.tsv
@@ -338,6 +340,7 @@ expected_files = [
     'data/names-add.tsv',
     'data/variant-order.tsv',
     'data/rerank-protect.tsv',
+    'data/word-boost.tsv',
     'data/demote.tsv',
     'data/std-exempt.tsv',
     'data/digits.tsv',
@@ -380,4 +383,4 @@ if [ -n "$TMP_OLD_PARENT" ] && [ -d "$TMP_OLD_PARENT" ]; then
   TMP_OLD_PARENT=""
 fi
 
-echo "staged and verified 22 runtime files in $OUT_ABS/$ASSET_SUBDIR"
+echo "staged and verified 23 runtime files in $OUT_ABS/$ASSET_SUBDIR"

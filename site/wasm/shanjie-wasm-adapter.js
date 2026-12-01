@@ -11,6 +11,7 @@
     'names-add.tsv',
     'variant-order.tsv',
     'rerank-protect.tsv',
+    'word-boost.tsv',
     'demote.tsv',
     'std-exempt.tsv',
     'digits.tsv',
