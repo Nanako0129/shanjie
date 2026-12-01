@@ -1,0 +1,1424 @@
+//! Native Win32 Common Controls v6 six-page settings window (WIN-W1 §1.4).
+//!
+//! Six pages matching the macOS settings structure (一般、選字、外觀、選字記憶、診斷、關於):
+//! left native `LISTBOX` navigation + right scrollable pane of native Win32 controls.
+//! Every edit writes directly to HKCU via `reg::write_dword` (anti-symlink), triggering
+//! the resident host's debounced hot-reload.
+//!
+//! Soundness & security invariants (Finding 1):
+//! - All window state lives in `thread_local! { RefCell<Option<AppState>> }`, matched strictly by
+//!   `HWND` — never stored as a raw pointer in `GWLP_USERDATA`.
+//! - Every `RefCell` borrow is dropped BEFORE any Win32 call that can synchronously dispatch
+//!   messages (`CreateWindowExW`, `DestroyWindow`, `MoveWindow`, `SendMessageW`, `TaskDialog`,
+//!   `show_diag_preview`, `ScrollWindowEx`, `SetScrollInfo`, `EnableWindow`, `SetWindowTextW`,
+//!   `ShowWindow`, `ShellExecuteW`), so re-entrant callbacks can never alias or panic.
+
+use crate::diag_ui;
+use crate::guard;
+use crate::pipe;
+use crate::reg;
+use crate::token::Facts;
+use shanjie_win_proto::settings::{self, Settings, HALF_PUNCT_DEFAULT_MASK, HALF_PUNCT_ITEMS};
+use shanjie_win_proto::{ClientConfig, LEARNING_STATUS_CANNOT_SAVE, LEARNING_STATUS_UNAVAILABLE};
+use std::cell::RefCell;
+use std::ffi::c_void;
+use std::rc::Rc;
+use std::sync::Once;
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
+use windows::Win32::Graphics::Gdi::{
+    CreateFontIndirectW, DeleteObject, GetSysColor, GetSysColorBrush, InvalidateRect, SetBkMode, SetTextColor, COLOR_3DFACE, COLOR_WINDOW, COLOR_WINDOWTEXT, HDC, HFONT, HGDIOBJ,
+    TRANSPARENT,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::{
+    InitCommonControlsEx, SetScrollInfo, TaskDialog, BST_CHECKED, ICC_LINK_CLASS, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX, TDCBF_NO_BUTTON, TDCBF_YES_BUTTON,
+};
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW, GetScrollInfo, IsWindow, LoadCursorW, MoveWindow, PostQuitMessage, RegisterClassExW,
+    ScrollWindowEx, SendMessageW, SetWindowTextW, ShowWindow, SystemParametersInfoW, TranslateMessage, BM_GETCHECK, BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX, BS_PUSHBUTTON,
+    CBN_SELCHANGE, CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CS_HREDRAW, CS_VREDRAW, HMENU, IDC_ARROW, IDYES, LBN_SELCHANGE, LBS_NOTIFY, LB_ADDSTRING, LB_GETCURSEL,
+    LB_GETTEXT, LB_GETTEXTLEN, LB_RESETCONTENT, LB_SETCURSEL, MSG, NONCLIENTMETRICSW, SB_LINEDOWN, SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP, SB_THUMBTRACK, SB_VERT, SCROLLBAR_COMMAND,
+    SCROLLINFO, SIF_ALL, SIF_POS, SPI_GETNONCLIENTMETRICS, SW_INVALIDATE, SW_SCROLLCHILDREN, SW_SHOW, SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WINDOW_STYLE, WM_ACTIVATE,
+    WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC, WM_DESTROY, WM_MOUSEWHEEL, WM_NCDESTROY, WM_SETFONT, WM_SIZE, WM_VSCROLL, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
+    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+};
+
+pub fn window_class_name() -> PCWSTR {
+    if cfg!(feature = "release-ids") {
+        w!("ShanjieSettingsMain")
+    } else {
+        w!("ShanjieDevSettingsMain")
+    }
+}
+
+fn window_title() -> PCWSTR {
+    if cfg!(feature = "release-ids") {
+        w!("善解輸入法設定")
+    } else {
+        w!("善解輸入法（開發版）設定")
+    }
+}
+
+fn product_name() -> &'static str {
+    if cfg!(feature = "release-ids") {
+        "善解輸入法"
+    } else {
+        "善解輸入法（開發版）"
+    }
+}
+
+const PAGES: [&str; 6] = ["一般", "選字", "外觀", "選字記憶", "診斷", "關於"];
+
+// Control IDs
+const ID_SIDEBAR: usize = 100;
+const ID_KEY_SCHEME: usize = 201;
+const ID_LAYOUT: usize = 202;
+const ID_PUNCT_LAYOUT: usize = 203;
+const ID_HALF_PUNCT: usize = 204;
+const ID_HALF_PUNCT_RESET: usize = 205;
+const ID_PROFILE_MODE: usize = 206;
+const ID_APP_PROFILES_LIST: usize = 207;
+const ID_APP_PROFILES_REMOVE: usize = 208;
+const ID_HALF_PUNCT_BIT_BASE: usize = 220; // 220..=246 (27 bits)
+
+const ID_PREDICTION: usize = 301;
+const ID_BROWSER_FIRST: usize = 302;
+const ID_ABBREVIATION: usize = 303;
+const ID_ENGLISH: usize = 304;
+const ID_ENGLISH_REV_GUARD: usize = 305;
+const ID_ENGLISH_KEY_ORDER: usize = 306;
+const ID_ENGLISH_OVERWRITE: usize = 307;
+const ID_SHIFT_TOGGLE: usize = 308;
+const ID_SHIFT_SIDE: usize = 309;
+const ID_CJK_SPACING: usize = 310;
+const ID_DEMOTE_SENSITIVE: usize = 311;
+const ID_RERANK: usize = 312;
+const ID_RERANK_LEVEL: usize = 313;
+const ID_PACK_ACG: usize = 314;
+const ID_PACK_QUOTES: usize = 315;
+const ID_PACK_IT: usize = 316;
+const ID_PACK_MEME: usize = 317;
+const ID_PACK_BEAUTY: usize = 318;
+const ID_FUZZY_BASE: usize = 320; // 320..=325 (6 bits)
+const ID_TONE3_SANDHI: usize = 326;
+
+const ID_CAND_VERTICAL: usize = 401;
+
+const ID_MEMORY_STATUS: usize = 501;
+const ID_MEMORY_CLEAR: usize = 502;
+
+const ID_DIAG_LOG: usize = 601;
+const ID_DIAG_COPY: usize = 602;
+
+const ID_ABOUT_WEBSITE: usize = 701;
+
+struct AppState {
+    me: Rc<Facts>,
+    hinst: HINSTANCE,
+    hwnd: HWND,
+    sidebar: HWND,
+    pane: HWND,
+    font: HFONT,
+    dark: bool,
+    page: usize,
+    settings: Settings,
+    host_cfg: Option<ClientConfig>,
+    diag_empty: bool,
+    pane_children: Vec<(usize, HWND)>,
+    scroll_y: i32,
+    content_h: i32,
+}
+
+thread_local! {
+    /// Active settings window state on this UI thread, matched by `HWND` (zero `GWLP_USERDATA` pointers).
+    static APP: RefCell<Option<AppState>> = const { RefCell::new(None) };
+}
+
+fn rc_facts(f: &Facts) -> Rc<Facts> {
+    Rc::new(Facts {
+        user: f.user.clone(),
+        session: f.session,
+        integrity: f.integrity,
+        app_container: f.app_container.clone(),
+        restricted: f.restricted,
+        elevated: f.elevated,
+    })
+}
+
+fn wide_nul(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+}
+
+fn scale(v: i32, dpi: u32) -> i32 {
+    (v * dpi as i32 + 48) / 96
+}
+
+fn create_ui_font(dpi: u32) -> HFONT {
+    let mut ncm = NONCLIENTMETRICSW { cbSize: std::mem::size_of::<NONCLIENTMETRICSW>() as u32, ..Default::default() };
+    // SAFETY: valid struct sized with cbSize.
+    unsafe {
+        if SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, ncm.cbSize, Some((&mut ncm as *mut NONCLIENTMETRICSW).cast()), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)).is_ok() {
+            let mut lf = ncm.lfMessageFont;
+            lf.lfHeight = -scale(14, dpi);
+            let f = CreateFontIndirectW(&lf);
+            if !f.0.is_null() {
+                return f;
+            }
+        }
+    }
+    HFONT::default()
+}
+
+fn register_classes(hinst: HINSTANCE) {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        // SAFETY: plain window class registration.
+        unsafe {
+            let cursor = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
+            let main_cls = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfnWndProc: Some(main_wnd_proc),
+                hInstance: hinst,
+                hCursor: cursor,
+                hbrBackground: GetSysColorBrush(COLOR_3DFACE),
+                lpszClassName: window_class_name(),
+                ..Default::default()
+            };
+            let _ = RegisterClassExW(&main_cls);
+
+            let pane_cls = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfnWndProc: Some(pane_wnd_proc),
+                hInstance: hinst,
+                hCursor: cursor,
+                hbrBackground: GetSysColorBrush(COLOR_WINDOW),
+                lpszClassName: w!("ShanjieSettingsPane"),
+                ..Default::default()
+            };
+            let _ = RegisterClassExW(&pane_cls);
+        }
+    });
+}
+
+fn memory_status_text(host_cfg: Option<ClientConfig>) -> &'static str {
+    match host_cfg {
+        Some(c) if c.learning_status_flags & LEARNING_STATUS_UNAVAILABLE != 0 => "選字記憶狀態：尚未啟用持久化（目前僅於本次工作階段暫存）。",
+        Some(c) if c.learning_status_flags & LEARNING_STATUS_CANNOT_SAVE != 0 => "選字記憶狀態：上次儲存失敗，請檢查本機存取權限。",
+        Some(_) => "選字記憶狀態：運作正常。",
+        None => "選字記憶狀態：尚未連線到善解輸入法常駐程序。",
+    }
+}
+
+// ---- Pure child-control builders (called with ZERO `APP` borrow held) ----
+
+struct PaneBuilder {
+    pane: HWND,
+    hinst: HINSTANCE,
+    font: HFONT,
+    children: Vec<(usize, HWND)>,
+}
+
+impl PaneBuilder {
+    fn add_label(&mut self, text: &str, x: i32, y: i32, w_px: i32, h_px: i32, id: usize) {
+        let wt = wide_nul(text);
+        // SAFETY: child STATIC control owned by `self.pane`; zero `APP` borrow held.
+        let h = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                w!("STATIC"),
+                PCWSTR(wt.as_ptr()),
+                WS_CHILD | WS_VISIBLE,
+                x,
+                y,
+                w_px,
+                h_px,
+                Some(self.pane),
+                Some(HMENU(id as *mut c_void)),
+                Some(self.hinst),
+                None,
+            )
+            .unwrap_or_default()
+        };
+        if !h.0.is_null() {
+            // SAFETY: live control and font.
+            unsafe {
+                let _ = SendMessageW(h, WM_SETFONT, Some(WPARAM(self.font.0 as usize)), Some(LPARAM(1)));
+            }
+            self.children.push((id, h));
+        }
+    }
+
+    fn add_checkbox(&mut self, text: &str, x: i32, y: i32, w_px: i32, h_px: i32, id: usize, checked: bool) {
+        // Win32 BUTTON controls interpret single `&` as an accelerator mnemonic prefix, erasing it
+        // (e.g. `&（Shift+7）` renders as `_（Shift+7）`). Double `&` so literal ampersands render.
+        let escaped = text.replace('&', "&&");
+        let wt = wide_nul(&escaped);
+        // SAFETY: child checkbox control; zero `APP` borrow held.
+        let h = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                w!("BUTTON"),
+                PCWSTR(wt.as_ptr()),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
+                x,
+                y,
+                w_px,
+                h_px,
+                Some(self.pane),
+                Some(HMENU(id as *mut c_void)),
+                Some(self.hinst),
+                None,
+            )
+            .unwrap_or_default()
+        };
+        if !h.0.is_null() {
+            // SAFETY: live checkbox control.
+            unsafe {
+                let _ = SendMessageW(h, WM_SETFONT, Some(WPARAM(self.font.0 as usize)), Some(LPARAM(1)));
+                let _ = SendMessageW(h, BM_SETCHECK, Some(WPARAM(if checked { BST_CHECKED.0 as usize } else { 0 })), Some(LPARAM(0)));
+            }
+            self.children.push((id, h));
+        }
+    }
+
+    fn add_button(&mut self, text: &str, x: i32, y: i32, w_px: i32, h_px: i32, id: usize) {
+        let wt = wide_nul(text);
+        // SAFETY: child push button control; zero `APP` borrow held.
+        let h = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                w!("BUTTON"),
+                PCWSTR(wt.as_ptr()),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+                x,
+                y,
+                w_px,
+                h_px,
+                Some(self.pane),
+                Some(HMENU(id as *mut c_void)),
+                Some(self.hinst),
+                None,
+            )
+            .unwrap_or_default()
+        };
+        if !h.0.is_null() {
+            // SAFETY: live button control.
+            unsafe {
+                let _ = SendMessageW(h, WM_SETFONT, Some(WPARAM(self.font.0 as usize)), Some(LPARAM(1)));
+            }
+            self.children.push((id, h));
+        }
+    }
+
+    fn add_combo(&mut self, items: &[&str], selected: usize, x: i32, y: i32, w_px: i32, h_px: i32, id: usize) {
+        // SAFETY: child dropdown-list COMBOBOX control; zero `APP` borrow held.
+        let h = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                w!("COMBOBOX"),
+                PCWSTR::null(),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE(CBS_DROPDOWNLIST as u32),
+                x,
+                y,
+                w_px,
+                h_px,
+                Some(self.pane),
+                Some(HMENU(id as *mut c_void)),
+                Some(self.hinst),
+                None,
+            )
+            .unwrap_or_default()
+        };
+        if !h.0.is_null() {
+            // SAFETY: live combobox; strings are NUL-terminated for each SendMessageW call.
+            unsafe {
+                let _ = SendMessageW(h, WM_SETFONT, Some(WPARAM(self.font.0 as usize)), Some(LPARAM(1)));
+                for item in items {
+                    let w = wide_nul(item);
+                    let _ = SendMessageW(h, CB_ADDSTRING, Some(WPARAM(0)), Some(LPARAM(w.as_ptr() as isize)));
+                }
+                let _ = SendMessageW(h, CB_SETCURSEL, Some(WPARAM(selected.min(items.len().saturating_sub(1)))), Some(LPARAM(0)));
+            }
+            self.children.push((id, h));
+        }
+    }
+}
+
+// ---- Borrow-safe UI operations (every Win32 call executes AFTER dropping `APP` borrow) ----
+
+fn find_ctrl(id: usize) -> Option<HWND> {
+    APP.with(|cell| cell.borrow().as_ref()?.pane_children.iter().find(|(cid, _)| *cid == id).map(|(_, h)| *h))
+}
+
+fn is_checked(id: usize) -> bool {
+    find_ctrl(id).is_some_and(|h| {
+        // SAFETY: live checkbox control; zero `APP` borrow held.
+        unsafe { SendMessageW(h, BM_GETCHECK, Some(WPARAM(0)), Some(LPARAM(0))).0 as u32 == BST_CHECKED.0 }
+    })
+}
+
+fn combo_sel(id: usize) -> Option<usize> {
+    let h = find_ctrl(id)?;
+    // SAFETY: live combobox control; zero `APP` borrow held.
+    let r = unsafe { SendMessageW(h, CB_GETCURSEL, Some(WPARAM(0)), Some(LPARAM(0))).0 };
+    usize::try_from(r).ok()
+}
+
+fn update_dynamic_controls() {
+    let plan = APP.with(|cell| {
+        let g = cell.borrow();
+        let st = g.as_ref()?;
+        let s = &st.settings;
+        let mut enables: Vec<(HWND, bool)> = Vec::new();
+        let mut push = |id: usize, on: bool| {
+            if let Some((_, h)) = st.pane_children.iter().find(|(cid, _)| *cid == id) {
+                enables.push((*h, on));
+            }
+        };
+        // Page 0: General
+        push(ID_HALF_PUNCT_RESET, s.half_punct);
+        for (idx, (bit, _)) in HALF_PUNCT_ITEMS.iter().enumerate() {
+            let eten_blocked = s.layout == 1 && (*bit == 22 || *bit == 26);
+            push(ID_HALF_PUNCT_BIT_BASE + idx, s.half_punct && !eten_blocked);
+        }
+        // Page 1: Candidates
+        push(ID_BROWSER_FIRST, s.prediction);
+        push(ID_ABBREVIATION, s.prediction);
+        let std_layout = s.layout == 0;
+        push(ID_ENGLISH, std_layout);
+        push(ID_ENGLISH_KEY_ORDER, std_layout && s.english);
+        push(ID_ENGLISH_REV_GUARD, std_layout && s.english && s.english_key_order);
+        push(ID_ENGLISH_OVERWRITE, std_layout && s.english);
+        push(ID_SHIFT_SIDE, s.shift_toggle);
+        push(ID_RERANK, s.demote_sensitive);
+        let levels_ok = st.host_cfg.map_or(true, |c| c.rerank_levels_mask == 0 || c.rerank_levels_mask == 7);
+        push(ID_RERANK_LEVEL, s.demote_sensitive && s.rerank && levels_ok);
+        push(ID_FUZZY_BASE + 4, std_layout);
+        // Page 3: Memory
+        let mem_label = st.pane_children.iter().find(|(cid, _)| *cid == ID_MEMORY_STATUS).map(|(_, h)| (*h, memory_status_text(st.host_cfg)));
+        // Page 4: Diagnostics
+        push(ID_DIAG_COPY, s.diag_log && !st.diag_empty);
+        Some((enables, mem_label))
+    });
+    let Some((enables, mem_label)) = plan else { return };
+    // SAFETY: live child controls; zero `APP` borrow held.
+    unsafe {
+        for (h, on) in enables {
+            let _ = EnableWindow(h, on);
+        }
+        if let Some((h, text)) = mem_label {
+            let w = wide_nul(text);
+            let _ = SetWindowTextW(h, PCWSTR(w.as_ptr()));
+        }
+    }
+}
+
+fn refresh_external() {
+    let Some(me) = APP.with(|cell| cell.borrow().as_ref().map(|s| Rc::clone(&s.me))) else {
+        return;
+    };
+    let host_cfg = pipe::get_config(&me);
+    let diag_empty = match pipe::get_diag(&me) {
+        Some(s) => s.empty,
+        None => true,
+    };
+    APP.with(|cell| {
+        if let Some(s) = cell.borrow_mut().as_mut() {
+            s.host_cfg = host_cfg;
+            s.diag_empty = diag_empty;
+        }
+    });
+    update_dynamic_controls();
+}
+
+fn update_pane_scroll() {
+    let Some((pane, content_h, scroll_y)) = APP.with(|cell| {
+        let g = cell.borrow();
+        let s = g.as_ref()?;
+        if s.pane.0.is_null() {
+            return None;
+        }
+        Some((s.pane, s.content_h, s.scroll_y))
+    }) else {
+        return;
+    };
+    let mut rc = RECT::default();
+    // SAFETY: live pane window; zero `APP` borrow held.
+    if unsafe { GetClientRect(pane, &mut rc) }.is_err() {
+        return;
+    }
+    let view_h = (rc.bottom - rc.top).max(1);
+    let max_scroll = (content_h - view_h).max(0);
+    let clamped = scroll_y.clamp(0, max_scroll);
+    APP.with(|cell| {
+        if let Some(s) = cell.borrow_mut().as_mut().filter(|s| s.pane == pane) {
+            s.scroll_y = clamped;
+        }
+    });
+    let si = SCROLLINFO {
+        cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
+        fMask: SIF_ALL,
+        nMin: 0,
+        nMax: content_h.max(view_h) - 1,
+        nPage: view_h as u32,
+        nPos: clamped,
+        nTrackPos: 0,
+    };
+    // SAFETY: live pane window; zero `APP` borrow held.
+    unsafe {
+        SetScrollInfo(pane, SB_VERT, &si, true);
+    }
+}
+
+fn scroll_pane_to(new_pos: i32) {
+    let Some((pane, content_h, old_scroll_y)) = APP.with(|cell| {
+        let g = cell.borrow();
+        let s = g.as_ref()?;
+        if s.pane.0.is_null() {
+            return None;
+        }
+        Some((s.pane, s.content_h, s.scroll_y))
+    }) else {
+        return;
+    };
+    let mut rc = RECT::default();
+    // SAFETY: live pane window; zero `APP` borrow held.
+    if unsafe { GetClientRect(pane, &mut rc) }.is_err() {
+        return;
+    }
+    let view_h = (rc.bottom - rc.top).max(1);
+    let max_scroll = (content_h - view_h).max(0);
+    let clamped = new_pos.clamp(0, max_scroll);
+    let dy = old_scroll_y - clamped;
+    if dy != 0 {
+        APP.with(|cell| {
+            if let Some(s) = cell.borrow_mut().as_mut().filter(|s| s.pane == pane) {
+                s.scroll_y = clamped;
+            }
+        });
+        let si = SCROLLINFO { cbSize: std::mem::size_of::<SCROLLINFO>() as u32, fMask: SIF_POS, nPos: clamped, ..Default::default() };
+        // SAFETY: live pane window; zero `APP` borrow held.
+        unsafe {
+            let _ = ScrollWindowEx(pane, 0, dy, None, None, None, None, SW_INVALIDATE | SW_SCROLLCHILDREN);
+            SetScrollInfo(pane, SB_VERT, &si, true);
+        }
+    }
+}
+
+fn rebuild_pane() {
+    let Some((hwnd, pane, hinst, font, page, s, host_cfg, old_children)) = APP.with(|cell| {
+        let mut g = cell.borrow_mut();
+        let st = g.as_mut()?;
+        if st.hwnd.0.is_null() || st.pane.0.is_null() {
+            return None;
+        }
+        st.scroll_y = 0;
+        let old = std::mem::take(&mut st.pane_children);
+        Some((st.hwnd, st.pane, st.hinst, st.font, st.page, st.settings.clone(), st.host_cfg, old))
+    }) else {
+        return;
+    };
+
+    // Destroy old child controls with zero `APP` borrow held.
+    for (_, h) in old_children {
+        // SAFETY: child window created on `pane`.
+        unsafe {
+            let _ = DestroyWindow(h);
+        }
+    }
+
+    // SAFETY: live window.
+    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+    let pad = scale(16, dpi);
+    let row = scale(28, dpi);
+    let chk_h = scale(24, dpi);
+    let lbl_w = scale(150, dpi);
+    let ctl_x = pad + lbl_w + scale(8, dpi);
+    let ctl_w = scale(180, dpi);
+    let full_w = scale(420, dpi);
+    let mut y = pad;
+
+    let mut b = PaneBuilder { pane, hinst, font, children: Vec::new() };
+
+    match page {
+        0 => {
+            // 一般頁
+            b.add_label("鍵盤", pad, y, full_w, chk_h, 0);
+            y += row;
+            b.add_label("按鍵習慣：", pad, y + scale(3, dpi), lbl_w, chk_h, 0);
+            b.add_combo(&["Mac", "微軟注音"], usize::from(s.key_scheme.min(1)), ctl_x, y, ctl_w, scale(120, dpi), ID_KEY_SCHEME);
+            y += row + scale(4, dpi);
+
+            b.add_label("鍵盤排列：", pad, y + scale(3, dpi), lbl_w, chk_h, 0);
+            b.add_combo(&["標準", "倚天"], usize::from(s.layout.min(1)), ctl_x, y, ctl_w, scale(120, dpi), ID_LAYOUT);
+            y += row + scale(4, dpi);
+
+            b.add_label("標點排列：", pad, y + scale(3, dpi), lbl_w, chk_h, 0);
+            b.add_combo(&["蘋果", "小麥"], usize::from(s.punct_layout.min(1)), ctl_x, y, ctl_w, scale(120, dpi), ID_PUNCT_LAYOUT);
+            y += row + scale(8, dpi);
+
+            b.add_checkbox("部分符號使用半形", pad, y, scale(220, dpi), chk_h, ID_HALF_PUNCT, s.half_punct);
+            b.add_button("重設預設符號", pad + scale(230, dpi), y, scale(120, dpi), chk_h, ID_HALF_PUNCT_RESET);
+            y += row + scale(4, dpi);
+
+            let col_w = scale(205, dpi);
+            for (idx, (bit, label)) in HALF_PUNCT_ITEMS.iter().enumerate() {
+                let col = (idx % 2) as i32;
+                let cx = pad + scale(12, dpi) + col * col_w;
+                let on = (s.half_punct_mask >> u32::from(*bit)) & 1 == 1;
+                b.add_checkbox(label, cx, y, col_w - scale(8, dpi), chk_h, ID_HALF_PUNCT_BIT_BASE + idx, on);
+                if col == 1 || idx + 1 == HALF_PUNCT_ITEMS.len() {
+                    y += scale(24, dpi);
+                }
+            }
+            y += scale(10, dpi);
+
+            b.add_label("聊天／書面", pad, y, full_w, chk_h, 0);
+            y += row;
+            b.add_label("切換方式：", pad, y + scale(3, dpi), lbl_w, chk_h, 0);
+            b.add_combo(&["依 App 自動", "一律聊天", "一律書面"], usize::from(s.profile_mode.min(2)), ctl_x, y, ctl_w, scale(120, dpi), ID_PROFILE_MODE);
+            y += row + scale(8, dpi);
+
+            b.add_label("個別設定的 App：", pad, y, full_w, chk_h, 0);
+            y += scale(24, dpi);
+            // SAFETY: child listbox for per-app profiles; zero `APP` borrow held.
+            let lb = unsafe {
+                CreateWindowExW(
+                    Default::default(),
+                    w!("LISTBOX"),
+                    PCWSTR::null(),
+                    WS_CHILD | WS_VISIBLE | WS_BORDER | WS_VSCROLL | WS_TABSTOP | WINDOW_STYLE(LBS_NOTIFY as u32),
+                    pad,
+                    y,
+                    full_w,
+                    scale(90, dpi),
+                    Some(pane),
+                    Some(HMENU(ID_APP_PROFILES_LIST as *mut c_void)),
+                    Some(hinst),
+                    None,
+                )
+                .unwrap_or_default()
+            };
+            if !lb.0.is_null() {
+                // SAFETY: live listbox.
+                unsafe {
+                    let _ = SendMessageW(lb, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
+                    for (app, mode) in &s.app_profiles {
+                        let tag = if *mode == 0 { "聊天" } else { "書面" };
+                        let line = wide_nul(&format!("{app}\t({tag})"));
+                        let _ = SendMessageW(lb, LB_ADDSTRING, Some(WPARAM(0)), Some(LPARAM(line.as_ptr() as isize)));
+                    }
+                }
+                b.children.push((ID_APP_PROFILES_LIST, lb));
+            }
+            y += scale(96, dpi);
+            b.add_button("移除選取的 App", pad, y, scale(140, dpi), scale(28, dpi), ID_APP_PROFILES_REMOVE);
+            y += scale(36, dpi);
+        }
+        1 => {
+            // 選字頁
+            b.add_label("選字", pad, y, full_w, chk_h, 0);
+            y += row;
+            b.add_checkbox("即時預測", pad, y, full_w, chk_h, ID_PREDICTION, s.prediction);
+            y += row;
+            b.add_checkbox("在瀏覽器裡，第一個字不顯示預測", pad + scale(16, dpi), y, full_w, chk_h, ID_BROWSER_FIRST, s.browser_first_syllable);
+            y += row;
+            b.add_checkbox("可省略韻母", pad + scale(16, dpi), y, full_w, chk_h, ID_ABBREVIATION, s.abbreviation);
+            y += row + scale(4, dpi);
+
+            b.add_checkbox("中英混打", pad, y, full_w, chk_h, ID_ENGLISH, s.english);
+            y += row;
+            b.add_checkbox("快打時鍵序顛倒不當英文", pad + scale(16, dpi), y, full_w, chk_h, ID_ENGLISH_REV_GUARD, s.english_reversal_guard);
+            y += row;
+            b.add_checkbox("依按鍵順序判斷英文", pad + scale(16, dpi), y, full_w, chk_h, ID_ENGLISH_KEY_ORDER, s.english_key_order);
+            y += row;
+            b.add_checkbox("重打同一個位置算英文", pad + scale(16, dpi), y, full_w, chk_h, ID_ENGLISH_OVERWRITE, s.english_overwrite);
+            y += row + scale(4, dpi);
+
+            b.add_checkbox("單按 Shift 切換中英", pad, y, full_w, chk_h, ID_SHIFT_TOGGLE, s.shift_toggle);
+            y += row;
+            b.add_label("Shift 鍵位置：", pad + scale(16, dpi), y + scale(3, dpi), lbl_w - scale(16, dpi), chk_h, 0);
+            b.add_combo(&["兩側皆可", "右 Shift", "左 Shift"], usize::from(s.shift_side.min(2)), ctl_x, y, ctl_w, scale(120, dpi), ID_SHIFT_SIDE);
+            y += row + scale(4, dpi);
+
+            b.add_checkbox("中英文之間自動加空格", pad, y, full_w, chk_h, ID_CJK_SPACING, s.cjk_spacing);
+            y += row;
+            b.add_checkbox("避免把敏感字詞排在前面", pad, y, full_w, chk_h, ID_DEMOTE_SENSITIVE, s.demote_sensitive);
+            y += row;
+            b.add_checkbox("語意校正", pad, y, full_w, chk_h, ID_RERANK, s.rerank);
+            y += row;
+            b.add_label("語意校正強度：", pad + scale(16, dpi), y + scale(3, dpi), lbl_w - scale(16, dpi), chk_h, 0);
+            b.add_combo(&["保守", "標準", "積極"], usize::from(s.rerank_level.min(2)), ctl_x, y, ctl_w, scale(120, dpi), ID_RERANK_LEVEL);
+            y += row + scale(10, dpi);
+
+            b.add_label("詞包", pad, y, full_w, chk_h, 0);
+            y += row;
+            b.add_checkbox("動漫與遊戲詞", pad, y, full_w, chk_h, ID_PACK_ACG, s.pack_acg);
+            y += row;
+            b.add_checkbox("經典台詞", pad, y, full_w, chk_h, ID_PACK_QUOTES, s.pack_quotes);
+            y += row;
+            b.add_checkbox("資訊與 AI 詞", pad, y, full_w, chk_h, ID_PACK_IT, s.pack_it);
+            y += row;
+            b.add_checkbox("迷因與實況用語", pad, y, full_w, chk_h, ID_PACK_MEME, s.pack_meme);
+            y += row;
+            b.add_checkbox("美妝與保養詞", pad, y, full_w, chk_h, ID_PACK_BEAUTY, s.pack_beauty);
+            y += row + scale(10, dpi);
+
+            b.add_label("模糊輸入", pad, y, full_w, chk_h, 0);
+            y += row;
+            for (bit, label) in [(0, "ㄣ／ㄥ"), (1, "ㄓ／ㄗ"), (2, "ㄔ／ㄘ"), (3, "ㄕ／ㄙ"), (4, "鄰鍵打錯"), (5, "單一注音打錯")] {
+                let on = (s.fuzzy_flags >> bit) & 1 == 1;
+                b.add_checkbox(label, pad, y, full_w, chk_h, ID_FUZZY_BASE + bit as usize, on);
+                y += row;
+            }
+            b.add_checkbox("變調與口語讀音", pad, y, full_w, chk_h, ID_TONE3_SANDHI, s.tone3_sandhi);
+            y += row + scale(8, dpi);
+        }
+        2 => {
+            // 外觀頁
+            b.add_label("外觀", pad, y, full_w, chk_h, 0);
+            y += row;
+            b.add_label("候選窗方向：", pad, y + scale(3, dpi), lbl_w, chk_h, 0);
+            b.add_combo(&["橫排", "直排"], usize::from(s.candidate_vertical), ctl_x, y, ctl_w, scale(120, dpi), ID_CAND_VERTICAL);
+            y += row + scale(12, dpi);
+            b.add_label("Windows 版候選窗採純色淺／深主題，自動跟隨系統外觀。", pad, y, full_w, scale(40, dpi), 0);
+            y += scale(48, dpi);
+        }
+        3 => {
+            // 選字記憶頁
+            b.add_label("選字記憶", pad, y, full_w, chk_h, 0);
+            y += row;
+            b.add_label(memory_status_text(host_cfg), pad, y, full_w, scale(36, dpi), ID_MEMORY_STATUS);
+            y += scale(40, dpi);
+            b.add_label("選字記憶僅存放於本機使用者目錄（%LOCALAPPDATA%），不會漫遊或上傳。", pad, y, full_w, scale(40, dpi), 0);
+            y += scale(48, dpi);
+            b.add_button("清除選字記憶…", pad, y, scale(150, dpi), scale(30, dpi), ID_MEMORY_CLEAR);
+            y += scale(40, dpi);
+        }
+        4 => {
+            // 診斷頁
+            b.add_label("診斷", pad, y, full_w, chk_h, 0);
+            y += row;
+            b.add_checkbox("記錄偶發問題的診斷資料", pad, y, full_w, chk_h, ID_DIAG_LOG, s.diag_log);
+            y += row + scale(4, dpi);
+            b.add_label(
+                "只存在這台電腦的記憶體裡，不會自動送出，也不記你打的字。切換開關或結束常駐程序時會立刻清空。",
+                pad,
+                y,
+                full_w,
+                scale(48, dpi),
+                0,
+            );
+            y += scale(56, dpi);
+            b.add_button("複製診斷紀錄…", pad, y, scale(150, dpi), scale(30, dpi), ID_DIAG_COPY);
+            y += scale(40, dpi);
+        }
+        _ => {
+            // 關於頁
+            b.add_label(product_name(), pad, y, full_w, chk_h, 0);
+            y += row;
+            let ver = option_env!("SHANJIE_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"));
+            b.add_label(&format!("版本：{ver}"), pad, y, full_w, chk_h, 0);
+            y += row + scale(8, dpi);
+            b.add_label("程式以 Apache-2.0 授權釋出；詞庫與模型的授權與出處位於安裝資料夾的 LICENSES。", pad, y, full_w, scale(48, dpi), 0);
+            y += scale(56, dpi);
+            b.add_button("開啟網站（bopomola.nyanako.com）", pad, y, scale(240, dpi), scale(30, dpi), ID_ABOUT_WEBSITE);
+            y += scale(40, dpi);
+        }
+    }
+
+    let content_h = y + pad;
+    let new_children = b.children;
+    APP.with(|cell| {
+        if let Some(st) = cell.borrow_mut().as_mut().filter(|st| st.hwnd == hwnd && st.pane == pane) {
+            st.pane_children = new_children;
+            st.content_h = content_h;
+        }
+    });
+    update_pane_scroll();
+    update_dynamic_controls();
+}
+
+fn handle_pane_command(id: usize, code: u32) {
+    if code == CBN_SELCHANGE {
+        let Some(sel) = combo_sel(id) else { return };
+        let write_pair = APP.with(|cell| {
+            let mut g = cell.borrow_mut();
+            let st = g.as_mut()?;
+            let pair = match id {
+                ID_KEY_SCHEME => {
+                    st.settings.key_scheme = (sel as u8).min(1);
+                    (settings::VAL_KEY_SCHEME, u32::from(st.settings.key_scheme))
+                }
+                ID_LAYOUT => {
+                    st.settings.layout = (sel as u8).min(1);
+                    (settings::VAL_LAYOUT, u32::from(st.settings.layout))
+                }
+                ID_PUNCT_LAYOUT => {
+                    st.settings.punct_layout = (sel as u8).min(1);
+                    (settings::VAL_PUNCT_LAYOUT, u32::from(st.settings.punct_layout))
+                }
+                ID_PROFILE_MODE => {
+                    st.settings.profile_mode = (sel as u8).min(2);
+                    (settings::VAL_PROFILE_MODE, u32::from(st.settings.profile_mode))
+                }
+                ID_SHIFT_SIDE => {
+                    st.settings.shift_side = (sel as u8).min(2);
+                    (settings::VAL_SHIFT_SIDE, u32::from(st.settings.shift_side))
+                }
+                ID_RERANK_LEVEL => {
+                    st.settings.rerank_level = (sel as u8).min(2);
+                    (settings::VAL_RERANK_LEVEL, u32::from(st.settings.rerank_level))
+                }
+                ID_CAND_VERTICAL => {
+                    st.settings.candidate_vertical = sel == 1;
+                    (settings::VAL_CANDIDATE_VERTICAL, u32::from(st.settings.candidate_vertical))
+                }
+                _ => return None,
+            };
+            Some(pair)
+        });
+        if let Some((val_name, val)) = write_pair {
+            let _ = reg::write_dword(val_name, val);
+        }
+        update_dynamic_controls();
+        return;
+    }
+    if code != BN_CLICKED {
+        return;
+    }
+    match id {
+        ID_HALF_PUNCT => {
+            let on = is_checked(id);
+            APP.with(|c| {
+                if let Some(st) = c.borrow_mut().as_mut() {
+                    st.settings.half_punct = on;
+                }
+            });
+            let _ = reg::write_dword(settings::VAL_HALF_PUNCT, u32::from(on));
+        }
+        ID_HALF_PUNCT_RESET => {
+            let checks: Vec<(HWND, bool)> = APP.with(|cell| {
+                let mut g = cell.borrow_mut();
+                let Some(st) = g.as_mut() else { return Vec::new() };
+                st.settings.half_punct_mask = HALF_PUNCT_DEFAULT_MASK;
+                HALF_PUNCT_ITEMS
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, (bit, _))| {
+                        let h = st.pane_children.iter().find(|(cid, _)| *cid == ID_HALF_PUNCT_BIT_BASE + idx)?.1;
+                        Some((h, (HALF_PUNCT_DEFAULT_MASK >> u32::from(*bit)) & 1 == 1))
+                    })
+                    .collect()
+            });
+            let _ = reg::write_dword(settings::VAL_HALF_PUNCT_MASK, HALF_PUNCT_DEFAULT_MASK);
+            // SAFETY: live checkbox controls; zero `APP` borrow held.
+            unsafe {
+                for (h, on) in checks {
+                    let _ = SendMessageW(h, BM_SETCHECK, Some(WPARAM(if on { BST_CHECKED.0 as usize } else { 0 })), Some(LPARAM(0)));
+                }
+            }
+        }
+        id if (ID_HALF_PUNCT_BIT_BASE..ID_HALF_PUNCT_BIT_BASE + HALF_PUNCT_ITEMS.len()).contains(&id) => {
+            let idx = id - ID_HALF_PUNCT_BIT_BASE;
+            let bit = HALF_PUNCT_ITEMS[idx].0;
+            let on = is_checked(id);
+            let mask = APP.with(|cell| {
+                let mut g = cell.borrow_mut();
+                let st = g.as_mut()?;
+                if on {
+                    st.settings.half_punct_mask |= 1u32 << u32::from(bit);
+                } else {
+                    st.settings.half_punct_mask &= !(1u32 << u32::from(bit));
+                }
+                Some(st.settings.half_punct_mask)
+            });
+            if let Some(m) = mask {
+                let _ = reg::write_dword(settings::VAL_HALF_PUNCT_MASK, m);
+            }
+        }
+        ID_APP_PROFILES_REMOVE => {
+            if let Some(lb) = find_ctrl(ID_APP_PROFILES_LIST) {
+                // SAFETY: live listbox queries with zero `APP` borrow held.
+                let selected_app = unsafe {
+                    let sel = SendMessageW(lb, LB_GETCURSEL, Some(WPARAM(0)), Some(LPARAM(0))).0;
+                    if sel >= 0 {
+                        let len = SendMessageW(lb, LB_GETTEXTLEN, Some(WPARAM(sel as usize)), Some(LPARAM(0))).0;
+                        if len > 0 && len < 512 {
+                            let mut buf = vec![0u16; len as usize + 1];
+                            let _ = SendMessageW(lb, LB_GETTEXT, Some(WPARAM(sel as usize)), Some(LPARAM(buf.as_mut_ptr() as isize)));
+                            let s = String::from_utf16_lossy(&buf[..len as usize]);
+                            s.split('\t').next().map(str::to_owned)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                };
+                if let Some(app) = selected_app {
+                    let _ = reg::delete_app_profile(&app);
+                    let remaining: Vec<(String, u8)> = APP.with(|cell| {
+                        let mut g = cell.borrow_mut();
+                        let Some(st) = g.as_mut() else { return Vec::new() };
+                        st.settings.app_profiles.remove(&app);
+                        st.settings.app_profiles.iter().map(|(a, m)| (a.clone(), *m)).collect()
+                    });
+                    // SAFETY: live listbox; zero `APP` borrow held.
+                    unsafe {
+                        let _ = SendMessageW(lb, LB_RESETCONTENT, Some(WPARAM(0)), Some(LPARAM(0)));
+                        for (a, mode) in remaining {
+                            let tag = if mode == 0 { "聊天" } else { "書面" };
+                            let line = wide_nul(&format!("{a}\t({tag})"));
+                            let _ = SendMessageW(lb, LB_ADDSTRING, Some(WPARAM(0)), Some(LPARAM(line.as_ptr() as isize)));
+                        }
+                    }
+                }
+            }
+        }
+        ID_PREDICTION
+        | ID_BROWSER_FIRST
+        | ID_ABBREVIATION
+        | ID_ENGLISH
+        | ID_ENGLISH_REV_GUARD
+        | ID_ENGLISH_KEY_ORDER
+        | ID_ENGLISH_OVERWRITE
+        | ID_SHIFT_TOGGLE
+        | ID_CJK_SPACING
+        | ID_DEMOTE_SENSITIVE
+        | ID_RERANK
+        | ID_PACK_ACG
+        | ID_PACK_QUOTES
+        | ID_PACK_IT
+        | ID_PACK_MEME
+        | ID_PACK_BEAUTY
+        | ID_TONE3_SANDHI => {
+            let on = is_checked(id);
+            let val_name = APP.with(|cell| {
+                let mut g = cell.borrow_mut();
+                let st = g.as_mut()?;
+                let name = match id {
+                    ID_PREDICTION => {
+                        st.settings.prediction = on;
+                        settings::VAL_PREDICTION
+                    }
+                    ID_BROWSER_FIRST => {
+                        st.settings.browser_first_syllable = on;
+                        settings::VAL_BROWSER_FIRST_SYLLABLE
+                    }
+                    ID_ABBREVIATION => {
+                        st.settings.abbreviation = on;
+                        settings::VAL_ABBREVIATION
+                    }
+                    ID_ENGLISH => {
+                        st.settings.english = on;
+                        settings::VAL_ENGLISH
+                    }
+                    ID_ENGLISH_REV_GUARD => {
+                        st.settings.english_reversal_guard = on;
+                        settings::VAL_ENGLISH_REVERSAL_GUARD
+                    }
+                    ID_ENGLISH_KEY_ORDER => {
+                        st.settings.english_key_order = on;
+                        settings::VAL_ENGLISH_KEY_ORDER
+                    }
+                    ID_ENGLISH_OVERWRITE => {
+                        st.settings.english_overwrite = on;
+                        settings::VAL_ENGLISH_OVERWRITE
+                    }
+                    ID_SHIFT_TOGGLE => {
+                        st.settings.shift_toggle = on;
+                        settings::VAL_SHIFT_TOGGLE
+                    }
+                    ID_CJK_SPACING => {
+                        st.settings.cjk_spacing = on;
+                        settings::VAL_CJK_SPACING
+                    }
+                    ID_DEMOTE_SENSITIVE => {
+                        st.settings.demote_sensitive = on;
+                        settings::VAL_DEMOTE_SENSITIVE
+                    }
+                    ID_RERANK => {
+                        st.settings.rerank = on;
+                        settings::VAL_RERANK
+                    }
+                    ID_PACK_ACG => {
+                        st.settings.pack_acg = on;
+                        settings::VAL_PACK_ACG
+                    }
+                    ID_PACK_QUOTES => {
+                        st.settings.pack_quotes = on;
+                        settings::VAL_PACK_QUOTES
+                    }
+                    ID_PACK_IT => {
+                        st.settings.pack_it = on;
+                        settings::VAL_PACK_IT
+                    }
+                    ID_PACK_MEME => {
+                        st.settings.pack_meme = on;
+                        settings::VAL_PACK_MEME
+                    }
+                    ID_PACK_BEAUTY => {
+                        st.settings.pack_beauty = on;
+                        settings::VAL_PACK_BEAUTY
+                    }
+                    ID_TONE3_SANDHI => {
+                        st.settings.tone3_sandhi = on;
+                        settings::VAL_TONE3_SANDHI
+                    }
+                    _ => return None,
+                };
+                Some(name)
+            });
+            if let Some(name) = val_name {
+                let _ = reg::write_dword(name, u32::from(on));
+            }
+        }
+        id if (ID_FUZZY_BASE..ID_FUZZY_BASE + 6).contains(&id) => {
+            let bit = (id - ID_FUZZY_BASE) as u32;
+            let on = is_checked(id);
+            let flags = APP.with(|cell| {
+                let mut g = cell.borrow_mut();
+                let st = g.as_mut()?;
+                if on {
+                    st.settings.fuzzy_flags |= 1u32 << bit;
+                } else {
+                    st.settings.fuzzy_flags &= !(1u32 << bit);
+                }
+                Some(st.settings.fuzzy_flags)
+            });
+            if let Some(f) = flags {
+                let _ = reg::write_dword(settings::VAL_FUZZY_FLAGS, f);
+            }
+        }
+        ID_MEMORY_CLEAR => {
+            let Some((hwnd, me)) = APP.with(|cell| cell.borrow().as_ref().map(|s| (s.hwnd, Rc::clone(&s.me)))) else {
+                return;
+            };
+            let mut button = 0i32;
+            // SAFETY: ComCtl v6 TaskDialog with static NUL-terminated strings; zero `APP` borrow held (WM_ACTIVATE re-entry safe).
+            let ok = unsafe {
+                TaskDialog(
+                    Some(hwnd),
+                    None,
+                    window_title(),
+                    w!("清除選字記憶？"),
+                    w!("確定要清除所有已學習的選字記憶嗎？此操作無法復原。"),
+                    TDCBF_YES_BUTTON | TDCBF_NO_BUTTON,
+                    PCWSTR::null(),
+                    Some(&mut button),
+                )
+                .is_ok()
+            };
+            if ok && button == IDYES.0 {
+                let _ = pipe::clear_learning(&me);
+                refresh_external();
+            }
+        }
+        ID_DIAG_LOG => {
+            let on = is_checked(id);
+            APP.with(|cell| {
+                if let Some(st) = cell.borrow_mut().as_mut() {
+                    st.settings.diag_log = on;
+                    // Host clears buffers upon toggle; update button state immediately.
+                    st.diag_empty = true;
+                }
+            });
+            let _ = reg::write_dword(settings::VAL_DIAG_LOG, u32::from(on));
+        }
+        ID_DIAG_COPY => {
+            let Some((hwnd, me, font, dark)) = APP.with(|cell| cell.borrow().as_ref().map(|s| (s.hwnd, Rc::clone(&s.me), s.font, s.dark))) else {
+                return;
+            };
+            if let Some(snap) = pipe::get_diag(&me) {
+                if !snap.empty {
+                    // Zero `APP` borrow held across modal preview loop (WM_ACTIVATE / WM_PAINT re-entry safe).
+                    diag_ui::show_diag_preview(hwnd, me, snap, font, dark);
+                }
+                refresh_external();
+            }
+        }
+        ID_ABOUT_WEBSITE => {
+            let Some(hwnd) = APP.with(|cell| cell.borrow().as_ref().map(|s| s.hwnd)) else {
+                return;
+            };
+            // SAFETY: hardcoded constant HTTPS URL, no user-controlled path or argument; zero `APP` borrow held.
+            unsafe {
+                let _ = ShellExecuteW(Some(hwnd), w!("open"), w!("https://bopomola.nyanako.com/"), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+            }
+        }
+        _ => {}
+    }
+    update_dynamic_controls();
+}
+
+unsafe extern "system" fn pane_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    guard::run(LRESULT(0), || {
+        let ours = APP.with(|cell| cell.borrow().as_ref().is_some_and(|s| s.pane == hwnd));
+        if !ours {
+            // SAFETY: non-matching or not-yet-registered window falls through to DefWindowProcW.
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        }
+        match msg {
+            WM_CTLCOLORSTATIC => {
+                let hdc = HDC(wparam.0 as *mut c_void);
+                // SAFETY: standard static label background/text styling; zero `APP` borrow held.
+                unsafe {
+                    SetBkMode(hdc, TRANSPARENT);
+                    SetTextColor(hdc, COLORREF(GetSysColor(COLOR_WINDOWTEXT)));
+                    LRESULT(GetSysColorBrush(COLOR_WINDOW).0 as isize)
+                }
+            }
+            WM_COMMAND => {
+                let id = wparam.0 & 0xFFFF;
+                let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
+                handle_pane_command(id, code);
+                LRESULT(0)
+            }
+            WM_VSCROLL => {
+                let mut si = SCROLLINFO { cbSize: std::mem::size_of::<SCROLLINFO>() as u32, fMask: SIF_ALL, ..Default::default() };
+                // SAFETY: live scrollbar query; zero `APP` borrow held.
+                if unsafe { GetScrollInfo(hwnd, SB_VERT, &mut si) }.is_ok() {
+                    let cmd = SCROLLBAR_COMMAND((wparam.0 & 0xFFFF) as i32);
+                    let mut pos = si.nPos;
+                    match cmd {
+                        SB_LINEUP => pos -= 24,
+                        SB_LINEDOWN => pos += 24,
+                        SB_PAGEUP => pos -= si.nPage as i32,
+                        SB_PAGEDOWN => pos += si.nPage as i32,
+                        SB_THUMBTRACK => pos = si.nTrackPos,
+                        _ => {}
+                    }
+                    scroll_pane_to(pos);
+                }
+                LRESULT(0)
+            }
+            WM_MOUSEWHEEL => {
+                let delta = ((wparam.0 >> 16) as i16) as i32;
+                if let Some(cur_y) = APP.with(|cell| cell.borrow().as_ref().filter(|s| s.pane == hwnd).map(|s| s.scroll_y)) {
+                    scroll_pane_to(cur_y - (delta / 120) * 48);
+                }
+                LRESULT(0)
+            }
+            WM_SIZE => {
+                update_pane_scroll();
+                LRESULT(0)
+            }
+            WM_NCDESTROY => {
+                APP.with(|cell| {
+                    if let Some(s) = cell.borrow_mut().as_mut().filter(|s| s.pane == hwnd) {
+                        s.pane = HWND::default();
+                        s.pane_children.clear();
+                    }
+                });
+                LRESULT(0)
+            }
+            _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        }
+    })
+}
+
+unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    guard::run(LRESULT(0), || {
+        let ours = APP.with(|cell| cell.borrow().as_ref().is_some_and(|s| s.hwnd == hwnd));
+        if !ours {
+            // SAFETY: non-matching or not-yet-registered window falls through to DefWindowProcW.
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        }
+        match msg {
+            WM_SIZE => {
+                let Some((sidebar, pane)) = APP.with(|cell| {
+                    let g = cell.borrow();
+                    let s = g.as_ref().filter(|s| s.hwnd == hwnd)?;
+                    Some((s.sidebar, s.pane))
+                }) else {
+                    return LRESULT(0);
+                };
+                let mut rc = RECT::default();
+                // SAFETY: live main window and children; zero `APP` borrow held across MoveWindow (pane WM_SIZE re-entry safe).
+                unsafe {
+                    let dpi = GetDpiForWindow(hwnd).max(96);
+                    let _ = GetClientRect(hwnd, &mut rc);
+                    let side_w = scale(140, dpi);
+                    let _ = MoveWindow(sidebar, 0, 0, side_w, rc.bottom, true);
+                    let _ = MoveWindow(pane, side_w, 0, (rc.right - side_w).max(100), rc.bottom, true);
+                }
+                update_pane_scroll();
+                LRESULT(0)
+            }
+            WM_ACTIVATE => {
+                if (wparam.0 & 0xFFFF) != 0 {
+                    refresh_external();
+                }
+                LRESULT(0)
+            }
+            WM_COMMAND => {
+                let id = wparam.0 & 0xFFFF;
+                let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
+                if id == ID_SIDEBAR && code == LBN_SELCHANGE {
+                    let Some(sidebar) = APP.with(|cell| cell.borrow().as_ref().filter(|s| s.hwnd == hwnd).map(|s| s.sidebar)) else {
+                        return LRESULT(0);
+                    };
+                    // SAFETY: live sidebar listbox; zero `APP` borrow held.
+                    let sel = unsafe { SendMessageW(sidebar, LB_GETCURSEL, Some(WPARAM(0)), Some(LPARAM(0))).0 };
+                    if let Ok(idx) = usize::try_from(sel) {
+                        let changed = APP.with(|cell| {
+                            let mut g = cell.borrow_mut();
+                            let st = g.as_mut().filter(|s| s.hwnd == hwnd)?;
+                            if idx < PAGES.len() && idx != st.page {
+                                st.page = idx;
+                                Some(())
+                            } else {
+                                None
+                            }
+                        });
+                        if changed.is_some() {
+                            rebuild_pane();
+                            refresh_external();
+                        }
+                    }
+                    return LRESULT(0);
+                }
+                LRESULT(0)
+            }
+            WM_CLOSE => {
+                // SAFETY: destroys main window; zero `APP` borrow held so WM_DESTROY/WM_NCDESTROY re-entry is safe.
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                // SAFETY: exits message loop; zero `APP` borrow held.
+                unsafe {
+                    PostQuitMessage(0);
+                }
+                LRESULT(0)
+            }
+            WM_NCDESTROY => {
+                APP.with(|cell| {
+                    if let Some(s) = cell.borrow_mut().as_mut().filter(|s| s.hwnd == hwnd) {
+                        s.hwnd = HWND::default();
+                        s.sidebar = HWND::default();
+                    }
+                });
+                LRESULT(0)
+            }
+            _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        }
+    })
+}
+
+/// Creates the main settings window, sidebar, and scrollable pane without showing them or touching `GWLP_USERDATA`.
+fn create_main_windows(hinst: HINSTANCE, dark: bool) -> Option<(HWND, HWND, HWND, HFONT)> {
+    register_classes(hinst);
+    // SAFETY: Win32 window and child control creation; zero `APP` borrow held.
+    unsafe {
+        let hwnd = CreateWindowExW(
+            Default::default(),
+            window_class_name(),
+            window_title(),
+            WINDOW_STYLE((WS_OVERLAPPEDWINDOW.0 & !(WS_MAXIMIZEBOX.0 | WS_MINIMIZEBOX.0)) | WS_CLIPCHILDREN.0 | WS_SYSMENU.0 | WS_CAPTION.0),
+            100,
+            100,
+            660,
+            560,
+            None,
+            None,
+            Some(hinst),
+            None,
+        )
+        .ok()?;
+        let dpi = GetDpiForWindow(hwnd).max(96);
+        let _ = MoveWindow(hwnd, scale(100, dpi), scale(100, dpi), scale(660, dpi), scale(560, dpi), false);
+
+        let dark_val: i32 = i32::from(dark);
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, (&dark_val as *const i32).cast::<c_void>(), std::mem::size_of::<i32>() as u32);
+
+        let font = create_ui_font(dpi);
+
+        let sidebar = CreateWindowExW(
+            Default::default(),
+            w!("LISTBOX"),
+            PCWSTR::null(),
+            WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | WINDOW_STYLE(LBS_NOTIFY as u32),
+            0,
+            0,
+            scale(140, dpi),
+            scale(560, dpi),
+            Some(hwnd),
+            Some(HMENU(ID_SIDEBAR as *mut c_void)),
+            Some(hinst),
+            None,
+        )
+        .unwrap_or_default();
+        if !sidebar.0.is_null() {
+            let _ = SendMessageW(sidebar, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
+            for name in PAGES {
+                let w = wide_nul(name);
+                let _ = SendMessageW(sidebar, LB_ADDSTRING, Some(WPARAM(0)), Some(LPARAM(w.as_ptr() as isize)));
+            }
+            let _ = SendMessageW(sidebar, LB_SETCURSEL, Some(WPARAM(0)), Some(LPARAM(0)));
+        }
+
+        let pane = CreateWindowExW(
+            Default::default(),
+            w!("ShanjieSettingsPane"),
+            PCWSTR::null(),
+            WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_CLIPCHILDREN,
+            scale(140, dpi),
+            0,
+            scale(520, dpi),
+            scale(560, dpi),
+            Some(hwnd),
+            None,
+            Some(hinst),
+            None,
+        )
+        .unwrap_or_default();
+
+        Some((hwnd, sidebar, pane, font))
+    }
+}
+
+/// Runs the native Win32 ComCtl v6 six-page settings UI until the window closes.
+pub fn run(me: &Facts) {
+    // SAFETY: standard Win32 GUI initialization and message loop; all GDI objects and TLS state cleaned up on exit.
+    unsafe {
+        let icc = INITCOMMONCONTROLSEX { dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC: ICC_STANDARD_CLASSES | ICC_LINK_CLASS };
+        let _ = InitCommonControlsEx(&icc);
+
+        let Ok(hmod) = GetModuleHandleW(None) else { return };
+        let hinst = HINSTANCE(hmod.0);
+        let dark = reg::is_dark_mode();
+
+        let Some((hwnd, sidebar, pane, font)) = create_main_windows(hinst, dark) else {
+            return;
+        };
+
+        APP.with(|cell| {
+            *cell.borrow_mut() = Some(AppState {
+                me: rc_facts(me),
+                hinst,
+                hwnd,
+                sidebar,
+                pane,
+                font,
+                dark,
+                page: 0,
+                settings: reg::read_settings(),
+                host_cfg: None,
+                diag_empty: true,
+                pane_children: Vec::new(),
+                scroll_y: 0,
+                content_h: 0,
+            });
+        });
+
+        rebuild_pane();
+        refresh_external();
+
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SendMessageW(hwnd, WM_SIZE, Some(WPARAM(0)), Some(LPARAM(0)));
+        let _ = InvalidateRect(Some(hwnd), None, true);
+
+        let mut msg = MSG::default();
+        // `GetMessageW` returns > 0 on message, 0 on WM_QUIT, and -1 on error (never `.as_bool()`!).
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        let live_hwnd = APP.with(|cell| cell.borrow().as_ref().map(|s| s.hwnd).filter(|h| !h.0.is_null()));
+        if let Some(h) = live_hwnd {
+            if IsWindow(Some(h)).as_bool() {
+                let _ = DestroyWindow(h);
+            }
+        }
+        APP.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
+        if !font.0.is_null() {
+            let _ = DeleteObject(HGDIOBJ(font.0));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::token;
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongPtrW, PeekMessageW, GWLP_USERDATA, PM_REMOVE, WM_QUIT};
+
+    /// Finding 1 regression: main settings window and pane NEVER store pointers in `GWLP_USERDATA`,
+    /// and re-entrant `WM_SIZE` (`main_wnd_proc` -> `MoveWindow(pane)` -> `pane_wnd_proc`),
+    /// rebuilding all 6 pages, and `WM_CLOSE` -> `DestroyWindow` -> `WM_DESTROY`/`WM_NCDESTROY`
+    /// never alias or panic.
+    #[test]
+    fn settings_windows_use_thread_local_and_leave_gwlp_userdata_zero() {
+        let me = token::process_facts().expect("own token");
+        // SAFETY: hidden test windows created and destroyed cleanly on this thread.
+        unsafe {
+            let hinst = HINSTANCE(GetModuleHandleW(None).expect("hmod").0);
+            let (hwnd, sidebar, pane, font) = create_main_windows(hinst, false).expect("create hidden settings windows");
+            APP.with(|cell| {
+                *cell.borrow_mut() = Some(AppState {
+                    me: rc_facts(&me),
+                    hinst,
+                    hwnd,
+                    sidebar,
+                    pane,
+                    font,
+                    dark: false,
+                    page: 0,
+                    settings: Settings::default(),
+                    host_cfg: None,
+                    diag_empty: true,
+                    pane_children: Vec::new(),
+                    scroll_y: 0,
+                    content_h: 0,
+                });
+            });
+
+            assert_eq!(GetWindowLongPtrW(hwnd, GWLP_USERDATA), 0, "main window GWLP_USERDATA must be 0");
+            assert_eq!(GetWindowLongPtrW(pane, GWLP_USERDATA), 0, "pane window GWLP_USERDATA must be 0");
+
+            // Exercise re-entrant layout (`main_wnd_proc` WM_SIZE -> MoveWindow(pane) -> `pane_wnd_proc` WM_SIZE).
+            let _ = SendMessageW(hwnd, WM_SIZE, Some(WPARAM(0)), Some(LPARAM(0)));
+
+            // Exercise rebuilding all 6 pages (DestroyWindow on old controls + CreateWindowExW on new controls).
+            for page in 0..PAGES.len() {
+                APP.with(|cell| {
+                    if let Some(st) = cell.borrow_mut().as_mut() {
+                        st.page = page;
+                    }
+                });
+                rebuild_pane();
+            }
+
+            // Exercise re-entrant teardown (`WM_CLOSE` -> `DestroyWindow` -> `WM_DESTROY` / `WM_NCDESTROY`).
+            let _ = SendMessageW(hwnd, WM_CLOSE, Some(WPARAM(0)), Some(LPARAM(0)));
+            // Drain the WM_QUIT posted by WM_DESTROY so other tests on this thread see a clean queue.
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, None, WM_QUIT, WM_QUIT, PM_REMOVE).as_bool() {}
+
+            APP.with(|cell| {
+                let g = cell.borrow();
+                assert!(g.as_ref().is_some_and(|s| s.hwnd.0.is_null() && s.pane.0.is_null()));
+            });
+            APP.with(|cell| {
+                *cell.borrow_mut() = None;
+            });
+            if !font.0.is_null() {
+                let _ = DeleteObject(HGDIOBJ(font.0));
+            }
+        }
+    }
+}
