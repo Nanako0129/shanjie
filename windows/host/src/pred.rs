@@ -134,10 +134,8 @@ fn pred_thread() -> ! {
         let _ = unsafe { core_ffi::shanjie_pred_run(job.0) };
         #[cfg(test)]
         drop(_running);
-        let rejected = {
-            let mut s = lock();
-            s.finish(token, job)
-        };
-        drop(rejected);
+        let mut s = lock();
+        drop(s.finish(token, job));
+        drop(s);
     }
 }
