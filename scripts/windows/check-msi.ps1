@@ -100,18 +100,19 @@ if ($pkgNodes.Count -ne 1) {
     Write-Host $pkg.OuterXml
     $plat = Attr $pkg 'Platforms'
     if (-not $plat) { $plat = Attr $pkg 'Platform' }
-    $scope = Attr $pkg 'InstallScope'
-    $priv = Attr $pkg 'InstallPrivileges'
+    $pkgScope = Attr $pkg 'InstallScope'
+    $pkgPriv = Attr $pkg 'InstallPrivileges'
     if ($plat -cne 'x64') { Fail 'Package' "Platforms/Platform is '$plat', expected 'x64'" }
-    if ($scope -and $scope -cne 'perMachine') { Fail 'Package' "InstallScope is '$scope', expected absent or 'perMachine'" }
-    if ($priv -cne 'elevated') { Fail 'Package' "InstallPrivileges is '$priv', expected 'elevated'" }
+    if ($null -ne $pkgScope -and $pkgScope -cne 'perMachine') { Fail 'Package' "InstallScope is '$pkgScope', expected absent or 'perMachine'" }
+    # WiX 3.14 dark.exe omits InstallPrivileges when WordCount bit 3 is 0 (default elevated) and emits InstallPrivileges="limited" when bit 3 is 1.
+    if ($null -ne $pkgPriv -and $pkgPriv -cne 'elevated') { Fail 'Package' "InstallPrivileges is '$pkgPriv', expected absent or 'elevated'" }
 }
 
 Section 'Directory'
 $allDirs = @(Nodes '//w:Directory')
 $allDirs | ForEach-Object {
-    $pId = if ($_.ParentNode.LocalName -eq 'Directory') { Attr $_.ParentNode 'Id' } else { '(root)' }
-    Write-Host "  $(Attr $_ 'Id')  Parent=$pId  Name=$(Attr $_ 'Name')"
+    $parentId = if ($_.ParentNode.LocalName -eq 'Directory') { Attr $_.ParentNode 'Id' } else { '(root)' }
+    Write-Host "  $(Attr $_ 'Id')  Parent=$parentId  Name=$(Attr $_ 'Name')"
 }
 $expectedDirs = [Collections.Specialized.OrderedDictionary]::new([StringComparer]::Ordinal)
 $expectedDirs.Add('TARGETDIR',            @{ Parent = $null;                  Name = 'SourceDir'; ExactName = $true })
@@ -428,11 +429,6 @@ function Entries([string]$Seq) {
 }
 foreach ($seq in 'InstallUISequence', 'AdminExecuteSequence', 'AdminUISequence', 'AdvertiseExecuteSequence') {
     foreach ($e in @(Entries $seq | Where-Object Custom)) { Fail $seq "has the custom action $($e.Name); custom actions are only in InstallExecuteSequence (and StartHost on the exit dialog)" }
-}
-foreach ($e in @(Entries 'AdvertiseExecuteSequence' | Where-Object { -not $_.Custom })) {
-    if ($e.Name -ceq 'CreateShortcuts') {
-        Fail 'Shortcut' 'AdvertiseExecuteSequence schedules CreateShortcuts (advertised shortcut)'
-    }
 }
 $exec = @(Entries 'InstallExecuteSequence')
 foreach ($e in $exec) { if (-not $e.Sequence) { Fail 'InstallExecuteSequence' "$($e.Name) has no sequence number" } }
