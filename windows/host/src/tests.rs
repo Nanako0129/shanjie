@@ -1914,7 +1914,7 @@ fn t_page_invalid_deltas_dropped_by_session_and_pipe() {
 
         // 2. Real pipe check: server drops connection silently without sending a reply.
         let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut c = Client::welcomed();
+        let c = Client::welcomed();
         c.pipe.write_all(&raw, deadline()).need("write invalid T_PAGE frame");
         check(
             c.pipe.read_frame(Some(Instant::now() + Duration::from_secs(3))).is_err(),
