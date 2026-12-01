@@ -73,7 +73,7 @@ use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
 use windows_core::{implement, ComObject, Error, IUnknown, IUnknownImpl, Interface, Ref, Result, GUID};
 
 /// Win32 `CreateProcessW` flag values and `ERROR_ACCESS_DENIED`, kept portable so cross-platform unit tests
-/// exercise the primary/fallback flag contract on every CI platform.
+/// exercise the primary/fallback flag contract on Linux and Windows in CI (and macOS locally).
 const FLAG_CREATE_UNICODE_ENVIRONMENT: u32 = 0x0000_0400;
 const FLAG_CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
 const FLAG_EXTENDED_STARTUPINFO_PRESENT: u32 = 0x0008_0000;

@@ -30,6 +30,9 @@ jobs:
       actions: read
     outputs:
       run: ${{ steps.diff.outputs.run }}
+      # Only a pull request reads these two: a push runs every macOS job whenever run is true (the job conditions below say so).
+      mac_core: ${{ steps.diff.outputs.mac_core }}
+      mac_app: ${{ steps.diff.outputs.mac_app }}
     steps:
       # Full history without file contents: enough for `git diff --name-only`.
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -37,6 +40,9 @@ jobs:
           fetch-depth: 0
           filter: blob:none
           persist-credentials: false
+      # The rules of scripts/ci-changes.sh have their own cases; a wrong rule fails this job instead of running or skipping the wrong jobs.
+      - name: Path rules
+        run: scripts/test-ci-changes.sh
       - id: diff
         shell: bash
         env:
@@ -47,7 +53,7 @@ jobs:
           # A new branch (all-zero before) or a base outside the history (force
           # push) cannot be diffed, so everything runs.
           if [[ "$BASE" =~ ^0+$ ]] || ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
-            run=true
+            run=true mac_core=true mac_app=true
           else
             # A PR compares against the merge base (three dots); a push compares
             # the two trees directly (two dots), so commits a force push dropped
@@ -56,7 +62,10 @@ jobs:
             # conservative answer.
             range="$BASE..$GITHUB_SHA"
             [[ "$GITHUB_EVENT_NAME" == pull_request ]] && range="$BASE...$GITHUB_SHA"
-            run=$(git diff --no-renames --name-only "$range" | scripts/ci-changes.sh | sed 's/^run=//')
+            out=$(git diff --no-renames --name-only "$range" | scripts/ci-changes.sh)
+            run=$(sed -n 's/^run=//p' <<< "$out")
+            mac_core=$(sed -n 's/^mac_core=//p' <<< "$out")
+            mac_app=$(sed -n 's/^mac_app=//p' <<< "$out")
           fi
           # On main, a skip is only safe when the previous commit's run passed:
           # otherwise a docs-only commit after a red, cancelled or unfinished
@@ -70,16 +79,24 @@ jobs:
             echo "previous main run for $BASE: $prev"
             [[ "$prev" == success ]] || run=true
           fi
-          echo "run=$run" | tee -a "$GITHUB_OUTPUT"
+          # A value the script did not print counts as true (run more, never less). On a push the two macOS flags follow run: the job
+          # conditions ignore them on a push anyway, and the log should say what runs.
+          if [[ "$GITHUB_EVENT_NAME" != pull_request && "$run" != false ]]; then mac_core=true mac_app=true; fi
+          [[ "$run" == false ]] || run=true
+          [[ "$mac_core" == false ]] || mac_core=true
+          [[ "$mac_app" == false ]] || mac_app=true
+          printf 'run=%s\nmac_core=%s\nmac_app=%s\n' "$run" "$mac_core" "$mac_app" | tee -a "$GITHUB_OUTPUT"
 
   core:
     needs: changes
-    if: needs.changes.outputs.run == 'true'
-    # docs/spec/release-and-ci.md §3.1: the release tests of the whole workspace (the shipping profile, with the per-key p95 assertions and the
-    # f64 goldens made on macOS) on three runners. `cli` runs the cli package; `share` the core package's unit and doc tests, its test files
-    # that scripts/ci-shards.tsv gives it, the example's build and the four Windows crates; `rest` every other core/tests file. Together they
-    # run what `cargo test --release --locked` runs (compare with scripts/ci-testset.py). The C header smoke test is in `swift`; the debug run
-    # is `debug` and `debug-tests` and the Python steps the `python` job, on Linux.
+    # A pull request that changes only macos/ or the Windows folders skips these three (scripts/ci-changes.sh, mac_core); a push to main never does.
+    if: needs.changes.outputs.run == 'true' && (github.event_name != 'pull_request' || needs.changes.outputs.mac_core == 'true')
+    # docs/spec/release-and-ci.md §3.1: the release tests of the core and cli packages (the shipping profile, with the per-key p95 assertions and
+    # the f64 goldens made on macOS) on three runners. `cli` runs the cli package; `share` the core package's unit and doc tests, its test files
+    # that scripts/ci-shards.tsv gives it and the example's build; `rest` every other core/tests file. Together they run what
+    # `cargo test --release --locked -p core -p cli` runs (compare with scripts/ci-testset.py); the five Windows crates' release tests are in
+    # `debug` (Linux) and on Windows. The C header smoke test is in `swift`; the debug run is `debug` and `debug-tests` and the Python steps the
+    # `python` job, on Linux.
     strategy:
       fail-fast: false
       matrix:
@@ -139,27 +156,6 @@ jobs:
           cargo test -p core --release --locked --lib --bins "${t[@]}"
           cargo test -p core --release --locked --doc
 
-      # docs/spec/windows-tip.md §5.10: the Windows crates are plain Rust outside cfg(windows) and are tested on every platform.
-      - name: Tests (release, Windows wire format)
-        if: matrix.shard == 'share'
-        run: cargo test -p shanjie-win-proto --release --locked
-
-      - name: Tests (release, Windows client)
-        if: matrix.shard == 'share'
-        run: cargo test -p shanjie-tip --release --locked
-
-      - name: Tests (release, Windows host)
-        if: matrix.shard == 'share'
-        run: cargo test -p shanjie-host --release --locked
-
-      - name: Tests (release, Windows settings)
-        if: matrix.shard == 'share'
-        run: cargo test -p shanjie-settings --release --locked
-
-      - name: Tests (release, Windows installer custom action)
-        if: matrix.shard == 'share'
-        run: cargo test -p shanjie-installer-ca --release --locked
-
       - name: Tests (release, this shard's core test files)
         if: matrix.shard == 'rest'
         run: |
@@ -176,7 +172,7 @@ jobs:
   # `debug-tests`. Not checked in debug any more: the macOS-only
   # branches (the small model's Accelerate calls, learn_store.rs's macOS constants) and the two f64 goldens in engine_digits.rs that
   # return early on Linux (row49_scores_match_the_python_golden_bit_for_bit, predict_digits_matches_the_python_golden_bit_for_bit);
-  # all of them run in the `core` jobs. Skipped exactly when `core` is.
+  # all of them run in the `core` jobs. Skipped when run is false (not with mac_core: a pull request that skips `core` still runs this).
   debug:
     needs: changes
     if: needs.changes.outputs.run == 'true'
@@ -217,10 +213,16 @@ jobs:
       - name: Tests (debug, cli unit tests)
         run: cargo test --locked -p cli --lib --bins
 
-      # docs/spec/windows-tip.md §5.10: the wire format of the Windows client and host is plain Rust and is tested on every
-      # platform (macOS runs it in the `core (share)` job, Windows in the `windows` job).
+      # docs/spec/windows-tip.md §5.10: the wire format of the Windows client and host is plain Rust; here in debug, in release below and in
+      # the `windows` job.
       - name: Tests (debug, Windows wire format)
         run: cargo test --locked -p shanjie-win-proto
+
+      # docs/spec/windows-tip.md §5.10: the five Windows crates are plain Rust outside cfg(windows). Their release tests ran in the macOS
+      # `core (share)` job until 2026-12; they run here so a pull request that changes only the Windows folders needs no macOS runner. On
+      # Windows they run in `windows` (wire format, client, host, settings) and `windows-msi` (all five, with the release identity).
+      - name: Tests (release, Windows crates)
+        run: cargo test --release --locked -p shanjie-win-proto -p shanjie-tip -p shanjie-host -p shanjie-settings -p shanjie-installer-ca
 
       # docs/spec/windows-tip.md §2.9: the Linux side of the Windows comparison. The evaluation CLI in release, the six rowstats
       # (dev302, the typing test and the user-reported rows, chat and formal) with the shipping flags, and the files as an artifact for the
@@ -239,7 +241,7 @@ jobs:
           retention-days: 1
 
   # docs/spec/release-and-ci.md §3.2: the core package's test files in debug, on two runners beside `debug` (scripts/ci-shards.tsv says which
-  # file runs where; an unlisted file runs in shard 2). Skipped exactly when `core` is.
+  # file runs where; an unlisted file runs in shard 2). Skipped when run is false (not with mac_core).
   debug-tests:
     needs: changes
     if: needs.changes.outputs.run == 'true'
@@ -285,7 +287,7 @@ jobs:
   # docs/spec/windows-tip.md §2.9: the core on x86_64-pc-windows-msvc. The tests pass (minus the per-key p95 assertions, which a
   # 4 vCPU runner cannot measure and which the Linux and macOS jobs keep), the evaluation CLI's six rowstats go up as an artifact for the
   # `rowstats` job, the checkout has LF line endings where the data and tests need them, and the core also builds for i686 and aarch64 (build only).
-  # Starts beside the other jobs (the comparison with `debug` is the `rowstats` job); skipped exactly when `core` is. Every step runs in bash
+  # Starts beside the other jobs (the comparison with `debug` is the `rowstats` job); skipped when run is false (not with mac_core). Every step runs in bash
   # (Git Bash on the runner), not PowerShell. The core package's test files run in `windows-tests` beside it.
   windows:
     needs: changes
@@ -420,7 +422,7 @@ jobs:
   # docs/spec/windows-tip.md §2.9: the core package's test files on x86_64-pc-windows-msvc in release, on two runners beside `windows`
   # (scripts/ci-shards.tsv says which file runs where; an unlisted file runs in shard 2, so a new test file runs without an edit).
   # core/tests/engine_cap.rs is the longest file here (no Accelerate on Windows: the small model's rerank runs on the portable kernels for
-  # every key of 70-128 syllables). Skipped exactly when `core` is.
+  # every key of 70-128 syllables). Skipped when run is false (not with mac_core).
   windows-tests:
     needs: changes
     if: needs.changes.outputs.run == 'true'
@@ -476,7 +478,7 @@ jobs:
   # The Windows installer (windows/installer/shanjie.wxs, windows/installer-ca): the release-identity tests, the binaries, three MSIs and
   # scripts/windows/check-msi.ps1 on the shipped one. A ships; T (A plus a deferred action that fails on WIXFAILWHENDEFERRED=1) and C (version
   # N+1, binaries built again with another SHANJIE_BUILD_ID so their bytes differ) are for the VM acceptance runs only. The check must also fail
-  # on twelve broken copies of A and on T, each at the place broken. Skipped exactly when `core` is. The two signing steps are empty: certificates
+  # on twelve broken copies of A and on T, each at the place broken. Skipped when run is false (not with mac_core). The two signing steps are empty: certificates
   # live only in the release workflow's protected environment, never in pull_request CI.
   windows-msi:
     needs: changes
@@ -692,7 +694,7 @@ jobs:
 
   # docs/spec/release-and-ci.md: the Python steps, which used to follow the release tests in `core`, on Linux. They are development
   # tools; their goldens (the dev302 rowstats among them) match byte for byte on Linux. A golden that only matches on macOS
-  # would move its step back to a macOS job. Skipped exactly when `core` is.
+  # would move its step back to a macOS job. Skipped when run is false (not with mac_core).
   python:
     needs: changes
     if: needs.changes.outputs.run == 'true'
@@ -882,7 +884,8 @@ jobs:
   # them, and they need only target/release/libcore.a (macos/Package.swift), the lexicon and the models: no `make bundle`.
   swift:
     needs: changes
-    if: needs.changes.outputs.run == 'true'
+    # A pull request that changes only the Windows folders skips this (scripts/ci-changes.sh, mac_app); a push to main never does.
+    if: needs.changes.outputs.run == 'true' && (github.event_name != 'pull_request' || needs.changes.outputs.mac_app == 'true')
     runs-on: xcode-27
     timeout-minutes: 45  # the Swift tests took 394-479 s on runners up to twice as slow as each other; the timing-build run doubles it (first run 2026-11-23: 16 min untimed, still running at 12 min when the 30-minute limit hit)
     steps:
@@ -911,7 +914,8 @@ jobs:
 
       # docs/spec/release-and-ci.md §3.5: the core still compiles for iOS (device and Apple-silicon simulator), lib, tests and
       # examples. `check` only: nothing is linked or run; the iOS tests run in a local simulator (docs/spec/release-and-ci.md §3.1).
-      # Here and not in a job of its own: a run already holds the account's five concurrent macOS runners (§2), a sixth job would queue.
+      # Here and not in a job of its own: a run that runs every job already holds the account's five concurrent macOS runners (§2), a sixth job
+      # would queue.
       - name: Core check for iOS
         shell: bash
         run: |
@@ -963,7 +967,8 @@ jobs:
   # the `swift` job (docs/spec/release-and-ci.md).
   shell:
     needs: changes
-    if: needs.changes.outputs.run == 'true'
+    # A pull request that changes only the Windows folders skips this (scripts/ci-changes.sh, mac_app); a push to main never does.
+    if: needs.changes.outputs.run == 'true' && (github.event_name != 'pull_request' || needs.changes.outputs.mac_app == 'true')
     runs-on: xcode-27
     timeout-minutes: 30
     steps:

@@ -97,7 +97,7 @@ Linux `debug` job 在既有步驟之後加三步：
 2. `scripts/ci-rowstats.sh rowstats-linux`：跑六組評測（dev302 `--dev 302`、打字測驗 `eval/dev/user-typing.txt`、錯字回報 `eval/dev/user-reported.txt`，各在聊天與書面設定下），Windows 輸入法出貨的旗標 `--context --packs acg,it --tinylm data/lm/tinylm.sjtl`，聊天另加 `--colloquial-core data/lm/colloquial.sjlm`，`--threads 4`，各寫一份 `--rowstats`（`--threads` 不改輸出的任何位元組）。這一組旗標驗的是兩個平台的核心逐位元組相同，不是常駐程序的設定：常駐程序不傳前文（沒有 `--context`），它的對照指令在 §5.11 第 12 點；
 3. `actions/upload-artifact` 上傳這六份（artifact `rowstats-linux`）。
 
-`windows` job（映像 `windows-2025`，`needs: changes`，和其他 job 同時開跑，`if` 與其他 job 相同，逾時 45 分鐘，所有步驟用 bash）：
+`windows` job（映像 `windows-2025`，`needs: changes`，和其他 job 同時開跑，`run=false` 時略過（不跟著 `mac_core`），逾時 45 分鐘，所有步驟用 bash）：
 
 1. Rust 1.97.1（與 Linux 比對的那一邊相同）；
 2. checkout（`.gitattributes` 讓資料是 LF）；
@@ -109,9 +109,9 @@ Linux `debug` job 在既有步驟之後加三步：
 8. 只編不測：`rustup target add i686-pc-windows-msvc aarch64-pc-windows-msvc` 後 `cargo build --locked -p core --target` 這兩個目標；
 9. `shanjie-tip` 的建置與測試（§3.13）。
 
-`windows-tests` job（映像 `windows-2025`，matrix 分兩片 `windows-tests (1)`、`windows-tests (2)`，`fail-fast: false`，`needs: changes`，`if` 與其他 job 相同，各逾時 25 分鐘，所有步驟用 bash）：checkout、`scripts/ci-shard.sh windows --check-matrix`（matrix 的片名與腳本的相同）、Rust 1.97.1、`scripts/fetch-models.sh`，然後 `cargo test -p core --release --locked --test <這一片的每個測試檔> -- --skip …`。兩片合起來是 `core/tests/*.rs` 的每個檔各一次（含 `engine_cap.rs`）；哪個檔在哪一片由 `scripts/ci-shards.tsv` 決定，沒列到的檔（含新增的）在第 2 片，`scripts/ci-shard.sh` 印出 `--test` 清單並檢查沒有漏掉或重複的檔（`docs/spec/release-and-ci.md` §3.1）。每一片都跳過七個在 release 下斷言每鍵 p95 < 16 ms 的測試：`replay_standard_chat_production_path`、`replay_standard_302_of_302`、`replay_eten_302_of_302`、`replay_with_english_on`、`replay_with_english_on_and_the_revert_switches_off`、`replay_with_english_and_digits_on`、`perf_two_thousand_new_words_per_key`（4 vCPU 的 runner 量不準；它們的選字斷言在 Linux 與 macOS job 照跑）。
+`windows-tests` job（映像 `windows-2025`，matrix 分兩片 `windows-tests (1)`、`windows-tests (2)`，`fail-fast: false`，`needs: changes`，`run=false` 時略過（不跟著 `mac_core`），各逾時 25 分鐘，所有步驟用 bash）：checkout、`scripts/ci-shard.sh windows --check-matrix`（matrix 的片名與腳本的相同）、Rust 1.97.1、`scripts/fetch-models.sh`，然後 `cargo test -p core --release --locked --test <這一片的每個測試檔> -- --skip …`。兩片合起來是 `core/tests/*.rs` 的每個檔各一次（含 `engine_cap.rs`）；哪個檔在哪一片由 `scripts/ci-shards.tsv` 決定，沒列到的檔（含新增的）在第 2 片，`scripts/ci-shard.sh` 印出 `--test` 清單並檢查沒有漏掉或重複的檔（`docs/spec/release-and-ci.md` §3.1）。每一片都跳過七個在 release 下斷言每鍵 p95 < 16 ms 的測試：`replay_standard_chat_production_path`、`replay_standard_302_of_302`、`replay_eten_302_of_302`、`replay_with_english_on`、`replay_with_english_on_and_the_revert_switches_off`、`replay_with_english_and_digits_on`、`perf_two_thousand_new_words_per_key`（4 vCPU 的 runner 量不準；它們的選字斷言在 Linux 與 macOS job 照跑）。
 
-`rowstats` job（ubuntu-24.04，`needs: [changes, debug, windows]`，`if` 與其他 job 相同，逾時 5 分鐘）下載兩邊的 artifact，逐檔 `cmp`，數量必須是 6 對 6，任何一份不同就失敗。`debug` 與 `windows` 都成功時它一定會跑；其中一個失敗時它被略過，但整個 run 照樣失敗。
+`rowstats` job（ubuntu-24.04，`needs: [changes, debug, windows]`，`run=false` 時略過（不跟著 `mac_core`），逾時 5 分鐘）下載兩邊的 artifact，逐檔 `cmp`，數量必須是 6 對 6，任何一份不同就失敗。`debug` 與 `windows` 都成功時它一定會跑；其中一個失敗時它被略過，但整個 run 照樣失敗。
 
 其他 job 不受影響。
 
@@ -259,7 +259,7 @@ CI（`windows` job 最後幾步，§5.10）：
   - `r2_panic_marker_never_reaches_stdout_or_stderr`：子程序什麼都不先裝，直接呼叫正式的包裝（`guard::com`），在裡面 panic（訊息帶標記字串）。斷言包裝回 `E_FAIL`（panic 沒穿出去）、`GetErrorInfo` 回 `S_FALSE`（沒有掛上錯誤物件）、子程序的 stdout 與 stderr 都找不到標記；正向對照：另一個子程序用預設 hook、不經包裝 panic，標記必須出現在 stderr。
   - `r2_panic_marker_never_reaches_the_debug_output`：父程序以 `DEBUG_ONLY_THIS_PROCESS` 開子程序，收 `OUTPUT_DEBUG_STRING_EVENT`，斷言沒有標記；子程序先送一個 `R2CHILDRAN` 證明真的跑了；正向對照的子程序自己 `OutputDebugStringW(標記)`，父程序必須收到（UTF-8 與 UTF-16LE 兩種都找）。
   - `r2_candidate_text_never_reaches_stdout_stderr_or_the_debug_output`：子程序真的畫一次候選窗（標記字串當候選字），先斷言窗存在、可見、標題長度 0、`hide` 之後不可見；父程序在 stdout、stderr 與偵錯輸出（兩種編碼）裡都找不到標記。
-- macOS 與 Linux 上 `shanjie-tip` 只有純函式模組 `keys`、`candlayout`、`poll` 與計時檔的行格式（單元測試照跑）；`shanjie-host` 是空的 bin，照樣編得過，它的測試執行檔另外編進引擎模組（`engine`、`rerank`，沒有 Windows 的程式），所以語意校正在常駐程序的測試（`rerank_tests`，對真的核心與模型）在 macOS 的 `core` job 也跑。
+- macOS 與 Linux 上 `shanjie-tip` 只有純函式模組 `keys`、`candlayout`、`poll` 與計時檔的行格式（單元測試照跑）；`shanjie-host` 是空的 bin，照樣編得過，它的測試執行檔另外編進引擎模組（`engine`、`rerank`，沒有 Windows 的程式），所以語意校正在常駐程序的測試（`rerank_tests`，對真的核心與模型）在 Linux 的 `debug` job 也跑（release；本機 macOS 的 `make test-rust` 照跑）。
 
 VM 實測（常駐程序加上的步驟見 §5.11；Hyper-V、zh-TW Windows 11 乾淨檢查點；按鍵從主機送進 VM 主控台、用縮圖截圖、PowerShell Direct 讀狀態；每次跑從同一個檢查點還原）：
 
@@ -506,7 +506,7 @@ Windows 版的按鍵預設照這張表（核心的按鍵習慣 1，`docs/spec/ke
 ### 5.1 程式放哪裡
 
 - 五個 Windows 相關 crate，都是 workspace 成員：
-  - `windows/proto`（`shanjie-win-proto`）：線上格式（`PROTO = 5`）、HKCU 設定綱要與驗證（`settings.rs`）、兩種身分的名稱表（`ids.rs`，§6.1）。純 Rust、不分平台、不相依 `windows` crate，三個平台的 CI 都編、都測。
+  - `windows/proto`（`shanjie-win-proto`）：線上格式（`PROTO = 5`）、HKCU 設定綱要與驗證（`settings.rs`）、兩種身分的名稱表（`ids.rs`，§6.1）。純 Rust、不分平台、不相依 `windows` crate；CI 在 Linux（`debug`，debug 與 release）與 Windows 編、測，本機 macOS 的 `make test-rust` 也跑。
   - `windows/host`（`shanjie-host`，產出 `shanjie-host.exe`）：pipe 伺服器、引擎、擁有者切換、重排執行緒、HKCU 防 symlink 熱重載（`settings_reg.rs`）、記憶體內診斷緩衝（`diag.rs`）、計時檔。主程式、pipe 伺服器與登錄監視在 `cfg(windows)` 裡，macOS 與 Linux 上是空的 bin；引擎模組（`engine.rs`、`rerank.rs`）與 `diag.rs` 沒有 Windows 專屬程式（除了重排執行緒優先順序與程序映像名查詢），測試執行檔在每個平台都編它。相依 `shanjie_core`（§3.1 的改名寫法，放在 `cfg(windows)`；其他平台只列為測試用的相依）、`shanjie-win-proto`、`windows`／`windows-core` 0.62。只呼叫核心的 C ABI。
   - `windows/tip`：不相依核心，改相依 `shanjie-win-proto`。`client.rs`（連線、伺服器核對、逾時、斷路器、啟動常駐程序、`T_GET_CONFIG` 同步）取代 DLL 內的引擎；`tip.rs` 另實作 `ITfFunctionProvider` + `ITfFnConfigure::Show`；`pipeio.rs`、`token.rs` 與 `timing.rs` 兩端共用，常駐程序與設定程式以 `#[path]` 引入。
   - `windows/settings`（`shanjie-settings`，產出 `shanjie-settings.exe`）：獨立原生 Win32（ComCtl v6）6 頁設定程式（§7），只相依 `shanjie-win-proto`、`windows`／`windows-core` 0.62；macOS 與 Linux 上為空 bin（可攜單元測試仍編譯與執行）。
@@ -584,7 +584,7 @@ Windows 版的按鍵預設照這張表（核心的按鍵習慣 1，`docs/spec/ke
   - 候選清單在解碼時就拒絕超過 `CAND_MAX`（45）項（不先配置）。
   - 快照裡的 `Out` 客戶端另外核對（`snapshot_ok`）：通過 `out_ok`、`ran` 為真、不是 `core_error`、不是 `took_over`、`commit` 為空、`preedit` 非空、`candidate_selected == -1`（允許 `candidate_selected == -1` 的被動預測列）。
   - 客戶端另外核對（`out_ok`，所有加法先轉 `u64` 防溢位）：`seq` 等於送出的那一則；`ran` 為真；`cursor_utf16`、`english_run_utf16_start + english_run_utf16_len`、`active_span_utf16_start + active_span_utf16_len` 均不大於 `preedit` 長度；`commit`、`preedit` 不含 C0、C1 控制字元與落單代理字元；`candidate_vertical <= 2`、`candidate_columns ∈ {0, 1, 3, 9}`；候選為空時 `candidate_selected == -1`、`candidate_first == 0`、`candidate_total == 0`、`candidate_columns == 0`；候選非空時每項皆須通過 `cand_ok`（非空、≤ `CAND_MAX_UTF16`、無控制／落單代理／U+2028／U+2029／雙向控制字元），若為一般候選窗（`candidate_selected >= 0`）須滿足 `0 <= candidate_selected < len <= CAND_MAX`、`preedit` 非空、`candidate_first + len <= candidate_total`、`candidate_columns > 0`；若為被動預測列（`candidate_selected == -1` 且 `candidates` 非空）同樣每項檢查 `cand_ok` 並要求 `candidate_first + len <= candidate_total`。
-- 驗證：`shanjie-win-proto` 的單元測試與 fuzz 測試（PROTO 5 每個訊息往返、PROTO 4 ↔ 5 `Refuse { 1 }`、`T_PUSHED` 拒絕、`ClientConfig` 範圍與保留位元拒絕、`out_ok` 的 `u64` 溢位／被動預測列／空候選 `candidate_columns`／45 與 46 項邊界、`Page` 壞 `delta`、`Diag` 壞字元與超長、`settings.rs` 預設值／夾限／`AppProfiles` 上限與清洗），三個平台都跑。
+- 驗證：`shanjie-win-proto` 的單元測試與 fuzz 測試（PROTO 5 每個訊息往返、PROTO 4 ↔ 5 `Refuse { 1 }`、`T_PUSHED` 拒絕、`ClientConfig` 範圍與保留位元拒絕、`out_ok` 的 `u64` 溢位／被動預測列／空候選 `candidate_columns`／45 與 46 項邊界、`Page` 壞 `delta`、`Diag` 壞字元與超長、`settings.rs` 預設值／夾限／`AppProfiles` 上限與清洗）；CI 在 Linux 與 Windows 跑，本機 macOS 的 `make test-rust` 也跑。
 
 ### 5.4 通訊
 
@@ -673,7 +673,7 @@ Windows 版的按鍵預設照這張表（核心的按鍵習慣 1，`docs/spec/ke
 
 - `windows` job：建 `shanjie-tip`、`shanjie-host`、`shanjie-settings`（各自先帶 `timing`、再不帶，檢查的是不帶的那一份），`dumpbin /dependents` 與 `dumpbin /imports` 核對三個二進位檔都沒有 C 執行階段的匯入、都沒有 delay-load 匯入、DLL 的匯入表列得到 `d2d1.dll` 與 `dwrite.dll`，`dumpbin /exports` 核對 DLL 沒有 `shanjie_` 開頭的匯出（另核對 `DllGetClassObject` 在），`cargo tree -p shanjie-tip` 沒有 `core`，印出大小；跑四個 crate 的測試（線上格式與設定綱要、客戶端的模擬等級與「問」與 `config_gen` 刷新、問重排的規則、對真的伺服器與引擎的兩條連線／限流／PROTO 4 拒絕／`T_GET_DIAG` 權限拒絕／HKCU `REG_LINK` 拒絕、常駐程序的語意校正與熱重載／並發切換、設定程式的防 symlink 寫入／`server_ok`／診斷剪貼簿隱私排除、以及 DLL／常駐程序／設定程式的 R2 行為測試）。
 - `windows-msi` job：正式版身分的測試（含 `shanjie-settings`）、MSI 的建置與核對（§6.9）。
-- Linux `debug` job 跑 `shanjie-win-proto` 的測試；macOS 的 `core (share)` job 跑五個 Windows crate 的測試（`cfg(windows)` 以外的部分），含 `shanjie-tip` 與 `shanjie-settings` 的可攜測試，以及 `shanjie-host` 的引擎與診斷模組測試（`rerank`、`rerank_tests`、`diag`，對真的核心）。
+- Linux `debug` job 跑 `shanjie-win-proto` 的測試（debug），並用 release 跑五個 Windows crate 的測試（`cfg(windows)` 以外的部分），含 `shanjie-tip` 與 `shanjie-settings` 的可攜測試，以及 `shanjie-host` 的引擎與診斷模組測試（`rerank`、`rerank_tests`、`diag`，對真的核心）；macOS 的 CI 不跑它們（2026-12 以前在 `core (share)`，`docs/spec/release-and-ci.md` §3.2）。
 
 ### 5.11 驗證方式
 
@@ -884,7 +884,7 @@ Rust、`cdylib`、靜態 CRT，三個匯出函式（`windows/installer-ca`）：
 | `DeleteSettings` | 刪 `HKCU\Software\Shanjie` | 沒有 |
 
 - 每個匯出函式都包 `catch_unwind`，panic hook 在第一次進入時裝（什麼都不印；DLL 沒有 `DllMain`）。`KillHost`、`DeleteSettings` 出錯時記進 MSI 的 log、回成功，不讓解除安裝因為它們失敗；代價是設定可能沒刪掉而使用者不知道。log 只有固定的 ASCII 字與數字。
-- **本機驗證**：這個 crate 是 workspace 成員，在 macOS 與 Linux 上編成空的（和 `shanjie-host` 同一個做法），純規則（對話框的回答、路徑比較、設定機碼的層）的測試各平台都跑；`windows-msi` job 另跑 Windows 的那一份。
+- **本機驗證**：這個 crate 是 workspace 成員，在 macOS 與 Linux 上編成空的（和 `shanjie-host` 同一個做法），純規則（對話框的回答、路徑比較、設定機碼的層）的測試在 CI 的 Linux `debug` job 跑（本機 macOS 的 `make test-rust` 也跑）；`windows-msi` job 另跑 Windows 的那一份。
 - **`AskKeep`**：
   - 用 TaskDialog（系統原生，`TaskDialogIndirect`）：標題「善解」、主要說明「要解除安裝善解嗎？」、內文「開著的 App 如果還在用善解，要等那些 App 重新開啟之後，善解才會完全移除。」、一個勾「保留設定」（預設勾著）、兩個按鈕「解除安裝」「取消」。只有固定文字，沒有連結、展開區、說明按鈕、輸入框，不呼叫 `ShellExecute`，沒有擁有者視窗。基本介面不顯示 Windows Installer 的對話框，所以不能用它們；之後有兩個勾時 TaskDialog 不夠（只有一個勾），要換成自己做、接近原生的視窗，這一版不做。
   - comctl32 第 6 版：DLL 帶自己的 manifest（資源 2，`build.rs` 嵌入），呼叫前建並啟用自己的啟用內容，從那個內容取 `TaskDialogIndirect`，呼叫後停用；這是唯一的執行時載入。量到：這樣成立，`hr=0`，comctl32 從 WinSxS 的第 6 版載入，勾的值帶到延後動作。
@@ -900,7 +900,7 @@ Rust、`cdylib`、靜態 CRT，三個匯出函式（`windows/installer-ca`）：
 - 建置在一支腳本 `scripts/windows/build-msi.ps1`（CI 與之後的發版 workflow 都呼叫；它與 `check-msi.ps1` 存成 UTF-8 加 BOM、用 pwsh 7 跑），兩個階段，中間留給簽章：
   - `binaries -Out <資料夾> [-Timing]`：一次 cargo 呼叫以 `release-ids` 建 `shanjie-tip`、`shanjie-host`、`shanjie-settings`、`shanjie-installer-ca`（`-Timing` 多開 `timing`，只用來看標記符號，不做套件），放在自己的 `--target-dir`，把四個檔複製成 `shanjie_tip.dll`、`shanjie-host.exe`、`shanjie-settings.exe`、`installer-ca.dll`。`SHANJIE_BUILD_ID`（呼叫端設）是 `shanjie-win-proto` 的 `BUILD_HASH`（§5.3）的來源，所以另一個值會產出位元組不同的 DLL 與 exe。另外用 repo 自己的 target 資料夾編評測 CLI（`shanjie-eval`，不進套件），從 `data\lexicon` 建 `<資料夾>\bin\lexicon-core.sjlx`（和 `SHANJIE_BUILD_ID` 無關，兩次建出的位元組相同）；`msi` 階段缺它就失敗。
   - `msi -Bin <資料夾> -Out <檔> [-Variant A|T]`：印出並斷言 WiX 的版本（runner 內建的 WiX 3，至少 3.14.1），寫出產生的檔（署名檔），跑 `candle` 與 `light`（傳入 `-sice:ICE43 -sice:ICE57`，未帶 `-SkipValidation` 時拒絕任何非 `ICE61` 的 `ICE\d+` 警告）。
-- CI 的 `windows-msi` job（windows-2025，`needs: changes`，略過條件同 `core`，逾時 45 分鐘，用 pwsh；先裝規定版本的 Rust）依序：下載並核對模型；以 `release-ids` 跑 `shanjie-win-proto`、`shanjie-host`、`shanjie-tip`、`shanjie-settings`、`shanjie-installer-ca` 的測試；建 A 與 C 的 DLL 與 exe（C 另一個 `--target-dir`、另一個 `SHANJIE_BUILD_ID`）；**簽章步驟（空的、有名字：只印「not signed in CI」，之後在這裡簽 `shanjie_tip.dll`、`shanjie-host.exe`、`shanjie-settings.exe`、`installer-ca.dll`）**；建三份 MSI；**簽章步驟（簽 MSI）**；核對 A；核對十二份改壞的複本與 T；帶 `timing` 的建置；A 的 SHA-256；上傳 artifact（保留 7 天）。憑證之後只放發版 workflow 的受保護環境，不進 `pull_request` 的 CI。
+- CI 的 `windows-msi` job（windows-2025，`needs: changes`，`run=false` 時略過，逾時 45 分鐘，用 pwsh；先裝規定版本的 Rust）依序：下載並核對模型；以 `release-ids` 跑 `shanjie-win-proto`、`shanjie-host`、`shanjie-tip`、`shanjie-settings`、`shanjie-installer-ca` 的測試；建 A 與 C 的 DLL 與 exe（C 另一個 `--target-dir`、另一個 `SHANJIE_BUILD_ID`）；**簽章步驟（空的、有名字：只印「not signed in CI」，之後在這裡簽 `shanjie_tip.dll`、`shanjie-host.exe`、`shanjie-settings.exe`、`installer-ca.dll`）**；建三份 MSI；**簽章步驟（簽 MSI）**；核對 A；核對十二份改壞的複本與 T；帶 `timing` 的建置；A 的 SHA-256；上傳 artifact（保留 7 天）。憑證之後只放發版 workflow 的受保護環境，不進 `pull_request` 的 CI。
   - **A**：要出貨的那一份，版號 `0.0.<run_number>`，檔名 `bopomola-<版號>-x64.msi`。
   - **T**：只給 VM 驗收用，版號同 A，多一個延後動作 `TestFail`（`WIXFAILWHENDEFERRED=1` 時啟動一個不存在的檔案而失敗，排在 `DeleteSettings` 之前），檔名 `…-x64-test-fail.msi`。
   - **C**：只給 VM 驗收用，版號 `0.0.<run_number+1>`，DLL 與 exe 另建一次，位元組與 A 不同（job 印出兩組 SHA-256 並斷言不同），檔名 `…-x64-test-upgrade.msi`。
