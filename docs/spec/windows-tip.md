@@ -20,11 +20,11 @@
 ### 1.2 現況
 
 - 核心與它全部的測試在 Windows 上編得過、測得過，評測 CLI 的逐列結果和 Linux 逐位元組相同。
-- TSF 文字服務可在測試 VM 的記事本與「執行」對話框打出一句注音並送出，送出的字和 Mac 上 `shanjie-replay --packs acg,it`（Windows 版的詞包，見 §3.4）用同一串鍵解出的字逐字相同。
+- TSF 文字服務可在測試 VM 的記事本與「執行」對話框打出一句注音並送出，送出的字和 Mac 上 `shanjie-replay`（完整五詞包見 §3.4；早先驗收時僅帶 `acg,it`）用同一串鍵解出的字逐字相同。
 - 模型只在常駐程序裡載一份；DLL 每按一鍵經 named pipe 同步問常駐程序（§5）。
 - 語意校正預設開（標準強度，會意只看組字區裡的字，沒有前文）：按鍵先顯示 n-gram 的字，重排在常駐程序的背景執行緒算，DLL 用計時器來問、算完就換上（§5.2、§5.4）。選字和 Mac 開語意校正、沒有前文時相同；開關與強度可在設定程式調整並熱套用。
 - 組字中按空白鍵或 ↓ 開出直排候選窗（每頁 9 列、編號 1–9），數字鍵、Enter 選字，Esc 關窗；窗在 DLL 裡畫，所以開始功能表與 Windows 搜尋也看得到（§3.15）。
-- 有設定程式（`shanjie-settings.exe`，6 頁原生 Win32 ComCtl v6，§7），由 MSI 於每機開始功能表建立唯一一份捷徑（`%ProgramData%\Microsoft\Windows\Start Menu\Programs\善解輸入法設定.lnk`，§6.2），並實作 `ITfFnConfigure::Show` 供標準 TSF COM 呼叫端啟動（Windows 11 現代「設定」`SettingsHandlers_Language.dll` 實測寫死微軟內建輸入法 CLSID、不查詢第三方 `IID_ITfFnConfigure`，見 §3.5 與 §7）；常駐程序監視 HKCU 熱重載，其中 `KeyScheme`（預設 1 微軟注音，0 改回 Mac 版規則）、`DemoteSensitive`、`Rerank`、`RerankLevel`、`Packs`（遮罩 `0x5`＝ACG｜IT）即時生效，其餘欄位先保存於 HKCU 供後續階段啟用。中英切換不做（§3.14）。
+- 有設定程式（`shanjie-settings.exe`，6 頁原生 Win32 ComCtl v6，§7），由 MSI 於每機開始功能表建立唯一一份捷徑（`%ProgramData%\Microsoft\Windows\Start Menu\Programs\善解輸入法設定.lnk`，§6.2），並實作 `ITfFnConfigure::Show` 供標準 TSF COM 呼叫端啟動（Windows 11 現代「設定」`SettingsHandlers_Language.dll` 實測寫死微軟內建輸入法 CLSID、不查詢第三方 `IID_ITfFnConfigure`，見 §3.5 與 §7）；常駐程序監視 HKCU 熱重載，其中 `KeyScheme`（預設 1 微軟注音，0 改回 Mac 版規則）、`DemoteSensitive`、`Rerank`、`RerankLevel`、`Packs`（遮罩 `0x1F`，預設 `29`＝ACG｜IT｜迷因｜美妝，經典台詞預設關）即時生效，其餘欄位先保存於 HKCU 供後續階段啟用。中英切換不做（§3.14）。
 - 有安裝程式：一份每台機器安裝的 MSI，裝正式版身分（含 `shanjie-settings.exe` 與唯一一份每機開始功能表捷徑），和開發版身分可以並存（§6）。真的 MSI 在測試 VM 驗收過大部分的路（§6 寫「真的 MSI」「測試 VM」的那些）；標「推論」與「待驗收」的還沒在真的 MSI 上量過。
 - 沒有預測列、候選窗的底部列與滑鼠操作、學習檔、自動更新與簽章（§3.14）。
 
@@ -156,8 +156,8 @@ Linux `debug` job 在既有步驟之後加三步：
 ### 3.4 引擎：在常駐程序裡
 
 - 引擎只在常駐程序裡、只有一個（§5）。DLL 不載入任何模型。
-- 常駐程序先建好 pipe 再載模型（§5.2）。啟動時以 `shanjie_engine_new_packs` 建初始引擎並載入全部模型，接著呼叫 `shanjie_engine_share` 抽出共用只讀資產 handle（`ShanjieShared`，由單一設定監視執行緒持有）；日後詞包熱重載時在鎖外以 `shanjie_engine_new_shared(<shared>, layout 0, <data>\packs, packs & 0x5)` 重建引擎，不必重複載入模型檔。W1 階段的引擎設定邊界：
-  1. **已接入熱生效**：`set_key_scheme`（`KeyScheme`，0 或 1，預設 1）、`set_demote`（`DemoteSensitive`，預設 1）、`set_rerank`（`Rerank`，預設 1）、`set_rerank_level`（`RerankLevel`，0..=2，預設 1）、詞包遮罩 `packs & 0x5`（`SHANJIE_PACK_ACG | SHANJIE_PACK_IT`，預設皆開）；
+- 常駐程序先建好 pipe 再載模型（§5.2）。啟動時以 `shanjie_engine_new_packs` 建初始引擎並載入全部模型，接著呼叫 `shanjie_engine_share` 抽出共用只讀資產 handle（`ShanjieShared`，由單一設定監視執行緒持有）；日後詞包熱重載時在鎖外以 `shanjie_engine_new_shared(<shared>, layout 0, <data>\packs, packs & 0x1F)` 重建引擎，不必重複載入模型檔。目前引擎設定邊界：
+  1. **已接入熱生效**：`set_key_scheme`（`KeyScheme`，0 或 1，預設 1）、`set_demote`（`DemoteSensitive`，預設 1）、`set_rerank`（`Rerank`，預設 1）、`set_rerank_level`（`RerankLevel`，0..=2，預設 1）、完整五詞包遮罩 `packs & 0x1F`（`SHANJIE_PACK_ACG` (`1`)、`SHANJIE_PACK_QUOTES` (`2`)、`SHANJIE_PACK_IT` (`4`)、`SHANJIE_PACK_MEME` (`8`)、`SHANJIE_PACK_BEAUTY` (`16`)；預設遮罩 `29` = `1|4|8|16`，動漫、資訊、迷因與美妝預設開，經典台詞預設關，與 Mac 一致）；
   2. **先存於 HKCU、W1 固定於引擎**：`layout = 0`（標準注音）、`set_prediction(0)`、`set_abbreviation(0)`、`set_english(0)`、`set_candidate_vertical(1)`（候選窗一律直排，§3.15）、`set_learning(0)`、`profile = 0`（聊天）、不呼叫 `set_fuzzy`、`set_tone3_sandhi`、`set_punct_layout`、`set_half_punct`、`set_left_context`、`learning_open`。各 setter 回傳的快照立刻釋放。
 - **按鍵習慣與設定熱重載**：設定存在 `HKCU\<這個建置的設定機碼>`（開發版 `Software\shanjie-dev`、正式版 `Software\Shanjie`，路徑取自名稱表 `ids.rs`，§6.1）。常駐程序啟動時以防 symlink 方式讀入一次（§5.2），`engine::load_with_settings` 本身不讀登錄，所以測試不受跑測試那台機器的登錄影響。背景監視執行緒偵測 HKCU 變更後即時套用：只需 setter 的欄位直接更新目前引擎與待換引擎（`pending_eng`）；需重建引擎的詞包變更在鎖外以 `shanjie_engine_new_shared` 建好新引擎後，空閒時立即切換，組字進行中則暫存於 `pending_eng` 並在組字結束／釋放／斷線時切換，舊引擎一律在引擎鎖外釋放。DLL 只從 `Welcome` 與 `T_CONFIG` 得知 `ClientConfig`（含 `key_scheme`），不讀登錄（§3.6、§5.3）。
 - 中英混打關，所以數字層（`digits.tsv`）也不開；`1`、`0` 鍵照注音處理，與 replay 相同。
@@ -516,7 +516,7 @@ Windows 版的按鍵預設照這張表（核心的按鍵習慣 1，`docs/spec/ke
 - **HKCU 設定讀取與背景熱重載**（`windows/host/src/settings_reg.rs`、`windows/proto/src/settings.rs`）：
   - 載模型之前以防 symlink 方式讀一次 `HKCU\<這個建置的設定機碼>`（開發版身分 `Software\shanjie-dev`、正式版身分 `Software\Shanjie`，路徑取自名稱表 `ids.rs`，§6.1）。流程使用 `RegOpenCurrentUser` 開啟使用者 hive，再逐層以 `REG_OPTION_OPEN_LINK` 開啟機碼（不跟隨 `REG_LINK`），開啟後查 `SymbolicLinkValue` 確認型別不是 `REG_LINK`；任一層為連結就立即拒絕並退回預設值。所有 `REG_DWORD` 值在 `Settings::from_lookup` 依契約範圍夾限或退回預設值，`AppProfiles` 子機碼上限 256 筆且檔名只接受 ASCII `[A-Za-z0-9._-]`（1..=128）。事件 71、76（§5.8）仍記啟動時讀到的 `KeyScheme` 與 `Rerank` 來源。
   - **監視執行緒**：`install()` 之後啟動背景監視執行緒，獨立持有 `ShanjieShared` handle（`SharedHandle`）。設定機碼存在時，**先**呼叫 `RegNotifyChangeKeyValue(bWatchSubtree = true, REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET)` 掛上事件再讀值（避免漏通知）；機碼不存在時絕不建立機碼，改以非遞迴（`bWatchSubtree = false`, `REG_NOTIFY_CHANGE_NAME`）監視 `HKCU\Software`，待設定機碼出現再切換監視；收到 `ERROR_KEY_DELETED` 時關閉 handle、以預設值熱套用並回到監視 `HKCU\Software`。
-  - **防抖、差異與重建**：變更通知做 200 ms 去抖動（debounce）並與上次套用的 `Settings` 做差異比對：無實質差異不做任何引擎操作；只影響 `DiagLog` 時清緩衝並遞增 `clear_gen`；只影響 W1 setter（`KeyScheme`、`DemoteSensitive`、`Rerank`、`RerankLevel`）時在 `SHARED` 鎖內即時更新目前引擎與待換引擎（`pending_eng`），並於 `Rerank 0 -> 1` 時以 `Once` 懶啟動重排執行緒；若影響 W1 詞包（`Packs & 0x5`），則套用 500 ms 重建冷卻時間（`REBUILD_COOLDOWN`），在 `SHARED` 鎖外以 `shanjie_engine_new_shared` 重建引擎：成功時空閒立即切換，組字中則暫存於 `pending_eng` 等空閒邊界（`release`、`drop_connection`、組字結束、核心錯誤重設）切換，被換下的舊引擎一律在 `SHARED` 鎖外釋放；重建失敗（例如詞包檔損毀／無法讀取）時保留原本正常運作的引擎。遭遇非預期錯誤時休眠 500 ms 退避（不忙等）。
+  - **防抖、差異與重建**：變更通知做 200 ms 去抖動（debounce）並與上次套用的 `Settings` 做差異比對：無實質差異不做任何引擎操作；只影響 `DiagLog` 時清緩衝並遞增 `clear_gen`；只影響 W1 setter（`KeyScheme`、`DemoteSensitive`、`Rerank`、`RerankLevel`）時在 `SHARED` 鎖內即時更新目前引擎與待換引擎（`pending_eng`），並於 `Rerank 0 -> 1` 時以 `Once` 懶啟動重排執行緒；若影響詞包（`Packs & 0x1F`），則套用 500 ms 重建冷卻時間（`REBUILD_COOLDOWN`），在 `SHARED` 鎖外以 `shanjie_engine_new_shared` 重建引擎：成功時空閒立即切換，組字中則暫存於 `pending_eng` 並在組字結束／釋放／斷線時切換，被換下的舊引擎一律在 `SHARED` 鎖外釋放；重建失敗（例如詞包檔損毀／無法讀取）時保留原本正常運作的引擎並維持原五詞包狀態。遭遇非預期錯誤時休眠 500 ms 退避（不忙等）。
   - **無 UAF 的 `catch_up` 與 `key`**：`catch_up()` 與 `key()` 在 `Enter` 等候重排期間放開 `SHARED` 鎖時，絕不跨鎖保存裸 `*mut ShanjieEngine`；重拿 `SHARED` 鎖後先核對 `owner` 與引擎世代號 `eng_gen` 均未變更，再重新讀取 `g.eng`。
   - **記憶體內診斷緩衝**（`windows/host/src/diag.rs`）：常駐程序內維護兩個固定上限的環形緩衝區（`SHIFT_CAP = 200`、`OTHER_CAP = 800`），完全不寫磁碟、不 derive `Debug`。只記錄主機端可驗證的純事件（切換焦點 App 的主機查詢基底檔名、設定熱重載差異、日後的 Shift 偵錯事件），絕不記錄任何按鍵、組字、候選字、送出文字或 `Hello.app_id`。切換 `DiagLog` 任一方向（1→0 或 0→1）立即清空兩個緩衝區並遞增 `clear_gen`。
   - 信任邊界：寫得進 `HKCU\Software` 的只有同一個使用者的 Medium 以上程序，它們本來就能影響常駐程序（§5.5 第 1、5 點已接受），加上防 `REG_LINK` 檢查，避免透過登錄符號連結導向其他機碼。
@@ -739,14 +739,14 @@ Windows 版的按鍵預設照這張表（核心的按鍵習慣 1，`docs/spec/ke
   |---|---|
   | 根 | `shanjie_tip.dll`、`shanjie-host.exe`、`shanjie-settings.exe`、`LICENSE` |
   | `data\lexicon\` | `mcbpmf-data.txt`、`overlay-add.tsv`、`sandhi-add.tsv`、`names-add.tsv`、`lexicon-core.sjlx`、`demote.tsv`、`variant-order.tsv`、`std-exempt.tsv`、`rerank-protect.tsv`、`word-boost.tsv`、`digits.tsv`、`mixed-words.tsv` |
-  | `data\packs\` | `acg-add.tsv`、`acg-sources.tsv`、`acg.json`、`it-add.tsv`、`it-sources.tsv`、`it.json` |
+  | `data\packs\` | `acg-add.tsv`、`acg-sources.tsv`、`acg.json`、`quotes-add.tsv`、`quotes.json`、`it-add.tsv`、`it-sources.tsv`、`it.json`、`meme-add.tsv`、`meme-sources.tsv`、`meme.json`、`beauty-add.tsv`、`beauty-sources.tsv`、`beauty.json` |
   | `data\lm\` | `data/models.tsv` 列的全部 7 個：`bigram.sjlm`、`classes.sjc`、`kn.sjkn`、`trigram.sjt3`、`trigram-chat.sjt3`、`tinylm.sjtl`、`colloquial.sjlm` |
   | `LICENSES\` | `McBopomofo-MIT.txt`、`data.md`、`name-suggestion-index-BSD-3-Clause.txt`、`colloquial-attribution.tsv`、`MOE-dict-revised-terms.txt`、`MOE-dict-concised-terms.txt`、`CC-BY-SA-4.0-attribution.txt` |
 
-  - 和 Mac 版 `scripts/build-app.sh` 的差別：沒有美妝與台詞詞包（§3.4：Windows 版只帶 `acg`、`it`）、沒有 `english.tsv`（「英文或注音」比較用的計數表：Windows 的常駐程序把英文直打關著，§3.4，那項比較不會跑）、沒有 Sparkle 的授權檔、沒有 `models.tsv`；`LICENSE` 在根而不在 `LICENSES\`。模型和 Mac 版一樣是全部 7 個：常駐程序載入 `bigram.sjlm` 時連旁邊的辨類、承接與兩個 trigram 表一起載，少了 `classes.sjc` 會載入失敗，少了其他的那一項會默默關掉，解碼結果就和量過的不同（§3.4）。`mixed-words.tsv` 核心有就讀。
+  - 和 Mac 版 `scripts/build-app.sh` 的差別：五個詞包完整與 Mac 版一致；沒有 `english.tsv`（「英文或注音」比較用的計數表：Windows 的常駐程序把英文直打關著，§3.4，那項比較不會跑）、沒有 Sparkle 的授權檔、沒有 `models.tsv`；`LICENSE` 在根而不在 `LICENSES\`。模型和 Mac 版一樣是全部 7 個：常駐程序載入 `bigram.sjlm` 時連旁邊的辨類、承接與兩個 trigram 表一起載，少了 `classes.sjc` 會載入失敗，少了其他的那一項會默默關掉，解碼結果就和量過的不同（§3.4）。`mixed-words.tsv` 核心有就讀。
   - 模型與 `colloquial-attribution.tsv` 的 SHA-256 要符合 `data/*.sha256`（`check-msi.ps1` 核對）。
   - `lexicon-core.sjlx`（主詞庫的預編譯檔，`docs/spec/lexicon-binary.md`）不進版控：`build-msi.ps1 binaries` 另外用 repo 自己的 target 資料夾編評測 CLI `shanjie-eval`，從 `data\lexicon` 建到 `<dir>\bin\lexicon-core.sjlx`（資料，不簽章），`shanjie.wxs` 從那裡裝到 `data\lexicon\`；`check-msi.ps1` 用同一個評測 CLI 從 `data\lexicon` 重建一次，SHA-256 不同就失敗。常駐程序的核心有這個檔就唯讀映射它（Windows 在映射期間不讓人刪除或覆蓋它，升級前先停常駐程序，和模型檔相同）。
-  - `CC-BY-SA-4.0-attribution.txt` 是建置時產生的（`build-msi.ps1`）：內容是 `scripts/build-app.sh` 寫同名檔的那一段，拿掉 Windows 版不帶的迷因詞包（第一段的三個檔名與 `packs/meme-add.tsv` 那一段）與 `english.tsv`（第一段的檔名；每一處都要剛好找到一次，否則建置失敗），在「Details: data.md.」那一行後面多一段，點名靜態連結進來的 Rust 套件（`windows`、`windows-core`、`windows-sys` 與它們用到的其他 `windows-*` 套件、標準函式庫，MIT 或 Apache-2.0），最後接 name-suggestion-index 的聲明全文；文字裡出現 Sparkle 就失敗。`check-msi.ps1` 只解析第一段（到「are licensed」為止）的檔名，必須剛好是這 19 個（`check-msi.ps1` 寫死的清單，`build-app.sh` 那一段列的去掉迷因詞包的三個與 `english.tsv`）。`LICENSES/data.md` 兩個平台共用。
+  - `CC-BY-SA-4.0-attribution.txt` 是建置時產生的（`build-msi.ps1`）：內容是 `scripts/build-app.sh` 寫同名檔的那一段，保留迷因詞包（第一段的三個檔名與 `packs/meme-add.tsv:` 署名段落），只拿掉 Windows 版未帶的 `english.tsv`（第一段的檔名；須剛好找到一次，否則建置失敗），在「Details: data.md.」那一行後面多一段，點名靜態連結進來的 Rust 套件（`windows`、`windows-core`、`windows-sys` 與它們用到的其他 `windows-*` 套件、標準函式庫，MIT 或 Apache-2.0），最後接 name-suggestion-index 的聲明全文；文字裡出現 Sparkle 就失敗。`check-msi.ps1` 解析第一段（到「are licensed」為止）的檔名，必須剛好是這 22 個（`check-msi.ps1` 寫死的清單，`build-app.sh` 那一段列的去掉 `english.tsv`），並檢查內文含 `packs/meme-add.tsv:` 署名段落（含 Fandom 迷因 Wiki、PTT 鄉民百科與 Wikipedia 署名）。`LICENSES/data.md` 兩個平台共用。
 - **安裝位置不能改、只有系統管理員能寫**：安裝資料夾的目錄 Id 含小寫字母（私有屬性，命令列改不到），介面沒有「瀏覽」；帶安裝資料夾的目錄 Id、`TARGETDIR`、`ProgramFiles64Folder` 這類屬性也不改位置（真的 MSI，測試 VM 驗收符合，I1）。資料夾繼承 Program Files 的 ACL，安裝程式不改 ACL；只有系統管理員能寫（真的 MSI，測試 VM 驗收符合，I1）。已知限制：資料夾在安裝前就存在時，安裝程式不重設它的 ACL；只有系統管理員能預先建它。
 - **介面**：WiX 內建的歡迎、確認、進度、完成與維護歡迎頁，加兩頁自己的：「修復或移除」（只有「修復」「移除」，沒有「變更」：沒有功能可選）與「要保留什麼」（一個勾，§6.7）。不引用 `WixUI_Common`（它帶進來的自訂動作與 DLL 不能出現在套件裡），頁面用到的點陣圖與圖示是 WixUIExtension 內建的（WiX 的頁面自己會帶進來；套件自己定義會和它們重複，連結失敗）。沒有授權頁、選資料夾頁、功能樹、`MsiRMFilesInUse`（重新啟動管理員關著，用不到）。有 WiX 的 `FilesInUse` 頁（§6.5）。
   - 連結時僅針對每機開始功能表捷徑精準傳入 `-sice:ICE43 -sice:ICE57`（原因：WiX 3.14 `darice.cub` 不分 per-machine／per-user 一律將 `ProgramMenuFolder` 歸類為使用者目錄，使得 `InstallScope="perMachine"` 且零 HKCU 登錄列之非通告捷徑觸發 `LGHT0204: ICE43` 與 `ICE57`），出貨建置絕不使用 `-sval` 或擴大 `-sice:` 清單，並由 `check-msi.ps1` 的封閉世界白名單完整承接覆蓋面（§6.9）。其餘所有 ICE 驗證照跑，僅允許同版號升級的 `ICE61` 警告；`build-msi.ps1` 在未帶 `-SkipValidation` 時，若 `light` 輸出任何非 `ICE61` 的 `ICE\d+` 警告（含 `ICE63`/`ICE64`/`ICE69`/`ICE91`）即失敗。
@@ -899,7 +899,7 @@ Rust、`cdylib`、靜態 CRT，三個匯出函式（`windows/installer-ca`）：
   - **C**：只給 VM 驗收用，版號 `0.0.<run_number+1>`，DLL 與 exe 另建一次，位元組與 A 不同（job 印出兩組 SHA-256 並斷言不同），檔名 `…-x64-test-upgrade.msi`。
   - artifact `windows-msi`：三份 MSI 與 A 的 SHA-256 檔。
 - **`check-msi.ps1`**（對象是建好的 A）：用 WiX 的 `dark.exe` 反組譯成 `.wxs` 並解出檔案（`-x`），讀那份 XML，再用 `dumpbin` 看解出來的檔；每一列讀到的都印出來，任何一條不符就失敗，失敗的行以 `FAIL [<區域>]` 開頭。（量到：用 Windows Installer 的 COM 讀欄位，pwsh 7 丟 `DISP_E_TYPEMISMATCH`、Windows PowerShell 5.1 讀回空字串，所以改讀反組譯的結果。）核對的是：
-  - 檔案清單與 §6.2 的表完全相同（含 `shanjie-settings.exe`）；模型與 `colloquial-attribution.tsv` 的雜湊符合 `data/*.sha256`；署名檔第一段的檔名剛好是 `build-app.sh` 那一段列的那些、去掉迷因詞包的三個與 `english.tsv`。
+  - 檔案清單與 §6.2 的表完全相同（含 `shanjie-settings.exe` 與全部 14 個詞包檔）；模型與 `colloquial-attribution.tsv` 的雜湊符合 `data/*.sha256`；署名檔第一段的檔名剛好是 `build-app.sh` 那一段列的那些去掉 `english.tsv`（22 個），且內文保留 `packs/meme-add.tsv:` 署名段落（含 Fandom 迷因 Wiki／PTT 鄉民百科／Wikipedia 署名）。
   - DLL、`shanjie-host.exe` 與 `shanjie-settings.exe` 沒有 C 執行階段的匯入，且都沒有 delay-load 匯入；兩個 exe 都是視窗子系統（`dumpbin /headers`）；`SjMarkTiming` 不存在、`SjMarkReleaseIds` 在三個二進位檔都存在；`shanjie-settings.exe` 以 Win32 `LoadLibraryExW(LOAD_LIBRARY_AS_DATAFILE)` 與 `FindResourceW(RT_MANIFEST = 24, ID = 1)` 讀出內嵌 manifest XML，驗證 `requestedExecutionLevel level="asInvoker" uiAccess="false"` 與 ComCtl v6（`6.0.0.0`）相依。
   - `installer-ca.dll` 是 Binary 表裡唯一的 DLL；靜態匯入在 §6.8 的名單內、沒有 delay-load；三個匯出都在。
   - 自訂動作：Id、種類、命令列或匯出名、執行方式（立即、延後、rollback、模擬、`TerminalServerAware`、不等待）、失敗時、排的位置與條件，逐列等於 §6.6 的表；沒有表以外的自訂動作；從對話框觸發的動作剛好一個（`ExitDialog`、`Finish`、`DoAction`、`StartHost`、條件 `NOT Installed`）；`InstallUISequence` 等其他序列沒有自訂動作。
@@ -940,7 +940,7 @@ Rust、`cdylib`、靜態 CRT，三個匯出函式（`windows/installer-ca`）：
   - 視窗標題依身分為「善解輸入法設定」或「善解輸入法（開發版）設定」，左側導覽清單配右側捲動內容頁，支援 Per-Monitor DPI 縮放與 Windows 深色模式標題列（`DWMWA_USE_IMMERSIVE_DARK_MODE`）。
   - 六個分頁：
     1. **一般**：按鍵習慣（Mac／微軟注音）、鍵盤排列（標準／倚天）、標點排列（蘋果／小麥）、半形標點與 27 位元項目清單（附重設預設符號）、聊天／書面切換方式與個別設定的 App 清單（上限 256 筆，可移除）；
-    2. **選字**：即時預測（瀏覽器首字、可省略韻母）、中英混打與子選項、單按 Shift 切換與左右側、中英自動空白、降權敏感詞、語意校正開關與強度（保守／標準／積極）、五個詞包勾選、模糊輸入（6 項）與變調／口語讀音；
+    2. **選字**：即時預測（瀏覽器首字、可省略韻母）、中英混打與子選項、單按 Shift 切換與左右側、中英自動空白、降權敏感詞、語意校正開關與強度（保守／標準／積極）、五個詞包勾選（其中「動漫與遊戲詞」下方以灰字顯示「資料更新至 YYYY-MM-DD（維基百科）」，由 `shanjie-settings.exe` 的 `GetModuleFileNameW` 定位 `<install_dir>\data\packs\acg.json`、限讀 ≤ 64 KiB 並嚴格驗證 `latest_source_revision` 為 ISO-8601 UTC 時間戳記；即使未勾選亦顯示，讀不到、超限或格式異常則隱藏）、模糊輸入（6 項）與變調／口語讀音；
     3. **外觀**：候選窗方向（橫排／直排）；
     4. **選字記憶**：顯示學習狀態與「清除選字記憶…」按鈕（以原生 `TaskDialog` 二次確認後送 `T_CLEAR_LEARNING`）；
     5. **診斷**：記憶體內診斷紀錄開關（`DiagLog`）與「複製診斷紀錄…」按鈕（開啟預覽視窗，`diag_ui.rs`）；

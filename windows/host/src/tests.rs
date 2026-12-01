@@ -1099,3 +1099,56 @@ fn settings_app_connection_does_not_pollute_diag_and_empty_stays_true() {
     let (_, empty2, text2) = diag::export();
     check(!empty2 && !text2.is_empty(), "non-settings client Hello records app_switch");
 }
+
+/// WIN-W6 §3.1: over the real pipe server, default mask `29` has `meme` and `beauty` on and `quotes` off,
+/// and `ReloadDriver` hot-reloads `quotes` on and back off through `ShanjieShared`.
+#[test]
+fn pipe_server_default_mask_29_and_quotes_hot_reload() {
+    use crate::settings_reg::ReloadDriver;
+    use crate::testkit::{restore_test_baseline, Direct};
+    use shanjie_win_proto::settings::Settings;
+
+    const MEME_KEYS: &str = "d k 3 u 3 n k 4 n k 4"; // 可以色色
+    const BEAUTY_KEYS: &str = "a o 6 h 9 3 e l space"; // 眉彩膏
+    const QUOTES_KEYS: &str = "a 8 3 2 j / space a o 6"; // 馬冬梅
+
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    installed();
+    quiet();
+    restore_test_baseline();
+
+    let root = crate::testkit::repo_root();
+    let src = Direct::with(0, true);
+    // SAFETY: live engine exclusive to this thread.
+    let shared = unsafe { engine::share(src.0) }.need("shanjie_engine_share succeeds");
+    drop(src);
+
+    let mut c = Client::welcomed();
+    let ctx = 77;
+    let type_word = |c: &mut Client, keys: &str| -> Vec<u16> {
+        let mut last = None;
+        for k in parse_keys(keys) {
+            last = Some(c.keyk(ctx, k));
+        }
+        let _ = last.need("keys");
+        c.keyk(ctx, kind(ENTER)).commit
+    };
+
+    check(type_word(&mut c, MEME_KEYS) == w("可以色色"), "pipe default mask 29 decodes meme");
+    check(type_word(&mut c, BEAUTY_KEYS) == w("眉彩膏"), "pipe default mask 29 decodes beauty");
+    check(type_word(&mut c, QUOTES_KEYS) != w("馬冬梅"), "pipe default mask 29 keeps quotes off");
+
+    let mut initial = Settings::default();
+    initial.key_scheme = 0;
+    let mut driver = ReloadDriver::new(root.to_path_buf(), Some(shared), initial.clone());
+
+    let mut quotes_on = initial.clone();
+    quotes_on.pack_quotes = true;
+    check(driver.apply(quotes_on), "ReloadDriver applies quotes=true");
+    check(type_word(&mut c, QUOTES_KEYS) == w("馬冬梅"), "pipe hot-reloaded quotes=true decodes 馬冬梅");
+
+    check(driver.apply(initial), "ReloadDriver restores default mask 29");
+    check(type_word(&mut c, QUOTES_KEYS) != w("馬冬梅"), "pipe restored mask 29 turns quotes off");
+
+    restore_test_baseline();
+}

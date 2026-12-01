@@ -539,7 +539,7 @@ fn catch_up_and_concurrent_shanjie_shared_swap_never_deadlocks_or_uafs() {
     s.end(&[a]);
 }
 
-/// WIN-W1 §1.3 / §3.1: hot-reloading `KeyScheme`, `Rerank` (`0 -> 1` lazy thread), `Packs (0x5)` via
+/// WIN-W1 §1.3 / §3.1 + WIN-W6: hot-reloading `KeyScheme`, `Rerank` (`0 -> 1` lazy thread), `Packs (29 -> 0)` via
 /// `ShanjieShared` (including promotion after composition commit), and keeping the live engine on rebuild failure.
 #[test]
 fn hot_reload_key_scheme_rerank_packs_and_rebuild_failure() {
@@ -580,12 +580,15 @@ fn hot_reload_key_scheme_rerank_packs_and_rebuild_failure() {
     check(snap_out.preedit == texts().1, "Rerank 0 -> 1 hot-enable reranks again");
     engine::release(a);
 
-    // 3. Hot-swap Packs (0x5 -> 0x0) parked during active composition, promoted automatically when Enter ends composition.
+    // 3. Hot-swap Packs (29 -> 0) parked during active composition, promoted automatically when Enter ends composition.
     type_keys(a, "s u 3");
     let mut no_packs = cfg.clone();
     no_packs.pack_acg = false;
+    no_packs.pack_quotes = false;
     no_packs.pack_it = false;
-    check(no_packs.w1_packs_mask() == 0, "packs mask is 0");
+    no_packs.pack_meme = false;
+    no_packs.pack_beauty = false;
+    check(engine::active_packs_mask(&no_packs) == 0, "packs mask is 0");
     let rebuilt_0 = engine::rebuild_from_shared(&shared, root, &no_packs).need("rebuild with packs=0");
     let gen_before_swap = probe::eng_gen();
     engine::install_rebuilt(rebuilt_0, &no_packs);
@@ -603,9 +606,139 @@ fn hot_reload_key_scheme_rerank_packs_and_rebuild_failure() {
     let still_alive = type_keys(a, "s u 3 enter");
     check(still_alive.commit == w("你"), "existing live engine still works after rebuild failure");
 
-    // Restore W1 default packs (0x5) and baseline settings.
-    let rebuilt_5 = engine::rebuild_from_shared(&shared, root, &cfg).need("rebuild with packs=0x5");
-    engine::install_rebuilt(rebuilt_5, &cfg);
+    // Restore default packs (29) and baseline settings.
+    let rebuilt_default = engine::rebuild_from_shared(&shared, root, &cfg).need("rebuild with default packs=29");
+    engine::install_rebuilt(rebuilt_default, &cfg);
+    restore_test_baseline();
+    s.end(&[a]);
+}
+
+/// WIN-W6 §3.1: full 5-pack mask (`0x1F`, default `29` = ACG | IT | Meme | Beauty, Quotes off) across cold start and
+/// `ShanjieShared` hot-switch (off vs on for `meme`, `beauty`, `quotes`, including mid-composition without breaking composition).
+#[test]
+fn all_five_packs_default_mask_29_and_hot_switch_via_shared() {
+    // Representative unique words from data/packs/{acg,it,meme,beauty,quotes}-add.tsv:
+    const ACG_KEYS: &str = "x j i 6 v m 0 6 g . 3 x u 3 r u 0 4"; // ㄌㄨㄛˊ-ㄒㄩㄢˊ-ㄕㄡˇ-ㄌㄧˇ-ㄐㄧㄢˋ -> 螺旋手裡劍
+    const IT_KEYS: &str = "u / 6 a j 4 1 l 3 c j 4 f u 4"; // ㄧㄥˊ-ㄇㄨˋ-ㄅㄠˇ-ㄏㄨˋ-ㄑㄧˋ -> 螢幕保護器
+    const MEME_KEYS: &str = "d k 3 u 3 n k 4 n k 4"; // ㄎㄜˇ-ㄧˇ-ㄙㄜˋ-ㄙㄜˋ -> 可以色色
+    const BEAUTY_KEYS: &str = "a o 6 h 9 3 e l space"; // ㄇㄟˊ-ㄘㄞˇ-ㄍㄠ -> 眉彩膏
+    const QUOTES_PREFIX_KEYS: &str = "a 8 3 2 j / space"; // ㄇㄚˇ-ㄉㄨㄥ
+    const QUOTES_TAIL_KEYS: &str = "a o 6"; // ㄇㄟˊ
+    const QUOTES_KEYS: &str = "a 8 3 2 j / space a o 6"; // ㄇㄚˇ-ㄉㄨㄥ-ㄇㄟˊ -> 馬冬梅
+
+    let s = session();
+    let root = repo_root();
+    let mut cfg = Settings::default();
+    cfg.key_scheme = 0;
+    cfg.rerank = true;
+    check(engine::active_packs_mask(&cfg) == 29, "default packs mask is 29 (ACG|IT|MEME|BEAUTY)");
+
+    // 1. Cold-start check with default mask 29 (`load_with_settings`).
+    {
+        let direct_cold = Direct(engine::load_with_settings(root, &cfg).need("cold load with default mask 29"));
+        let (shown, sent, _) = direct_cold.typed(MEME_KEYS);
+        check(shown == w("可以色色") && sent == w("可以色色"), "cold default mask 29 decodes meme word");
+        let (shown, sent, _) = direct_cold.typed(BEAUTY_KEYS);
+        check(shown == w("眉彩膏") && sent == w("眉彩膏"), "cold default mask 29 decodes beauty word");
+        let (shown, sent, _) = direct_cold.typed(QUOTES_KEYS);
+        check(shown != w("馬冬梅") && sent != w("馬冬梅"), "cold default mask 29 keeps quotes pack off");
+        let (shown, sent, _) = direct_cold.typed(ACG_KEYS);
+        check(shown == w("螺旋手裡劍") && sent == w("螺旋手裡劍"), "cold default mask 29 decodes ACG word");
+        let (shown, sent, _) = direct_cold.typed(IT_KEYS);
+        check(shown == w("螢幕保護器") && sent == w("螢幕保護器"), "cold default mask 29 decodes IT word");
+    }
+
+    let src = Direct::with(0, true);
+    // SAFETY: live engine exclusive to this thread.
+    let shared = unsafe { engine::share(src.0) }.need("shanjie_engine_share succeeds");
+    drop(src);
+
+    let a = owner(71);
+
+    // Helper: type keys, check preedit, then Enter and return committed UTF-16.
+    let type_and_commit = |keys: &str| -> (Vec<u16>, Vec<u16>) {
+        let o = type_keys(a, keys);
+        let c = key(a, kind(ENTER));
+        check(c.preedit.is_empty(), "Enter clears preedit");
+        (o.preedit, c.commit)
+    };
+
+    // 2. Installed host starts at default mask 29: meme & beauty on, quotes off.
+    let (p, c) = type_and_commit(MEME_KEYS);
+    check(p == w("可以色色") && c == w("可以色色"), "installed default mask 29 decodes meme word");
+    let (p, c) = type_and_commit(BEAUTY_KEYS);
+    check(p == w("眉彩膏") && c == w("眉彩膏"), "installed default mask 29 decodes beauty word");
+    let (p, c) = type_and_commit(QUOTES_KEYS);
+    check(p != w("馬冬梅") && c != w("馬冬梅"), "installed default mask 29 has quotes off");
+
+    // 3. Hot-switch meme OFF (mask 21): meme fails, beauty still works.
+    let mut meme_off = cfg.clone();
+    meme_off.pack_meme = false;
+    check(engine::active_packs_mask(&meme_off) == 21, "meme off mask is 21");
+    let eng_21 = engine::rebuild_from_shared(&shared, root, &meme_off).need("rebuild mask 21");
+    engine::install_rebuilt(eng_21, &meme_off);
+    let (p, c) = type_and_commit(MEME_KEYS);
+    check(p != w("可以色色") && c != w("可以色色"), "meme off no longer decodes meme word");
+    let (p, c) = type_and_commit(BEAUTY_KEYS);
+    check(p == w("眉彩膏") && c == w("眉彩膏"), "meme off keeps beauty word working");
+
+    // 4. Hot-switch beauty OFF (mask 5 = ACG | IT): beauty fails.
+    let mut beauty_off = meme_off.clone();
+    beauty_off.pack_beauty = false;
+    check(engine::active_packs_mask(&beauty_off) == 5, "meme+beauty off mask is 5 (ACG|IT)");
+    let eng_5 = engine::rebuild_from_shared(&shared, root, &beauty_off).need("rebuild mask 5");
+    engine::install_rebuilt(eng_5, &beauty_off);
+    let (p, c) = type_and_commit(BEAUTY_KEYS);
+    check(p != w("眉彩膏") && c != w("眉彩膏"), "beauty off no longer decodes beauty word");
+
+    // 5. Mid-composition hot-switch to all 5 packs ON (mask 0x1F = 31):
+    //    must NOT break the active composition, and takes effect immediately once idle.
+    let mid = type_keys(a, QUOTES_PREFIX_KEYS);
+    check(!mid.preedit.is_empty(), "active composition before hot-switch");
+    let mut all_on = cfg.clone();
+    all_on.pack_quotes = true;
+    check(engine::active_packs_mask(&all_on) == engine::PACK_ALL && engine::PACK_ALL == 0x1F, "all 5 packs mask is 0x1F (31)");
+    let eng_31 = engine::rebuild_from_shared(&shared, root, &all_on).need("rebuild mask 31");
+    let gen_before = probe::eng_gen();
+    engine::install_rebuilt(eng_31, &all_on);
+    check(probe::has_pending_eng() && probe::eng_gen() == gen_before, "mask 31 engine parked during composition");
+
+    let tail = type_keys(a, QUOTES_TAIL_KEYS);
+    check(!tail.took_over && tail.preedit.len() == 3 && tail.preedit != w("馬冬梅"), "active composition stays unbroken on old engine");
+    let committed = key(a, kind(ENTER));
+    check(!committed.commit.is_empty() && committed.commit != w("馬冬梅") && committed.preedit.is_empty(), "Enter commits old composition cleanly");
+    check(!probe::has_pending_eng() && probe::eng_gen() == gen_before + 1, "mask 31 promoted immediately at idle boundary");
+
+    // Immediately verify all 5 packs decode on mask 31!
+    let (p, c) = type_and_commit(QUOTES_KEYS);
+    check(p == w("馬冬梅") && c == w("馬冬梅"), "quotes on decodes quotes word immediately after idle boundary");
+    let (p, c) = type_and_commit(MEME_KEYS);
+    check(p == w("可以色色") && c == w("可以色色"), "mask 31 decodes meme word");
+    let (p, c) = type_and_commit(BEAUTY_KEYS);
+    check(p == w("眉彩膏") && c == w("眉彩膏"), "mask 31 decodes beauty word");
+    let (p, c) = type_and_commit(ACG_KEYS);
+    check(p == w("螺旋手裡劍") && c == w("螺旋手裡劍"), "mask 31 decodes ACG word");
+    let (p, c) = type_and_commit(IT_KEYS);
+    check(p == w("螢幕保護器") && c == w("螢幕保護器"), "mask 31 decodes IT word");
+
+    // 6. Mid-composition hot-switch quotes back OFF (mask 29):
+    //    in-flight quotes composition finishes as 馬冬梅, then mask 29 takes effect on next composition.
+    let mid2 = type_keys(a, QUOTES_PREFIX_KEYS);
+    check(!mid2.preedit.is_empty(), "active composition before switching quotes off");
+    let eng_29 = engine::rebuild_from_shared(&shared, root, &cfg).need("rebuild mask 29");
+    let gen_before2 = probe::eng_gen();
+    engine::install_rebuilt(eng_29, &cfg);
+    check(probe::has_pending_eng() && probe::eng_gen() == gen_before2, "mask 29 engine parked during composition");
+
+    let tail2 = type_keys(a, QUOTES_TAIL_KEYS);
+    check(!tail2.took_over && tail2.preedit == w("馬冬梅"), "in-flight composition completes on mask 31 without disruption");
+    let committed2 = key(a, kind(ENTER));
+    check(committed2.commit == w("馬冬梅") && committed2.preedit.is_empty(), "Enter commits in-flight 馬冬梅");
+    check(!probe::has_pending_eng() && probe::eng_gen() == gen_before2 + 1, "mask 29 promoted immediately after commit");
+
+    let (p, c) = type_and_commit(QUOTES_KEYS);
+    check(p != w("馬冬梅") && c != w("馬冬梅"), "quotes off again immediately after idle boundary");
+
     restore_test_baseline();
     s.end(&[a]);
 }

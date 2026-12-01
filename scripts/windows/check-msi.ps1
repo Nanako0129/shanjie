@@ -185,7 +185,11 @@ $expectedFiles = @(
     'shanjie_tip.dll', 'shanjie-host.exe', 'shanjie-settings.exe', 'LICENSE',
     'data\lexicon\mcbpmf-data.txt', 'data\lexicon\overlay-add.tsv', 'data\lexicon\sandhi-add.tsv', 'data\lexicon\names-add.tsv', 'data\lexicon\lexicon-core.sjlx', 'data\lexicon\demote.tsv',
     'data\lexicon\variant-order.tsv', 'data\lexicon\std-exempt.tsv', 'data\lexicon\rerank-protect.tsv', 'data\lexicon\word-boost.tsv', 'data\lexicon\digits.tsv', 'data\lexicon\mixed-words.tsv',
-    'data\packs\acg-add.tsv', 'data\packs\acg-sources.tsv', 'data\packs\acg.json', 'data\packs\it-add.tsv', 'data\packs\it-sources.tsv', 'data\packs\it.json',
+    'data\packs\acg-add.tsv', 'data\packs\acg-sources.tsv', 'data\packs\acg.json',
+    'data\packs\quotes-add.tsv', 'data\packs\quotes.json',
+    'data\packs\it-add.tsv', 'data\packs\it-sources.tsv', 'data\packs\it.json',
+    'data\packs\meme-add.tsv', 'data\packs\meme-sources.tsv', 'data\packs\meme.json',
+    'data\packs\beauty-add.tsv', 'data\packs\beauty-sources.tsv', 'data\packs\beauty.json',
     'data\lm\bigram.sjlm', 'data\lm\classes.sjc', 'data\lm\kn.sjkn', 'data\lm\trigram.sjt3', 'data\lm\trigram-chat.sjt3', 'data\lm\tinylm.sjtl', 'data\lm\colloquial.sjlm',
     'LICENSES\McBopomofo-MIT.txt', 'LICENSES\data.md', 'LICENSES\name-suggestion-index-BSD-3-Clause.txt', 'LICENSES\colloquial-attribution.tsv',
     'LICENSES\MOE-dict-revised-terms.txt', 'LICENSES\MOE-dict-concised-terms.txt',
@@ -241,8 +245,9 @@ if ($files.ContainsKey('data\lexicon\lexicon-core.sjlx')) {
     if ($got -ne $want) { Fail 'Files' "data\lexicon\lexicon-core.sjlx differs from the one rebuilt from data\lexicon" }
 }
 
-# The attribution file's first paragraph names exactly these files (as scripts/build-app.sh writes them).
+# The attribution file's first paragraph names exactly these files (as scripts/build-app.sh writes them, minus english.tsv).
 $attributed = @('overlay-add.tsv', 'names-add.tsv', 'lexicon-core.sjlx', 'packs/acg-add.tsv', 'packs/acg-sources.tsv', 'packs/acg.json', 'packs/it-add.tsv', 'packs/it-sources.tsv', 'packs/it.json',
+    'packs/meme-add.tsv', 'packs/meme-sources.tsv', 'packs/meme.json',
     'demote.tsv', 'std-exempt.tsv', 'digits.tsv', 'bigram.sjlm', 'classes.sjc', 'kn.sjkn', 'trigram.sjt3', 'trigram-chat.sjt3', 'tinylm.sjtl', 'colloquial.sjlm')
 Section 'CC-BY-SA-4.0-attribution.txt'
 if ($files.ContainsKey('LICENSES\CC-BY-SA-4.0-attribution.txt')) {
@@ -255,6 +260,17 @@ if ($files.ContainsKey('LICENSES\CC-BY-SA-4.0-attribution.txt')) {
         foreach ($n in $attributed) { if ($named -cnotcontains $n) { Fail 'Attribution' "the first paragraph does not name $n" } }
         foreach ($n in $named) { if ($attributed -cnotcontains $n) { Fail 'Attribution' "the first paragraph names $n, which is not in the list" } }
         if ($named.Count -ne $attributed.Count) { Fail 'Attribution' "the first paragraph names $($named.Count) files, the list has $($attributed.Count)" }
+    }
+    $memeMatch = [regex]::Match($text, '(?m)^packs/meme-add\.tsv:.*\n(?:  .*\n?)*')
+    if (-not $memeMatch.Success) {
+        Fail 'Attribution' 'missing packs/meme-add.tsv: attribution paragraph'
+    } else {
+        $para = $memeMatch.Value
+        foreach ($req in 'Fandom 迷因 Wiki', 'PTT 鄉民百科', 'Wikipedia') {
+            if ($para -notmatch [regex]::Escape($req)) {
+                Fail 'Attribution' "packs/meme-add.tsv paragraph missing attribution for '$req'"
+            }
+        }
     }
 }
 

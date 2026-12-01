@@ -77,7 +77,7 @@ pub fn installed() {
     ONCE.call_once(|| engine::install(engine::load(repo_root(), 0, true).need("the engine loads from data/ (scripts/fetch-models.sh)"), 0, true));
 }
 
-/// Restores the shared test engine's W1 settings back to the test baseline (scheme 0, rerank on, demote on, level 1, ACG|IT).
+/// Restores the shared test engine's settings back to the test baseline (scheme 0, rerank on, demote on, level 1, default packs 29 = ACG|IT|MEME|BEAUTY).
 pub fn restore_test_baseline() {
     let mut s = shanjie_win_proto::settings::Settings::default();
     s.key_scheme = 0;
