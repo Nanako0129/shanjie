@@ -31,7 +31,7 @@
 | `data/lexicon/names-collisions.tsv` | 名單內同音衝突的處置：讀音、保留與排除的詞（取自 `names-add.tsv` 的來源）與理由，人工維護的建置輸入 | CC BY-SA 4.0，三方標示同 `names-add.tsv` | 同 `names-add.tsv` |
 | `data/lexicon/names-kept-c.tsv` | 「讓名單詞排第一」的已出貨名單名字（10 個，欄位為讀音、名字詞、被擠下的詞庫詞）；建置輸入，不隨 App 內附 | **CC BY-SA 4.0**，三方標示同 `names-add.tsv` | 同 `names-add.tsv` |
 | `data/lexicon/names-creators.tsv` | 實況主、YouTuber、VTuber、節目與頻道名、戲劇與電影作品名與角色、歌曲、新聞與運動人物，以及台灣以外的中文圈名人與店家的人名（詞、讀音、備註）。名字字串來自 Muse（Meta 平台的建議，只取名稱）、Discord 提的名字；收錄依台灣公開論壇的用量（看板 ≥ 3、文章 ≥ 10，只取詞，不含原文）與同讀音規則。建置輸入，由 `tools/build_names.py --append-creators` 追加到 `names-add.tsv` 檔尾（標籤 `creator`） | CC0（名稱清單與用量判定）；追加進 `names-add.tsv` 後隨該檔以 CC BY-SA 4.0 散布 | — |
-| `data/lexicon/names-stores.tsv` | 店家、餐廳、飯店、企業、軟體的名稱（詞、讀音、備註；共 238 詞，含跨 6 個月熱詞檢出併入之「凱渥」「威京集團」）。名稱來自 Muse（Meta 平台的建議，只取名稱）與台灣公開論壇跨 6 個月熱詞檢出；收錄依台灣公開論壇的用量（看板 ≥ 3、文章 ≥ 10，只取詞，不含原文）、出貨解碼器現在打錯、用量多於原本第一名。檔尾四列軟體名稱（善解、善解輸入法、唯音、唯音輸入法）是人工補的，不看論壇用量。建置輸入，追加到 `names-add.tsv` 檔尾（標籤 `store`） | CC0（名稱清單與用量判定）；追加後隨 `names-add.tsv` 以 CC BY-SA 4.0 散布 | — |
+| `data/lexicon/names-stores.tsv` | 店家、餐廳、飯店、企業、軟體的名稱（詞、讀音、備註；共 243 詞，含跨 6 個月熱詞檢出併入之「凱渥」「威京集團」，以及使用者投稿的「圖奇」「健保快易通」「莫德納」「隱適美」「星巴」）。名稱來自 Muse（Meta 平台的建議，只取名稱）與台灣公開論壇跨 6 個月熱詞檢出；收錄依台灣公開論壇的用量（看板 ≥ 3、文章 ≥ 10，只取詞，不含原文）、出貨解碼器現在打錯、用量多於原本第一名。四列軟體名稱（善解、善解輸入法、唯音、唯音輸入法）是人工補的，不看論壇用量。建置輸入，追加到 `names-add.tsv` 檔尾（標籤 `store`） | CC0（名稱清單與用量判定）；追加後隨 `names-add.tsv` 以 CC BY-SA 4.0 散布 | — |
 | `data/lexicon/names-schools.tsv` | 學校名稱與學校縮寫（詞、讀音、備註）。名稱候選參考 VanguardLexicon 的學校名稱清單（只取名稱字串）與手列的縮寫，收錄依台灣公開論壇的用量（全稱另對教育部名錄；縮寫沒有官方名錄可對，只取詞，不含原文）。目前 1 列（藝大：手列的縮寫；候選清單其餘的名稱用量不夠、輸給原本的第一名，或是好幾間學校共用的叫法）。建置輸入，追加到 `names-add.tsv` 檔尾（標籤 `school-list`） | CC0（名稱清單與用量判定）；追加後隨 `names-add.tsv` 以 CC BY-SA 4.0 散布 | — |
 | `data/lexicon/names-manual.tsv` | 手動補的常見專有名詞（詞、備註、讀音），建置輸入 | CC0；併入 `names-add.tsv` 後隨該檔以 CC BY-SA 4.0 散布 | — |
 | `data/lexicon/names-readings.tsv` | 人工核對過的整名讀音表（名字、讀音），建置輸入 | CC0 | — |
@@ -98,6 +98,7 @@
 | `eval/dev/acg/recent.txt` | 2026 年作品與角色名 23 個的中文維基百科條目，逐一對照條目確認；讀音由 `tools/readings.py` 產生 | **CC BY-SA 4.0** | Wikipedia 貢獻者 |
 | `eval/dev/acg/interpunct.txt` | 動漫詞包的檢查集：從含間隔號、角色列表條目整頁的角色名依作品分層抽 40 個（固定種子 20261010；`tools/readings.py` 標 CHECK、讀音有疑義的詞不抽），加 5 個指定詞共 45 列；名字取自中文維基百科的角色列表條目（revision 記在 `acg-sources.tsv`），讀音由 `tools/readings.py` 產生 | **CC BY-SA 4.0** | Wikipedia 貢獻者 |
 | `eval/dev/names/stores.txt` | 店家檢查集：`names-stores.tsv` 每個收錄的字串與讀音一列（前文空白，共 231 列） | CC BY-SA 4.0，同 `names-add.tsv` | 同 `names-add.tsv` |
+| `eval/dev/issue194/words.txt` | 使用者投稿（issue #194）詞彙的檢查集：第 1 片收進的每一對（詞, 讀音）一列（前文空白，共 107 列） | CC0 | — |
 | `eval/dev/names/schools.txt` | 學校檢查集：`names-schools.tsv` 每個收錄的字串與讀音一列，加上重排保護詞與指定詞加分表處理的學校縮寫各一列（基底與疊加層已有的詞；前文空白，共 22 列） | CC BY-SA 4.0，同 `names-add.tsv` | 同 `names-add.tsv` |
 | `eval/dev/names/creators.txt` | 創作者名字檢查集：`names-creators.tsv` 每個收錄的字串與讀音一列（以 \| 分隔前文、詞、讀音，前文空白）；由 `names-creators.tsv` 產生 | CC BY-SA 4.0，同 `names-add.tsv`（隨 `names-add.tsv` 散布的名稱，不是 CC0） | 同 `names-add.tsv` |
 | `eval/dev/names/names.txt` | 專有名詞檢查集：依來源分層抽 60 個名字加「酷澎」（共 61 列），名字取自 `names-add.tsv` 的來源（name-suggestion-index、中文維基、教育部名錄、`names-manual.tsv`），讀音由 `tools/readings.py`、`names-readings.tsv` 與 `names-manual.tsv` 產生 | CC BY-SA 4.0，三方標示同 `names-add.tsv`（不是 CC0） | 同 `names-add.tsv` |

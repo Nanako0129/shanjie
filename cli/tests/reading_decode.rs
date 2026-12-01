@@ -66,9 +66,13 @@ const DUMP_BEFORE: [(&str, &str, &str); 4] = [
     // Both dev302 dumps remade when 部署 got its ㄕㄨˇ reading (docs/spec/lexicon-and-packs.md §2.9; was 0ee1bb92… chat, aab77cf7… formal)
     // and again when names-next added 臺北車站 to data/lexicon/names-add.tsv (was f62110c0… chat, 6813a594… formal): only row 161
     // (下一站是台北車站) differs, where candidates containing 臺北車站 entered below the first; every first candidate is unchanged.
-    ("chat", "dev302", "1c78649a9b4f5cd3eb3608caff2eec050c7165d97455141eaeb3f42a628a4394"),
+    // Remade again when the issue #194 words entered overlay-manual.tsv and slang-add.tsv: only rows 93 and 94 differ, in candidates from the 14th on; every first
+    // candidate is unchanged (was 1c78649a…, the value origin/main still gives).
+    ("chat", "dev302", "00c70bb6403a3cd567f80ceb56becd888d583fade89558a811a1f204e51eff64"),
     ("chat", "typing76", "cb58ab34d6319882e7e1b448236895bf75e9bbd5f503254109b14b2af92842d5"),
-    ("formal", "dev302", "c78cc23d29274cd46cfb73cbffcc471a4d1e32a0b4d5a4f0ea1cadf301ddeff6"),
+    // Remade again with the issue #194 words (formal dev302): only rows 93 and 94 differ, in candidates from the 12th on; every first candidate is unchanged
+    // (was c78cc23d…, the value origin/main still gives).
+    ("formal", "dev302", "a10e7e96b34a6e2d86bc44314834d4fb7cd39332246d8c3c41bb2b3f41331761"),
     // Remade when the overlay lost its whole-word Simplified forms (docs/spec/lexicon-and-packs.md §2.3): row 66 held a candidate with 想象 (was fb7dcfce…); every first candidate is unchanged.
     ("formal", "typing76", "8cefd23c0ad0fa750b0f11ea690e5910170b838a999c50714b0f99dd23d98b59"),
 ];
