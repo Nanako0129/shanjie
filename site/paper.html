@@ -32,7 +32,7 @@
 <script type="application/ld+json">{"@context": "https://schema.org", "@type": "BreadcrumbList", "itemListElement": [{"@type": "ListItem", "position": 1, "name": "善解輸入法", "item": "https://bopomola.nyanako.com/"}, {"@type": "ListItem", "position": 2, "name": "論文", "item": "https://bopomola.nyanako.com/paper"}]}</script>
 <!-- 換 PDF 時要一起改的地方：下面 JSON-LD 的兩個 contentSize、「下載」段的頁數與大小、英文摘要（<div id="abstract-en">）；
      閱讀版 /paper/zh 用 scripts/build-paper-html.sh 重轉。 -->
-<script type="application/ld+json">{"@context": "https://schema.org", "@type": "ScholarlyArticle", "headline": "Shanjie: An Open-Source Zhuyin Input Method with Neural Reranking", "alternativeHeadline": "善解：結合神經重排的開源注音輸入法", "author": {"@type": "Person", "name": "Nanako Tsai"}, "datePublished": "2026-11-12", "version": "1", "inLanguage": ["en", "zh-Hant-TW"], "license": "https://creativecommons.org/licenses/by/4.0/", "url": "https://bopomola.nyanako.com/paper", "encoding": [{"@type": "MediaObject", "contentUrl": "https://bopomola.nyanako.com/paper/shanjie-v1-en.pdf", "encodingFormat": "application/pdf", "inLanguage": "en", "contentSize": "409 kB"}, {"@type": "MediaObject", "contentUrl": "https://bopomola.nyanako.com/paper/shanjie-v1-zh.pdf", "encodingFormat": "application/pdf", "inLanguage": "zh-Hant-TW", "contentSize": "711 kB"}]}</script>
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "ScholarlyArticle", "headline": "Shanjie: An Open-Source Zhuyin Input Method with Neural Reranking", "alternativeHeadline": "善解：結合神經重排的開源注音輸入法", "author": {"@type": "Person", "name": "Nanako Tsai"}, "publisher": {"@type": "Organization", "@id": "https://nyanako.com/#org", "name": "Nyanako", "url": "https://nyanako.com/"}, "datePublished": "2026-11-12", "version": "1", "inLanguage": ["en", "zh-Hant-TW"], "license": "https://creativecommons.org/licenses/by/4.0/", "url": "https://bopomola.nyanako.com/paper", "encoding": [{"@type": "MediaObject", "contentUrl": "https://bopomola.nyanako.com/paper/shanjie-v1-en.pdf", "encodingFormat": "application/pdf", "inLanguage": "en", "contentSize": "409 kB"}, {"@type": "MediaObject", "contentUrl": "https://bopomola.nyanako.com/paper/shanjie-v1-zh.pdf", "encodingFormat": "application/pdf", "inLanguage": "zh-Hant-TW", "contentSize": "711 kB"}]}</script>
 </head>
 <body>
 <nav class="site-nav" aria-label="網站"><div class="in">
@@ -119,8 +119,45 @@
 
 </main>
 <footer class="site-foot"><div class="in">
-  <nav aria-label="其他頁面"><a href="/paper" aria-current="page">論文</a><a href="/faq">常見問題</a><a href="/roadmap">路線圖</a><a href="/privacy">隱私與資料</a><a href="/licenses">開源與授權</a><a href="https://github.com/Nanako0129/BopoMola">GitHub</a><a href="https://www.patreon.com/cw/Nanako0129/membership">贊助</a></nav>
-  <span class="foot-colophon"><svg class="mola-mark" viewBox="0 0 64 64" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M51 30 C49 21.5 40 17.5 31 17.5 C29.5 11.5 26.5 6 22 6 C19.5 6 18.5 12 18.5 18.5 C14 20.5 13.5 24 16.5 26 C12.5 28 12.5 32 16.5 34 C13.5 36 14 39.5 18.5 41.5 C18.5 48 19.5 53.5 22 53.5 C26.5 53.5 29.5 48 31 42.5 C40 42.5 49 38.5 51 30 Z"/><path d="M34 28.5 C38 28 38.5 33.5 33.5 34"/><circle cx="43.5" cy="27" r="1.5" fill="currentColor" stroke="none"/><path d="M12 57.5 Q19 55.2 26 57.5 T40 57.5 T52 57.5"/><path d="M18 61.5 Q24.5 59.5 31 61.5 T44 61.5"/></svg><span>善解輸入法（BopoMola）・台灣東岸曼波魚 <em>Mola mola</em>・最後更新：<time datetime="2026-11-12">2026-11-12</time></span></span>
+  <div class="footer-grid">
+    <nav class="footer-col" aria-labelledby="foot-works">
+      <p class="footer-heading" id="foot-works">Nyanako 的作品</p>
+      <ul class="footer-list">
+        <li><a href="/">善解輸入法：macOS 注音輸入法</a></li>
+        <li><a href="https://syrtis.nyanako.com/">Syrtis：AI 用量與額度監控</a></li>
+        <li><a href="https://photophore.nyanako.com/">Photophore：Apple Watch 夜間生命徵象與壓力</a></li>
+        <li><a href="https://brew.nyanako.com/">手沖配方手帳：濾杯手沖參數與時間軸</a></li>
+      </ul>
+    </nav>
+    <nav class="footer-col footer-col-wide" aria-labelledby="foot-product">
+      <p class="footer-heading" id="foot-product">善解輸入法</p>
+      <ul class="footer-list footer-list-2col">
+        <li><a href="/">首頁</a></li>
+        <li><a href="/try">線上試打</a></li>
+        <li><a href="/how">怎麼選字</a></li>
+        <li><a href="/benchmark">基準測試</a></li>
+        <li><a href="/kpi">每版 KPI</a></li>
+        <li><a href="/install">安裝</a></li>
+        <li><a href="/guide">使用說明</a></li>
+        <li><a href="/updates">更新紀錄</a></li>
+        <li><a href="/paper" aria-current="page">論文</a></li>
+        <li><a href="/faq">常見問題</a></li>
+        <li><a href="/roadmap">路線圖</a></li>
+        <li><a href="/licenses">開源與授權</a></li>
+      </ul>
+    </nav>
+    <nav class="footer-col" aria-labelledby="foot-about">
+      <p class="footer-heading" id="foot-about">關於</p>
+      <ul class="footer-list">
+        <li><a href="https://nyanako.com/">Nyanako</a></li>
+        <li><a href="https://nyanako.com/brand/">品牌與標誌</a></li>
+        <li><a href="/privacy">隱私與資料</a></li>
+        <li><a href="https://github.com/Nanako0129/BopoMola">GitHub</a></li>
+        <li><a href="https://www.patreon.com/cw/Nanako0129/membership">Patreon 支持</a></li>
+      </ul>
+    </nav>
+  </div>
+  <div class="footer-meta"><span class="foot-colophon"><svg class="mola-mark" viewBox="0 0 64 64" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M51 30 C49 21.5 40 17.5 31 17.5 C29.5 11.5 26.5 6 22 6 C19.5 6 18.5 12 18.5 18.5 C14 20.5 13.5 24 16.5 26 C12.5 28 12.5 32 16.5 34 C13.5 36 14 39.5 18.5 41.5 C18.5 48 19.5 53.5 22 53.5 C26.5 53.5 29.5 48 31 42.5 C40 42.5 49 38.5 51 30 Z"/><path d="M34 28.5 C38 28 38.5 33.5 33.5 34"/><circle cx="43.5" cy="27" r="1.5" fill="currentColor" stroke="none"/><path d="M12 57.5 Q19 55.2 26 57.5 T40 57.5 T52 57.5"/><path d="M18 61.5 Q24.5 59.5 31 61.5 T44 61.5"/></svg><span>善解輸入法（BopoMola）・台灣東岸曼波魚 <em>Mola mola</em>・最後更新：<time datetime="2026-11-12">2026-11-12</time></span></span></div>
 </div></footer>
 </body>
 </html>

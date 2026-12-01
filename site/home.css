@@ -3369,37 +3369,60 @@ h2 {
 .site-footer {
   border-top: 1px solid var(--line);
   background: var(--surface);
-  padding: 24px 0 36px;
+  padding: 36px 0 36px;
   font-size: 14px;
   color: var(--ink-2);
 }
 
-.footer-inner {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px 24px;
+.footer-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.45fr) minmax(0, 1.35fr) minmax(0, 0.85fr);
+  gap: 28px 36px;
+  align-items: start;
 }
 
-.footer-links {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 10px 18px;
+.footer-heading {
+  margin: 0 0 10px;
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  color: var(--ink);
 }
 
-.footer-links a {
+.footer-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 6px;
+}
+
+.footer-list-2col {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 18px;
+}
+
+.footer-list a {
   color: var(--ink-2);
   text-decoration: none;
+  line-height: 1.55;
 }
 
-.footer-links a:hover {
+.footer-list a:hover {
   color: var(--ink);
   text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.footer-list a[aria-current="page"] {
+  color: var(--ink);
+  font-weight: 600;
 }
 
 .footer-meta {
-  margin: 0;
+  margin: 26px 0 0;
+  padding-top: 18px;
+  border-top: 1px solid var(--line);
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -3414,6 +3437,13 @@ h2 {
 
 .footer-colophon em {
   font-style: italic;
+}
+
+@media (max-width: 799px) {
+  .footer-grid {
+    grid-template-columns: 1fr;
+    gap: 24px;
+  }
 }
 
 .noscript-duels {
