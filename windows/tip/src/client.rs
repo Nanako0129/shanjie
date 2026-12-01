@@ -458,6 +458,7 @@ pub fn pick(ctx: u64, index: u32) -> Reply {
 
 /// Candidate page turn (`delta` ∈ {-1, +1}) for `ctx` (WIN-W8 §1.2, §1.3, W8-05).
 /// Never reconnects or retries on failure; rejects any `delta` outside `{-1, 1}` locally before encoding.
+#[cfg(windows)]
 pub fn page(ctx: u64, delta: i8) -> Reply {
     if blocked() || (delta != -1 && delta != 1) {
         return Reply::Pass;
