@@ -921,7 +921,7 @@ mod tests {
                 doc_mgr: None,
                 items: vec![marker],
                 selected: Some(0),
-                mode: crate::candlayout::Mode::Vertical,
+                mode: crate::candlayout::Mode::VerticalCand,
                 columns: 0,
                 candidate_first: 0,
                 candidate_total: 1,
