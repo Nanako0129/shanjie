@@ -49,6 +49,7 @@ fn session() -> Session {
     texts();
     quiet();
     idle();
+    pred_idle();
     Session { _one: one, takes: probe::TAKES.load(Ordering::SeqCst), frees: probe::FREES.load(Ordering::SeqCst) }
 }
 
@@ -66,6 +67,7 @@ impl Session {
             engine::release(*o);
         }
         idle();
+        pred_idle();
         check(probe::owner().is_none(), "nobody owns the engine at the end");
         check(self.takes() > 0, "the test made jobs");
         check(self.takes() == self.frees(), "every job handed out was freed (rerank_free count == rerank_take count)");
@@ -1038,11 +1040,14 @@ fn async_prediction_triggers_poll_order_zero_cand_and_no_change() {
     finished(a);
     let _ = snapshot(a, 0);
 
-    s.end(&[a]);
+    engine::release(a);
+    idle();
     pred_idle();
     let pred_takes_d = probe::PRED_TAKES.load(Ordering::SeqCst) - pred_takes0;
     let pred_frees_d = probe::PRED_FREES.load(Ordering::SeqCst) - pred_frees0;
     check(pred_takes_d > 0 && pred_frees_d == pred_takes_d + 1, "every host PredJob plus the 1 injected stale job was freed exactly once");
+    drop(_restore);
+    s.end(&[]);
 }
 
 /// WIN-W2 §3.1: `engine::pick` never calls `catch_up()`, leaves non-owner state untouched, and handles `rc == 2` without resetting.
@@ -1116,9 +1121,12 @@ fn pick_semantics_no_catch_up_and_error_handling() {
     };
     check(valid_after_oob.ran && !valid_after_oob.core_error && valid_after_oob.handled, "owner composition stayed alive after rc == 2");
 
-    s.end(&[a]);
+    engine::release(a);
+    idle();
     pred_idle();
     let pred_takes_d = probe::PRED_TAKES.load(Ordering::SeqCst) - pred_takes0;
     let pred_frees_d = probe::PRED_FREES.load(Ordering::SeqCst) - pred_frees0;
     check(pred_takes_d > 0 && pred_frees_d == pred_takes_d, "every PredJob freed cleanly in pick tests");
+    drop(_restore);
+    s.end(&[]);
 }
