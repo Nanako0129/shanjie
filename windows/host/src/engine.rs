@@ -1483,6 +1483,7 @@ pub fn poll(me: Owner, acked: u64) -> Polled {
             // SAFETY: `e` is still live under `SHARED`; immediately take any newly planned PredJob.
             let (pred_ok, displaced2) = unsafe { take_pred_only(&mut g, e, me, ended) };
             if !pred_ok {
+                cfg_gen = g.config_gen;
                 drop(g);
                 drop(old_eng);
                 drop(displaced2);
