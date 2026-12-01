@@ -84,25 +84,35 @@ pub(crate) fn sanitize_mismatched_config(mut cfg: ClientConfig) -> ClientConfig 
     cfg
 }
 
-/// Degrades an `Out` from a mismatched host build into safe single-column vertical form:
-/// caps `candidates` at 9 items, clamps `candidate_selected` into `-1..(candidates.len() as i32)`,
-/// and clears newer UI metadata (`pred_pending`, `english_run_utf16_*`, `active_span_utf16_*`).
+/// Degrades an `Out` from a mismatched host build into safe single-column vertical form
+/// satisfying `proto::out_ok`: clears closed/empty/passive-prediction candidate states
+/// uniformly, caps open candidate windows at `MAX_VISIBLE_ROWS` (9) single-column
+/// vertical rows (`candidate_vertical = 1`, `candidate_columns = 0`), clamps
+/// `candidate_selected` into `0..(candidates.len() as i32)`, keeps `candidate_first` /
+/// `candidate_total` consistent with `proto::out_ok`, and clears newer UI metadata
+/// (`pred_pending`, `english_run_utf16_*`, `active_span_utf16_*`).
 pub(crate) fn sanitize_mismatched_out(out: &mut Out) {
     out.pred_pending = false;
     out.english_run_utf16_start = 0;
     out.english_run_utf16_len = 0;
     out.active_span_utf16_start = 0;
     out.active_span_utf16_len = 0;
-    if out.candidate_selected >= 0 || !out.candidates.is_empty() {
+    if out.candidate_selected < 0 || out.candidates.is_empty() || out.preedit.is_empty() {
+        out.candidates.clear();
+        out.candidate_selected = -1;
+        out.candidate_first = 0;
+        out.candidate_total = 0;
+        out.candidate_vertical = 0;
+        out.candidate_columns = 0;
+    } else {
         out.candidate_vertical = 1;
-        out.candidate_columns = 1;
-        out.candidates.truncate(9);
-        if out.candidates.is_empty() {
-            out.candidate_selected = -1;
-        } else {
-            let max_sel = (out.candidates.len() - 1) as i32;
-            out.candidate_selected = out.candidate_selected.clamp(-1, max_sel);
-        }
+        out.candidate_columns = 0;
+        out.candidates.truncate(crate::cand::MAX_VISIBLE_ROWS);
+        let max_sel = (out.candidates.len() - 1) as i32;
+        out.candidate_selected = out.candidate_selected.clamp(0, max_sel);
+        let len = out.candidates.len() as u32;
+        out.candidate_first = out.candidate_first.min(u32::MAX - len);
+        out.candidate_total = out.candidate_total.max(out.candidate_first + len);
     }
 }
 
@@ -522,13 +532,6 @@ fn poll_on(link: &mut Link, ctx: u64, acked: u64) -> Asked {
                         return Asked::Failed;
                     }
                     if link.version_mismatch {
-                        // Passive prediction rows are not supported when mismatched; clear candidates
-                        // before sanitizing so poll::session's snapshot_ok check keeps passing.
-                        out.candidates.clear();
-                        out.candidate_first = 0;
-                        out.candidate_total = 0;
-                        out.candidate_columns = 0;
-                        out.candidate_vertical = 0;
                         sanitize_mismatched_out(&mut out);
                     }
                     Asked::Snapshot { snap, out, pending: p.pending }
@@ -1148,7 +1151,7 @@ mod tests {
 
     #[test]
     fn handshake_with_mismatched_build_hash_marks_mismatch_and_sanitizes() {
-        use super::{proto, ClientConfig, Key, ServerMsg};
+        use super::{proto, Asked, ClientConfig, Key, PollResult, ServerMsg};
         let (server, client) = pair("mismatch");
         let mut l = link(client);
         let mismatched_hash = proto::BUILD_HASH ^ 0xDEAD_BEEF_CAFE_BABEu64;
@@ -1180,9 +1183,71 @@ mod tests {
         server.write_all(&proto::encode_server(2, &ServerMsg::Out(expanded)).unwrap(), soon()).expect("out written");
         let Ok((o, keep)) = super::call(&mut l, 7, Key { kind: 1, ch: 's' as u32, modifiers: 0 }) else { panic!("key call") };
         assert!(keep);
-        assert!(o.candidate_vertical == 1 && o.candidate_columns == 1);
+        assert!(proto::out_ok(&o));
+        assert!(o.candidate_vertical == 1 && o.candidate_columns == 0);
         assert!(o.candidates.len() == 9 && o.candidate_selected == 8);
-        assert!(!o.pred_pending && o.english_run_utf16_len == 0 && o.active_span_utf16_len == 0);
+        assert!(!o.pred_pending && o.english_run_utf16_start == 0 && o.english_run_utf16_len == 0);
+        assert!(o.active_span_utf16_start == 0 && o.active_span_utf16_len == 0);
+
+        // T_CONFIG refresh also sanitizes under version_mismatch == true.
+        let raw_cfg_v2 = ClientConfig {
+            config_gen: 8,
+            key_scheme: 0,
+            layout: 1,
+            candidate_vertical: false,
+            prediction: true,
+            english: true,
+            shift_toggle: true,
+            browser_first_syllable: true,
+            abbreviation: true,
+            cjk_spacing: true,
+            ..ClientConfig::default()
+        };
+        server.write_all(&proto::encode_server(3, &ServerMsg::Config(raw_cfg_v2)).unwrap(), soon()).expect("config written");
+        assert!(super::get_config_on(&mut l));
+        assert!(l.config.candidate_vertical && !l.config.prediction && !l.config.english);
+        assert!(!l.config.shift_toggle && !l.config.browser_first_syllable && !l.config.abbreviation && !l.config.cjk_spacing);
+        assert!(l.config.key_scheme == 0 && l.config.layout == 1 && l.config.config_gen == 8);
+
+        // PollResult::Snapshot with passive prediction row sanitizes and remains snapshot_ok.
+        let mut snap_out = composition("你", true);
+        snap_out.config_gen = 8;
+        snap_out.pred_pending = true;
+        snap_out.candidate_selected = -1;
+        snap_out.candidate_vertical = 2;
+        snap_out.candidate_columns = 0;
+        snap_out.candidate_first = 0;
+        snap_out.candidate_total = 3;
+        snap_out.candidates = (0..3).map(|i| vec![0x4E00 + i as u16]).collect();
+        snap_out.english_run_utf16_len = 1;
+        snap_out.active_span_utf16_len = 1;
+        assert!(proto::snapshot_ok(&snap_out));
+        server
+            .write_all(
+                &proto::encode_server(
+                    4,
+                    &ServerMsg::Polled(proto::Polled {
+                        config_gen: 8,
+                        pending: true,
+                        pred_pending: true,
+                        what: PollResult::Snapshot { snap: 1, out: snap_out },
+                    }),
+                )
+                .unwrap(),
+                soon(),
+            )
+            .expect("snapshot written");
+        match super::poll_on(&mut l, 7, 0) {
+            Asked::Snapshot { snap: 1, out, pending: true } => {
+                assert!(proto::snapshot_ok(&out));
+                assert!(out.candidates.is_empty() && out.candidate_selected == -1);
+                assert!(out.candidate_first == 0 && out.candidate_total == 0);
+                assert!(out.candidate_vertical == 0 && out.candidate_columns == 0);
+                assert!(!out.pred_pending && out.english_run_utf16_start == 0 && out.english_run_utf16_len == 0);
+                assert!(out.active_span_utf16_start == 0 && out.active_span_utf16_len == 0);
+            }
+            _ => panic!("expected sanitized Snapshot"),
+        }
     }
 }
 
@@ -1218,31 +1283,122 @@ mod guard_tests {
 
     #[test]
     fn sanitize_mismatched_out_clamps_grid_and_clears_new_fields() {
-        for vertical in [0u8, 2u8] {
-            let mut out = sample_out();
-            out.candidate_vertical = vertical;
-            sanitize_mismatched_out(&mut out);
-            assert_eq!(out.candidate_vertical, 1);
-            assert_eq!(out.candidate_columns, 1);
-            assert_eq!(out.candidates.len(), 9);
-            assert_eq!(out.candidate_selected, 8);
-            assert!(!out.pred_pending);
-            assert_eq!(out.english_run_utf16_len, 0);
-            assert_eq!(out.active_span_utf16_len, 0);
+        // Horizontal 5x9 (vertical=0, columns=9) and vertical 3x9 (vertical=1, columns=3) across selections.
+        for (vertical, columns) in [(0u8, 9u8), (1u8, 3u8), (2u8, 3u8)] {
+            for sel in [0i32, 8, 9, 26] {
+                let mut out = sample_out();
+                out.candidate_vertical = vertical;
+                out.candidate_columns = columns;
+                out.candidate_selected = sel;
+                sanitize_mismatched_out(&mut out);
+                assert!(proto::out_ok(&out));
+                assert_eq!(out.candidate_vertical, 1);
+                assert_eq!(out.candidate_columns, 0);
+                assert_eq!(out.candidates.len(), 9);
+                assert_eq!(out.candidate_selected, sel.min(8));
+                assert!(!out.pred_pending);
+                assert_eq!(out.english_run_utf16_start, 0);
+                assert_eq!(out.english_run_utf16_len, 0);
+                assert_eq!(out.active_span_utf16_start, 0);
+                assert_eq!(out.active_span_utf16_len, 0);
+            }
         }
 
-        // Passive prediction row (-1 selection, non-empty candidates) is also clamped safely.
+        // Empty candidates with selected = -1 and selected = 0 (malformed) both clear uniformly.
+        for sel in [-1i32, 0] {
+            let mut empty = sample_out();
+            empty.candidates.clear();
+            empty.candidate_selected = sel;
+            empty.candidate_first = 3;
+            empty.candidate_total = 10;
+            empty.candidate_vertical = 1;
+            empty.candidate_columns = 9;
+            sanitize_mismatched_out(&mut empty);
+            assert!(proto::out_ok(&empty));
+            assert!(empty.candidates.is_empty());
+            assert_eq!(empty.candidate_selected, -1);
+            assert_eq!(empty.candidate_first, 0);
+            assert_eq!(empty.candidate_total, 0);
+            assert_eq!(empty.candidate_vertical, 0);
+            assert_eq!(empty.candidate_columns, 0);
+            assert!(!empty.pred_pending);
+            assert_eq!(empty.english_run_utf16_start, 0);
+            assert_eq!(empty.english_run_utf16_len, 0);
+            assert_eq!(empty.active_span_utf16_start, 0);
+            assert_eq!(empty.active_span_utf16_len, 0);
+        }
+
+        // Passive prediction row (candidate_vertical = 2, candidate_selected = -1, candidates.len() = 5)
+        // clears all candidate fields uniformly and satisfies both out_ok and snapshot_ok.
         let mut pred = sample_out();
+        pred.candidate_vertical = 2;
+        pred.candidate_columns = 0;
         pred.candidate_selected = -1;
-        pred.candidates = (0..12).map(|i| vec![0x4E00 + i as u16]).collect();
+        pred.candidate_first = 0;
+        pred.candidate_total = 5;
+        pred.candidates = (0..5).map(|i| vec![0x4E00 + i as u16]).collect();
+        assert!(proto::out_ok(&pred));
+        assert!(proto::snapshot_ok(&pred));
         sanitize_mismatched_out(&mut pred);
-        assert_eq!(pred.candidate_vertical, 1);
-        assert_eq!(pred.candidate_columns, 1);
-        assert_eq!(pred.candidates.len(), 9);
+        assert!(proto::out_ok(&pred));
+        assert!(proto::snapshot_ok(&pred));
+        assert!(pred.candidates.is_empty());
         assert_eq!(pred.candidate_selected, -1);
+        assert_eq!(pred.candidate_first, 0);
+        assert_eq!(pred.candidate_total, 0);
+        assert_eq!(pred.candidate_vertical, 0);
+        assert_eq!(pred.candidate_columns, 0);
         assert!(!pred.pred_pending);
+        assert_eq!(pred.english_run_utf16_start, 0);
         assert_eq!(pred.english_run_utf16_len, 0);
+        assert_eq!(pred.active_span_utf16_start, 0);
         assert_eq!(pred.active_span_utf16_len, 0);
+
+        // Snapshot with empty candidates also remains snapshot_ok.
+        let mut snap_empty = sample_out();
+        snap_empty.candidates.clear();
+        snap_empty.candidate_selected = -1;
+        snap_empty.candidate_first = 0;
+        snap_empty.candidate_total = 0;
+        snap_empty.candidate_vertical = 0;
+        snap_empty.candidate_columns = 0;
+        assert!(proto::snapshot_ok(&snap_empty));
+        sanitize_mismatched_out(&mut snap_empty);
+        assert!(proto::snapshot_ok(&snap_empty));
+
+        // Malformed/new-format edge cases: negative < -1, candidate_total < candidate_first + len,
+        // candidate_first near u32::MAX, empty preedit with open candidates, nonzero span starts.
+        let mut neg = sample_out();
+        neg.candidate_selected = -2;
+        sanitize_mismatched_out(&mut neg);
+        assert!(proto::out_ok(&neg));
+        assert!(neg.candidates.is_empty() && neg.candidate_selected == -1);
+
+        let mut short_total = sample_out();
+        short_total.candidates = (0..5).map(|i| vec![0x4E00 + i as u16]).collect();
+        short_total.candidate_selected = 9;
+        short_total.candidate_first = 10;
+        short_total.candidate_total = 4;
+        sanitize_mismatched_out(&mut short_total);
+        assert!(proto::out_ok(&short_total));
+        assert_eq!(short_total.candidate_selected, 4);
+        assert_eq!(short_total.candidate_first, 10);
+        assert_eq!(short_total.candidate_total, 15);
+
+        let mut max_first = sample_out();
+        max_first.candidate_first = u32::MAX;
+        max_first.candidate_total = u32::MAX;
+        sanitize_mismatched_out(&mut max_first);
+        assert!(proto::out_ok(&max_first));
+        assert_eq!(max_first.candidate_first, u32::MAX - 9);
+        assert_eq!(max_first.candidate_total, u32::MAX);
+
+        let mut empty_preedit = sample_out();
+        empty_preedit.preedit.clear();
+        empty_preedit.cursor_utf16 = 0;
+        sanitize_mismatched_out(&mut empty_preedit);
+        assert!(proto::out_ok(&empty_preedit));
+        assert!(empty_preedit.candidates.is_empty() && empty_preedit.candidate_selected == -1);
     }
 
     #[test]

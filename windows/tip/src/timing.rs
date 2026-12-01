@@ -75,9 +75,9 @@ pub const EV_RERANK_SHOWN: u32 = 73;
 pub const EV_KEY_PENDING: u32 = 74;
 pub const EV_RERANK_RUN: u32 = 75;
 pub const EV_RERANK_SETTING: u32 = 76;
-/// 77: the DLL connected to a host whose `Welcome.build_hash` differs from `proto::BUILD_HASH` (written once per mismatched connection,
+/// 78: the DLL connected to a host whose `Welcome.build_hash` differs from `proto::BUILD_HASH` (written once per mismatched connection,
 /// start = end = now_us(), numbers only, R2-safe; docs/spec/windows-tip.md §5.3, §5.8).
-pub const EV_BUILD_MISMATCH: u32 = 77;
+pub const EV_BUILD_MISMATCH: u32 = 78;
 
 /// The second column of event 72.
 pub mod poll_result {
