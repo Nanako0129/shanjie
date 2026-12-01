@@ -6,7 +6,7 @@ cask "bopomola" do
   name "善解輸入法"
   name "BopoMola"
   desc "Zhuyin input method that converts whole sentences on the device"
-  homepage "https://bopomola.nyanako.com/"
+  homepage "https://bopomola.dev/"
 
   # The input method updates itself with Sparkle (docs/spec/install-and-update.md §2.2, §3.7, §7.2–§7.4).
   # What a plain `brew upgrade` then does with this cask is to be measured;
