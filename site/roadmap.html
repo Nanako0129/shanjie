@@ -162,6 +162,18 @@
     </ul>
   </details>
 
+  <details class="stage">
+    <summary><span class="ver">v1.0</span><span class="st-title">更名 BopoMola、大幅省記憶體、小麥標點與半形符號</span><span class="tag done">完成</span>
+      <span class="meta">2026-12-01・v1.0.0</span></summary>
+    <ul class="items">
+      <li class="done"><span class="mark"></span><span class="sr-only">完成：</span><h3>正式更名 BopoMola</h3><p>英文顯示名改為 BopoMola、網站改至 bopomola.nyanako.com、Homebrew 移轉至 nanako0129/tap/bopomola；中文名維持「善解輸入法」，學習檔與 bundle ID 不變。</p></li>
+      <li class="done"><span class="mark"></span><span class="sr-only">完成：</span><h3>記憶體與啟動速度大幅優化</h3><p>詞庫、語言模型與語意校正權重改採記憶體映射與精簡編碼，切詞包與即時預測移出主鍵路徑，長前文重排加入前綴快取。</p></li>
+      <li class="done"><span class="mark"></span><span class="sr-only">完成：</span><h3>小麥注音標點排列、半形符號與單側 Shift</h3><p>標點可改選小麥排列；27 個符號鍵可自訂半形直出；單按 Shift 可選只認左側或右側，切英文時保留組字區；盤古之白支援單按 Shift 接英文。</p></li>
+      <li class="done"><span class="mark"></span><span class="sr-only">完成：</span><h3>預測可省略韻母與單一注音打錯</h3><p>只打聲母或不打聲調即可從預測列選詞（預設關）；模糊輸入新增「單一注音打錯」（標準與倚天適用，預設關）。</p></li>
+      <li class="done"><span class="mark"></span><span class="sr-only">完成：</span><h3>專有名詞大幅擴充與詞庫更新</h3><p>常見專有名詞層擴充至 8,516 詞（車站、醫院、企業、商場、地名、學校簡稱），補上 2026 流行語、使用者投稿詞彙，並清理 533 個罕用干擾詞。</p></li>
+    </ul>
+  </details>
+
   <details class="stage" open>
     <summary><span class="ver">之後</span><span class="st-title">已排定</span><span class="tag wip">進行中</span>
       <span class="meta">順序依實測與回報調整</span></summary>
@@ -171,7 +183,6 @@
       <li><span class="mark"></span><span class="sr-only">規劃中：</span><h3>更多新詞</h3><p>從語料自動找出詞庫沒收的新詞；也能手動加詞。</p></li>
       <li><span class="mark"></span><span class="sr-only">規劃中：</span><h3>破音字的搭配</h3><p>同一個字的不同讀音分開計算搭配。</p></li>
       <li><span class="mark"></span><span class="sr-only">規劃中：</span><h3>Windows 版</h3><p>核心移植到 Windows 與文字服務正在做，沒有時程。</p></li>
-      <li class="wip"><span class="mark"></span><span class="sr-only">進行中：</span><h3>預測可省略韻母</h3><p>只打聲母或不打聲調也能從預測列選詞（例如 ㄇ ㄊ 出「明天」），隨下一版出、預設關。</p></li>
       <li class="research done"><span class="mark"></span><span class="sr-only">研究完成：</span><h3><span class="kind">研究</span>外部模型 0c 的重排對照</h3><p>結論：不接進善解，0c 只當量尺。</p></li>
     </ul>
   </details>
