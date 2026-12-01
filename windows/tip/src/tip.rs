@@ -146,8 +146,8 @@ pub struct TextService {
     atom_active: Cell<u32>,
     /// The composition this instance opened (each instance ends its own, docs/spec/windows-tip.md §3.8).
     comp: CompSlot,
-    /// Last applied `(preedit, cursor_utf16)` for distinguishing rerank changes from passive prediction updates.
-    last_preedit: RefCell<(Vec<u16>, u32)>,
+    /// Last applied `(preedit, cursor_utf16, highlight_span)` for distinguishing rerank/resegmentation changes from passive prediction updates.
+    last_preedit: RefCell<(Vec<u16>, u32, Option<(u32, u32)>)>,
     /// `candidate_vertical == 1 && candidate_selected >= 0`: ONLY flag passed to `keys::map_key` for `VK_PRIOR`/`VK_NEXT`.
     page_keys_open: Cell<bool>,
     /// `candidate_selected >= 0`: passed to `poller.tick` and `may_eat` (covers candidate window and entered prediction row).
@@ -278,9 +278,10 @@ impl poll::Port for PollSession<'_> {
         let Some(c) = self.svc.comp.borrow().clone() else {
             return WriteOutcome::Failed;
         };
+        let hl = doc::highlight_span(out);
         let changed = {
             let prev = self.svc.last_preedit.borrow();
-            prev.0 != out.preedit || prev.1 != out.cursor_utf16
+            prev.0 != out.preedit || prev.1 != out.cursor_utf16 || prev.2 != hl
         };
         if !changed {
             return WriteOutcome::Unchanged;
@@ -288,7 +289,7 @@ impl poll::Port for PollSession<'_> {
         if doc::apply_snapshot(self.ec, &c, self.svc.atoms(), out).is_err() {
             return WriteOutcome::Failed;
         }
-        *self.svc.last_preedit.borrow_mut() = (out.preedit.clone(), out.cursor_utf16);
+        *self.svc.last_preedit.borrow_mut() = (out.preedit.clone(), out.cursor_utf16, hl);
         WriteOutcome::Changed
     }
     fn on_snapshot(&mut self, out: &Out) {
@@ -315,7 +316,7 @@ impl poll::Port for PollSession<'_> {
     /// docs/spec/windows-tip.md §5.6, first row: the composition ends here (underline off, the text stays) and the connection closes, so the host drops its side too.
     fn give_up(&mut self) {
         let open = self.svc.comp.borrow_mut().take();
-        *self.svc.last_preedit.borrow_mut() = (Vec::new(), 0);
+        *self.svc.last_preedit.borrow_mut() = (Vec::new(), 0, None);
         if let Some(c) = open {
             let _ = doc::end_composition(self.ec, &c);
         }
@@ -348,7 +349,7 @@ impl TextService {
             atom: Cell::new(0),
             atom_active: Cell::new(0),
             comp: RefCell::new(None),
-            last_preedit: RefCell::new((Vec::new(), 0)),
+            last_preedit: RefCell::new((Vec::new(), 0, None)),
             page_keys_open: Cell::new(false),
             sel_open: Cell::new(false),
             seen_dims: RefCell::new(Vec::new()),
@@ -462,7 +463,7 @@ impl TextService_Impl {
     fn guarded<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
         guard::com_with(f, || {
             drop(self.comp.try_borrow_mut().map(|mut c| c.take()));
-            let _ = self.last_preedit.try_borrow_mut().map(|mut p| *p = (Vec::new(), 0));
+            let _ = self.last_preedit.try_borrow_mut().map(|mut p| *p = (Vec::new(), 0, None));
             self.cand_closed();
             self.poll_ended();
         })
@@ -473,7 +474,7 @@ impl TextService_Impl {
         let eaten = guard::run(false, || f().unwrap_or(false), || {
             client::reset_after_panic();
             drop(self.comp.try_borrow_mut().map(|mut c| c.take()));
-            let _ = self.last_preedit.try_borrow_mut().map(|mut p| *p = (Vec::new(), 0));
+            let _ = self.last_preedit.try_borrow_mut().map(|mut p| *p = (Vec::new(), 0, None));
             self.cand_closed();
             self.poll_ended();
         });
@@ -784,7 +785,7 @@ impl TextService_Impl {
     /// Ends this instance's own composition in its own context (underline off, text stays) and tells the host to let go of it.
     fn end_own_composition(&self) {
         let open = self.comp.borrow_mut().take();
-        *self.last_preedit.borrow_mut() = (Vec::new(), 0);
+        *self.last_preedit.borrow_mut() = (Vec::new(), 0, None);
         if let Some(c) = open {
             client::release(ctx_id(&c.ctx));
             doc::end_composition_later(self.tid.get(), c);
@@ -921,7 +922,7 @@ impl TextService_Impl {
                     // docs/spec/windows-tip.md §5.6, first row: with a composition open, the host's state for it is gone or out of reach.
                     // The composition ends here (underline off, the text stays) and the key is eaten. Without one the key goes to the app.
                     let open = svc.comp.borrow_mut().take();
-                    *svc.last_preedit.borrow_mut() = (Vec::new(), 0);
+                    *svc.last_preedit.borrow_mut() = (Vec::new(), 0, None);
                     if let Some(c) = open {
                         end_stale(ec, &ctx2, tid, c);
                         o2.set(Outcome { eaten: true, ..Default::default() });
@@ -933,7 +934,7 @@ impl TextService_Impl {
             // A composition this instance left open while another owner took the engine is stale: end it before anything else.
             if out.took_over {
                 let stale = svc.comp.borrow_mut().take();
-                *svc.last_preedit.borrow_mut() = (Vec::new(), 0);
+                *svc.last_preedit.borrow_mut() = (Vec::new(), 0, None);
                 if let Some(s) = stale {
                     end_stale(ec, &ctx2, tid, s);
                 }
@@ -945,9 +946,9 @@ impl TextService_Impl {
             match doc::apply(ec, &ctx2, &svc.comp, &sink, atoms, &out) {
                 Ok(()) => {
                     if out.preedit.is_empty() && out.candidate_selected < 0 {
-                        *svc.last_preedit.borrow_mut() = (Vec::new(), 0);
+                        *svc.last_preedit.borrow_mut() = (Vec::new(), 0, None);
                     } else {
-                        *svc.last_preedit.borrow_mut() = (out.preedit.clone(), out.cursor_utf16);
+                        *svc.last_preedit.borrow_mut() = (out.preedit.clone(), out.cursor_utf16, doc::highlight_span(&out));
                     }
                     // The text rectangle can only be read inside this session; the window itself is touched after it (docs/spec/windows-tip.md §3.15).
                     let page_keys_open = keys::page_keys_open(&out);
@@ -958,7 +959,7 @@ impl TextService_Impl {
                 Err(_) => {
                     // The document and the engine disagree now: drop both sides.
                     let open = svc.comp.borrow_mut().take();
-                    *svc.last_preedit.borrow_mut() = (Vec::new(), 0);
+                    *svc.last_preedit.borrow_mut() = (Vec::new(), 0, None);
                     if let Some(c) = open {
                         let _ = doc::end_composition(ec, &c);
                     }
@@ -990,7 +991,7 @@ impl TextService_Impl {
             if granted.is_err() {
                 // The job did not finish (a panic in it): same cleanup.
                 self.comp.borrow_mut().take();
-                *self.last_preedit.borrow_mut() = (Vec::new(), 0);
+                *self.last_preedit.borrow_mut() = (Vec::new(), 0, None);
                 client::release(me);
             }
             let comp_open = granted.is_ok() && self.comp.borrow().is_some();
@@ -1058,7 +1059,7 @@ impl TextService_Impl {
                         Reply::Out(o) => o,
                         Reply::Pass => {
                             let open = svc.comp.borrow_mut().take();
-                            *svc.last_preedit.borrow_mut() = (Vec::new(), 0);
+                            *svc.last_preedit.borrow_mut() = (Vec::new(), 0, None);
                             if let Some(c) = open {
                                 end_stale(ec, &ctx2, tid, c);
                             }
@@ -1068,7 +1069,7 @@ impl TextService_Impl {
                     };
                     if out.took_over {
                         let stale = svc.comp.borrow_mut().take();
-                        *svc.last_preedit.borrow_mut() = (Vec::new(), 0);
+                        *svc.last_preedit.borrow_mut() = (Vec::new(), 0, None);
                         if let Some(s) = stale {
                             end_stale(ec, &ctx2, tid, s);
                         }
@@ -1099,9 +1100,9 @@ impl TextService_Impl {
                     match doc::apply(ec, &ctx2, &svc.comp, &sink, atoms, &out) {
                         Ok(()) => {
                             if out.preedit.is_empty() && out.candidate_selected < 0 {
-                                *svc.last_preedit.borrow_mut() = (Vec::new(), 0);
+                                *svc.last_preedit.borrow_mut() = (Vec::new(), 0, None);
                             } else {
-                                *svc.last_preedit.borrow_mut() = (out.preedit.clone(), out.cursor_utf16);
+                                *svc.last_preedit.borrow_mut() = (out.preedit.clone(), out.cursor_utf16, doc::highlight_span(&out));
                             }
                             let page_keys_open = keys::page_keys_open(&out);
                             let sel_open = out.candidate_selected >= 0;
@@ -1110,7 +1111,7 @@ impl TextService_Impl {
                         }
                         Err(_) => {
                             let open = svc.comp.borrow_mut().take();
-                            *svc.last_preedit.borrow_mut() = (Vec::new(), 0);
+                            *svc.last_preedit.borrow_mut() = (Vec::new(), 0, None);
                             if let Some(c) = open {
                                 let _ = doc::end_composition(ec, &c);
                             }
@@ -1134,7 +1135,7 @@ impl TextService_Impl {
                 if o.ran {
                     if granted.is_err() {
                         self.comp.borrow_mut().take();
-                        *self.last_preedit.borrow_mut() = (Vec::new(), 0);
+                        *self.last_preedit.borrow_mut() = (Vec::new(), 0, None);
                         client::release(me);
                     }
                     let comp_open = granted.is_ok() && self.comp.borrow().is_some();
@@ -1147,7 +1148,7 @@ impl TextService_Impl {
             || {
                 client::reset_after_panic();
                 drop(self.comp.try_borrow_mut().map(|mut c| c.take()));
-                let _ = self.last_preedit.try_borrow_mut().map(|mut p| *p = (Vec::new(), 0));
+                let _ = self.last_preedit.try_borrow_mut().map(|mut p| *p = (Vec::new(), 0, None));
                 self.cand_closed();
                 self.poll_ended();
             },
@@ -1167,7 +1168,7 @@ impl TextService_Impl {
                 }
             };
             if let Some(c) = open {
-                *self.last_preedit.borrow_mut() = (Vec::new(), 0);
+                *self.last_preedit.borrow_mut() = (Vec::new(), 0, None);
                 // The window goes with the composition; this runs inside an edit session, so the window hides a moment later from its own timer (cand.rs).
                 self.page_keys_open.set(false);
                 self.sel_open.set(false);

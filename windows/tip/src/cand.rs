@@ -1673,7 +1673,8 @@ pub fn show(v: Show) {
 }
 
 /// Draws `v` and shows/moves the D2D window, registering `on_action` in thread-local `STATE`.
-/// On any failure, hides D2D and zeroes hover cache.
+/// On any failure (including `rect.is_none()` under `Decision::DrawD2D` or a caught panic),
+/// hides D2D, zeroes both caches, and ends any orphaned `DrawD2D` UIElement (W8-04, W8-07).
 #[cfg(windows)]
 pub fn show_with_action(v: Show, on_action: Option<ActionCb>) {
     uielem::bump_hide_gen_and_cancel();
@@ -1682,6 +1683,7 @@ pub fn show_with_action(v: Show, on_action: Option<ActionCb>) {
         uielem::clear_cache_now();
     }) {
         hide_d2d_only();
+        uielem::end_active();
     }
 }
 
