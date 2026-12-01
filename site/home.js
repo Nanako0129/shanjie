@@ -1601,7 +1601,7 @@
       finalBar: { mode: "prediction", items: ["修正", "休", "修改", "休息", "修法", "修煉"] },
       appleBadge: "同音／英文誤判",
       shanjieBadge: "3.7 ms 整句解碼",
-      readout: "通語 SJ-LM-7-9.7M 整句解碼（MacBook Air M1 每鍵 p95 3.7 ms）＋英文片段保留為 bug，游標下方僅顯示單排即時預測。"
+      readout: "通語 SJ-LM-7-9.7M 整句解碼（v1.0.0，MacBook Air M1 每鍵 p95 3.7 ms）＋英文片段保留為 bug，游標下方僅顯示單排即時預測。"
     },
     {
       id: "chang",
