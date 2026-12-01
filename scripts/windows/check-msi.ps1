@@ -3,7 +3,7 @@
 Checks a built installer against the installer contract: decompiles it with WiX's dark.exe (-sras: every action with its sequence number;
 -x: the installed files and the Binary table extracted) and reads that XML, then the extracted files with dumpbin. Prints every row it
 reads, one line per finding, and exits 1 when anything differs. Every failure line starts with "FAIL [<area>]" so a broken copy can be
-matched to the place it was broken (ci.yml's windows-msi job builds five broken copies and the test package T and expects each to fail).
+matched to the place it was broken (ci.yml's windows-msi job builds twelve broken copies and the test package T and expects each to fail).
 
   check-msi.ps1 -Msi <file.msi> [-Work <dir>]
 
@@ -91,21 +91,105 @@ Section 'Binary'
 Nodes '//w:Binary' | ForEach-Object { Write-Host $_.OuterXml }
 Section 'Upgrade'
 Nodes '//w:Upgrade' | ForEach-Object { Write-Host $_.OuterXml }
+Section 'Package'
+$pkgNodes = @(Nodes '/w:Wix/w:Product/w:Package')
+if ($pkgNodes.Count -ne 1) {
+    Fail 'Package' "expected 1 Package element, found $($pkgNodes.Count)"
+} else {
+    $pkg = $pkgNodes[0]
+    Write-Host $pkg.OuterXml
+    $plat = Attr $pkg 'Platforms'
+    if (-not $plat) { $plat = Attr $pkg 'Platform' }
+    $pkgScope = Attr $pkg 'InstallScope'
+    $pkgPriv = Attr $pkg 'InstallPrivileges'
+    if ($plat -cne 'x64') { Fail 'Package' "Platforms/Platform is '$plat', expected 'x64'" }
+    if ($null -ne $pkgScope -and $pkgScope -cne 'perMachine') { Fail 'Package' "InstallScope is '$pkgScope', expected absent or 'perMachine'" }
+    # WiX 3.14 dark.exe omits InstallPrivileges when WordCount bit 3 is 0 (default elevated) and emits InstallPrivileges="limited" when bit 3 is 1.
+    if ($null -ne $pkgPriv -and $pkgPriv -cne 'elevated') { Fail 'Package' "InstallPrivileges is '$pkgPriv', expected absent or 'elevated'" }
+}
+
+Section 'Directory'
+$allDirs = @(Nodes '//w:Directory')
+$allDirs | ForEach-Object {
+    $parentId = if ($_.ParentNode.LocalName -eq 'Directory') { Attr $_.ParentNode 'Id' } else { '(root)' }
+    Write-Host "  $(Attr $_ 'Id')  Parent=$parentId  Name=$(Attr $_ 'Name')"
+}
+$expectedDirs = [Collections.Specialized.OrderedDictionary]::new([StringComparer]::Ordinal)
+$expectedDirs.Add('TARGETDIR',            @{ Parent = $null;                  Name = 'SourceDir'; ExactName = $true })
+$expectedDirs.Add('ProgramFiles64Folder', @{ Parent = 'TARGETDIR';            Name = '.';         ExactName = $false })
+$expectedDirs.Add('ProgramMenuFolder',    @{ Parent = 'TARGETDIR';            Name = '.';         ExactName = $false })
+$expectedDirs.Add('InstallDir',           @{ Parent = 'ProgramFiles64Folder'; Name = 'Shanjie';   ExactName = $true })
+$expectedDirs.Add('DataDir',              @{ Parent = 'InstallDir';           Name = 'data';      ExactName = $true })
+$expectedDirs.Add('LexiconDir',           @{ Parent = 'DataDir';              Name = 'lexicon';   ExactName = $true })
+$expectedDirs.Add('PacksDir',             @{ Parent = 'DataDir';              Name = 'packs';     ExactName = $true })
+$expectedDirs.Add('LmDir',                @{ Parent = 'DataDir';              Name = 'lm';        ExactName = $true })
+$expectedDirs.Add('LicensesDir',          @{ Parent = 'InstallDir';           Name = 'LICENSES';  ExactName = $true })
+$seenDirs = [Collections.Generic.Dictionary[string, Xml.XmlNode]]::new([StringComparer]::Ordinal)
+foreach ($d in $allDirs) {
+    $id = Attr $d 'Id'
+    if (-not $id) { Fail 'Directory' "Directory without Id: $($d.OuterXml)"; continue }
+    if ($seenDirs.ContainsKey($id)) { Fail 'Directory' "duplicate Directory Id '$id'"; continue }
+    $seenDirs[$id] = $d
+    if (-not $expectedDirs.Contains($id)) {
+        Fail 'Directory' "unexpected Directory '$id' (Name='$(Attr $d 'Name')')"
+        continue
+    }
+    $spec = $expectedDirs[$id]
+    $parentId = if ($d.ParentNode.LocalName -eq 'Directory') { Attr $d.ParentNode 'Id' } else { $null }
+    if ($parentId -cne $spec.Parent) {
+        Fail 'Directory' "Directory '$id' has parent '$parentId', expected '$($spec.Parent)'"
+    }
+    $name = Attr $d 'Name'
+    if ($spec.ExactName) {
+        if ($name -cne $spec.Name) {
+            Fail 'Directory' "Directory '$id' has Name '$name', expected '$($spec.Name)'"
+        }
+    } else {
+        if ($null -ne $name -and $name -cne '.') {
+            Fail 'Directory' "Directory '$id' has Name '$name', expected absent or '.'"
+        }
+        $allowedDirAttrs = @('Id', 'Name')
+        foreach ($a in $d.Attributes) {
+            if ($allowedDirAttrs -cnotcontains $a.Name) {
+                Fail 'Directory' "Directory '$id' has unexpected attribute '$($a.Name)'='$($a.Value)'"
+            }
+        }
+    }
+}
+foreach ($id in $expectedDirs.Keys) {
+    if (-not $seenDirs.ContainsKey($id)) {
+        Fail 'Directory' "missing expected Directory '$id'"
+    }
+}
+if ($seenDirs.ContainsKey('ProgramMenuFolder')) {
+    $pmf = $seenDirs['ProgramMenuFolder']
+    $pmfChildDirs = @(Nodes 'w:Directory' $pmf)
+    $pmfChildComps = @(Nodes 'w:Component' $pmf)
+    if ($pmfChildDirs.Count -gt 0) {
+        Fail 'Directory' "ProgramMenuFolder has $($pmfChildDirs.Count) child Directory element(s)"
+    }
+    if ($pmfChildComps.Count -gt 0) {
+        Fail 'Directory' "ProgramMenuFolder has $($pmfChildComps.Count) child Component element(s)"
+    }
+}
+
 Section 'Files (id, install path, extracted as)'
 
 # ---- the install folder and the files ----
-$installDir = @(Nodes "//w:Directory[@Id='ProgramFiles64Folder']/w:Directory[@Name='Shanjie']")
 $installId = $null
-if ($installDir.Count -ne 1) { Fail 'Directory' "expected one folder Shanjie under ProgramFiles64Folder, found $($installDir.Count)" }
-else {
-    $installId = Attr $installDir[0] 'Id'
+if ($seenDirs.ContainsKey('InstallDir')) {
+    $installId = Attr $seenDirs['InstallDir'] 'Id'
     if ($installId -cnotmatch '[a-z]') { Fail 'Directory' "the install folder's id $installId has no lower-case letter (a public property can be set from the command line)" }
 }
 $expectedFiles = @(
-    'shanjie_tip.dll', 'shanjie-host.exe', 'LICENSE',
+    'shanjie_tip.dll', 'shanjie-host.exe', 'shanjie-settings.exe', 'LICENSE',
     'data\lexicon\mcbpmf-data.txt', 'data\lexicon\overlay-add.tsv', 'data\lexicon\sandhi-add.tsv', 'data\lexicon\names-add.tsv', 'data\lexicon\lexicon-core.sjlx', 'data\lexicon\demote.tsv',
-    'data\lexicon\variant-order.tsv', 'data\lexicon\std-exempt.tsv', 'data\lexicon\rerank-protect.tsv', 'data\lexicon\digits.tsv', 'data\lexicon\mixed-words.tsv',
-    'data\packs\acg-add.tsv', 'data\packs\acg-sources.tsv', 'data\packs\acg.json', 'data\packs\it-add.tsv', 'data\packs\it-sources.tsv', 'data\packs\it.json',
+    'data\lexicon\variant-order.tsv', 'data\lexicon\std-exempt.tsv', 'data\lexicon\rerank-protect.tsv', 'data\lexicon\word-boost.tsv', 'data\lexicon\digits.tsv', 'data\lexicon\mixed-words.tsv',
+    'data\packs\acg-add.tsv', 'data\packs\acg-sources.tsv', 'data\packs\acg.json',
+    'data\packs\quotes-add.tsv', 'data\packs\quotes.json',
+    'data\packs\it-add.tsv', 'data\packs\it-sources.tsv', 'data\packs\it.json',
+    'data\packs\meme-add.tsv', 'data\packs\meme-sources.tsv', 'data\packs\meme.json',
+    'data\packs\beauty-add.tsv', 'data\packs\beauty-sources.tsv', 'data\packs\beauty.json',
     'data\lm\bigram.sjlm', 'data\lm\classes.sjc', 'data\lm\kn.sjkn', 'data\lm\trigram.sjt3', 'data\lm\trigram-chat.sjt3', 'data\lm\tinylm.sjtl', 'data\lm\colloquial.sjlm',
     'LICENSES\McBopomofo-MIT.txt', 'LICENSES\data.md', 'LICENSES\name-suggestion-index-BSD-3-Clause.txt', 'LICENSES\colloquial-attribution.tsv',
     'LICENSES\MOE-dict-revised-terms.txt', 'LICENSES\MOE-dict-concised-terms.txt',
@@ -161,8 +245,9 @@ if ($files.ContainsKey('data\lexicon\lexicon-core.sjlx')) {
     if ($got -ne $want) { Fail 'Files' "data\lexicon\lexicon-core.sjlx differs from the one rebuilt from data\lexicon" }
 }
 
-# The attribution file's first paragraph names exactly these files (as scripts/build-app.sh writes them).
+# The attribution file's first paragraph names exactly these files (as scripts/build-app.sh writes them, minus english.tsv).
 $attributed = @('overlay-add.tsv', 'names-add.tsv', 'lexicon-core.sjlx', 'packs/acg-add.tsv', 'packs/acg-sources.tsv', 'packs/acg.json', 'packs/it-add.tsv', 'packs/it-sources.tsv', 'packs/it.json',
+    'packs/meme-add.tsv', 'packs/meme-sources.tsv', 'packs/meme.json',
     'demote.tsv', 'std-exempt.tsv', 'digits.tsv', 'bigram.sjlm', 'classes.sjc', 'kn.sjkn', 'trigram.sjt3', 'trigram-chat.sjt3', 'tinylm.sjtl', 'colloquial.sjlm')
 Section 'CC-BY-SA-4.0-attribution.txt'
 if ($files.ContainsKey('LICENSES\CC-BY-SA-4.0-attribution.txt')) {
@@ -176,25 +261,109 @@ if ($files.ContainsKey('LICENSES\CC-BY-SA-4.0-attribution.txt')) {
         foreach ($n in $named) { if ($attributed -cnotcontains $n) { Fail 'Attribution' "the first paragraph names $n, which is not in the list" } }
         if ($named.Count -ne $attributed.Count) { Fail 'Attribution' "the first paragraph names $($named.Count) files, the list has $($attributed.Count)" }
     }
+    $memeMatch = [regex]::Match($text, '(?m)^packs/meme-add\.tsv:.*\n(?:  .*\n?)*')
+    if (-not $memeMatch.Success) {
+        Fail 'Attribution' 'missing packs/meme-add.tsv: attribution paragraph'
+    } else {
+        $para = $memeMatch.Value
+        foreach ($req in 'Fandom 迷因 Wiki', 'PTT 鄉民百科', 'Wikipedia') {
+            if ($para -notmatch [regex]::Escape($req)) {
+                Fail 'Attribution' "packs/meme-add.tsv paragraph missing attribution for '$req'"
+            }
+        }
+    }
 }
 
 # ---- the binaries ----
-Section 'shanjie_tip.dll and shanjie-host.exe'
-foreach ($rel in 'shanjie_tip.dll', 'shanjie-host.exe') {
+Section 'shanjie_tip.dll, shanjie-host.exe and shanjie-settings.exe'
+foreach ($rel in 'shanjie_tip.dll', 'shanjie-host.exe', 'shanjie-settings.exe') {
     if (-not $files.ContainsKey($rel)) { continue }
     $deps = Invoke-Dumpbin '/dependents' $files[$rel]
     $deps | ForEach-Object { Write-Host "  $_" }
     if (-not ($deps -match '(?i)^\s+kernel32\.dll$')) { Fail 'Binaries' "$rel`: no import list read" }
     if ($deps -match '(?i)vcruntime|msvcp|ucrtbase|api-ms-win-crt') { Fail 'Binaries' "$rel imports a C runtime DLL" }
+    if ($deps -match '(?i)delay load') { Fail 'Binaries' "$rel has delay-loaded imports" }
+    $imports = Invoke-Dumpbin '/imports' $files[$rel]
+    if ($imports -match '(?i)delay load') { Fail 'Binaries' "$rel has delay-loaded imports" }
     $exports = Invoke-Dumpbin '/exports' $files[$rel]
     if (-not ($exports -match '\sSjMarkReleaseIds$')) { Fail 'Binaries' "$rel has no SjMarkReleaseIds export (not a release-ids build)" }
     if ($exports -match '\sSjMarkTiming$') { Fail 'Binaries' "$rel exports SjMarkTiming (a timing build)" }
 }
-if ($files.ContainsKey('shanjie-host.exe')) {
-    $headers = Invoke-Dumpbin '/headers' $files['shanjie-host.exe']
+foreach ($rel in 'shanjie-host.exe', 'shanjie-settings.exe') {
+    if (-not $files.ContainsKey($rel)) { continue }
+    $headers = Invoke-Dumpbin '/headers' $files[$rel]
     $sub = @($headers -match 'subsystem \(')
-    Write-Host "  shanjie-host.exe: $($sub -join '; ')"
-    if (-not ($headers -match 'subsystem \(Windows GUI\)')) { Fail 'Binaries' 'shanjie-host.exe is not a windows-subsystem program' }
+    Write-Host "  $rel`: $($sub -join '; ')"
+    if (-not ($headers -match 'subsystem \(Windows GUI\)')) { Fail 'Binaries' "$rel is not a windows-subsystem program" }
+}
+# shanjie-settings.exe embedded RT_MANIFEST ID 1 (W1-06): read via LoadLibraryExW(LOAD_LIBRARY_AS_DATAFILE) + FindResourceW.
+if ($files.ContainsKey('shanjie-settings.exe')) {
+    if (-not ('ShanjieManifestReader' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class ShanjieManifestReader {
+    private const uint LOAD_LIBRARY_AS_DATAFILE = 0x00000002;
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr LoadLibraryExW(string lpLibFileName, IntPtr hFile, uint dwFlags);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool FreeLibrary(IntPtr hModule);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr FindResourceW(IntPtr hModule, IntPtr lpName, IntPtr lpType);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern uint SizeofResource(IntPtr hModule, IntPtr hResInfo);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr LoadResource(IntPtr hModule, IntPtr hResInfo);
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr LockResource(IntPtr hResData);
+    public static byte[] ReadManifestId1(string path) {
+        IntPtr hMod = LoadLibraryExW(path, IntPtr.Zero, LOAD_LIBRARY_AS_DATAFILE);
+        if (hMod == IntPtr.Zero) return null;
+        try {
+            IntPtr hRes = FindResourceW(hMod, new IntPtr(1), new IntPtr(24));
+            if (hRes == IntPtr.Zero) return null;
+            uint size = SizeofResource(hMod, hRes);
+            if (size == 0) return null;
+            IntPtr hData = LoadResource(hMod, hRes);
+            if (hData == IntPtr.Zero) return null;
+            IntPtr ptr = LockResource(hData);
+            if (ptr == IntPtr.Zero) return null;
+            byte[] buf = new byte[size];
+            Marshal.Copy(ptr, buf, 0, (int)size);
+            return buf;
+        } finally {
+            FreeLibrary(hMod);
+        }
+    }
+}
+'@
+    }
+    $mBytes = [ShanjieManifestReader]::ReadManifestId1($files['shanjie-settings.exe'])
+    if (-not $mBytes) {
+        Fail 'Binaries' 'shanjie-settings.exe has no embedded RT_MANIFEST ID 1'
+    } else {
+        try {
+            $mText = [Text.Encoding]::UTF8.GetString($mBytes).TrimStart([char]0xFEFF)
+            [xml]$mXml = $mText
+            $execNodes = @($mXml.SelectNodes("//*[local-name()='requestedExecutionLevel']"))
+            if ($execNodes.Count -ne 1) {
+                Fail 'Binaries' "shanjie-settings.exe manifest has $($execNodes.Count) requestedExecutionLevel element(s), expected 1"
+            } else {
+                $lvl = $execNodes[0].GetAttribute('level')
+                $uia = $execNodes[0].GetAttribute('uiAccess')
+                Write-Host "  shanjie-settings.exe manifest: level=$lvl uiAccess=$uia"
+                if ($lvl -cne 'asInvoker' -or $uia -cne 'false') {
+                    Fail 'Binaries' "shanjie-settings.exe manifest has level='$lvl' uiAccess='$uia', expected asInvoker/false"
+                }
+            }
+            $ccNodes = @($mXml.SelectNodes("//*[local-name()='assemblyIdentity' and @name='Microsoft.Windows.Common-Controls' and @version='6.0.0.0']"))
+            if ($ccNodes.Count -lt 1) {
+                Fail 'Binaries' 'shanjie-settings.exe manifest does not declare Microsoft.Windows.Common-Controls 6.0.0.0'
+            }
+        } catch {
+            Fail 'Binaries' "shanjie-settings.exe manifest XML parse failed: $($_.Exception.Message)"
+        }
+    }
 }
 
 # installer-ca.dll: the only DLL in the Binary table; its static imports in the list; no delay-load; the three exports.
@@ -342,8 +511,96 @@ $optional = @(Nodes "//w:Dialog[@Id='ExitDialog']/w:Control[@Id='OptionalText']"
 if ($optional.Count -ne 1) { Fail 'Dialogs' 'ExitDialog has no OptionalText control' }
 elseif (-not (@(Nodes "w:Condition[@Action='show']" $optional[0]) | Where-Object { $_.InnerText.Trim() -ceq 'WIXUI_EXITDIALOGOPTIONALTEXT AND NOT Installed' })) { Fail 'Dialogs' 'ExitDialog/OptionalText is not shown only when NOT Installed' }
 
-# ---- no COM classes, file associations, self-registration, shortcuts; no files or folders made or removed outside the install ----
-foreach ($t in 'Class', 'Extension', 'Shortcut', 'RemoveFile', 'RemoveFolder', 'CreateFolder') {
+# ---- components: closed-world scope and KeyPath audit (no overlap with [Registry] on CRun or [Shortcut] on CSettings) ----
+Section 'Component'
+$installSubtree = @('InstallDir', 'DataDir', 'LexiconDir', 'PacksDir', 'LmDir', 'LicensesDir')
+$allComponents = @(Nodes '//w:Component')
+foreach ($c in $allComponents) {
+    $cid = Attr $c 'Id'
+    $ancDirs = [Collections.Generic.List[string]]::new()
+    for ($p = $c.ParentNode; $p -is [Xml.XmlElement]; $p = $p.ParentNode) {
+        if ($p.LocalName -eq 'Directory') { $ancDirs.Add((Attr $p 'Id')) }
+    }
+    $inInstallSubtree = $false
+    if ($ancDirs.Count -gt 0) {
+        if ($installId -and ($ancDirs -ccontains $installId)) { $inInstallSubtree = $true }
+    } else {
+        $dirAttr = Attr $c 'Directory'
+        if ($dirAttr -and ($installSubtree -ccontains $dirAttr)) { $inInstallSubtree = $true }
+    }
+    if (-not $inInstallSubtree) {
+        Fail 'Component' "Component '$cid' is outside the InstallDir subtree"
+    }
+    if ((Attr $c 'Win64') -cne 'yes') {
+        Fail 'Component' "Component '$cid' has Win64='$(Attr $c 'Win64')', expected explicit 'yes'"
+    }
+    if ((Attr $c 'KeyPath') -ceq 'yes') {
+        Fail 'Component' "Component '$cid' must not set KeyPath='yes' on Component"
+    }
+    if ($cid -cne 'CRun') {
+        $regNodes = @(Nodes './/w:RegistryValue|.//w:RegistryKey' $c)
+        if ($regNodes.Count -gt 0) {
+            Fail 'Component' "Component '$cid' has $($regNodes.Count) registry element(s) (only CRun may)"
+        }
+    }
+    if ($cid -cne 'CSettings') {
+        $scNodes = @(Nodes './/w:Shortcut' $c)
+        if ($scNodes.Count -gt 0) {
+            Fail 'Component' "Component '$cid' has $($scNodes.Count) Shortcut element(s) (only CSettings may)"
+        }
+    }
+    $compFiles = @(Nodes 'w:File' $c)
+    if ($cid -ceq 'CRun') {
+        if ($compFiles.Count -ne 0) {
+            Fail 'Component' "CRun has $($compFiles.Count) File element(s), expected 0"
+        }
+    } else {
+        $kpFiles = @($compFiles | Where-Object { (Attr $_ 'KeyPath') -ceq 'yes' })
+        if ($compFiles.Count -ne 1 -or $kpFiles.Count -ne 1) {
+            Fail 'Component' "Component '$cid' has $($compFiles.Count) File(s) ($($kpFiles.Count) with KeyPath='yes'), expected 1 File with KeyPath='yes'"
+        }
+    }
+}
+Write-Host "Checked $($allComponents.Count) Component element(s)"
+
+# ---- shortcut: exact 1 per-machine non-advertised Start Menu shortcut under CSettings ----
+Section 'Shortcut'
+$shortcuts = @(Nodes '//w:Shortcut')
+$shortcuts | ForEach-Object { Write-Host $_.OuterXml }
+if ($shortcuts.Count -ne 1) {
+    Fail 'Shortcut' "expected 1 Shortcut element, found $($shortcuts.Count)"
+} else {
+    $sc = $shortcuts[0]
+    $p = $sc.ParentNode
+    $parentOk = ($p.LocalName -eq 'Component' -and (Attr $p 'Id') -ceq 'CSettings') -or
+                ($p.LocalName -eq 'File' -and (Attr $p 'Id') -ceq 'FSettings' -and $p.ParentNode.LocalName -eq 'Component' -and (Attr $p.ParentNode 'Id') -ceq 'CSettings')
+    if (-not $parentOk) {
+        Fail 'Shortcut' "Shortcut parent is $($p.LocalName)[@Id='$(Attr $p 'Id')'], expected Component[@Id='CSettings'] or File[@Id='FSettings'] inside CSettings"
+    }
+    $allowedShortcutAttrs = @('Id', 'Directory', 'Name', 'ShortName', 'Target', 'WorkingDirectory', 'Advertise')
+    foreach ($a in $sc.Attributes) {
+        if ($allowedShortcutAttrs -cnotcontains $a.Name) {
+            Fail 'Shortcut' "unexpected attribute '$($a.Name)'='$($a.Value)' on Shortcut"
+        }
+    }
+    if ((Attr $sc 'Id') -cne 'StartMenuSettings') { Fail 'Shortcut' "Id is '$(Attr $sc 'Id')', expected 'StartMenuSettings'" }
+    if ((Attr $sc 'Directory') -cne 'ProgramMenuFolder') { Fail 'Shortcut' "Directory is '$(Attr $sc 'Directory')', expected 'ProgramMenuFolder'" }
+    if ((Attr $sc 'Name') -cne '善解輸入法設定') { Fail 'Shortcut' "Name is '$(Attr $sc 'Name')', expected '善解輸入法設定'" }
+    $sn = Attr $sc 'ShortName'
+    if ($null -ne $sn -and $sn -cnotmatch '^[A-Za-z0-9_~-]{1,8}(\.[A-Za-z0-9_~-]{1,3})?$') {
+        Fail 'Shortcut' "ShortName '$sn' does not match 8.3 pattern"
+    }
+    if ((Attr $sc 'Target') -cne '[#FSettings]') { Fail 'Shortcut' "Target is '$(Attr $sc 'Target')', expected '[#FSettings]'" }
+    if (-not $installId -or (Attr $sc 'WorkingDirectory') -cne $installId) { Fail 'Shortcut' "WorkingDirectory is '$(Attr $sc 'WorkingDirectory')', expected '$installId'" }
+    $adv = Attr $sc 'Advertise'
+    if ($null -ne $adv -and $adv -cne 'no') { Fail 'Shortcut' "Advertise is '$adv', expected absent or 'no'" }
+}
+
+# ---- no COM classes, file associations, self-registration, or other forbidden tables; no files or folders made or removed outside the install ----
+foreach ($t in 'Class', 'Extension', 'RemoveFile', 'RemoveFolder', 'CreateFolder',
+               'CopyFile', 'IniFile', 'RemoveIniFile', 'Environment', 'ServiceInstall', 'ServiceControl',
+               'LockPermission', 'Permission', 'ShortcutProperty', 'Icon', 'ProgId', 'MIME', 'Verb',
+               'TypeLib', 'AppId', 'PublishComponent', 'ReserveCost', 'Registry') {
     $n = @(Nodes "//w:$t")
     if ($n.Count -gt 0) { Fail $t "$($n.Count) $t element(s): $($n[0].OuterXml)" }
 }
@@ -374,6 +631,9 @@ function PropertyValue([string]$Id) {
     if ($null -eq $v -and $n[0].InnerText) { $v = $n[0].InnerText }
     $v
 }
+$allUsersNodes = @(Nodes "//w:Property[@Id='ALLUSERS']")
+if ($allUsersNodes.Count -ne 1 -or (PropertyValue 'ALLUSERS') -cne '1') { Fail 'Property' "ALLUSERS is '$(PropertyValue 'ALLUSERS')' (count=$($allUsersNodes.Count)), expected exactly '1'" }
+if (@(Nodes "//w:Property[@Id='MSIINSTALLPERUSER']").Count -gt 0) { Fail 'Property' 'MSIINSTALLPERUSER property must not be defined' }
 if ((PropertyValue 'MSIRESTARTMANAGERCONTROL') -cne 'Disable') { Fail 'Property' 'MSIRESTARTMANAGERCONTROL is not Disable' }
 if ((PropertyValue 'REBOOT') -cne 'ReallySuppress') { Fail 'Property' 'REBOOT is not ReallySuppress' }
 foreach ($p in 'KEEPSETTINGS', 'KEEPMEMORY') { $v = PropertyValue $p; if ($v) { Fail 'Property' "$p has a value ($v): it must stay undefined unless given" } }
@@ -383,15 +643,20 @@ foreach ($n in Nodes '//w:Property[@Secure="yes"]') { $null = $secure.Add((Attr 
 $scp = PropertyValue 'SecureCustomProperties'
 if ($scp) { foreach ($s in $scp -split ';') { if ($s) { $null = $secure.Add($s) } } }
 $upgradeProps = @(Nodes '//w:UpgradeVersion' | ForEach-Object { Attr $_ 'Property' } | Where-Object { $_ })
+$forbiddenSecure = @('ALLUSERS', 'MSIINSTALLPERUSER', 'ProgramMenuFolder', 'InstallDir')
 # MajorUpgrade's two action properties; the first CI run's decompiled source showed them as secure properties and no UpgradeVersion element
-$allowedSecure = @('KEEPSETTINGS', 'KEEPMEMORY', 'WIX_UPGRADE_DETECTED', 'WIX_DOWNGRADE_DETECTED') + $upgradeProps
+$allowedSecure = @(@('KEEPSETTINGS', 'KEEPMEMORY', 'WIX_UPGRADE_DETECTED', 'WIX_DOWNGRADE_DETECTED') + $upgradeProps | Where-Object { $forbiddenSecure -cnotcontains $_ })
 Write-Host "Secure: $(@($secure) -join ';')  (upgrade properties: $($upgradeProps -join ';'))"
-foreach ($s in $secure) { if ($allowedSecure -cnotcontains $s) { Fail 'Property' "$s is secure (only the two KEEP properties and the upgrade properties may be)" } }
+foreach ($s in $secure) {
+    if ($forbiddenSecure -ccontains $s -or $allowedSecure -cnotcontains $s) {
+        Fail 'Property' "$s is secure (only the two KEEP properties and the upgrade properties may be)"
+    }
+}
 foreach ($s in 'KEEPSETTINGS', 'KEEPMEMORY') { if (-not $secure.Contains($s)) { Fail 'Property' "$s is not secure" } }
 
-# ---- launch condition: no per-user install ----
-$lc = @(Nodes '/w:Wix/w:Product/w:Condition' | Where-Object { $_.InnerText.Trim() -ceq 'Installed OR MSIINSTALLPERUSER<>1' })
-if ($lc.Count -ne 1) { Fail 'LaunchCondition' "no launch condition 'Installed OR MSIINSTALLPERUSER<>1'" }
+# ---- launch condition: strict per-machine install (blocks ALLUSERS="" / ALLUSERS=2 / MSIINSTALLPERUSER=1) ----
+$lc = @(Nodes '/w:Wix/w:Product/w:Condition' | Where-Object { $_.InnerText.Trim() -ceq 'Installed OR (ALLUSERS="1" AND MSIINSTALLPERUSER<>1)' })
+if ($lc.Count -ne 1) { Fail 'LaunchCondition' "no launch condition 'Installed OR (ALLUSERS=`"1`" AND MSIINSTALLPERUSER<>1)'" }
 
 Write-Host ''
 if ($script:failures.Count -gt 0) {

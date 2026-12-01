@@ -48,6 +48,35 @@ pub fn settings_subkey() -> &'static str {
     IDS.settings_key
 }
 
+/// `SECURITY_MANDATORY_MEDIUM_RID`, mirrored here so authorization predicates test on every platform.
+pub const MEDIUM_RID: u32 = 0x2000;
+
+/// Strict authorization gate for `T_GET_DIAG` (WIN-W1 §1.3, W1-02):
+/// allows ONLY `!app_container && !restricted && !elevated && integrity == MEDIUM_RID` AND
+/// verified OS PID image path matching `<install_dir>\shanjie-settings.exe`.
+pub fn may_get_diag(app_container: bool, restricted: bool, elevated: bool, integrity: u32, image_is_settings: bool) -> bool {
+    !app_container && !restricted && !elevated && integrity == MEDIUM_RID && image_is_settings
+}
+
+/// Self-contained authorization gate for `T_CLEAR_LEARNING` (WIN-W1 §1.2):
+/// allows ONLY `!app_container && !restricted && integrity >= MEDIUM_RID`.
+pub fn may_clear_learning(app_container: bool, restricted: bool, integrity: u32) -> bool {
+    !app_container && !restricted && integrity >= MEDIUM_RID
+}
+
+fn fold_ascii(c: u16) -> u16 {
+    if (u16::from(b'a')..=u16::from(b'z')).contains(&c) {
+        c - 32
+    } else {
+        c
+    }
+}
+
+/// ASCII case-insensitive UTF-16 path comparison (fails closed on any non-ASCII difference; same rule as `installer-ca`).
+pub fn same_path(a: &[u16], b: &[u16]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| fold_ascii(*x) == fold_ascii(*y))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -90,5 +119,30 @@ mod tests {
     fn the_key_scheme_is_read_from_this_builds_settings_key() {
         assert_eq!(settings_subkey(), IDS.settings_key);
         assert_eq!(settings_subkey(), if cfg!(feature = "release-ids") { r"Software\Shanjie" } else { r"Software\shanjie-dev" });
+    }
+
+    #[test]
+    fn get_diag_auth_allows_only_medium_plain_settings_exe() {
+        const LOW_RID: u32 = 0x1000;
+        const HIGH_RID: u32 = 0x3000;
+        assert!(may_get_diag(false, false, false, MEDIUM_RID, true));
+        assert!(!may_get_diag(false, false, false, MEDIUM_RID, false), "non-settings exe refused");
+        assert!(!may_get_diag(true, false, false, MEDIUM_RID, true), "AppContainer refused");
+        assert!(!may_get_diag(false, true, false, MEDIUM_RID, true), "restricted token refused");
+        assert!(!may_get_diag(false, false, true, MEDIUM_RID, true), "elevated token refused");
+        assert!(!may_get_diag(false, false, false, LOW_RID, true), "Low integrity refused");
+        assert!(!may_get_diag(false, false, false, HIGH_RID, true), "High integrity refused");
+    }
+
+    #[test]
+    fn clear_learning_auth_rejects_appcontainer_low_and_restricted() {
+        const LOW_RID: u32 = 0x1000;
+        const HIGH_RID: u32 = 0x3000;
+        assert!(may_clear_learning(false, false, MEDIUM_RID));
+        assert!(may_clear_learning(false, false, HIGH_RID));
+        assert!(!may_clear_learning(true, false, MEDIUM_RID), "AppContainer refused");
+        assert!(!may_clear_learning(false, true, MEDIUM_RID), "restricted token refused");
+        assert!(!may_clear_learning(false, false, LOW_RID), "Low integrity refused");
+        assert!(!may_clear_learning(false, false, 0), "Untrusted integrity refused");
     }
 }

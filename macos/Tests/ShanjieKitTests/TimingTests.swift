@@ -240,15 +240,23 @@ final class TimingTests: XCTestCase {
     }
 
     /// The app's queue runner: the applied job has its take, start, run and end in that order, with run's code 0.
+    /// The main thread and the rerank queue write concurrently and a writer that finds the lock held skips its event by design
+    /// (`TimingBuffer.record`), so a run can lose an event without anything being wrong; such a run is redone, up to five times,
+    /// and the checks run on the first run with nothing skipped (CI 2026-11-30 lost key 3's return once).
     func testQueueRunnerWritesStartAndRunAroundTheJob() throws {
-        _ = Timing.shared.drain()
-        let (shell, c) = try rig(QueueRerankRunner())
-        c.type(RerankRow.standardKeys)
-        let deadline = Date().addingTimeInterval(10)
-        while c.client.marked != RerankRow.reranked && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
-        XCTAssertEqual(c.client.marked, RerankRow.reranked, "the result did not arrive")
-        let e = Timing.shared.drain()
-        XCTAssertEqual(Timing.shared.skipped.load(ordering: .relaxed), 0)
+        var clean: (shell: Shell, c: Controller, e: [TimingBuffer.Event])?
+        for _ in 0..<5 where clean == nil {
+            _ = Timing.shared.drain()
+            let skippedBefore = Timing.shared.skipped.load(ordering: .relaxed)
+            let (shell, c) = try rig(QueueRerankRunner())
+            c.type(RerankRow.standardKeys)
+            let deadline = Date().addingTimeInterval(10)
+            while c.client.marked != RerankRow.reranked && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+            XCTAssertEqual(c.client.marked, RerankRow.reranked, "the result did not arrive")
+            let e = Timing.shared.drain()
+            if Timing.shared.skipped.load(ordering: .relaxed) == skippedBefore { clean = (shell, c, e) } else { c.press(Keys.esc) }
+        }
+        let (shell, c, e) = try XCTUnwrap(clean, "every one of five runs skipped an event")
         checkPairs(e)
         let job = try XCTUnwrap(e.first { $0.kind == 6 && $0.b == 0 }).a
         let chain = try (3...6).map { kind in try XCTUnwrap(e.first { $0.kind == UInt64(kind) && $0.a == job }, "no event \(kind)") }

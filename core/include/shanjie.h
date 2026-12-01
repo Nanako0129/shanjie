@@ -74,6 +74,13 @@
  *  - data_dir must hold rerank-protect.tsv (docs/spec/lexicon-and-packs.md §2.12): `word TAB reading TAB note` rows, words the semantic rerank may not take
  *    out of the n-gram's first choice. No score or entry changes. shanjie_engine_new / _new_packs read it with the lexicon: missing, unreadable,
  *    malformed, or a row whose word is not in the lexicon under that reading fails with 3. shanjie_engine_load_lm does not read it again.
+ *  - data_dir may hold word-boost.tsv (docs/spec/decoder.md §4.8, optional): `word TAB reading TAB layer TAB note` rows (layer `base` or
+ *    `school-list`), words whose term gains one fixed value each time a path of the n-gram decoder uses them under that reading (so the
+ *    display and the n-gram scores of a rerank job hold it; the candidate window and the prediction row do not).
+ *    No entry and no lexicon score changes. Missing: the feature is off and nothing is reported. There but unreadable, malformed, a
+ *    (reading, word) twice, a `base` row that is a row of neither mcbpmf-data.txt nor overlay-add.tsv, or a `school-list` row that is no
+ *    `school-list` row of names-add.tsv: shanjie_engine_new / _new_packs fail with 3. shanjie_engine_load_lm does not read it again. No
+ *    switch, setting or function of its own.
  *  - Load the LM once at startup while the composition is empty: loading does not recompute the
  *    current display; the next change to the composition decodes with the new model.
  *  - shanjie_engine_reset (every mode) and the automatic reset after code 4 clear the composition only;
@@ -104,12 +111,14 @@ typedef struct {
   uint32_t candidate_count;   // candidates in this output: collapsed one page (0-9), expanded the visible rows (up to 5 x candidate_columns); also the prediction row (1-9, see candidate_selected)
   const char *const *candidates; // NULL when candidate_count is 0
   int32_t candidate_selected; // selection within this output's candidates; -1 when candidates are closed. -1 with candidate_count > 0 is the V3 prediction row, not entered (no highlight; the shell numbers only the first cell, with the Tab glyph, docs/spec/prediction.md §8; columns 0, first 0, total = count); >= 0 is the candidate window or the entered prediction row
-  uint32_t candidate_columns; // 0 = collapsed single row; > 0 = expanded, always 9 (one row = one page, the selected page on top; s3b2 9)
+  uint32_t candidate_columns; // 0 = collapsed single row; > 0 = expanded, 9 (horizontal 5x9 grid) or 3 (vertical 3x9 expanded window)
   uint32_t candidate_first;   // position of candidates[0] in the whole list; 0 when closed (and for the prediction row)
   uint32_t candidate_total;   // length of the whole list; 0 when closed (the prediction row: its length)
-  uint32_t candidate_vertical; // 0 = horizontal, or no candidates; 1 = vertical candidate window (candidate_columns is then 0; up to 9 rows from candidate_first; fixed when the window opened); 2 = vertical prediction row, entered or not (follows the current setting on every output; candidate_columns 0, first 0). Appended last.
+  uint32_t candidate_vertical; // 0 = horizontal, or no candidates; 1 = vertical candidate window (candidate_columns is 0 when collapsed, 3 when 3-column expanded; up to 9 or 27 items from candidate_first; fixed when the window opened); 2 = vertical prediction row, entered or not (follows the current setting on every output; candidate_columns 0, first 0). Appended last.
   uint32_t english_run_utf16_start; // UTF-16 offset in preedit where the open English run starts (docs/spec/english-mixed.md §4.6); 0 when no run is open. Appended last.
   uint32_t english_run_utf16_len;   // UTF-16 length of the open English run in preedit; 0 when no run is open. Appended last.
+  uint32_t active_span_utf16_start; // UTF-16 offset in preedit of the active word/span (docs/spec/windows-tip.md §3.10, §4.4); 0 when preedit is empty. Appended last.
+  uint32_t active_span_utf16_len;   // UTF-16 length of the active word/span in preedit; 0 when preedit is empty. Appended last.
 } ShanjieOutput;
 typedef struct ShanjieEngine ShanjieEngine;
 
@@ -212,6 +221,16 @@ int32_t shanjie_engine_set_candidate_vertical(ShanjieEngine *engine, uint32_t en
 //   Shift+letter, Tab, Space ...); a setting changed with a window open reaches the next key after the window closed. Call it after every engine
 //   creation, like set_candidate_vertical.
 int32_t shanjie_engine_set_key_scheme(ShanjieEngine *engine, uint32_t scheme, ShanjieOutput **out); // 0 or 1; returns a snapshot
+// vertical-expand (docs/spec/keys-and-composition.md §4.1.1, §4.3): set_vertical_expand 0 (default) or 1 (2 otherwise, state
+//   unchanged; 1 when engine or out is NULL). Latched on window open: when 1 and the window opened under key_scheme 1 and
+//   candidate_vertical 1 with candidate_total > 9, Tab, Shift+Tab or Right expands into 3x9 columns (candidate_columns = 3,
+//   candidate_count <= 27). An already-open window keeps the setting it opened with.
+int32_t shanjie_engine_set_vertical_expand(ShanjieEngine *engine, int32_t on, ShanjieOutput **out); // 0 or 1; returns a snapshot
+// cross-orientation page turn (docs/spec/keys-and-composition.md §4.3): delta -1 (previous page) or 1 (next page), 2 otherwise
+//   (state unchanged); 1 when engine or out is NULL. When no candidate window is open (including passive/entered prediction row),
+//   state is unchanged and handled = 0. When a candidate window is open, turns the page according to the window's orientation,
+//   expansion state and latched key scheme, and returns handled = 1.
+int32_t shanjie_engine_page(ShanjieEngine *engine, int32_t delta, ShanjieOutput **out); // -1 or 1; returns a snapshot
 // punctuation layout (docs/spec/keys-and-composition.md §8.1): set_punct_layout 0 or 1 (2 otherwise, state unchanged), default 0, like
 //   set_candidate_vertical in its codes and its snapshot (handled 1, commit ""; nothing shown changes); 1 when engine or out is NULL. 0 is
 //   Apple Zhuyin's punctuation keys. 1 is McBopomofo's, from its lexicon data/lexicon/mcbpmf-data.txt: ten cells differ and every other key
@@ -448,12 +467,17 @@ int32_t shanjie_engine_set_left_context(ShanjieEngine *engine, const char *utf8)
 //   no new word and counts no use (docs/spec/learning.md §8.1). The mark goes when the composition is empty again
 //   (commit, Esc, reset, or Backspace/Delete of everything).
 int32_t shanjie_engine_set_learning(ShanjieEngine *engine, uint32_t enabled);
-// learning_open: dir is the learning directory (.../Application Support/shanjie); created 0700 if
-//   missing. A missing file starts empty; a corrupt one is renamed learning.tsv.corrupt and starts
-//   empty (both 0). 1 when engine or dir is NULL; 2 when dir is not UTF-8; 3 on I/O failure or a
-//   directory not owned by the user. Windows builds have no learning file yet: a valid call returns 3
-//   without touching the file system (docs/spec/windows-tip.md §2.5). With learning on, picks are still learned in
-//   memory for the session; nothing is written to disk.
+// set_learning_read: 0 or 1 (2 otherwise; 1 when engine is NULL). Default 1 at engine creation. Controls
+//   whether decoding, candidate lists, prediction rows and rerank jobs read the in-memory learner; does not
+//   change the current display, clear memory, or alter write paths. Calling it with the current value is a
+//   no-op (keeps pending ShanjieRerankJob and ShanjiePredJob). Toggling (1 -> 0 or 0 -> 1) invalidates any
+//   pending rerank job and drops/invalidates any pending prediction job (without catching up the owed row).
+int32_t shanjie_engine_set_learning_read(ShanjieEngine *engine, uint32_t enabled);
+// learning_open: dir is the learning directory (.../Application Support/shanjie on macOS; per-user app data
+//   on Windows); created with owner-only permissions (0700 on Unix; protected TokenUser+SYSTEM DACL, Medium
+//   NRNW integrity label and NotContentIndexed on Windows) if missing. A missing file starts empty; a corrupt
+//   one is renamed learning.tsv.corrupt and starts empty (both 0). 1 when engine or dir is NULL; 2 when dir is
+//   not UTF-8; 3 on I/O failure or a directory not owned by the user.
 int32_t shanjie_engine_learning_open(ShanjieEngine *engine, const char *dir);
 // Forgetting: KEY with COMMAND (bit3) and kind BACKSPACE (4) while candidates are open removes the
 //   highlighted word's learned records for that reading (all contexts) and re-decodes; the output
@@ -539,7 +563,7 @@ int32_t shanjie_engine_learning_status(ShanjieEngine *engine, uint32_t *flags);
 //   change once when the result applies. Only a change that re-decodes the composition makes the result stale (apply drops it):
 //   a completed syllable, a deletion, a candidate or prediction pick, punctuation (it does not commit: it enters the composition,
 //   re-decodes and leaves a new job), a learning forget, and the settings that change decoding (profile, demote, rerank, rerank
-//   level, a new model, learning open / clear; set_learning never makes the job stale: it does not change decoding, S7c-2b). Keys that do not re-decode (cursor moves, unfinished zhuyin symbols, entering the
+//   level, a new model, learning open / clear, toggling set_learning_read; set_learning never makes the job stale: it does not change decoding, S7c-2b). Keys that do not re-decode (cursor moves, unfinished zhuyin symbols, entering the
 //   prediction row, pass-through keys) keep the job valid. A key or pick that decodes a free stretch longer than the window W (the small
 //   model's context minus 3 characters, 61 without a model; rerank on or off) first freezes its head down to W - 16 characters as
 //   frozen words (docs/spec/keys-and-composition.md §5.3), then decodes again: its output and its job are those after the freeze. Commits (ENTER, the auto-commit at 128 tokens, reset) send what is
@@ -675,9 +699,10 @@ int32_t shanjie_engine_share(ShanjieEngine *engine, ShanjieShared **out);
 //   reading them: only the packs' layer over the shared always-on lexicon is built (the layer, its capped entries, its part of the
 //   prediction index and of the digit tables). It reads the enabled pack files (whole, into one temporary text that is freed before the
 //   engine is returned; the layer keeps what the cap and the colloquial term need of its rows, not the text), demote.tsv,
-//   variant-order.tsv, rerank-protect.tsv, std-exempt.tsv and mixed-words.tsv. It does not read mcbpmf-data.txt, overlay-add.tsv,
-//   sandhi-add.tsv or names-add.tsv (a change to them after share is not seen), except mcbpmf-data.txt when the reading table cannot
-//   be reused and is built again (line by line). The prediction index, the digit and word tables are built again for the layer. Every step must
+//   variant-order.tsv, rerank-protect.tsv, std-exempt.tsv, mixed-words.tsv and (when it is there) word-boost.tsv. It does not read
+//   mcbpmf-data.txt, overlay-add.tsv, sandhi-add.tsv or names-add.tsv (a change to them after share is not seen), except mcbpmf-data.txt
+//   when the reading table cannot be reused and is built again (line by line), and mcbpmf-data.txt, overlay-add.tsv and names-add.tsv
+//   (line by line) when word-boost.tsv no longer holds the bytes the source engine read, to check its rows against them again. The prediction index, the digit and word tables are built again for the layer. Every step must
 //   succeed: any failure returns non-zero with *out NULL and no engine (never one without a model). Codes as shanjie_engine_new_packs:
 //   1 shared or out NULL (or packs_dir NULL with a non-zero mask); 2 layout or packs out of range, or packs_dir not UTF-8; 3 a
 //   file cannot be read or parsed; 4 internal. The new engine is in the state new_packs plus the three load calls leave: default

@@ -49,6 +49,9 @@ pub struct ShanjieOutput {
     /// Appended last (docs/spec/english-mixed.md §4.6): the open English run in `preedit`, UTF-16 start and length; both 0 without a run.
     pub english_run_utf16_start: u32,
     pub english_run_utf16_len: u32,
+    /// Appended last (docs/spec/windows-tip.md §3.10, §4.4): the active word/span in `preedit`, UTF-16 start and length; both 0 when empty.
+    pub active_span_utf16_start: u32,
+    pub active_span_utf16_len: u32,
 }
 
 /// Opaque to C.
@@ -168,6 +171,8 @@ fn to_c(o: Output) -> Option<*mut ShanjieOutput> {
         candidate_vertical: o.vertical,
         english_run_utf16_start: o.english_run_utf16_start,
         english_run_utf16_len: o.english_run_utf16_len,
+        active_span_utf16_start: o.active_span_utf16_start,
+        active_span_utf16_len: o.active_span_utf16_len,
     };
     Some(Box::into_raw(Box::new(OwnedOutput { out, _strings: strings, _ptrs: ptrs })).cast())
 }
@@ -470,7 +475,7 @@ pub unsafe extern "C" fn shanjie_engine_reset(
 /// S2c. Loads the bigram model at `path` (with `classes.sjc` beside it, and a `kn.sjkn` Kneser-Ney side file if one
 /// exists there: a broken or mismatching one fails the load with code 3, a valid one changes the scoring; the app
 /// ships one since model-v6; likewise the two optional trigram tables beside it, `trigram.sjt3` (the formal profile's) and `trigram-chat.sjt3` (the chat
-/// profile's), each a failure with code 3 when broken, both shipped by the app), reading `data_dir/overlay-add.tsv`, `names-add.tsv`, `demote.tsv`, `variant-order.tsv` and `std-exempt.tsv` (the reading term, docs/spec/decoder.md §5) again; any of them missing is code 3 (`rerank-protect.tsv` is read at engine creation only, docs/spec/lexicon-and-packs.md §2.12). Does not
+/// profile's), each a failure with code 3 when broken, both shipped by the app), reading `data_dir/overlay-add.tsv`, `names-add.tsv`, `demote.tsv`, `variant-order.tsv` and `std-exempt.tsv` (the reading term, docs/spec/decoder.md §5) again; any of them missing is code 3 (`rerank-protect.tsv` and the optional `word-boost.tsv`, docs/spec/decoder.md §4.8, are read at engine creation only, docs/spec/lexicon-and-packs.md §2.12). Does not
 /// recompute the composition display. Any failure leaves the previous LM state (none or the old model).
 /// The `.sjlm` model, `classes.sjc`, `kn.sjkn` and the trigram tables are all mapped read-only (no in-place truncation or rewrite while loaded; replace by rename).
 ///
@@ -602,6 +607,23 @@ pub unsafe extern "C" fn shanjie_engine_set_learning(engine: *mut ShanjieEngine,
         }
         // SAFETY: live handle, single-threaded use (docs/spec/c-abi.md §1).
         unsafe { &mut (*engine).0 }.set_learning(enabled == 1);
+        SHANJIE_OK
+    })
+}
+
+/// # Safety
+/// `engine` is NULL or a live handle.
+#[no_mangle]
+pub unsafe extern "C" fn shanjie_engine_set_learning_read(engine: *mut ShanjieEngine, enabled: u32) -> i32 {
+    guard(|| {
+        if engine.is_null() {
+            return SHANJIE_ERR_NULL;
+        }
+        if enabled > 1 {
+            return SHANJIE_ERR_INVALID;
+        }
+        // SAFETY: live handle, single-threaded use (docs/spec/c-abi.md §1).
+        unsafe { &mut (*engine).0 }.set_learning_read(enabled == 1);
         SHANJIE_OK
     })
 }
@@ -738,6 +760,73 @@ pub unsafe extern "C" fn shanjie_engine_set_key_scheme(
         // SAFETY: live handle, single-threaded use (docs/spec/c-abi.md §1).
         let e = unsafe { &mut (*engine).0 };
         match e.set_key_scheme(scheme) {
+            // SAFETY: `out` checked non-NULL above.
+            Ok(Some(o)) => unsafe { emit(o, out) },
+            Ok(None) => SHANJIE_ERR_INVALID,
+            Err(_) => SHANJIE_ERR_INTERNAL,
+        }
+    });
+    if rc == SHANJIE_ERR_INTERNAL {
+        // SAFETY: forwarded caller contract.
+        unsafe { discard(engine) };
+    }
+    rc
+}
+
+/// docs/spec/c-abi.md, docs/spec/keys-and-composition.md §4.1.1. `on` 0 (default) or 1: whether a vertical candidate window opened under
+/// `key_scheme == 1` expands into 3×9 columns on `Tab` / `Shift+Tab` / `Right` when `total > 9`. Latched at window open (`Cands::win_expand`);
+/// any other value changes nothing and returns 2.
+///
+/// # Safety
+/// `engine` is NULL or a live handle; `out` is NULL or valid for one pointer write.
+#[no_mangle]
+pub unsafe extern "C" fn shanjie_engine_set_vertical_expand(
+    engine: *mut ShanjieEngine,
+    on: i32,
+    out: *mut *mut ShanjieOutput,
+) -> i32 {
+    let rc = guard(|| {
+        // SAFETY: forwarded caller contract.
+        if !unsafe { clear_out(out) } || engine.is_null() {
+            return SHANJIE_ERR_NULL;
+        }
+        if on != 0 && on != 1 {
+            return SHANJIE_ERR_INVALID;
+        }
+        // SAFETY: live handle, single-threaded use (docs/spec/c-abi.md §1).
+        let e = unsafe { &mut (*engine).0 };
+        match e.set_vertical_expand(on == 1) {
+            // SAFETY: `out` checked non-NULL above.
+            Ok(o) => unsafe { emit(o, out) },
+            Err(_) => SHANJIE_ERR_INTERNAL,
+        }
+    });
+    if rc == SHANJIE_ERR_INTERNAL {
+        // SAFETY: forwarded caller contract.
+        unsafe { discard(engine) };
+    }
+    rc
+}
+
+/// docs/spec/c-abi.md, docs/spec/keys-and-composition.md §4.3. Cross-orientation page turn for an open candidate window (`delta` is `-1` for
+/// previous page or `1` for next page; any other value returns 2). When no candidate window is open, state is unchanged and `handled` is `0`.
+///
+/// # Safety
+/// `engine` is NULL or a live handle; `out` is NULL or valid for one pointer write.
+#[no_mangle]
+pub unsafe extern "C" fn shanjie_engine_page(
+    engine: *mut ShanjieEngine,
+    delta: i32,
+    out: *mut *mut ShanjieOutput,
+) -> i32 {
+    let rc = guard(|| {
+        // SAFETY: forwarded caller contract.
+        if !unsafe { clear_out(out) } || engine.is_null() {
+            return SHANJIE_ERR_NULL;
+        }
+        // SAFETY: live handle, single-threaded use (docs/spec/c-abi.md §1).
+        let e = unsafe { &mut (*engine).0 };
+        match e.page(delta) {
             // SAFETY: `out` checked non-NULL above.
             Ok(Some(o)) => unsafe { emit(o, out) },
             Ok(None) => SHANJIE_ERR_INVALID,
@@ -2105,6 +2194,27 @@ mod tests {
             assert!(unsafe { shanjie_engine_new(dir_c.as_ptr(), 0, &mut e) } == 3 && e.is_null(), "new bad variant-order.tsv");
         }
         std::fs::write(dir.join("variant-order.tsv"), "").unwrap();
+        // docs/spec/decoder.md §4.8: word-boost.tsv is optional (the directory has had none so far), but one that is there must hold: a malformed
+        // row, a layer that is neither name, the same key twice, a `base` row that is no row of the base or the overlay, and a `school-list` row
+        // that is no school-list row of names-add.tsv each fail with 3; a table of right rows loads.
+        for bad in [
+            "\u{597d}\t\u{310f}\u{3120}\u{02c7}\tbase\n",
+            "\u{597d}\t\u{310f}\u{3120}\u{02c7}\tnames\tn\n",
+            "\u{597d}\t\u{310f}\u{3120}\u{02c7}\tbase\tn\n\u{597d}\t\u{310f}\u{3120}\u{02c7}\tbase\tn\n",
+            "\u{58de}\t\u{310f}\u{3120}\u{02c7}\tbase\tn\n",
+            "\u{597d}\t\u{310f}\u{3120}\u{02c7}\tschool-list\tn\n",
+        ] {
+            std::fs::write(dir.join("word-boost.tsv"), bad).unwrap();
+            e = sentinel();
+            assert!(unsafe { shanjie_engine_new(dir_c.as_ptr(), 0, &mut e) } == 3 && e.is_null(), "new bad word-boost.tsv");
+            e = sentinel();
+            assert!(unsafe { shanjie_engine_new_packs(dir_c.as_ptr(), 0, std::ptr::null(), 0, &mut e) } == 3 && e.is_null(), "new_packs bad word-boost.tsv");
+        }
+        std::fs::write(dir.join("word-boost.tsv"), "# a comment\n\u{597d}\t\u{310f}\u{3120}\u{02c7}\tbase\tn\n").unwrap();
+        e = sentinel();
+        assert!(unsafe { shanjie_engine_new(dir_c.as_ptr(), 0, &mut e) } == 0 && !e.is_null(), "new with a word-boost.tsv of right rows");
+        unsafe { shanjie_engine_free(e) };
+        std::fs::remove_file(dir.join("word-boost.tsv")).unwrap();
         let e = new_engine(&dir, 0);
 
         // engine_set_demote (docs/spec/decoder.md §2.4): codes like set_profile.
@@ -2677,21 +2787,69 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// docs/spec/windows-tip.md §2.5: Windows has no learning file yet, so `shanjie_engine_learning_open` is 3 without
-    /// creating the directory it was given, and typing and picking go on as before.
+    /// docs/spec/windows-tip.md §2.5: Windows persists learning records in `learning.tsv` across
+    /// `shanjie_engine_learning_open` and removes them on `shanjie_engine_learning_clear`.
     #[cfg(windows)]
     #[test]
-    fn learning_open_is_3_on_windows_and_picking_still_works() {
+    fn child_win_learn() {
+        if !is_child("child_win_learn") {
+            return;
+        }
         let dir = tiny_dir("winlearn", "ㄒㄧㄣ 鑫 -1.0\nㄒㄧㄣ 心 -4.0\n".as_bytes());
-        let (e, learn_dir) = (new_engine(&dir, 0), dir.join("learning"));
+        let lm_path = dir.join("tiny.sjlm");
+        let tiny = tiny_lm();
+        std::fs::write(&lm_path, &tiny).unwrap();
+        let (cls, emit) = ([1u16, 2, 0xFFFF, 0xFFFF], [1.0, 1.0, 0.0, 0.0]);
+        std::fs::write(dir.join("classes.sjc"), crate::lm::test_classes(&tiny, 0, 0.8, &cls, &emit, &[0.1; 9])).unwrap();
+        let lm_c = CString::new(lm_path.to_str().unwrap()).unwrap();
+        let learn_dir = dir.join("learning");
         let learn_c = CString::new(learn_dir.to_str().unwrap()).unwrap();
-        assert!(unsafe { shanjie_engine_learning_open(e, learn_c.as_ptr()) } == 3, "no learning file on Windows");
-        assert!(!learn_dir.exists(), "the directory was not created");
-        assert!(unsafe { shanjie_engine_learning_open(e, ptr::null()) } == 1, "a NULL dir is still 1");
-        assert!(unsafe { shanjie_engine_learning_clear(e) } == 3, "nothing to clear without a store");
-        assert!(type_xin(e) == "鑫", "typing and picking are unchanged");
+        let left_c = CString::new("你好").unwrap();
+
+        let e = new_engine(&dir, 0);
+        assert!(unsafe { shanjie_engine_load_lm(e, lm_c.as_ptr()) } == 0);
+        assert!(unsafe { shanjie_engine_learning_open(e, ptr::null()) } == 1, "NULL dir is 1");
+        assert!(unsafe { shanjie_engine_learning_clear(e) } == 3, "no store yet");
+        assert!(unsafe { shanjie_engine_learning_open(e, learn_c.as_ptr()) } == 0, "learning_open succeeds on Windows");
+        assert!(learn_dir.is_dir(), "learning directory created");
+        assert!(unsafe { shanjie_engine_set_learning(e, 1) } == 0);
+        assert!(unsafe { shanjie_engine_set_left_context(e, left_c.as_ptr()) } == 0);
+        // Baseline top-1 under tiny_lm (chat profile) is 鑫; re-pick 心 and commit so it persists.
+        assert!(type_xin(e) == "鑫", "baseline under tiny_lm chat profile is 鑫");
+        let mut o = ptr::null_mut();
+        assert!(unsafe { shanjie_engine_key(e, key(SPACE, '\0'), &mut o) } == 0 && !o.is_null());
+        let cands = read_out(o).0;
+        unsafe { shanjie_output_free(o) };
+        let alt_idx = cands.iter().position(|w| w == "心").expect("心 in candidates") as u32;
+        o = ptr::null_mut();
+        assert!(unsafe { shanjie_engine_pick(e, alt_idx, &mut o) } == 0 && !o.is_null());
+        unsafe { shanjie_output_free(o) };
+        assert!(send(e, key(ENTER, '\0')).2 == "心");
+        let mut flags = 99u32;
+        assert!(unsafe { shanjie_engine_learning_status(e, &mut flags) } == 0 && flags == 0);
+        assert!(learn_dir.join(crate::learn_store::FILE).is_file(), "learning.tsv written");
         unsafe { shanjie_engine_free(e) };
+
+        // Fresh engine reloads the persisted record from disk, then clears it.
+        let e2 = new_engine(&dir, 0);
+        assert!(unsafe { shanjie_engine_load_lm(e2, lm_c.as_ptr()) } == 0);
+        assert!(unsafe { shanjie_engine_learning_open(e2, learn_c.as_ptr()) } == 0);
+        assert!(unsafe { shanjie_engine_set_left_context(e2, left_c.as_ptr()) } == 0);
+        assert!(type_xin(e2) == "心", "persisted pick survives reopen");
+        assert!(unsafe { shanjie_engine_learning_clear(e2) } == 0);
+        assert!(!learn_dir.join(crate::learn_store::FILE).exists(), "clear deleted learning.tsv");
+        flags = 99u32;
+        assert!(unsafe { shanjie_engine_learning_status(e2, &mut flags) } == 0 && flags == 0);
+        unsafe { shanjie_engine_free(e2) };
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn learning_open_persists_and_clears_on_windows() {
+        let (ok, out, _) = run_child("child_win_learn", false);
+        assert!(ok, "win_learn child failed");
+        assert!(out.contains("1 passed"), "child test actually ran");
     }
 
     /// Digits (docs/spec/english-mixed.md §13.1) through the C ABI: a data directory with a tiny `digits.tsv`, the tiny model, `set_english(1)`:

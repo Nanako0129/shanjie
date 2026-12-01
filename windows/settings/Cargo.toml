@@ -1,0 +1,45 @@
+[package]
+name = "shanjie-settings"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# WIN-W1 §1.4: pure Win32 Common Controls v6 settings app (shanjie-settings.exe).
+# Empty binary on non-Windows targets (main.rs gates Windows code on cfg(windows)).
+
+[features]
+# Marker check parity with shanjie-tip and shanjie-host; never enabled in shipped MSI builds.
+timing = []
+# The identity of the installer's build (shanjie-win-proto, ids.rs); off: development identity.
+release-ids = ["shanjie-win-proto/release-ids"]
+
+[dependencies]
+shanjie-win-proto = { path = "../proto" }
+
+[target.'cfg(windows)'.dependencies]
+windows-core = "0.62"
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_Storage_Packaging_Appx",
+    "Win32_System_Com",
+    "Win32_System_DataExchange",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_IO",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Controls",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }

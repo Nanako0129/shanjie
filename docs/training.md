@@ -171,7 +171,8 @@ python3 tools/lib/export_sjtl.py --npz <權重.npz> --out <輸出>.sjtl --type i
   --chat α τ δ --formal α τ δ --levels <聊天保守 α τ δ> <聊天積極 α τ δ> <書面保守 α τ δ> <書面積極 α τ δ>
 ```
 
-- 格式與版本見 `docs/spec/models.md` §3.5。二維權重每列對稱 int8 加一個 float32 縮放，載入時還原成 float32；一維向量是 float32。
+- 現行版本 6 邊界模型（`SJ-SR-10-31M`）另帶 `--left-len 62 --boundary 4`（前文長度 L 與政策鍵門檻 K 的旗標與版本規定見 `docs/spec/semantic-rerank.md` §2.5）。
+- 格式與版本見 `docs/spec/models.md` §3.5。二維權重每列對稱 int8 加一個 float32 縮放，推論時不於載入期展開為整張 float32 矩陣（可攜路徑分塊還原，Apple 平台採 B1 purgeable slabs／SME int8 面板，詳見 `docs/spec/semantic-rerank.md` §2.4）；一維向量是 float32。
 - `--ngram-model` 讀的是**加過條目的發佈版模型**，它的雜湊被寫進檔頭，這就是和 n-gram 的綁定；`--kn-side` 同理。
 - 重現同一個檔：用上一版的權重與上一版檔頭的全部值重匯出，結果必須與上一版出貨檔逐位元組相同。
 - int8 夠用：6 層寬 384 的權重 int8 對 float32，在所有量過的格都沒有「淨值為負而且 p < 0.05」。Rust 的 int8 路徑與 numpy 逐列相同（最大 |ΔLL| 約 1.6e-5，門檻 1e-4）。
@@ -209,7 +210,7 @@ python3 tools/lib/export_sjtl.py --npz <權重.npz> --out <輸出>.sjtl --type i
 
 1. **PR 1（不換檔）**：說明檔 `docs/releases/<tag>.md`、規格；本地驗收（§9）通過、審查與 CI 全綠後合併。保留集在這個階段、建 Release 之前量。
 2. **建 Release**（對外動作，每次先確認）：指令、核對步驟與規則（資料類 Release 不標 Latest、上傳前後用說明檔的雜湊核對、說明檔不能留草稿標記）寫在 `docs/releases/README.md`。
-3. **PR 2（換引用）**：同一個 PR 更新 `docs/spec/models.md` §12 列的那一串（雜湊檔、`data/models.tsv`、CI 與 `release.yml` 的下載、`cli/tests/golden.rs`、各測試的缺檔訊息、`scripts/build-app.sh`、網站的「已合併、還沒發版」、CONTRIBUTING、`LICENSES/data.md`）；依模型的 golden 重產。
+3. **PR 2（換引用）**：同一個 PR 更新 `docs/spec/models.md` §12 列的那一串（雜湊檔、`data/models.tsv`、`scripts/fetch-models.sh`（CI）與 `release.yml` 的下載、`cli/tests/golden.rs`、各測試的缺檔訊息、`scripts/build-app.sh`、網站的「已合併、還沒發版」、CONTRIBUTING、`LICENSES/data.md`）；依模型的 golden 重產。
 4. 舊 Release 保留，可以回到那一版。
 5. 換檔順序：先把新雜湊合進 main 會讓 CI 拿舊檔對新雜湊而失敗，所以雜湊檔和 CI 下載在同一個切換的 PR 裡改；第一次加的新檔沒有人讀，雜湊檔可以和說明檔一起先進 main。
 

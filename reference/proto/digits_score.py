@@ -20,6 +20,9 @@ Scores (log10): S = lpD + lpZ.
         candidate order of predict3.reference) of P(w | C'); C' = the word context C when d = 0, else the digit context (C, D).
   P(w | C) = lm.prob(C, w, pb(w)); P(w | C, D) = Table.p_w_given_vD(w, C, pb(w), gamma); pb(w) = lm.word's backoff term (`base_pb`).
   The sum is a plain left-to-right float sum in candidate order: the Rust port must add in the same order to match bit for bit.
+  Exception (docs/spec/english-mixed.md §7.3 "lpZ 的拆法", contract slowkey-1): when the tail is one unfinished unit (`units` has one unit, not done) the same
+  sum is added in pieces, in the order `Scorer.lp_z_split` writes down: the words the context has seen, then a total per prefix. `lp_z_whole` is the
+  sum word by word (the reference the tests compare to, and the sum of every other tail).
 """
 import math
 import os
@@ -120,7 +123,7 @@ class Cache:
     """Candidate lists per tail and word-probability sums per (context, tail); independent of theta, so a theta sweep shares one."""
 
     def __init__(self):
-        self.cands, self.sums = {}, {}
+        self.cands, self.sums, self.tabs = {}, {}, {}
 
 
 class Scorer:
@@ -140,17 +143,118 @@ class Scorer:
         key = (digit_ctx, C, tuple(units))
         got = self.cache.sums.get(key)
         if got is None:
-            tot = 0.0
-            if digit_ctx:
-                f, tb, g = self.tb.p_w_given_vD, self.tb, self.gamma
-                for w, _, pb in self.candidates(units):
-                    tot += f(w, C, pb, g)
+            if len(units) == 1 and not units[0][1]:
+                tot = self.lp_z_split(C, digit_ctx, units)
             else:
-                prob = self.lm.prob
-                for w, _, pb in self.candidates(units):
-                    tot += prob(C, w, pb)
+                tot = self.lp_z_sum_whole(C, digit_ctx, units)
             got = self.cache.sums[key] = math.log10(tot) if tot > 0 else NEG
         return got
+
+    def lp_z_whole(self, C, digit_ctx, units):
+        """log10 of the sum word by word, in candidate order (the sum of `lp_z` before the split); the reference for tests."""
+        tot = self.lp_z_sum_whole(C, digit_ctx, units)
+        return math.log10(tot) if tot > 0 else NEG
+
+    def lp_z_sum_whole(self, C, digit_ctx, units):
+        tot = 0.0
+        if digit_ctx:
+            f, tb, g = self.tb.p_w_given_vD, self.tb, self.gamma
+            for w, _, pb in self.candidates(units):
+                tot += f(w, C, pb, g)
+        else:
+            prob = self.lm.prob
+            for w, _, pb in self.candidates(units):
+                tot += prob(C, w, pb)
+        return tot
+
+    def _class_of(self, w):
+        """The word's class, None without a class table, without a model id or without a class (core Lm::class_emit)."""
+        lm = self.lm
+        if lm.cls is None:
+            return None
+        wi = lm.ids.get(w, -1)
+        if wi < 0 or lm.cls[wi] == L.NO_CLASS:
+            return None
+        return lm.cls[wi]
+
+    def prefix_tab(self, units):
+        """The sums over the words of the unit's bucket (each word once, candidate order), no context needed: (all, nocls, cls, E, words) with
+        all = sum of pb, nocls / cls = the same over the words with no class / with a class, E = {class: sum of emit} over the words with it, words = the set
+        of the words. None when no word is compatible. Core `PrefixTab`, summed in the same order."""
+        key = tuple(units)
+        if key not in self.cache.tabs:
+            cands = self.candidates(units)
+            if not cands:
+                self.cache.tabs[key] = None
+            else:
+                all_ = nocls = cls = 0.0
+                e = {}
+                for w, _, pb in cands:
+                    all_ += pb
+                    cw = self._class_of(w)
+                    if cw is None:
+                        nocls += pb
+                    else:
+                        cls += pb
+                        e[cw] = e.get(cw, 0.0) + self.lm.emit[self.lm.ids[w]]
+                self.cache.tabs[key] = (all_, nocls, cls, e, frozenset(c[0] for c in cands))
+        return self.cache.tabs[key]
+
+    def _lp_of(self, w, units):
+        """The score `candidates` gives the word: that of its first compatible entry in index order; None when it has none."""
+        for ps, lp in self.idx.readings.get(w, ()):
+            if P1.compat_prefix(units, ps):
+                return lp
+        return None
+
+    def lp_z_split(self, C, digit_ctx, units):
+        """The sum of `lp_z` for one unfinished unit, added in pieces (not its log). Core `Scorer::split_find` and `split_total`.
+        Digit context: sum_base = (sum N(D->w) + g sum pb) / (nd + g) over the unit's words; no Q row for C: that is the sum; else
+        (sum N(C,D->w) + g sum_base) / (q + g) with the second sum over C's P row.
+        Plain context (row (t, back, entries) of the model, class cv of C): the words C has a count for (ascending model id) add
+        (k - d) / t + back (pb - B(w)), B(w) = (1 - mu) pb + mu Pc[cv][cw] emit(w) when C and w have a class, else pb; the sum is
+        seen + back all_b, all_b = sum of pb over the unit's words when C has no class, else nocls + (1 - mu) cls + mu (sum of Pc[cv][cw] E[cw] in ascending class)."""
+        tab = self.prefix_tab(units)
+        if tab is None:
+            return 0.0
+        all_, nocls, cls, e, words = tab
+        if digit_ctx:
+            tb, g = self.tb, self.gamma
+            sum_nd = sum(tb.w[w] for w in words if w in tb.w)
+            sum_base = (sum_nd + g * all_) / (tb.nd + g)
+            if C not in tb.q:
+                return sum_base
+            sum_nv = sum(n for w, n in tb.p.get(C, {}).items() if w in words)
+            return (sum_nv + g * sum_base) / (tb.q[C] + g)
+        lm = self.lm
+        vi = lm.ids.get(C, -1)
+        row = lm.ctx.get(vi)
+        t, back, entries = row if row is not None else (None, 1.0, {})
+        cv = lm.cls[vi] if lm.cls is not None and vi >= 0 and lm.cls[vi] != L.NO_CLASS else None
+        seen = 0.0
+        for wi, k in sorted(entries.items()):
+            if k == 0:
+                continue
+            w = lm.vocab[wi]
+            lp = self._lp_of(w, units) if w in words else None
+            if lp is None:
+                continue
+            pb = base_pb(lm, w, lp)
+            b = pb
+            if cv is not None:
+                cw = lm.cls[wi]
+                if cw != L.NO_CLASS:
+                    b = (1 - lm.mu) * pb + lm.mu * lm.Pc[cv * lm.K3 + cw] * lm.emit[wi]
+            seen += (k - lm.D) / t + back * (pb - b)
+        if cv is None:
+            all_b = all_
+        else:
+            part = 0.0
+            for cw in sorted(e):
+                if e[cw] != 0.0:
+                    part += lm.Pc[cv * lm.K3 + cw] * e[cw]
+            all_b = nocls + (1 - lm.mu) * cls + lm.mu * part
+        return seen + back * all_b
 
     def lp_d(self, C, dkeys, ended):
         if not dkeys:

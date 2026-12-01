@@ -244,17 +244,25 @@ mod tests {
     fn out(preedit: &str, pending: bool) -> Out {
         let preedit = w(preedit);
         Out {
+            config_gen: 1,
             ran: true,
             core_error: false,
             took_over: false,
             handled: true,
             pending,
+            pred_pending: false,
             commit: vec![],
             cursor_utf16: preedit.len() as u32,
             preedit,
             candidate_selected: -1,
             candidate_first: 0,
             candidate_total: 0,
+            candidate_vertical: 0,
+            candidate_columns: 0,
+            english_run_utf16_start: 0,
+            english_run_utf16_len: 0,
+            active_span_utf16_start: 0,
+            active_span_utf16_len: 0,
             candidates: vec![],
         }
     }

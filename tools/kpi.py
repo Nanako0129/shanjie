@@ -229,7 +229,7 @@ def pack_tag(spec):
     return "".join("+" + p for p in f[f.index("--packs") + 1].split(",")) if "--packs" in f else ""
 
 
-def replay_cell(binary, root, rows, models, learn, rowstats, packs, reading=False, recur=False, pool_recur=False, reading_norm=False, tone3=False):
+def replay_cell(binary, root, rows, models, learn, rowstats, packs, reading=False, recur=False, pool_recur=False, reading_norm=False, tone3=False, word_boost=False):
     """One shanjie-replay run (chat, --correct); checks its models line, setting tag and row count. -> the summary dict.
     The replay loads data/lm/colloquial.sjlm by default, as the App does: a version that ships the table (it is in `models`) runs as is and its tag
     ends in +colloq:<sha8>+rc (the reading-channel term rides on the colloquial term, chat); one that does not ships no data/lm/colloquial.sjlm, and `--no-colloquial` keeps the replay from loading another.
@@ -238,7 +238,9 @@ def replay_cell(binary, root, rows, models, learn, rowstats, packs, reading=Fals
     A version with `"recur": True` (the context recurrence term, docs/spec/decoder.md §4.6) has `+recur` before the reading marks, `+recur+pr` when it also has
     `"pool_recur": True` (the weight on the semantic correction's pool, docs/spec/semantic-rerank.md §3.1.1) and the replay runs the small model.
     A version with `"tone3": True` (third-tone sandhi, docs/spec/decoder.md §6.6) ends its tag in `+t3` after the reading marks, `+t3c` when it also has
-    `"colloq_sandhi": True` (`tone3` is then the mark itself, `bench.tone3_tag`; `True` is `+t3`); each refuses the other forms."""
+    `"colloq_sandhi": True` (`tone3` is then the mark itself, `bench.tone3_tag`; `True` is `+t3`); each refuses the other forms.
+    A version with `"word_boost": True` (the word-boost table, docs/spec/decoder.md §4.8) has `+wb:<sha8 of its data/lexicon/word-boost.tsv>` right after the
+    reading marks, before the sandhi mark; a version without the key refuses the mark, one with it refuses the tag without it or with a value (`:b<V>`)."""
     cmd = [binary, "--rows", rows, "--profile", "chat", "--correct", "--learn", "on" if learn else "off", "--rowstats", rowstats]
     if "tinylm.sjtl" not in models:
         cmd.append("--no-tinylm")
@@ -261,6 +263,8 @@ def replay_cell(binary, root, rows, models, learn, rowstats, packs, reading=Fals
         want += "+recur" + ("+pr" if pool_recur and tl8 else "")
     if reading:
         want += f"+rd+rx:{bench.sha_file(os.path.join(root, 'data', 'lexicon', 'std-exempt.tsv'))[:8]}+rm" + ("+rn" if reading_norm else "")
+    if word_boost:
+        want += f"+wb:{bench.sha_file(os.path.join(root, 'data', 'lexicon', 'word-boost.tsv'))[:8]}"
     if tone3:
         want += tone3 if isinstance(tone3, str) else "+t3"
     if tag != want:
@@ -296,7 +300,7 @@ def cmd_replay(a, root=ROOT, kpi_dir=KPI_DIR, build=build_replay):
         def cell(name, learn):
             rs = os.path.join(td, f"{name}.{'on' if learn else 'off'}.rs")
             try:
-                return replay_cell(binary, root, REPLAY_ROWS[name][0], models, learn, rs, pack_tag(bench.VERSIONS2[label]), bool(bench.VERSIONS2[label].get("reading")), bool(bench.VERSIONS2[label].get("recur")), bool(bench.VERSIONS2[label].get("pool_recur")), bool(bench.VERSIONS2[label].get("reading_norm")), bench.tone3_tag(bench.VERSIONS2[label])), rs
+                return replay_cell(binary, root, REPLAY_ROWS[name][0], models, learn, rs, pack_tag(bench.VERSIONS2[label]), bool(bench.VERSIONS2[label].get("reading")), bool(bench.VERSIONS2[label].get("recur")), bool(bench.VERSIONS2[label].get("pool_recur")), bool(bench.VERSIONS2[label].get("reading_norm")), bench.tone3_tag(bench.VERSIONS2[label]), bool(bench.VERSIONS2[label].get("word_boost"))), rs
             except RuntimeError as e:
                 die(f"{name}: {e}")
         for name in ("user-reported", "dev302"):

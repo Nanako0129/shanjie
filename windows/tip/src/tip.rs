@@ -5,35 +5,133 @@
 //! The semantic rerank (docs/spec/windows-tip.md §5.4): the host computes it off the key path and never pushes it. While an answer says something is pending, a thread timer
 //! (`poll_timer`, every 30 ms, on this UI thread's message loop) asks for an asynchronous edit session on the composition's context; inside it the host is
 //! asked and the snapshot written (`poll::Poller` holds the rules, `PollSession` is its view of TSF and the pipe).
+#[cfg(windows)]
 use crate::cand;
+#[cfg(windows)]
 use crate::client::{self, Reply};
+#[cfg(windows)]
 use crate::display::{DisplayEnum, DisplayInfo};
+#[cfg(windows)]
 use crate::doc::{self, Comp, CompSlot};
+#[cfg(windows)]
 use crate::guard;
-use crate::guids::DISPLAY_ATTR_COMPOSING;
+#[cfg(windows)]
+use crate::guids::{CLSID_SHANJIE, DISPLAY_ATTR_COMPOSING, LANGID_ZH_TW, PROFILE_SHANJIE};
+#[cfg(windows)]
 use crate::keys::{map_key, may_eat, may_eat_either, Mods};
+#[cfg(windows)]
 use crate::poll::{self, Asked, Poller};
+#[cfg(windows)]
 use crate::timing;
+#[cfg(windows)]
+use crate::token;
+#[cfg(windows)]
 use shanjie_win_proto::Out;
+#[cfg(windows)]
 use std::cell::{Cell, RefCell};
+#[cfg(windows)]
+use std::os::windows::ffi::OsStrExt;
+#[cfg(windows)]
 use std::rc::Rc;
+#[cfg(windows)]
 use std::sync::atomic::Ordering;
-use windows::Win32::Foundation::{E_INVALIDARG, FALSE, HWND, LPARAM, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
-use windows::core::BOOL;
+#[cfg(windows)]
+use std::sync::Mutex;
+#[cfg(windows)]
+use std::time::{Duration, Instant};
+#[cfg(windows)]
+use windows::core::{BOOL, BSTR, PCWSTR};
+#[cfg(windows)]
+use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ACCESS_DENIED, E_ACCESSDENIED, E_INVALIDARG, E_NOINTERFACE, FALSE, HANDLE, HWND, LPARAM, WPARAM};
+#[cfg(windows)]
+use windows::Win32::Security::{TOKEN_DUPLICATE, TOKEN_QUERY};
+#[cfg(windows)]
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
-use windows::Win32::System::Threading::GetCurrentThreadId;
-use windows::Win32::System::Variant::VARIANT;
-use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState;
-use windows::Win32::UI::TextServices::{
-    CLSID_TF_CategoryMgr, IEnumTfDisplayAttributeInfo, ITfCategoryMgr, ITfComposition, ITfCompositionSink, ITfCompositionSink_Impl, ITfCompartmentMgr, ITfContext, ITfDisplayAttributeInfo,
-    ITfDisplayAttributeProvider, ITfDisplayAttributeProvider_Impl, ITfDocumentMgr, ITfKeyEventSink, ITfKeyEventSink_Impl, ITfKeystrokeMgr, ITfSource, ITfTextInputProcessorEx,
-    ITfTextInputProcessorEx_Impl, ITfTextInputProcessor_Impl, ITfThreadFocusSink, ITfThreadFocusSink_Impl, ITfThreadMgr, ITfThreadMgrEventSink, ITfThreadMgrEventSink_Impl,
-    GUID_COMPARTMENT_EMPTYCONTEXT, GUID_COMPARTMENT_KEYBOARD_DISABLED, GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, GUID_PROP_ATTRIBUTE, TF_TMAE_SECUREMODE,
+#[cfg(windows)]
+use windows::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
+#[cfg(windows)]
+use windows::Win32::System::Threading::{
+    CreateProcessW, DeleteProcThreadAttributeList, GetCurrentProcess, GetCurrentThreadId, InitializeProcThreadAttributeList, OpenProcessToken, UpdateProcThreadAttribute,
+    CREATE_BREAKAWAY_FROM_JOB, CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT, LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION,
+    PROC_THREAD_ATTRIBUTE_DESKTOP_APP_POLICY, STARTUPINFOEXW, STARTUPINFOW,
 };
+#[cfg(windows)]
+use windows::Win32::System::Variant::VARIANT;
+#[cfg(windows)]
+use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState;
+#[cfg(windows)]
+use windows::Win32::UI::TextServices::{
+    CLSID_TF_CategoryMgr, IEnumTfDisplayAttributeInfo, ITfCategoryMgr, ITfCompartmentMgr, ITfComposition, ITfCompositionSink, ITfCompositionSink_Impl, ITfContext, ITfDisplayAttributeInfo,
+    ITfDisplayAttributeProvider, ITfDisplayAttributeProvider_Impl, ITfDocumentMgr, ITfFnConfigure, ITfFnConfigure_Impl, ITfFunction, ITfFunctionProvider, ITfFunctionProvider_Impl,
+    ITfFunction_Impl, ITfKeyEventSink, ITfKeyEventSink_Impl, ITfKeystrokeMgr, ITfSource, ITfTextInputProcessorEx, ITfTextInputProcessorEx_Impl, ITfTextInputProcessor_Impl, ITfThreadFocusSink,
+    ITfThreadFocusSink_Impl, ITfThreadMgr, ITfThreadMgrEventSink, ITfThreadMgrEventSink_Impl, GUID_COMPARTMENT_EMPTYCONTEXT, GUID_COMPARTMENT_KEYBOARD_DISABLED,
+    GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, GUID_PROP_ATTRIBUTE, TF_TMAE_SECUREMODE,
+};
+#[cfg(windows)]
+use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
+#[cfg(windows)]
 use windows_core::{implement, ComObject, Error, IUnknown, IUnknownImpl, Interface, Ref, Result, GUID};
 
-#[implement(ITfTextInputProcessorEx, ITfThreadMgrEventSink, ITfThreadFocusSink, ITfKeyEventSink, ITfCompositionSink, ITfDisplayAttributeProvider)]
+/// Win32 `CreateProcessW` flag values and `ERROR_ACCESS_DENIED`, kept portable so cross-platform unit tests
+/// exercise the primary/fallback flag contract on Linux and Windows in CI (and macOS locally).
+const FLAG_CREATE_UNICODE_ENVIRONMENT: u32 = 0x0000_0400;
+const FLAG_CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+const FLAG_EXTENDED_STARTUPINFO_PRESENT: u32 = 0x0008_0000;
+const WIN32_ERROR_ACCESS_DENIED: u32 = 5;
+
+#[cfg(windows)]
+const _: () = {
+    assert!(FLAG_CREATE_UNICODE_ENVIRONMENT == CREATE_UNICODE_ENVIRONMENT.0);
+    assert!(FLAG_CREATE_BREAKAWAY_FROM_JOB == CREATE_BREAKAWAY_FROM_JOB.0);
+    assert!(FLAG_EXTENDED_STARTUPINFO_PRESENT == EXTENDED_STARTUPINFO_PRESENT.0);
+    assert!(WIN32_ERROR_ACCESS_DENIED == ERROR_ACCESS_DENIED.0);
+};
+
+/// Computes the primary `CreateProcessW` flags for launching `shanjie-settings.exe`:
+/// always `CREATE_UNICODE_ENVIRONMENT | CREATE_BREAKAWAY_FROM_JOB`, plus
+/// `EXTENDED_STARTUPINFO_PRESENT` when the caller has package identity (to attach
+/// `PROC_THREAD_ATTRIBUTE_DESKTOP_APP_POLICY = PROCESS_CREATION_DESKTOP_APP_BREAKAWAY_OVERRIDE`).
+pub(crate) const fn settings_launch_flags(packaged: bool) -> u32 {
+    let base = FLAG_CREATE_UNICODE_ENVIRONMENT | FLAG_CREATE_BREAKAWAY_FROM_JOB;
+    if packaged {
+        base | FLAG_EXTENDED_STARTUPINFO_PRESENT
+    } else {
+        base
+    }
+}
+
+/// Computes fallback `CreateProcessW` flags when the primary launch fails with `last_err`.
+///
+/// Only `ERROR_ACCESS_DENIED` (5) — returned when the caller lives in a Job Object without
+/// `JOB_OBJECT_LIMIT_BREAKAWAY_OK` — triggers a single retry with `CREATE_BREAKAWAY_FROM_JOB`
+/// stripped while preserving `CREATE_UNICODE_ENVIRONMENT` (and `EXTENDED_STARTUPINFO_PRESENT`
+/// when `packaged`). Every other error code returns `None` (no retry).
+pub(crate) const fn settings_launch_fallback_flags(packaged: bool, last_err: u32) -> Option<u32> {
+    if last_err != WIN32_ERROR_ACCESS_DENIED {
+        return None;
+    }
+    Some(settings_launch_flags(packaged) & !FLAG_CREATE_BREAKAWAY_FROM_JOB)
+}
+
+/// `PROCESS_CREATION_DESKTOP_APP_BREAKAWAY_OVERRIDE` (`WinBase.h`): breaks a packaged Medium caller's child out of the MSIX container.
+#[cfg(windows)]
+const PROCESS_CREATION_DESKTOP_APP_BREAKAWAY_OVERRIDE: u32 = 4;
+#[cfg(windows)]
+const SHOW_RATE_LIMIT: Duration = Duration::from_secs(2);
+#[cfg(windows)]
+static LAST_SHOW: Mutex<Option<Instant>> = Mutex::new(None);
+
+#[cfg(windows)]
+#[implement(
+    ITfTextInputProcessorEx,
+    ITfThreadMgrEventSink,
+    ITfThreadFocusSink,
+    ITfKeyEventSink,
+    ITfCompositionSink,
+    ITfDisplayAttributeProvider,
+    ITfFunctionProvider,
+    ITfFnConfigure
+)]
 pub struct TextService {
     tid: Cell<u32>,
     thread_mgr: RefCell<Option<ITfThreadMgr>>,
@@ -57,6 +155,7 @@ pub struct TextService {
     poller: RefCell<Poller>,
 }
 
+#[cfg(windows)]
 thread_local! {
     /// The poll timer of this UI thread and the instance it asks for (one text service per thread): set exactly while the instance's poller is armed.
     static POLLING: RefCell<Option<(usize, ComObject<TextService>)>> = const { RefCell::new(None) };
@@ -64,6 +163,7 @@ thread_local! {
 
 /// The poll timer (a thread timer: it runs on this UI thread, from the host app's message loop, never inside a key's exchange). A timer whose instance is
 /// gone is killed.
+#[cfg(windows)]
 unsafe extern "system" fn poll_timer(_hwnd: HWND, _msg: u32, id: usize, _time: u32) {
     guard::run(
         (),
@@ -82,11 +182,13 @@ unsafe extern "system" fn poll_timer(_hwnd: HWND, _msg: u32, id: usize, _time: u
 }
 
 /// What one asynchronous edit session of the poll timer sees of TSF and the pipe (`poll::Port`).
+#[cfg(windows)]
 struct PollSession<'a> {
     ec: u32,
     svc: &'a TextService_Impl,
 }
 
+#[cfg(windows)]
 impl poll::Port for PollSession<'_> {
     fn comp(&self) -> Option<usize> {
         self.svc.comp.borrow().as_ref().map(|c| c.composition.as_raw() as usize)
@@ -120,6 +222,7 @@ impl poll::Port for PollSession<'_> {
     }
 }
 
+#[cfg(windows)]
 impl TextService {
     pub fn new() -> Self {
         crate::dll::OBJECTS.fetch_add(1, Ordering::AcqRel);
@@ -140,6 +243,7 @@ impl TextService {
 }
 
 /// `Drop` runs inside `Release`: it only frees (the COM fields drop by themselves).
+#[cfg(windows)]
 impl Drop for TextService {
     fn drop(&mut self) {
         crate::dll::OBJECTS.fetch_sub(1, Ordering::AcqRel);
@@ -148,11 +252,13 @@ impl Drop for TextService {
 
 /// The context as this connection names it to the host: its pointer value. The host pairs it with the connection (docs/spec/windows-tip.md
 /// §5.3), so it needs no thread id and means nothing on any other connection.
+#[cfg(windows)]
 fn ctx_id(ctx: &ITfContext) -> u64 {
     ctx.as_raw() as usize as u64
 }
 
 /// Ends a composition the host no longer backs: in this edit session when it lives in `ctx`, else in its own context later.
+#[cfg(windows)]
 fn end_stale(ec: u32, ctx: &ITfContext, tid: u32, c: Comp) {
     if c.ctx.as_raw() == ctx.as_raw() {
         let _ = doc::end_composition(ec, &c);
@@ -162,11 +268,13 @@ fn end_stale(ec: u32, ctx: &ITfContext, tid: u32, c: Comp) {
 }
 
 /// `GetKeyState` high bit: down.
+#[cfg(windows)]
 fn down(vk: i32) -> bool {
     // SAFETY: plain query.
     unsafe { GetKeyState(vk) < 0 }
 }
 
+#[cfg(windows)]
 fn read_mods() -> Mods {
     // SAFETY: plain query; the low bit of VK_CAPITAL is the toggle.
     let caps = unsafe { GetKeyState(0x14) } & 1 != 0;
@@ -174,12 +282,14 @@ fn read_mods() -> Mods {
 }
 
 /// A compartment holding a non-zero number.
+#[cfg(windows)]
 fn flag(mgr: &ITfCompartmentMgr, guid: &GUID) -> Option<bool> {
     // SAFETY: live interfaces.
     let v: VARIANT = unsafe { mgr.GetCompartment(guid).ok()?.GetValue().ok()? };
     i32::try_from(&v).ok().map(|n| n != 0)
 }
 
+#[cfg(windows)]
 #[derive(Default)]
 struct Outcome {
     /// The host answered with an `Out`.
@@ -194,6 +304,7 @@ struct Outcome {
     t_out: u64,
 }
 
+#[cfg(windows)]
 impl TextService_Impl {
     /// A COM method body: panics become a bare failure code, the host is told to reset and the composition object dropped (docs/spec/windows-tip.md §3.9).
     fn guarded<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
@@ -636,6 +747,7 @@ impl TextService_Impl {
     }
 }
 
+#[cfg(windows)]
 impl ITfTextInputProcessor_Impl for TextService_Impl {
     fn Activate(&self, ptim: Ref<'_, ITfThreadMgr>, tid: u32) -> Result<()> {
         self.activate(ptim, tid, 0)
@@ -645,12 +757,14 @@ impl ITfTextInputProcessor_Impl for TextService_Impl {
     }
 }
 
+#[cfg(windows)]
 impl ITfTextInputProcessorEx_Impl for TextService_Impl {
     fn ActivateEx(&self, ptim: Ref<'_, ITfThreadMgr>, tid: u32, dwflags: u32) -> Result<()> {
         self.activate(ptim, tid, dwflags)
     }
 }
 
+#[cfg(windows)]
 impl ITfKeyEventSink_Impl for TextService_Impl {
     fn OnSetFocus(&self, _fforeground: BOOL) -> Result<()> {
         Ok(())
@@ -672,12 +786,14 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
     }
 }
 
+#[cfg(windows)]
 impl ITfCompositionSink_Impl for TextService_Impl {
     fn OnCompositionTerminated(&self, ecwrite: u32, pcomposition: Ref<'_, ITfComposition>) -> Result<()> {
         self.composition_terminated(ecwrite, pcomposition)
     }
 }
 
+#[cfg(windows)]
 impl ITfThreadMgrEventSink_Impl for TextService_Impl {
     fn OnInitDocumentMgr(&self, _pdim: Ref<'_, ITfDocumentMgr>) -> Result<()> {
         Ok(())
@@ -698,6 +814,9 @@ impl ITfThreadMgrEventSink_Impl for TextService_Impl {
             if let Ok(d) = pdimfocus.ok() {
                 self.open_if_new(Some(d));
             }
+            if self.active.get() && self.comp.borrow().is_none() {
+                client::get_config();
+            }
             Ok(())
         })
     }
@@ -709,10 +828,14 @@ impl ITfThreadMgrEventSink_Impl for TextService_Impl {
     }
 }
 
+#[cfg(windows)]
 impl ITfThreadFocusSink_Impl for TextService_Impl {
     fn OnSetThreadFocus(&self) -> Result<()> {
         self.guarded(|| {
             self.open_if_new(None);
+            if self.active.get() && self.comp.borrow().is_none() {
+                client::get_config();
+            }
             Ok(())
         })
     }
@@ -725,6 +848,7 @@ impl ITfThreadFocusSink_Impl for TextService_Impl {
     }
 }
 
+#[cfg(windows)]
 impl ITfDisplayAttributeProvider_Impl for TextService_Impl {
     fn EnumDisplayAttributeInfo(&self) -> Result<IEnumTfDisplayAttributeInfo> {
         guard::com(|| Ok(DisplayEnum::new().into()))
@@ -737,5 +861,246 @@ impl ITfDisplayAttributeProvider_Impl for TextService_Impl {
             }
             Ok(DisplayInfo.into())
         })
+    }
+}
+
+#[cfg(windows)]
+fn configure_display_name() -> &'static str {
+    if cfg!(feature = "release-ids") {
+        "善解輸入法設定"
+    } else {
+        "善解輸入法（開發版）設定"
+    }
+}
+
+/// Launches sibling `shanjie-settings.exe` safely (WIN-W1 §1.5, W1-01).
+#[cfg(windows)]
+fn launch_settings() -> Result<()> {
+    // 1. Strict caller token gate: reject service account, session 0, elevated, non-Medium, AppContainer, or restricted.
+    // Packaged Medium callers (such as Windows 11 Settings) are permitted and broken out via DESKTOP_APP_POLICY below.
+    let Some(f) = token::process_facts() else {
+        return Err(Error::from_hresult(E_ACCESSDENIED));
+    };
+    if token::is_service_account(&f.user) || f.session == 0 || f.elevated || f.integrity != token::MEDIUM_RID || f.app_container.is_some() || f.restricted {
+        return Err(Error::from_hresult(E_ACCESSDENIED));
+    }
+
+    // 2. 2-second rate limit so repeated clicks/calls cannot spawn a storm of settings processes.
+    {
+        let mut last = LAST_SHOW.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if last.is_some_and(|t| t.elapsed() < SHOW_RATE_LIMIT) {
+            return Ok(());
+        }
+        *last = Some(Instant::now());
+    }
+
+    // 3. Strictly resolve `<dll_dir>\shanjie-settings.exe` from this DLL's own path.
+    let dir = crate::dll::module_path().and_then(|p| p.parent().map(|d| d.to_path_buf())).ok_or_else(guard::fail)?;
+    let exe = dir.join("shanjie-settings.exe");
+    let app_w: Vec<u16> = exe.as_os_str().encode_wide().chain([0]).collect();
+    let dir_w: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+
+    // 4. Build a clean user environment block (no host app env vars inherited).
+    let mut htok = HANDLE::default();
+    // SAFETY: pseudo handle of current process; closed below.
+    unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &mut htok) }.map_err(|_| guard::fail())?;
+    let mut env_block: *mut std::ffi::c_void = std::ptr::null_mut();
+    // SAFETY: `htok` has TOKEN_QUERY | TOKEN_DUPLICATE; `bInherit = false`; freed with `DestroyEnvironmentBlock`.
+    let env_ok = unsafe { CreateEnvironmentBlock(&mut env_block, Some(htok), false) };
+    // SAFETY: token opened above.
+    unsafe {
+        let _ = CloseHandle(htok);
+    }
+    if env_ok.is_err() || env_block.is_null() {
+        return Err(guard::fail());
+    }
+
+    let packaged = token::has_package();
+    let mut pi = PROCESS_INFORMATION::default();
+    let primary_flags = PROCESS_CREATION_FLAGS(settings_launch_flags(packaged));
+
+    // SAFETY: NUL-terminated paths, live environment block (freed below), bInheritHandles = FALSE, no untrusted arguments.
+    // Caller guarantees `startup_info` (and any referenced attribute list when `packaged`) stays valid across both attempts.
+    let spawn = |startup_info: &STARTUPINFOW, pi: &mut PROCESS_INFORMATION| -> bool {
+        unsafe {
+            if CreateProcessW(
+                PCWSTR(app_w.as_ptr()),
+                None,
+                None,
+                None,
+                false,
+                primary_flags,
+                Some(env_block),
+                PCWSTR(dir_w.as_ptr()),
+                startup_info,
+                pi,
+            )
+            .is_ok()
+            {
+                return true;
+            }
+            // Capture last-error immediately before `DeleteProcThreadAttributeList` or `DestroyEnvironmentBlock` can clobber it.
+            let last_err = GetLastError().0;
+            let Some(fallback_flags) = settings_launch_fallback_flags(packaged, last_err) else {
+                return false;
+            };
+            *pi = PROCESS_INFORMATION::default();
+            CreateProcessW(
+                PCWSTR(app_w.as_ptr()),
+                None,
+                None,
+                None,
+                false,
+                PROCESS_CREATION_FLAGS(fallback_flags),
+                Some(env_block),
+                PCWSTR(dir_w.as_ptr()),
+                startup_info,
+                pi,
+            )
+            .is_ok()
+        }
+    };
+
+    let started = if packaged {
+        // SAFETY: attribute list is initialized, updated with live `policy`, used while live, and always deleted before returning.
+        unsafe {
+            let mut size = 0usize;
+            let _ = InitializeProcThreadAttributeList(None, 1, None, &mut size);
+            let mut list_buf = vec![0usize; size.div_ceil(std::mem::size_of::<usize>()).max(1)];
+            let list = LPPROC_THREAD_ATTRIBUTE_LIST(list_buf.as_mut_ptr().cast());
+            let mut policy = PROCESS_CREATION_DESKTOP_APP_BREAKAWAY_OVERRIDE;
+            if InitializeProcThreadAttributeList(Some(list), 1, None, &mut size).is_ok() {
+                let ok = UpdateProcThreadAttribute(
+                    list,
+                    0,
+                    PROC_THREAD_ATTRIBUTE_DESKTOP_APP_POLICY as usize,
+                    Some((&mut policy as *mut u32).cast()),
+                    std::mem::size_of::<u32>(),
+                    None,
+                    None,
+                )
+                .is_ok()
+                    && {
+                        let si = STARTUPINFOEXW {
+                            StartupInfo: STARTUPINFOW { cb: std::mem::size_of::<STARTUPINFOEXW>() as u32, ..Default::default() },
+                            lpAttributeList: list,
+                        };
+                        spawn(&si.StartupInfo, &mut pi)
+                    };
+                DeleteProcThreadAttributeList(list);
+                ok
+            } else {
+                false
+            }
+        }
+    } else {
+        let si = STARTUPINFOW { cb: std::mem::size_of::<STARTUPINFOW>() as u32, ..Default::default() };
+        spawn(&si, &mut pi)
+    };
+
+    // SAFETY: allocated by `CreateEnvironmentBlock` above.
+    unsafe {
+        let _ = DestroyEnvironmentBlock(env_block);
+    }
+
+    if !started {
+        return Err(guard::fail());
+    }
+    // SAFETY: process/thread handles returned by `CreateProcessW`.
+    unsafe {
+        let _ = CloseHandle(pi.hThread);
+        let _ = CloseHandle(pi.hProcess);
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+impl ITfFunctionProvider_Impl for TextService_Impl {
+    fn GetType(&self) -> Result<GUID> {
+        guard::com(|| Ok(CLSID_SHANJIE))
+    }
+
+    fn GetDescription(&self) -> Result<BSTR> {
+        guard::com(|| Ok(BSTR::from(configure_display_name())))
+    }
+
+    fn GetFunction(&self, rguid: *const GUID, riid: *const GUID) -> Result<IUnknown> {
+        guard::com(|| {
+            if rguid.is_null() || riid.is_null() {
+                return Err(Error::from_hresult(E_INVALIDARG));
+            }
+            // SAFETY: checked non-null; TSF passes valid GUID pointers.
+            let (g, iid) = unsafe { (*rguid, *riid) };
+            if g != GUID::zeroed() && g != CLSID_SHANJIE {
+                return Err(Error::from_hresult(E_INVALIDARG));
+            }
+            if iid != ITfFnConfigure::IID && iid != ITfFunction::IID && iid != IUnknown::IID {
+                return Err(Error::from_hresult(E_NOINTERFACE));
+            }
+            let cfg: ITfFnConfigure = self.to_interface();
+            Ok(cfg.into())
+        })
+    }
+}
+
+#[cfg(windows)]
+impl ITfFunction_Impl for TextService_Impl {
+    fn GetDisplayName(&self) -> Result<BSTR> {
+        guard::com(|| Ok(BSTR::from(configure_display_name())))
+    }
+}
+
+#[cfg(windows)]
+impl ITfFnConfigure_Impl for TextService_Impl {
+    fn Show(&self, _hwndparent: HWND, langid: u16, rguidprofile: *const GUID) -> Result<()> {
+        guard::com(|| {
+            if langid != LANGID_ZH_TW || rguidprofile.is_null() {
+                return Err(Error::from_hresult(E_INVALIDARG));
+            }
+            // SAFETY: checked non-null; TSF passes a valid GUID pointer.
+            let profile = unsafe { *rguidprofile };
+            if profile != PROFILE_SHANJIE && profile != GUID::zeroed() {
+                return Err(Error::from_hresult(E_INVALIDARG));
+            }
+            launch_settings()
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn primary_flags_include_breakaway_and_unicode_env() {
+        let unpackaged = settings_launch_flags(false);
+        assert_eq!(unpackaged, FLAG_CREATE_UNICODE_ENVIRONMENT | FLAG_CREATE_BREAKAWAY_FROM_JOB);
+        assert_eq!(unpackaged & FLAG_EXTENDED_STARTUPINFO_PRESENT, 0);
+
+        let packaged = settings_launch_flags(true);
+        assert_eq!(packaged, FLAG_CREATE_UNICODE_ENVIRONMENT | FLAG_CREATE_BREAKAWAY_FROM_JOB | FLAG_EXTENDED_STARTUPINFO_PRESENT);
+    }
+
+    #[test]
+    fn error_access_denied_retries_without_job_breakaway_and_preserves_other_flags() {
+        // Non-packaged caller in a non-breakaway Job Object: strips CREATE_BREAKAWAY_FROM_JOB, keeps CREATE_UNICODE_ENVIRONMENT.
+        let fallback_unpackaged = settings_launch_fallback_flags(false, WIN32_ERROR_ACCESS_DENIED);
+        assert_eq!(fallback_unpackaged, Some(FLAG_CREATE_UNICODE_ENVIRONMENT));
+        assert_eq!(fallback_unpackaged.unwrap() & FLAG_CREATE_BREAKAWAY_FROM_JOB, 0);
+        assert_eq!(fallback_unpackaged.unwrap() & FLAG_EXTENDED_STARTUPINFO_PRESENT, 0);
+
+        // Packaged caller in a non-breakaway Job Object: strips CREATE_BREAKAWAY_FROM_JOB,
+        // keeps BOTH CREATE_UNICODE_ENVIRONMENT and EXTENDED_STARTUPINFO_PRESENT (DESKTOP_APP_POLICY override).
+        let fallback_packaged = settings_launch_fallback_flags(true, WIN32_ERROR_ACCESS_DENIED);
+        assert_eq!(fallback_packaged, Some(FLAG_CREATE_UNICODE_ENVIRONMENT | FLAG_EXTENDED_STARTUPINFO_PRESENT));
+        assert_eq!(fallback_packaged.unwrap() & FLAG_CREATE_BREAKAWAY_FROM_JOB, 0);
+    }
+
+    #[test]
+    fn non_access_denied_errors_never_retry() {
+        for &err in &[0u32, 1, 2, 3, 4, 6, 87, 193, 740, u32::MAX] {
+            assert_eq!(settings_launch_fallback_flags(false, err), None, "unpackaged must not retry on error {err}");
+            assert_eq!(settings_launch_fallback_flags(true, err), None, "packaged must not retry on error {err}");
+        }
     }
 }

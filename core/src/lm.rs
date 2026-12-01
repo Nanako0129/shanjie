@@ -304,6 +304,54 @@ pub struct Ctx {
     idx: Option<usize>,
 }
 
+/// `Lm::plain_ctx`: a context row of the model, split the way `prob_c_kn` reads it with no Kneser-Ney term (`prob_back`):
+/// P(w) = (k - d) / tot + back * pb for a successor with count k != 0, else back * B(w), B(w) = `base`.
+pub(crate) struct PlainCtx<'a> {
+    lm: &'a Lm,
+    idx: Option<usize>,
+    /// The context's back-off weight (1 for a context without a row).
+    pub back: f64,
+    /// The row's total count (0 for a context without a row).
+    pub tot: f64,
+    /// The class of the context word when the model has classes and the word has one.
+    pub cv: Option<usize>,
+}
+
+impl PlainCtx<'_> {
+    /// The successors with a non-zero count, `(model id, count)`, ascending by id.
+    pub fn seen(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
+        let lm = self.lm;
+        let (lo, hi) = self.idx.map_or((0, 0), |i| (le_u32(&lm.raw, lm.off_off + 4 * i) as usize, le_u32(&lm.raw, lm.off_off + 4 * (i + 1)) as usize));
+        (lo..hi).map(|j| (lm.nxt(j), lm.cnt(j))).filter(|&(_, k)| k != 0)
+    }
+
+    /// The kept-bigram part (k - d) / tot of a successor with count `k`.
+    pub fn kept(&self, k: u32) -> f64 {
+        (k as f64 - self.lm.d) / self.tot
+    }
+
+    /// B(w): the back-off distribution for the word `w` with single-word term `pb` and no class mixing when either word has no class.
+    pub fn base(&self, w: Option<u32>, pb: f64) -> f64 {
+        if let (Some(c), Some(cv), Some(w)) = (&self.lm.classes, self.cv, w) {
+            let cw = c.cls(w as usize);
+            if cw != NO_CLASS {
+                return (1.0 - c.mu) * pb + c.mu * c.pc(cv, cw as usize) * c.emit(w as usize);
+            }
+        }
+        pb
+    }
+
+    /// `(1 - mu, mu)` of the class mixing.
+    pub fn mix(&self) -> (f64, f64) {
+        self.lm.classes.as_ref().map_or((1.0, 0.0), |c| (1.0 - c.mu, c.mu))
+    }
+
+    /// Pc[cv][cw] of the context's class against the class `cw`, `None` when the context has no class.
+    pub fn pc(&self, cw: usize) -> Option<f64> {
+        Some(self.lm.classes.as_ref()?.pc(self.cv?, cw))
+    }
+}
+
 struct Rd<'a>(&'a [u8]);
 
 impl<'a> Rd<'a> {
@@ -795,11 +843,47 @@ impl Lm {
     /// (docs/spec/english-mixed.md §7.2, §7.8: the digit scores sum probabilities over many words, in an order Python fixes).
     /// `cfg` picks the Kneser-Ney beta (`kn_beta`: formal `FORMAL_KN_BETA`; chat and a bare lambda the side file's), as in decoding.
     pub fn unigram_back(&self, cfg: impl Into<Scoring>, w: Option<u32>, lp: f64) -> f64 {
-        let pb = pow10(lp);
-        match (&self.kn, self.kn_beta_of(cfg.into()), w) {
+        self.kn_blend(self.kn_beta_of(cfg.into()), w, pow10(lp))
+    }
+
+    /// The Kneser-Ney substitution of `unigram_back` and `prob_c_kn` at `beta`, for the single-word term `pb` (`None`: skipped).
+    fn kn_blend(&self, beta: Option<f64>, w: Option<u32>, pb: f64) -> f64 {
+        match (&self.kn, beta, w) {
             (Some(kn), Some(beta), Some(w)) if w >= 2 => beta * kn.np1(w as usize) as f64 / kn.total as f64 + (1.0 - beta) * pb,
             _ => pb,
         }
+    }
+
+    /// `unigram_back` for the two betas a profile can take, `[chat or no profile, formal]`, with one `pow` (each value is the bit pattern
+    /// `unigram_back` gives for that scoring). What the per-prefix tables of `lp_z` are summed from (contract slowkey-1 §1.2).
+    pub(crate) fn unigram_back_both(&self, w: Option<u32>, lp: f64) -> [f64; 2] {
+        let pb = pow10(lp);
+        [Profile::Chat, Profile::Formal].map(|p| self.kn_blend(self.kn_beta_of(Scoring { lam: p.lambda(), profile: Some(p) }), w, pb))
+    }
+
+    /// The class term of `prob_c_kn` for the word `w`: its class and `emit`, `None` without a class table, without a model id or without a class.
+    pub(crate) fn class_emit(&self, w: Option<u32>) -> Option<(usize, f64)> {
+        let (c, w) = (self.classes.as_ref()?, w? as usize);
+        let cw = c.cls(w);
+        (cw != NO_CLASS).then(|| (cw as usize, c.emit(w)))
+    }
+
+    /// The number of word classes the class table has (0 without one): `class_emit` gives classes below it.
+    pub(crate) fn class_slots(&self) -> usize {
+        self.classes.as_ref().map_or(0, |c| c.k3)
+    }
+
+    /// What `prob_back` reads of a context, for a caller that adds its value over a word set in pieces (contract slowkey-1 §1.1).
+    pub(crate) fn plain_ctx(&self, ctx: Ctx) -> PlainCtx<'_> {
+        let (back, tot) = match ctx.idx {
+            None => (1.0, 0.0),
+            Some(i) => (self.ctx_back[i], le_u64(&self.raw, self.ctx_tot_off + 8 * i) as f64),
+        };
+        let cv = match (&self.classes, ctx.id) {
+            (Some(c), Some(v)) => Some(c.cls(v as usize)).filter(|&cv| cv != NO_CLASS).map(|cv| cv as usize),
+            _ => None,
+        };
+        PlainCtx { lm: self, idx: ctx.idx, back, tot, cv }
     }
 
     /// lm.py `prob`: P(w | context) for a `pb` that is already `unigram_back`'s value (the side file is not applied again, unlike `prob`).
@@ -903,6 +987,25 @@ impl Lm {
 
     pub fn context_of(&self, v: &str) -> Ctx {
         self.ctx_of(self.word_id(v))
+    }
+
+    /// Tests: up to `per` vocabulary words of each kind of context `prob_back` meets (ids from 2 up, so the same words every time): a word with
+    /// no row and no class, a word with no row and a class, a row and no class, a row and a class.
+    #[cfg(test)]
+    pub(crate) fn test_contexts_by_kind(&self, per: usize) -> [Vec<String>; 4] {
+        let mut out: [Vec<String>; 4] = Default::default();
+        for id in 2..self.v {
+            let pc = self.plain_ctx(self.ctx_of(Some(id as u32)));
+            let k = usize::from(pc.tot != 0.0) * 2 + usize::from(pc.cv.is_some());
+            if out[k].len() < per {
+                let raw: &[u8] = &self.raw;
+                out[k].push(String::from_utf8_lossy(&raw[self.voff[id] as usize + 2..self.voff[id + 1] as usize]).into_owned());
+            }
+            if out.iter().all(|v| v.len() == per) {
+                break;
+            }
+        }
+        out
     }
 }
 
@@ -1069,6 +1172,95 @@ pub struct CappedLexicon {
     /// Evaluation switch (`set_reading_active`, `Engine::set_reading_decode`, the CLIs' `--no-reading-decode`): off, the decoder ignores `reading`.
     /// Atomic because the capped lexicon is shared (`Arc`) and the switch is flipped on a loaded model.
     reading_active: std::sync::atomic::AtomicBool,
+    /// The word-boost table (docs/spec/decoder.md §4.8, `with_word_boost`): the entry positions (this lexicon's numbering, sorted) of its rows and
+    /// the first 8 hex digits of the file's SHA-256. `None` for a lexicon built without the table, whose arithmetic is then untouched.
+    boost: Option<(Vec<usize>, String)>,
+    /// Evaluation switch (`set_word_boost`; the CLIs' `--no-word-boost`): off, the decoder ignores `boost`. Atomic like `reading_active`.
+    boost_on: std::sync::atomic::AtomicBool,
+    /// The bits of the value one use of a table row adds (`WORD_BOOST`, or the CLIs' evaluation-only `--word-boost V`).
+    boost_value: std::sync::atomic::AtomicU64,
+}
+
+/// docs/spec/decoder.md §4.8: what one use of a row of `word-boost.tsv` adds to the word's term on a decoder path (log10, the n-gram score's
+/// scale; one value for every row). Selected by the SCHOOL-1 contract §2.4 (revision 8): the value of the grid {0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0}
+/// that puts the most of the school check set's B rows first in the shipping chat setting, measured with `shanjie-eval --word-boost V`
+/// (22 rows: 4 without the table, 10 at 2.0; n-gram alone 17 at 2.0, the rest lost to the rerank and the colloquial term).
+pub const WORD_BOOST: f64 = 2.0;
+
+/// One row of `word-boost.tsv` as `WordBoost::parse_rows` reads it: its line in the file (from 1), the word, the reading's syllables and
+/// whether the layer column says `school-list` (else `base`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WordBoostRow {
+    pub line: usize,
+    pub word: String,
+    pub syls: Vec<String>,
+    pub school: bool,
+}
+
+/// The word-boost table (docs/spec/decoder.md §4.8; `data/lexicon/word-boost.tsv`), loaded and checked against the layers by
+/// `engine::load_word_boost`: the (reading, word) pairs in effect and the SHA-256 of the file's bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WordBoost {
+    rows: Vec<(Vec<String>, String)>,
+    sha256: String,
+}
+
+impl WordBoost {
+    /// The rows of the file's text, format only: `word<TAB>reading<TAB>layer<TAB>note`, the reading's syllables separated by one space,
+    /// the layer `base` or `school-list`; `#` lines and blank lines are skipped. An error names the line: a row that is not four fields, a
+    /// word that is not all Han characters, a reading with an empty syllable or not one syllable per character, a layer that is neither
+    /// name, or a (reading, word) that an earlier row has.
+    pub fn parse_rows(text: &str) -> Result<Vec<WordBoostRow>, String> {
+        let mut rows: Vec<WordBoostRow> = Vec::new();
+        let mut seen: HashSet<(Vec<String>, String)> = HashSet::new();
+        for (i, l) in text.lines().enumerate() {
+            if l.trim().is_empty() || l.starts_with('#') {
+                continue;
+            }
+            let line = i + 1;
+            let f: Vec<&str> = l.split('\t').collect();
+            let [word, reading, layer, _] = f[..] else { return Err(format!("line {line}: expected word<TAB>reading<TAB>layer<TAB>note")) };
+            if word.is_empty() || !word.chars().all(crate::learn::is_han) {
+                return Err(format!("line {line}: the word is not all Han characters"));
+            }
+            let syls: Vec<String> = reading.split(' ').map(String::from).collect();
+            if syls.iter().any(|s| s.is_empty() || s.contains(char::is_whitespace) || s.contains('-')) {
+                return Err(format!("line {line}: the reading is not syllables separated by one space"));
+            }
+            if word.chars().count() != syls.len() {
+                return Err(format!("line {line}: the word's length differs from its syllable count"));
+            }
+            let school = match layer {
+                "base" => false,
+                "school-list" => true,
+                _ => return Err(format!("line {line}: the layer is neither base nor school-list")),
+            };
+            if !seen.insert((syls.clone(), word.to_string())) {
+                return Err(format!("line {line}: this word under this reading is in an earlier row"));
+            }
+            rows.push(WordBoostRow { line, word: word.to_string(), syls, school });
+        }
+        Ok(rows)
+    }
+
+    /// The table of `rows` (those in effect) read from the file whose bytes are `text`.
+    pub fn new(rows: impl IntoIterator<Item = WordBoostRow>, text: &str) -> WordBoost {
+        WordBoost { rows: rows.into_iter().map(|r| (r.syls, r.word)).collect(), sha256: crate::eval::sha256_hex(text.as_bytes()) }
+    }
+
+    /// The SHA-256 (hex) of the file the table was read from.
+    pub fn sha256(&self) -> &str {
+        &self.sha256
+    }
+
+    /// How many rows are in effect.
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
 }
 
 /// What `CappedCore::capped` asks of a word (see there).
@@ -1312,6 +1504,47 @@ impl CappedLexicon {
         self.reading_active.store(on, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Gives the decoder the word-boost table (docs/spec/decoder.md §4.8): every entry of this lexicon whose (lexicon reading, word) is a row
+    /// of `wb` gains the boost value on each decoder path that uses it. `wb` comes from `engine::load_word_boost`, the one function the engine
+    /// and the evaluation CLI call. Active from here at `WORD_BOOST` (`set_word_boost` switches it and changes the value). A row whose
+    /// (reading, word) this lexicon lacks marks nothing.
+    pub fn with_word_boost(mut self, wb: &WordBoost) -> CappedLexicon {
+        let base = &*self.base;
+        let mut pos: Vec<usize> = Vec::new();
+        for (syls, word) in &wb.rows {
+            if let Some(r) = base.find(&base.ids(syls)) {
+                pos.extend(base.range(r).filter(|&p| self.word_of(self.cent(p)) == word));
+            }
+        }
+        pos.sort_unstable();
+        pos.dedup();
+        self.boost = Some((pos, wb.sha256[..8].to_string()));
+        self
+    }
+
+    /// Evaluation switch and value (the CLIs' `--no-word-boost` and `--word-boost V`; the engine passes `true` and `WORD_BOOST`): whether the
+    /// decoder adds the boost from the next decode on, and how much one use of a row adds. Nothing to switch without `with_word_boost`.
+    pub fn set_word_boost(&self, on: bool, value: f64) {
+        self.boost_on.store(on, std::sync::atomic::Ordering::Relaxed);
+        self.boost_value.store(value.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The summary-line tag of the table the decoder uses: `+wb:<first 8 hex of the file's SHA-256>`, then `:b<V>` when the value is not
+    /// `WORD_BOOST`. `None` without a table or while it is switched off.
+    pub fn word_boost_tag(&self) -> Option<String> {
+        let (_, sha8) = self.boost.as_ref().filter(|_| self.boost_on.load(std::sync::atomic::Ordering::Relaxed))?;
+        let v = f64::from_bits(self.boost_value.load(std::sync::atomic::Ordering::Relaxed));
+        Some(if v == WORD_BOOST { format!("+wb:{sha8}") } else { format!("+wb:{sha8}:b{v}") })
+    }
+
+    /// The boosted entry positions and the value for one decode: `None` without a table, with it switched off, or at value 0 (the
+    /// arithmetic is then exactly that of a lexicon without the table).
+    fn boost_now(&self) -> Option<(&[usize], f64)> {
+        let (pos, _) = self.boost.as_ref().filter(|_| self.boost_on.load(std::sync::atomic::Ordering::Relaxed))?;
+        let v = f64::from_bits(self.boost_value.load(std::sync::atomic::Ordering::Relaxed));
+        (v != 0.0 && !pos.is_empty()).then_some((pos.as_slice(), v))
+    }
+
     /// Whether `word` is a forced pack word (a pack row tagged `PACK_OOV_TAG`, docs/spec/decoder.md §2.5).
     pub fn is_pack(&self, word: &str) -> bool {
         self.packs.binary_search_by(|&(off, len)| self.base.str_at(off, len).cmp(word)).is_ok()
@@ -1370,7 +1603,7 @@ impl CappedLexicon {
         if !core.all_found() {
             return None;
         }
-        Some(CappedLexicon { index: OnceLock::new(), packs: core.packs.clone(), built_for: core.built_for, base, core: Arc::new(core), layer: CappedLayer::default(), reading: None, reading_active: std::sync::atomic::AtomicBool::new(true) })
+        Some(CappedLexicon { index: OnceLock::new(), packs: core.packs.clone(), built_for: core.built_for, base, core: Arc::new(core), layer: CappedLayer::default(), reading: None, reading_active: std::sync::atomic::AtomicBool::new(true), boost: None, boost_on: std::sync::atomic::AtomicBool::new(true), boost_value: std::sync::atomic::AtomicU64::new(WORD_BOOST.to_bits()) })
     }
 
     /// The capped lexicon of `base` over a capped core that is already built (`core`: of the same lexicon core and the same model, capped with
@@ -1410,7 +1643,7 @@ impl CappedLexicon {
     }
 
     fn over(base: Arc<Lexicon>, core: Arc<CappedCore>, layer: CappedLayer, packs: Vec<(u32, u32)>, lm: &Lm) -> CappedLexicon {
-        CappedLexicon { index: OnceLock::new(), built_for: lm.identity(), base, core, layer, packs, reading: None, reading_active: std::sync::atomic::AtomicBool::new(true) }
+        CappedLexicon { index: OnceLock::new(), built_for: lm.identity(), base, core, layer, packs, reading: None, reading_active: std::sync::atomic::AtomicBool::new(true), boost: None, boost_on: std::sync::atomic::AtomicBool::new(true), boost_value: std::sync::atomic::AtomicU64::new(WORD_BOOST.to_bits()) }
     }
 
     /// The layer's readings capped (`class` as `cap_part` takes it; `has_pack`: whether any word can be exempt or forced), its demotions
@@ -1950,6 +2183,7 @@ pub fn decode_segment_fuzzy<'a>(
     mixed: Option<MixedEdges<'_, 'a>>,
 ) -> Result<Vec<Scored<'a>>, Error> {
     let recur = recur.filter(|r| !r.is_empty());
+    let boost = lex.boost_now();
     let base = &*lex.base;
     // New words are 2..=NEWWORD_MAX syllables and their reading may be no lexicon reading at all.
     let fresh_on = learn.filter(|ln| ln.learner.has_new_words());
@@ -2078,6 +2312,13 @@ pub fn decode_segment_fuzzy<'a>(
                     // The tolerance penalty rides in the delta (subtracted from the word's term, kept in the path), so that
                     // `Engine::total_score` and the rerank job see the score the decoder used.
                     let delta = p.and_then(|p| dl.iter().find(|&&(q, _)| q == p)).map_or(0.0, |x| x.1) + src.pen;
+                    // The word boost (docs/spec/decoder.md §4.8) rides in the delta as a negative part too, once per use of the entry: the entry is the one
+                    // under its lexicon reading (`p`, the typed reading's or a tolerant source's), so a path that reaches a table row through a fuzzy,
+                    // adjacent-key or sandhi reading gains it as well. A new word (`p` is `None`) and a colloquial row (another position) never do.
+                    let delta = match (boost, p) {
+                        (Some((pos, v)), Some(p)) if pos.binary_search(&p).is_ok() => delta - v,
+                        _ => delta,
+                    };
                     // A single-character word of a lexicon entry adds its reading term to the path score, so the beam prunes on it (docs/spec/decoder.md §5).
                     // The reading is the one the entry is under (`span`: the typed syllable, or a tolerant source's lexicon reading). A word learning
                     // lifted (`was_boosted`) does not take it: the term costs up to LAMBDA * CAP = 8, the lift gives at most 6, and a reading the user taught must stand.
@@ -2554,6 +2795,152 @@ mod tests {
         let wrapped = decode_segment_learned(&capped, &syls, &lm, 0.5, "<s>", End::Eos, 64, None, true).unwrap();
         let wrapped: Vec<_> = wrapped.into_iter().map(|(s, ws)| (s, ws.iter().map(|w| w.0.to_string()).collect::<String>(), ws.iter().map(|w| w.2).sum::<f64>())).collect();
         assert_eq!(old, bits(&wrapped));
+    }
+
+    /// A table of `rows` (word, reading with spaces) over `lex_text`, at `value` (`None`: no table at all). -> the n-best as (score, text, summed delta).
+    fn boosted(lex_text: &str, rows: &[(&str, &str)], value: Option<f64>, syls: &[&str], beam: usize, fuzzy: u32) -> Vec<(f64, String, f64)> {
+        let lm = Lm::parse(&tiny()).unwrap();
+        let lex = Arc::new(Lexicon::parse(lex_text).unwrap());
+        let capped = CappedLexicon::new(lex, "", &lm, Some(&Demote::parse("").unwrap())).unwrap();
+        let text: String = rows.iter().map(|(w, r)| format!("{w}\t{r}\tbase\tn\n")).collect();
+        let capped = match value {
+            Some(v) => {
+                let c = capped.with_word_boost(&WordBoost::new(WordBoost::parse_rows(&text).unwrap(), &text));
+                c.set_word_boost(true, v);
+                c
+            }
+            None => capped,
+        };
+        let syls: Vec<String> = syls.iter().map(|s| s.to_string()).collect();
+        let r = decode_segment_fuzzy(&capped, &syls, &lm, 0.5, "<s>", End::Eos, beam, None, true, fuzzy, crate::fuzzy::DELTA_SOUND, None, None, None).unwrap();
+        r.into_iter().map(|(s, ws)| (s, ws.iter().map(|w| w.0.to_string()).collect::<String>(), ws.iter().map(|w| w.2).sum::<f64>())).collect()
+    }
+
+    /// docs/spec/decoder.md §4.8: each use of a table row on a path adds the value once, in the word's delta; a word that is not in the table, or
+    /// the table's word under another reading, gains nothing; no table, the switch off and the value 0 are the same decode bit for bit.
+    #[test]
+    fn word_boost_adds_the_value_per_use_and_only_to_the_table_rows() {
+        let lex = "ㄧ-ㄨ 甲丙 -1.0\nㄧ-ㄨ 乙丁 -1.5\nㄨ-ㄧ 乙丁 -1.0\nㄨ-ㄧ 丙甲 -1.0\n";
+        let rows = [("乙丁", "ㄧ ㄨ")];
+        let score = |r: &[(f64, String, f64)], t: &str| r.iter().find(|x| x.1 == t).unwrap_or_else(|| panic!("no path {t}")).0;
+        let plain = boosted(lex, &rows, None, &["ㄧ", "ㄨ"], 64, 0);
+        assert_eq!(plain[0].1, "甲丙", "premise: the table's word is second");
+        let on = boosted(lex, &rows, Some(1.5), &["ㄧ", "ㄨ"], 64, 0);
+        assert_eq!(on[0].1, "乙丁");
+        assert!((score(&on, "乙丁") - score(&plain, "乙丁") - 1.5).abs() < 1e-9, "one use, one value");
+        assert_eq!(score(&on, "甲丙").to_bits(), score(&plain, "甲丙").to_bits(), "a word that is not in the table");
+        assert!((on[0].2 + 1.5).abs() < 1e-9, "the path's delta holds the gain (what total_score and the rerank job read)");
+        // Twice on one path: two values.
+        let (p2, o2) = (boosted(lex, &rows, None, &["ㄧ", "ㄨ", "ㄧ", "ㄨ"], 64, 0), boosted(lex, &rows, Some(1.5), &["ㄧ", "ㄨ", "ㄧ", "ㄨ"], 64, 0));
+        assert!((score(&o2, "乙丁乙丁") - score(&p2, "乙丁乙丁") - 3.0).abs() < 1e-9);
+        // The same word under the reading the table does not name.
+        let (pr, or) = (boosted(lex, &rows, None, &["ㄨ", "ㄧ"], 64, 0), boosted(lex, &rows, Some(1.5), &["ㄨ", "ㄧ"], 64, 0));
+        assert_eq!(pr, or, "ㄨ-ㄧ 乙丁 is not the row");
+        // No table, the switch off, the value 0, a table of other words: the old decode, bit for bit.
+        let bits = |r: Vec<(f64, String, f64)>| r.into_iter().map(|(s, w, d)| (s.to_bits(), w, d.to_bits())).collect::<Vec<_>>();
+        let old = bits(plain);
+        assert_eq!(old, bits(boosted(lex, &rows, Some(0.0), &["ㄧ", "ㄨ"], 64, 0)));
+        assert_eq!(old, bits(boosted(lex, &[("丙甲", "ㄨ ㄧ")], Some(1.5), &["ㄧ", "ㄨ"], 64, 0)));
+        let lm = Lm::parse(&tiny()).unwrap();
+        let capped = CappedLexicon::new(Arc::new(Lexicon::parse(lex).unwrap()), "", &lm, Some(&Demote::parse("").unwrap())).unwrap();
+        let text = "乙丁\tㄧ ㄨ\tbase\tn\n";
+        let capped = capped.with_word_boost(&WordBoost::new(WordBoost::parse_rows(text).unwrap(), text));
+        capped.set_word_boost(false, 1.5);
+        assert_eq!(capped.word_boost_tag(), None, "off: no mark");
+        let syls = ["ㄧ".to_string(), "ㄨ".to_string()];
+        let off = decode_segment_fuzzy(&capped, &syls, &lm, 0.5, "<s>", End::Eos, 64, None, true, 0, crate::fuzzy::DELTA_SOUND, None, None, None).unwrap();
+        assert_eq!(old, bits(off.into_iter().map(|(s, ws)| (s, ws.iter().map(|w| w.0.to_string()).collect::<String>(), ws.iter().map(|w| w.2).sum::<f64>())).collect()));
+        // The mark: the file's hash, and the value only off the default.
+        let sha8 = &crate::eval::sha256_hex(text.as_bytes())[..8];
+        capped.set_word_boost(true, WORD_BOOST);
+        assert_eq!(capped.word_boost_tag(), Some(format!("+wb:{sha8}")));
+        capped.set_word_boost(true, 1.25);
+        assert_eq!(capped.word_boost_tag(), Some(format!("+wb:{sha8}:b1.25")));
+    }
+
+    /// The boost is in the beam (docs/spec/decoder.md §4.8), not added to finished paths: with a beam of 1 the first step keeps only the better of
+    /// 甲 and 乙, so without the table 乙丙 is never built; with 乙 boosted past 甲 it is the path kept, and 甲丙 the one pruned. A wide beam has both.
+    #[test]
+    fn word_boost_changes_what_the_beam_prunes() {
+        let lex = "ㄧ 甲 -1.0\nㄧ 乙 -2.0\nㄨ 丙 -1.0\n";
+        let rows = [("乙", "ㄧ")];
+        let texts = |r: Vec<(f64, String, f64)>| r.into_iter().map(|x| x.1).collect::<Vec<_>>();
+        assert_eq!(texts(boosted(lex, &rows, None, &["ㄧ", "ㄨ"], 1, 0)), ["甲丙"], "premise: 乙 is pruned at the first step");
+        assert_eq!(texts(boosted(lex, &rows, Some(3.0), &["ㄧ", "ㄨ"], 1, 0)), ["乙丙"], "boosted in the beam: 乙 survives and 甲 is pruned");
+        assert_eq!(texts(boosted(lex, &rows, Some(3.0), &["ㄧ", "ㄨ"], 64, 0)), ["乙丙", "甲丙"]);
+        assert_eq!(texts(boosted(lex, &rows, None, &["ㄧ", "ㄨ"], 64, 0)), ["甲丙", "乙丙"]);
+    }
+
+    /// A path that reaches a table row through a fuzzy-sound reading gains the value too (the entry is matched under its lexicon reading, ㄗ, not the
+    /// typed ㄓ): its delta is the sound penalty minus the value. A row under the typed reading's spelling of another word gains nothing.
+    #[test]
+    fn word_boost_reaches_a_row_through_a_fuzzy_reading() {
+        let lex = "ㄓ 甲 -1.0\nㄗ 乙 -1.0\n";
+        let get = |r: &[(f64, String, f64)], t: &str| r.iter().find(|x| x.1 == t).unwrap_or_else(|| panic!("no path {t}")).clone();
+        let plain = boosted(lex, &[("乙", "ㄗ")], None, &["ㄓ"], 64, 0b0010);
+        let on = boosted(lex, &[("乙", "ㄗ")], Some(1.0), &["ㄓ"], 64, 0b0010);
+        assert!((get(&plain, "乙").2 - crate::fuzzy::DELTA_SOUND).abs() < 1e-12, "premise: 乙 is read through the sound alternative");
+        assert!((get(&on, "乙").2 - (crate::fuzzy::DELTA_SOUND - 1.0)).abs() < 1e-12);
+        assert!((get(&on, "乙").0 - get(&plain, "乙").0 - 1.0).abs() < 1e-9);
+        assert_eq!(get(&on, "甲"), get(&plain, "甲"));
+    }
+
+    /// A learned word that is also a table row gets both: the learned lift on its lp and the boost in its delta (docs/spec/decoder.md §4.8).
+    #[test]
+    fn word_boost_adds_to_a_learned_word() {
+        use crate::learn::{context_key, Learner};
+        let lm = Lm::parse(&tiny()).unwrap();
+        let text = "乙\tㄧ\tbase\tn\n";
+        let build = |v: Option<f64>| {
+            let c = CappedLexicon::new(Arc::new(Lexicon::parse("ㄧ 甲 -1.0\nㄧ 乙 -3.0\n").unwrap()), "", &lm, Some(&Demote::parse("").unwrap())).unwrap();
+            match v {
+                Some(v) => {
+                    let c = c.with_word_boost(&WordBoost::new(WordBoost::parse_rows(text).unwrap(), text));
+                    c.set_word_boost(true, v);
+                    c
+                }
+                None => c,
+            }
+        };
+        let reading = vec!["ㄧ".to_string()];
+        let (before, today) = ("我們", 20_000);
+        let mut learner = Learner::from_records(Vec::new());
+        assert!(!learner.teach(&context_key(before), &reading, "乙", "甲", today).is_empty(), "premise: a context record for 乙");
+        let learn = Learn { learner: &learner, before, after: None, today, eps_global: LEARN_EPS_GLOBAL, sinit: Sinit::Off };
+        let (plain, on) = (build(None), build(Some(1.0)));
+        let run = |c: &CappedLexicon| {
+            let nb = decode_segment_learned(c, &reading, &lm, 0.5, "<s>", End::Eos, 64, Some(&learn), true).unwrap();
+            nb.iter().find(|(_, ws)| ws[0].0 == "乙").map(|(s, ws)| (*s, ws[0].1, ws[0].2)).unwrap()
+        };
+        let ((s0, lp0, d0), (s1, lp1, d1)) = (run(&plain), run(&on));
+        assert!(lp0 > -1.0, "premise: 乙 is lifted above its reading's best ({lp0})");
+        assert_eq!((lp0.to_bits(), d0), (lp1.to_bits(), 0.0), "the learned lp is the same with the table");
+        assert!((d1 + 1.0).abs() < 1e-12 && (s1 - s0 - 1.0).abs() < 1e-9, "and the boost is added to it: {s0} {s1} {d1}");
+    }
+
+    /// `WordBoost::parse_rows`: comments and blank lines are skipped; each kind of bad row is an error naming its line.
+    #[test]
+    fn word_boost_rows_are_checked_and_errors_name_the_line() {
+        let ok = WordBoost::parse_rows("# c\n\n甲乙\tㄧ ㄨ\tbase\tnote\n甲乙\tㄨ ㄧ\tschool-list\t\n").unwrap();
+        assert_eq!(ok.iter().map(|r| (r.line, r.word.as_str(), r.syls.join("-"), r.school)).collect::<Vec<_>>(), [(3, "甲乙", "ㄧ-ㄨ".to_string(), false), (4, "甲乙", "ㄨ-ㄧ".to_string(), true)]);
+        for (text, line, what) in [
+            ("甲乙\tㄧ ㄨ\tbase\n", 1, "three fields"),
+            ("# c\n甲乙\tㄧ ㄨ\tbase\tn\textra\n", 2, "five fields"),
+            ("甲a\tㄧ ㄨ\tbase\tn\n", 1, "not all Han"),
+            ("\tㄧ\tbase\tn\n", 1, "empty word"),
+            ("甲乙\tㄧ\tbase\tn\n", 1, "length differs from the syllables"),
+            ("甲乙\tㄧ  ㄨ\tbase\tn\n", 1, "two spaces"),
+            ("甲乙\tㄧ-ㄨ\tbase\tn\n", 1, "hyphen-joined reading"),
+            ("甲乙\t ㄧ ㄨ\tbase\tn\n", 1, "leading space"),
+            ("甲乙\tㄧ ㄨ\tnames\tn\n", 1, "layer names"),
+            ("甲乙\tㄧ ㄨ\tstore\tn\n", 1, "layer store"),
+            ("甲乙\tㄧ ㄨ\t\tn\n", 1, "empty layer"),
+            ("甲乙\tㄧ ㄨ\tbase\tn\n\n甲乙\tㄧ ㄨ\tbase\tn\n", 3, "duplicate key"),
+            ("甲乙\tㄧ ㄨ\tbase\tn\n甲乙\tㄧ ㄨ\tschool-list\tn\n", 2, "duplicate key in another layer"),
+        ] {
+            let err = WordBoost::parse_rows(text).err().unwrap_or_else(|| panic!("{what}: accepted"));
+            assert!(err.starts_with(&format!("line {line}:")), "{what}: {err}");
+        }
     }
 
     /// 4.3: classes.sjc must be this model's (SHA-256), with the right magic and exact length; the parse never panics.

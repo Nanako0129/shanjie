@@ -9,9 +9,9 @@ fn run(args: &[&str]) -> String {
 /// `run` for the LM-mode goldens that the Python reference (`reference/proto/lm_eval.py`) produced: Python has no reading term
 /// (docs/spec/decoder.md §5), so they are compared with `--no-reading-decode`, the decoder it implements. The shipping default, which has the term,
 /// is pinned by `shipping_default_matches_its_rust_only_pins`. Python has no context-recurrence term either: `--no-recur`; nor third-tone sandhi
-/// (docs/spec/decoder.md §6.6): `--no-tone3`.
+/// (docs/spec/decoder.md §6.6): `--no-tone3`; nor the word boost (docs/spec/decoder.md §4.8): `--no-word-boost`.
 fn run_py(args: &[&str]) -> String {
-    run(&[args, &["--no-reading-decode", "--no-recur", "--no-tone3"]].concat())
+    run(&[args, &["--no-reading-decode", "--no-recur", "--no-tone3", "--no-word-boost"]].concat())
 }
 
 #[test]
@@ -113,6 +113,8 @@ fn lm_context_mode_matches_golden_byte_for_byte() {
 /// The default has the context recurrence term (docs/spec/decoder.md §4.6), so every line's tag has `+recur` (the n-gram-only lines too: `--context` builds
 /// the set from the row's context column), and the shipping lines also its pool weight (docs/spec/semantic-rerank.md §3.1.1: `+recur+pr`, which picks the
 /// same rows here: no context of these sets reaches 32 characters with a recurring pair in a pool).
+/// The default reads the word-boost table (docs/spec/decoder.md §4.8), so every line's tag has `+wb:<sha8 of data/lexicon/word-boost.tsv>` after the reading
+/// marks: regenerate too when that file or `WORD_BOOST` changes.
 #[test]
 fn shipping_default_matches_its_rust_only_pins() {
     let (lm, root) = (lm_path(), concat!(env!("CARGO_MANIFEST_DIR"), "/.."));
@@ -361,8 +363,8 @@ fn kn_side_file_beside_the_model_is_announced_and_can_be_turned_off() {
     let (lm, rows) = (format!("{root}/eval/golden/kn-tiny/bigram.sjlm"), std::env::temp_dir().join(format!("shanjie-kn-rows-{}.txt", std::process::id())));
     std::fs::write(&rows, "|他占|ㄊㄚ ㄓㄢˋ\n").unwrap();
     let args = |extra: &[&'static str]| {
-        // the tags are lm_eval.py's: no reading term (docs/spec/decoder.md §5), no third-tone sandhi (§6.6)
-        let mut a = vec!["--lm", lm.as_str(), "--profile", "chat", "--rows", rows.to_str().unwrap(), "--name", "t", "--no-reading-decode", "--no-tone3"];
+        // the tags are lm_eval.py's: no reading term (docs/spec/decoder.md §5), no third-tone sandhi (§6.6), no word boost (§4.8)
+        let mut a = vec!["--lm", lm.as_str(), "--profile", "chat", "--rows", rows.to_str().unwrap(), "--name", "t", "--no-reading-decode", "--no-tone3", "--no-word-boost"];
         a.extend(extra);
         run(&a)
     };
@@ -389,8 +391,8 @@ fn each_profile_reads_only_its_own_trigram_table() {
     let (lm, rows) = (dir.join("bigram.sjlm"), dir.join("rows.txt"));
     std::fs::write(&rows, "|他占|ㄊㄚ ㄓㄢˋ\n").unwrap();
     let go = |extra: &[&str]| {
-        // the tags are lm_eval.py's: no reading term (docs/spec/decoder.md §5), no third-tone sandhi (§6.6)
-        let mut a = vec!["--lm", lm.to_str().unwrap(), "--rows", rows.to_str().unwrap(), "--name", "t", "--no-reading-decode", "--no-tone3"];
+        // the tags are lm_eval.py's: no reading term (docs/spec/decoder.md §5), no third-tone sandhi (§6.6), no word boost (§4.8)
+        let mut a = vec!["--lm", lm.to_str().unwrap(), "--rows", rows.to_str().unwrap(), "--name", "t", "--no-reading-decode", "--no-tone3", "--no-word-boost"];
         a.extend(extra);
         let out = Command::new(env!("CARGO_BIN_EXE_shanjie-eval")).args(&a).output().unwrap();
         (out.status.success(), String::from_utf8(out.stdout).unwrap())

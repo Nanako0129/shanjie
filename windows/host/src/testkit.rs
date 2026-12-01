@@ -77,6 +77,16 @@ pub fn installed() {
     ONCE.call_once(|| engine::install(engine::load(repo_root(), 0, true).need("the engine loads from data/ (scripts/fetch-models.sh)"), 0, true));
 }
 
+/// Restores the shared test engine's settings back to the test baseline (scheme 0, rerank on, demote on, level 1, default packs 29 = ACG|IT|MEME|BEAUTY).
+pub fn restore_test_baseline() {
+    let mut s = shanjie_win_proto::settings::Settings::default();
+    s.key_scheme = 0;
+    s.rerank = true;
+    s.demote_sensitive = true;
+    s.rerank_level = 1;
+    engine::apply_settings_in_place(&s);
+}
+
 /// No connection of an earlier test is still being cleaned up by the pipe server (its `drop_connection` comes after the client closed, on the server's
 /// thread, and clears the applied snapshot whoever owns it). Off Windows there is no server.
 pub fn quiet() {

@@ -4,16 +4,17 @@ Builds the Windows installer (windows/installer/shanjie.wxs) in two stages, so t
 that calls this script (ci.yml's windows-msi job; later the release workflow). The signing steps themselves are not in this script.
 
   build-msi.ps1 binaries -Out <dir> [-Timing]
-      cargo builds shanjie-tip and shanjie-host with the release identity (`release-ids`; `-Timing` adds `timing`, for the marker check only,
-      never for a package) and shanjie-installer-ca, in <dir>\cargo (its own --target-dir), then copies the three files a package takes to
-      <dir>\bin: shanjie_tip.dll, shanjie-host.exe, installer-ca.dll. SHANJIE_BUILD_ID, when the caller sets it, goes into the build hash.
+      cargo builds shanjie-tip, shanjie-host and shanjie-settings with the release identity (`release-ids`; `-Timing` adds `timing`, for the marker check only,
+      never for a package) and shanjie-installer-ca, in <dir>\cargo (its own --target-dir), then copies the four files a package takes to
+      <dir>\bin: shanjie_tip.dll, shanjie-host.exe, shanjie-settings.exe, installer-ca.dll. SHANJIE_BUILD_ID, when the caller sets it, goes into the build hash.
       It also builds the evaluation CLI (shanjie-eval, in the repository's own target folder, where check-msi.ps1 finds the same binary) and with it
       <dir>\bin\lexicon-core.sjlx from data\lexicon (docs/spec/lexicon-binary.md §7): data, not a program, so nothing signs it.
 
   build-msi.ps1 msi -Bin <dir> -Out <file.msi> [-Variant A|T] [-Source <wxs>] [-SkipValidation]
       Prints and checks the WiX version (the runner's WiX 3, at least 3.14.1), writes the generated file (CC-BY-SA-4.0-attribution.txt;
-      the dialog bitmaps and icons are WiX's own) next to the output, and runs candle and light (zh-TW, every ICE on). The version is SHANJIE_VERSION and nothing else (MAJOR.MINOR.PATCH within the MSI limits 255.255.65535); without it
-      the build fails. A light output naming ICE63 fails the build. -Source and -SkipValidation (light -sval) are for the check's broken
+      the dialog bitmaps and icons are WiX's own) next to the output, and runs candle and light (zh-TW, -sice:ICE43 -sice:ICE57 for the per-machine
+      Start Menu shortcut; every other ICE on). The version is SHANJIE_VERSION and nothing else (MAJOR.MINOR.PATCH within the MSI limits 255.255.65535); without it
+      the build fails. When -SkipValidation is not set, any ICE\d+ warning other than ICE61 fails the build. -Source and -SkipValidation (light -sval) are for the check's broken
       copies only (ci.yml), never for a package.
 
 Runs in PowerShell 7 on Windows with cargo, and WiX 3 under %WIX%.
@@ -50,12 +51,12 @@ if ($Stage -eq 'binaries') {
     $outDir = [IO.Path]::GetFullPath($Out, (Get-Location).Path)
     $features = if ($Timing) { 'release-ids,timing' } else { 'release-ids' }
     Write-Host "SHANJIE_BUILD_ID=$($env:SHANJIE_BUILD_ID) features=$features target-dir=$outDir\cargo"
-    # One cargo call: the features apply to shanjie-tip and shanjie-host (shanjie-installer-ca has none and always uses the release identity's table).
-    Invoke-Checked 'cargo' @('build', '--release', '--locked', '--target-dir', "$outDir\cargo", '-p', 'shanjie-tip', '-p', 'shanjie-host', '-p', 'shanjie-installer-ca', '--features', $features)
+    # One cargo call: the features apply to shanjie-tip, shanjie-host and shanjie-settings (shanjie-installer-ca has none and always uses the release identity's table).
+    Invoke-Checked 'cargo' @('build', '--release', '--locked', '--target-dir', "$outDir\cargo", '-p', 'shanjie-tip', '-p', 'shanjie-host', '-p', 'shanjie-settings', '-p', 'shanjie-installer-ca', '--features', $features)
     $binDir = Join-Path $outDir 'bin'
     New-Item -ItemType Directory -Force $binDir | Out-Null
     $release = Join-Path $outDir 'cargo\release'
-    foreach ($pair in @(@('shanjie_tip.dll', 'shanjie_tip.dll'), @('shanjie-host.exe', 'shanjie-host.exe'), @('installer_ca.dll', 'installer-ca.dll'))) {
+    foreach ($pair in @(@('shanjie_tip.dll', 'shanjie_tip.dll'), @('shanjie-host.exe', 'shanjie-host.exe'), @('shanjie-settings.exe', 'shanjie-settings.exe'), @('installer_ca.dll', 'installer-ca.dll'))) {
         Copy-Item -LiteralPath (Join-Path $release $pair[0]) -Destination (Join-Path $binDir $pair[1]) -Force
         '{0}  {1}' -f (Get-Sha256 (Join-Path $binDir $pair[1])), $pair[1]
     }
@@ -69,7 +70,7 @@ if ($Stage -eq 'binaries') {
 # ---- msi ----
 if (-not $Bin) { throw '-Bin is required for the msi stage' }
 $binDir = (Resolve-Path $Bin).Path
-foreach ($f in 'shanjie_tip.dll', 'shanjie-host.exe', 'installer-ca.dll', 'lexicon-core.sjlx') {
+foreach ($f in 'shanjie_tip.dll', 'shanjie-host.exe', 'shanjie-settings.exe', 'installer-ca.dll', 'lexicon-core.sjlx') {
     if (-not (Test-Path -LiteralPath (Join-Path $binDir $f) -PathType Leaf)) { throw "missing $f in $binDir" }
 }
 if (-not $Source) { $Source = Join-Path $Repo 'windows\installer\shanjie.wxs' }
@@ -109,26 +110,24 @@ foreach ($line in $buildApp[($starts[0] + 1)..($end - 1)]) {
     $body.Add($line)
     if ($line.EndsWith('Details: data.md.')) {
         $body.Add('')
-        $body.Add('The Windows programs (shanjie_tip.dll, shanjie-host.exe) and the installer''s installer-ca.dll statically link the Rust standard')
+        $body.Add('The Windows programs (shanjie_tip.dll, shanjie-host.exe, shanjie-settings.exe) and the installer''s installer-ca.dll statically link the Rust standard')
         $body.Add('library and the Rust crates windows, windows-core and windows-sys with the other windows-* crates they use, each under the')
         $body.Add('MIT license or the Apache License 2.0.')
     }
 }
 if (@($body | Where-Object { $_.EndsWith('Details: data.md.') }).Count -ne 1) { throw 'build-app.sh: expected one line ending "Details: data.md."' }
 $attribution = ($body -join "`n") + "`n" + ([IO.File]::ReadAllText((Join-Path $Repo 'LICENSES\name-suggestion-index-BSD-3-Clause.txt')) -replace "`r`n", "`n")
-# The meme pack is not in the Windows package (windows/host/src/engine.rs PACKS): its three names leave the first paragraph and its
-# paragraph goes. english.tsv (the count table of the core's "English or Zhuyin" comparison) is not in it either: the resident host turns
-# English typing off (shanjie_engine_set_english 0 in the same file), so the comparison never runs; its name leaves the first paragraph
-# (the text has no paragraph of its own for it). Each piece of text must be found exactly once, so a change of the App's text stops the build here.
-foreach ($name in 'packs/meme-add.tsv', 'packs/meme-sources.tsv', 'packs/meme.json', 'english.tsv') {
+# The Windows package ships all five packs (including the meme pack, whose 3 filenames and CC BY-SA 4.0 paragraph stay intact).
+# english.tsv (the count table of the core's "English or Zhuyin" comparison) is still omitted: the resident host turns English
+# typing off (shanjie_engine_set_english 0 in windows/host/src/engine.rs), so the comparison never runs; its name leaves the first
+# paragraph (the text has no paragraph of its own for it). Each piece of text must be found exactly once, so a change of the App's text stops the build here.
+foreach ($name in 'english.tsv') {
     $n = ([regex]::Matches($attribution, [regex]::Escape(", $name"))).Count
     if ($n -ne 1) { throw "the attribution text names ', $name' $n times, expected once" }
     $attribution = $attribution.Replace(", $name", '')
 }
 $memeBlock = [regex]'(?m)^packs/meme-add\.tsv: .*\n(?:  .*\n)*'
-if ($memeBlock.Matches($attribution).Count -ne 1) { throw 'the attribution text has not exactly one packs/meme-add.tsv paragraph' }
-$attribution = $memeBlock.Replace($attribution, '', 1)
-if ($attribution -match 'packs/meme') { throw 'the attribution text still names the meme pack, which the Windows package does not ship' }
+if ($memeBlock.Matches($attribution).Count -ne 1) { throw 'the attribution text must retain exactly one packs/meme-add.tsv paragraph' }
 if ($attribution -match 'english\.tsv') { throw 'the attribution text still names english.tsv, which the Windows package does not ship' }
 if ($attribution -match 'Sparkle') { throw 'the attribution text names Sparkle, which the Windows package does not ship' }
 [IO.File]::WriteAllText((Join-Path $gen 'CC-BY-SA-4.0-attribution.txt'), $attribution, [Text.UTF8Encoding]::new($false))
@@ -137,12 +136,19 @@ if ($attribution -match 'Sparkle') { throw 'the attribution text names Sparkle, 
 $ext = @('-ext', 'WixUIExtension')
 $wixobj = Join-Path $work 'shanjie.wixobj'
 Invoke-Checked $candle (@('-nologo', '-arch', 'x64') + $ext + @("-dVariant=$Variant", "-dVersion=$version", "-dRepo=$Repo", "-dBin=$binDir", "-dGen=$gen", '-out', $wixobj, $Source))
-$lightArgs = @('-nologo') + $ext + @('-cultures:zh-TW')
+# WiX 3.14 darice.cub classifies ProgramMenuFolder as a per-user directory regardless of InstallScope="perMachine", so a per-machine
+# non-advertised Start Menu shortcut with zero HKCU registry rows triggers ICE43 and ICE57. Suppress only those two (never -sval on
+# shipping builds); check-msi.ps1 enforces the closed-world Directory/Component/Shortcut/Package/Property backstop.
+$lightArgs = @('-nologo') + $ext + @('-cultures:zh-TW', '-sice:ICE43', '-sice:ICE57')
 if ($SkipValidation) { $lightArgs += '-sval' }
 $lightOut = & $light @($lightArgs + @('-out', $msi, $wixobj)) 2>&1
 $lightRc = $LASTEXITCODE
 $lightOut | ForEach-Object { Write-Host $_ }
 if ($lightRc -ne 0) { throw "light exited with $lightRc" }
-# ICE61 (same-version upgrade) is expected. ICE63 would mean an action sits between InstallInitialize and RemoveExistingProducts.
-if (($lightOut | Out-String) -match 'ICE63') { throw 'light reported ICE63' }
+# ICE61 (same-version upgrade) is the only expected ICE warning. Fail on any other ICE\d+ warning (e.g. ICE63/ICE64/ICE69/ICE91).
+if (-not $SkipValidation) {
+    $lightText = $lightOut | Out-String
+    $badIces = @([regex]::Matches($lightText, '\bICE(?!61\b)\d+\b') | ForEach-Object { $_.Value } | Sort-Object -Unique)
+    if ($badIces.Count -gt 0) { throw "light reported unexpected ICE warning(s): $($badIces -join ', ')" }
+}
 Write-Host ('{0}  {1}  (Variant {2}, version {3})' -f (Get-Sha256 $msi), [IO.Path]::GetFileName($msi), $Variant, $version)

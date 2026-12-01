@@ -9,7 +9,7 @@ use crate::predict::{
     Mode, Unit,
 };
 use crate::fuzzy::{FUZZY_ADJACENT, FUZZY_ALL, FUZZY_ONE_SYM};
-use crate::lm::{decode_segment_fuzzy, history, pool_order, rerank_pool, fuzzy_path, CappedLexicon, DecodedWord, Demote, End, Learn, Lm, Profile, RecurGrams, Scored, Scoring, Sinit, SinitLayer};
+use crate::lm::{decode_segment_fuzzy, history, pool_order, rerank_pool, fuzzy_path, CappedLexicon, DecodedWord, Demote, End, Learn, Lm, Profile, RecurGrams, Scored, Scoring, Sinit, SinitLayer, WordBoost, WordBoostRow};
 use crate::trigram::TriMemo;
 use crate::digits::DigitTable;
 use crate::english_next::EnglishTable;
@@ -455,6 +455,9 @@ pub const MAX_SYLLABLES: usize = 128;
 pub const PAGE_SIZE: usize = 9;
 /// Rows visible in the expanded grid (a-4: five, with a scroll bar).
 pub const GRID_ROWS: usize = 5;
+/// Columns and page size in the vertical 3-column expanded candidate window (Windows W8, `set_vertical_expand`).
+pub const WIN_EXPAND_COLS: usize = 3;
+pub const WIN_EXPAND_PAGE: usize = WIN_EXPAND_COLS * PAGE_SIZE;
 /// docs/spec/prediction.md §3.1: at most this many items from the long starts (the decoded word starts)
 /// go ahead of the cursor start's items; the rest of them follow. Chosen from a measured trade-off:
 /// the first key keeps its own candidates, the second syllable still finds the long word.
@@ -766,6 +769,9 @@ pub struct Output {
     /// is open.
     pub english_run_utf16_start: u32,
     pub english_run_utf16_len: u32,
+    /// docs/spec/windows-tip.md §3.10, §4.4: the active word/span in `preedit`, start and length in UTF-16 code units; both 0 when composition is empty.
+    pub active_span_utf16_start: u32,
+    pub active_span_utf16_len: u32,
 }
 
 /// What `Engine::en_cache` builds: the best entry of every word of the English table, for one (lexicon, model, table).
@@ -917,8 +923,10 @@ struct Cands {
     vertical: bool,
     first: usize,
     /// docs/spec/keys-and-composition.md §4.3: the window opened under key scheme 1 (`set_key_scheme`), fixed when it opened like `vertical`. A vertical one then
-    /// moves by whole pages (`candidate_key_ms`), so `first` is always a multiple of `PAGE_SIZE`.
+    /// moves by whole pages (`candidate_key_ms`), so `first` is always a multiple of `PAGE_SIZE` (or `WIN_EXPAND_PAGE` when 3-column expanded).
     ms: bool,
+    /// Whether vertical 3-column expand (`set_vertical_expand`) was enabled when the window opened.
+    win_expand: bool,
     /// docs/spec/english-mixed.md §6: the last two items are the lower and upper case of a short word (`ENGLISH_SHORT`) the syllable at
     /// this position was typed as; choosing one swaps that one syllable for an English token. Judged by the item's index, never by
     /// a length field.
@@ -944,8 +952,8 @@ struct Cands {
 }
 
 impl Cands {
-    fn new(list: Vec<(String, usize)>, vertical: bool, ms: bool) -> Cands {
-        Cands { list, sel: 0, expanded: false, top: 0, vertical, first: 0, ms, short: None, alt: HashMap::new(), zh: None, mixed: None, rows: Vec::new(), dalt: None }
+    fn new(list: Vec<(String, usize)>, vertical: bool, ms: bool, win_expand: bool) -> Cands {
+        Cands { list, sel: 0, expanded: false, top: 0, vertical, first: 0, ms, win_expand, short: None, alt: HashMap::new(), zh: None, mixed: None, rows: Vec::new(), dalt: None }
     }
 
     fn scroll(&mut self) {
@@ -960,15 +968,20 @@ impl Cands {
     /// After the list changed under an open window (a ⌘⌫ that removed or reordered items), with `sel` already set
     /// inside the new list: keep `first` within what ↑, ↓ and Page Down reach (the last row shows the last item).
     fn reclamped(mut self) -> Self {
-        self.first = self.first.min(self.sel).min(self.list.len().saturating_sub(PAGE_SIZE));
-        if self.sel >= self.first + PAGE_SIZE {
-            self.first = self.sel + 1 - PAGE_SIZE;
+        if self.vertical && self.expanded && self.list.len() <= PAGE_SIZE {
+            self.expanded = false;
+            self.first = 0;
+        }
+        let page = if self.vertical && self.expanded { WIN_EXPAND_PAGE } else { PAGE_SIZE };
+        self.first = self.first.min(self.sel).min(self.list.len().saturating_sub(page));
+        if self.sel >= self.first + page {
+            self.first = self.sel + 1 - page;
         }
         if self.ms && self.vertical {
-            self.first = self.sel / PAGE_SIZE * PAGE_SIZE; // whole pages (§4.3)
+            self.first = self.sel / page * page; // whole pages (§4.3)
         }
-        self.top = self.top.min((self.list.len() - 1) / PAGE_SIZE);
-        if self.expanded {
+        self.top = self.top.min(self.list.len().saturating_sub(1) / PAGE_SIZE);
+        if !self.vertical && self.expanded {
             self.scroll();
         }
         self
@@ -978,7 +991,8 @@ impl Cands {
     fn window(&self) -> (usize, usize) {
         let len = self.list.len();
         if self.vertical {
-            (self.first, (len - self.first).min(PAGE_SIZE))
+            let page = if self.expanded { WIN_EXPAND_PAGE } else { PAGE_SIZE };
+            (self.first, (len - self.first).min(page))
         } else if self.expanded {
             let first = self.top * PAGE_SIZE;
             (first, (len - first).min(GRID_ROWS * PAGE_SIZE))
@@ -1029,6 +1043,9 @@ pub struct Shared {
     digit_table: Option<Arc<DigitTable>>,
     en_table: Option<Arc<EnglishTable>>,
     auto_table: Option<Arc<AutoTable>>,
+    /// The word-boost table the source engine checked against the lexicon files (docs/spec/decoder.md §4.8): reused when `word-boost.tsv` still
+    /// holds the bytes it was read from.
+    word_boost: Option<Arc<WordBoost>>,
 }
 
 impl Shared {
@@ -1060,6 +1077,9 @@ pub struct Engine {
     /// Words of the current best path with the lp each was scored with, whether the word is a
     /// punctuation token, and its demotion delta (LM mode only).
     path: Vec<PathWord>,
+    /// Syllable spans `(start, end)` of decoded words and fixed tokens when no LM is loaded (`self.lm.is_none()`); kept separate
+    /// from `path` so `new_word_spans`, `path_new_words`, `merged` and `freeze_outside` stay untouched.
+    unigram_spans: Vec<(usize, usize)>,
     /// s3e: punctuation mark -> its alternatives (built-in default until `set_punctuation`).
     punct: HashMap<char, Vec<String>>,
     layout: Layout,
@@ -1081,6 +1101,8 @@ pub struct Engine {
     cand_vertical: bool,
     /// Key scheme (`set_key_scheme`): 0 the rules of docs/spec/keys-and-composition.md §4.1 (default), 1 the `m` rows. A candidate window keeps the one it opened with (`Cands::ms`).
     key_scheme: u8,
+    /// Vertical 3-column expand (`set_vertical_expand`, default false): latched at window open (`Cands::win_expand`).
+    vertical_expand: bool,
     /// Punctuation layout (`set_punct_layout`): 0 Apple Zhuyin's (default), 1 McBopomofo's.
     punct_layout: u8,
     /// Partial half-width punctuation mask (`set_half_punct`): bits 0..=26 (`HALF_PUNCT_ALL_MASK`), default 0 (off).
@@ -1133,6 +1155,9 @@ pub struct Engine {
     /// a key on an empty composition without it clears the left text first (`key`).
     left_fresh: bool,
     learning: bool,
+    /// docs/spec/learning.md §3.2: whether decoding, candidate lists, prediction rows and rerank jobs read `self.learner`
+    /// (default true; `set_learning_read`). Turning it off hides learned data without clearing memory or altering write paths.
+    learning_read: bool,
     /// docs/spec/learning.md §8.1: learning was off at some point of this composition, so its commit learns no new word. Set by
     /// `set_learning(false)` while composing and by any key handled with learning off; cleared by `clear_all` and by
     /// the first key on an empty composition (`key`).
@@ -1176,6 +1201,13 @@ pub struct Engine {
     /// Whether the decoder adds the reading term (docs/spec/decoder.md §5; default on, the App's behavior). Off only from
     /// `set_reading_decode`, an evaluation switch for `shanjie-replay --no-reading-decode`; not in shanjie.h.
     reading_decode: bool,
+    /// The word-boost table (docs/spec/decoder.md §4.8), read when the engine is built (`word-boost.tsv`; `None`: no file, the feature is off)
+    /// and given to the capped lexicon by every `load_lm`, which does not read the file again.
+    word_boost: Option<Arc<WordBoost>>,
+    /// Evaluation only (`set_word_boost`, `shanjie-replay --no-word-boost` and `--word-boost V`; not in shanjie.h): whether the table applies
+    /// (default on) and the value of one use of a row (default `lm::WORD_BOOST`).
+    word_boost_on: bool,
+    word_boost_value: f64,
     /// Whether rerank jobs are made (default off since S7c-2c, docs/spec/semantic-rerank.md §1.2; `set_rerank`).
     /// `load_tinylm` leaves it as it is.
     rerank_on: bool,
@@ -1600,6 +1632,78 @@ pub fn load_reading_decode(lex: &Lexicon, data_dir: &Path) -> Result<crate::read
     Ok(rd.with_mass_from_reader(lex, open()?).map_err(fail)?.with_syllable_norm(lex))
 }
 
+/// The word-boost table in the data directory (docs/spec/decoder.md §4.8): optional; absent leaves the feature off.
+pub const WORD_BOOST_FILE: &str = "word-boost.tsv";
+
+/// The tag of the names-layer rows a `school-list` row of the word-boost table may name (docs/spec/lexicon-and-packs.md §3).
+const SCHOOL_LIST_TAG: &str = "school-list";
+
+/// The word-boost table of `data_dir` (docs/spec/decoder.md §4.8), the one function the engine (`Engine::new*`) and the evaluation CLI call.
+/// `Ok(None)` when the file is not there (the feature is off, the decoder is the one without it). A file that is there must hold: a row that
+/// breaks the format (`WordBoost::parse_rows`), a `base` row whose (reading, word) is a row of neither `mcbpmf-data.txt` nor `overlay-add.tsv`
+/// (a `colloq` row does not count), or a `school-list` row whose (reading, word) is not a `school-list` row of `names-add.tsv` is a parse
+/// error naming the line; a file that cannot be read is a read error. With `names` false (the CLI's evaluation-only `--no-names`; the engine
+/// always passes true) the `school-list` rows are left out unchecked, and the `base` rows are checked and kept as always. The three files
+/// are read line by line, only those a row needs (about 45 ms for the shipped base and overlay on the development Mac, measured 2026-12-01;
+/// ponytail: it is the read of their 26 MB, a prefilter on the line's start saved 8 ms of it; fold the check into `load_lm`'s own passes
+/// over these files if engine creation needs the time back). `reuse`: a table already checked against the same data files (`Shared`); when the file's
+/// bytes are the ones it was read from, it is returned and no lexicon file is read.
+pub fn load_word_boost(data_dir: &Path, names: bool, reuse: Option<&Arc<WordBoost>>) -> Result<Option<Arc<WordBoost>>, LoadError> {
+    let path = data_dir.join(WORD_BOOST_FILE);
+    let text = match read_file(path.clone()) {
+        Ok(t) => t,
+        Err(LoadError::Read { kind: std::io::ErrorKind::NotFound, .. }) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if let Some(wb) = reuse.filter(|wb| wb.sha256() == crate::eval::sha256_hex(text.as_bytes())) {
+        return Ok(Some(wb.clone()));
+    }
+    let bad = |detail: String| LoadError::Parse { path: path.clone(), detail };
+    let rows: Vec<WordBoostRow> = WordBoost::parse_rows(&text).map_err(bad)?.into_iter().filter(|r| names || !r.school).collect();
+    // (reading with `-` between the syllables, word) of every row of each layer, and which of them a file of its layer held (a key is in one
+    // layer only: `parse_rows` refuses it twice).
+    let key = |r: &WordBoostRow| (r.syls.join("-"), r.word.clone());
+    let keys = |school: bool| -> Vec<(String, String)> { rows.iter().filter(|r| r.school == school).map(key).collect() };
+    let (want, want_school) = (keys(false), keys(true));
+    let mut found: HashSet<(String, String)> = HashSet::new();
+    // The table is a few dozen rows: a scan of them per line, an allocation only for a hit.
+    let mut hit = |want: &[(String, String)], r: &str, w: &str| {
+        if want.iter().any(|(wr, ww)| ww == w && wr == r) {
+            found.insert((r.to_string(), w.to_string()));
+        }
+    };
+    if !want.is_empty() {
+        // As `Builder::feed_base_line` reads the base (three whitespace-separated fields; `#` and `_` lines are no rows).
+        stream_lines(data_dir.join("mcbpmf-data.txt"), |line| {
+            let mut it = line.split_whitespace();
+            if let (Some(r), Some(w), Some(_), None, false) = (it.next(), it.next(), it.next(), it.next(), line.starts_with(['#', '_'])) {
+                hit(&want, r, w);
+            }
+        })?;
+        stream_lines(data_dir.join("overlay-add.tsv"), |line| {
+            let mut it = line.split('\t');
+            if let (Some(r), Some(w), Some(_), Some(tag)) = (it.next(), it.next(), it.next(), it.next()) {
+                if tag != crate::tone3::COLLOQ_TAG {
+                    hit(&want, r, w);
+                }
+            }
+        })?;
+    }
+    if !want_school.is_empty() {
+        stream_lines(data_dir.join(NAMES_FILE), |line| {
+            let mut it = line.split('\t');
+            if let (Some(r), Some(w), Some(_), Some(SCHOOL_LIST_TAG)) = (it.next(), it.next(), it.next(), it.next()) {
+                hit(&want_school, r, w);
+            }
+        })?;
+    }
+    if let Some(r) = rows.iter().find(|r| !found.contains(&key(r))) {
+        let why = if r.school { "a school-list row whose word under this reading is no school-list row of names-add.tsv" } else { "a base row whose word under this reading is in neither mcbpmf-data.txt nor overlay-add.tsv" };
+        return Err(bad(format!("line {}: {why}", r.line)));
+    }
+    Ok(Some(Arc::new(WordBoost::new(rows, &text))))
+}
+
 /// The overlay text the lexicon is parsed with: `overlay-add.tsv` then `sandhi-add.tsv`, with a line
 /// break between them even if the first lacks a trailing one. Appends in place
 /// with an exact reserve: peak RSS of the engine_lm production replay (2026-10-04) was 373 MB before S2r,
@@ -1645,6 +1749,10 @@ impl Engine {
         }
         crate::lap!("demote_check");
         e.data_dir = Some(data_dir.to_path_buf());
+        // Optional (docs/spec/decoder.md §4.8): absent leaves the feature off; a file that is there and breaks a rule is a load failure (a
+        // mistyped row must not quietly boost nothing). Read here only: `load_lm` gives the capped lexicon this table.
+        e.word_boost = load_word_boost(data_dir, true, shared.and_then(|s| s.word_boost.as_ref())).map_err(|_| EngineError::LoadFailed)?;
+        crate::lap!("word_boost");
         // Optional (docs/spec/english-mixed.md §7.2, §7.8): a missing or malformed table leaves the digit feature off and says nothing.
         e.digit_table = match shared {
             Some(s) => s.digit_table.clone(),
@@ -1695,6 +1803,7 @@ impl Engine {
             digit_table: self.digit_table.clone(),
             en_table: self.en_table.clone(),
             auto_table: self.auto_table.clone(),
+            word_boost: self.word_boost.clone(),
         })
     }
 
@@ -1736,6 +1845,7 @@ impl Engine {
             profile: Profile::Chat,
             demote: true,
             path: Vec::new(),
+            unigram_spans: Vec::new(),
             punct: default_punct(),
             layout,
             syls: Vec::new(),
@@ -1750,6 +1860,7 @@ impl Engine {
             predict_on: true,
             cand_vertical: false,
             key_scheme: 0,
+            vertical_expand: false,
             punct_layout: 0,
             half_punct_mask: 0,
             up_run: None,
@@ -1772,6 +1883,7 @@ impl Engine {
             pool_recur_on: true,
             left_fresh: false,
             learning: false,
+            learning_read: true,
             paused: false,
             newword: true,
             subspans: crate::learn::NEWWORD_SUBSPANS,
@@ -1791,6 +1903,9 @@ impl Engine {
             rerank_on: false,
             colloquial: None,
             reading_decode: true,
+            word_boost: None,
+            word_boost_on: true,
+            word_boost_value: crate::lm::WORD_BOOST,
             rerank_level: RerankLevel::Standard,
             learn_guard: true,
             guard_skips: 0,
@@ -1963,6 +2078,30 @@ impl Engine {
         if let Some(st) = &self.lm {
             st.capped.set_reading_active(on);
         }
+    }
+
+    /// Evaluation only (`shanjie-replay --no-word-boost`, `--word-boost V`; not in shanjie.h): with `on` false the decoder does not add the
+    /// word boost (docs/spec/decoder.md §4.8), the arithmetic of an engine whose data directory has no `word-boost.tsv`; `value` replaces
+    /// `lm::WORD_BOOST` for one use of a row. It reaches the model already loaded and the next `load_lm`; the pending job is dropped like
+    /// any decoding change.
+    pub fn set_word_boost(&mut self, on: bool, value: f64) {
+        self.setting_changed();
+        self.invalidate();
+        (self.word_boost_on, self.word_boost_value) = (on, value);
+        if let Some(st) = &self.lm {
+            st.capped.set_word_boost(on, value);
+        }
+    }
+
+    /// The summary tag of the word-boost table the decoder uses now (`+wb:<sha8>`, `:b<V>` after it off the default value; empty without a
+    /// model, without a table or with it switched off): what `shanjie-replay` prints.
+    pub fn word_boost_tag(&self) -> String {
+        self.lm.as_ref().and_then(|st| st.capped.word_boost_tag()).unwrap_or_default()
+    }
+
+    /// Whether the data directory had a word-boost table when the engine was built (tests).
+    pub fn word_boost_loaded(&self) -> bool {
+        self.word_boost.is_some()
     }
 
     /// Evaluation only (`shanjie-replay --no-recur`): with `false` the decoder does not get the context recurrence set (docs/spec/decoder.md §4.6), the arithmetic without the term; the set itself is kept and cleared as before. The pending job is dropped like any decoding change.
@@ -2177,6 +2316,25 @@ impl Engine {
                 self.paused = true;
             }
         }
+    }
+
+    /// docs/spec/learning.md §3.2: whether decoding, candidate lists, prediction rows and rerank jobs read `self.learner`
+    /// (default true). Calling with the current value is a pure no-op (keeps any pending `RerankJob` and `PredJob`).
+    /// Toggling (`true -> false` or `false -> true`) invalidates pending rerank jobs and bumps `pred_gen` / drops any
+    /// pending `PredJob` without running `catch_up_pred`. Does not clear `self.learner` or alter write paths.
+    pub fn set_learning_read(&mut self, on: bool) {
+        if self.learning_read == on {
+            return;
+        }
+        self.learning_read = on;
+        self.invalidate();
+        self.pred_owed = false;
+        self.pred_job = None;
+        self.pred_gen = next_generation();
+    }
+
+    fn read_learner(&self) -> Option<&Learner> {
+        self.learning_read.then_some(&self.learner)
     }
 
     /// Test hook: whether new-word B learns (default on). Off is S4 alone (docs/spec/learning.md §13.2 baseline).
@@ -2589,6 +2747,12 @@ impl Engine {
         };
         crate::lap!("reading");
         capped.set_reading_active(self.reading_decode);
+        // The word-boost table read when the engine was built (docs/spec/decoder.md §4.8); the file is not read again here.
+        let capped = match &self.word_boost {
+            Some(wb) => capped.with_word_boost(wb),
+            None => capped,
+        };
+        capped.set_word_boost(self.word_boost_on, self.word_boost_value);
         // Built now, not at the first key: the index takes hundreds of ms (docs/spec/prediction.md §3.1).
         capped.predict_index(&lm);
         crate::lap!("predict_index");
@@ -2717,6 +2881,78 @@ impl Engine {
         self.setting_changed();
         self.key_scheme = scheme as u8;
         self.handled().map(Some)
+    }
+
+    /// Whether a vertical candidate window opened under `key_scheme == 1` expands into 3×9 columns on Tab / Shift+Tab / Right (default false).
+    /// Latched on window open (`Cands::win_expand`); an open window keeps the setting it opened with.
+    pub fn set_vertical_expand(&mut self, on: bool) -> Result<Output, EngineError> {
+        self.setting_changed();
+        self.vertical_expand = on;
+        self.handled()
+    }
+
+    /// Cross-orientation page turn for an open candidate window (`delta` is -1 for previous page or 1 for next page; any other value returns `Ok(None)`).
+    /// When no candidate window is open (including passive/entered prediction row), state is unchanged and `handled` is `false`.
+    pub fn page(&mut self, delta: i32) -> Result<Option<Output>, EngineError> {
+        if delta != -1 && delta != 1 {
+            return Ok(None);
+        }
+        let Some(c) = &mut self.cands else {
+            return Ok(Some(self.view(false, String::new())));
+        };
+        let total = c.list.len();
+        if total > 0 {
+            if c.vertical && c.expanded {
+                let last_first = (total - 1) / WIN_EXPAND_PAGE * WIN_EXPAND_PAGE;
+                c.first = if delta == 1 {
+                    if c.first + WIN_EXPAND_PAGE < total { c.first + WIN_EXPAND_PAGE } else { 0 }
+                } else if c.first >= WIN_EXPAND_PAGE {
+                    c.first - WIN_EXPAND_PAGE
+                } else {
+                    last_first
+                };
+                c.sel = c.first;
+            } else if c.vertical {
+                if c.ms {
+                    let last_first = (total - 1) / PAGE_SIZE * PAGE_SIZE;
+                    c.first = if delta == 1 {
+                        if c.first + PAGE_SIZE < total { c.first + PAGE_SIZE } else { 0 }
+                    } else if c.first >= PAGE_SIZE {
+                        c.first - PAGE_SIZE
+                    } else {
+                        last_first
+                    };
+                    c.sel = c.first;
+                } else {
+                    let last_first = total.saturating_sub(PAGE_SIZE);
+                    if delta == 1 && c.first < last_first {
+                        c.first = (c.first + PAGE_SIZE).min(last_first);
+                        c.sel = c.sel.max(c.first);
+                    } else if delta == -1 && c.first > 0 {
+                        c.first = c.first.saturating_sub(PAGE_SIZE);
+                        c.sel = c.first;
+                    }
+                }
+            } else if c.expanded {
+                if delta == 1 {
+                    if (c.top + GRID_ROWS) * PAGE_SIZE < total {
+                        c.top += GRID_ROWS;
+                        c.sel = c.top * PAGE_SIZE;
+                    }
+                } else {
+                    c.top = c.top.saturating_sub(GRID_ROWS);
+                    c.sel = c.top * PAGE_SIZE;
+                }
+            } else {
+                let cur_first = c.sel / PAGE_SIZE * PAGE_SIZE;
+                c.sel = if delta == 1 {
+                    if cur_first + PAGE_SIZE < total { cur_first + PAGE_SIZE } else { cur_first }
+                } else {
+                    cur_first.saturating_sub(PAGE_SIZE)
+                };
+            }
+        }
+        Ok(Some(self.view(true, String::new())))
     }
 
     /// The punctuation layout (docs/spec/keys-and-composition.md §8.1; default 0): 0 Apple Zhuyin's keys, 1 McBopomofo's (ten cells differ, `SHIFT_PUNCT_1` and
@@ -3461,11 +3697,12 @@ impl Engine {
         let mut rows: Vec<Pred> = Vec::new();
         if let Some(table) = self.mixed.as_ref().filter(|_| u.len() <= 16 && u.bytes().all(|b| b.is_ascii_uppercase())) {
             let key = format!("{EN_PREFIX}{}", u.to_ascii_lowercase());
-            let today = if self.learner.is_empty() { 0 } else { self.today() };
+            let learner = self.read_learner();
+            let today = if learner.is_none_or(Learner::is_empty) { 0 } else { self.today() };
             rows = table
                 .of_english(&u)
                 .into_iter()
-                .map(|(w, r, _)| Pred { word: w.to_string(), reading: r.to_vec(), start: self.cursor, weight: self.learner.en_weight(&key, r, w, today), key: key.clone() })
+                .map(|(w, r, _)| Pred { word: w.to_string(), reading: r.to_vec(), start: self.cursor, weight: learner.map_or(0.0, |l| l.en_weight(&key, r, w, today)), key: key.clone() })
                 .collect();
             rows.sort_by(|a, b| b.weight.total_cmp(&a.weight)); // stable: `of_english` gives the count order
         }
@@ -4230,7 +4467,7 @@ impl Engine {
             .collect();
         let disp: Vec<char> = self.display.chars().collect();
         let off = |i: usize| (0..i).map(|j| self.token_width(j)).sum::<usize>().min(disp.len());
-        let learned = !self.learner.is_empty();
+        let learned = self.learning_read && !self.learner.is_empty();
         // One start's query, made now (the gate reads the learner, which only the main thread changes); `None` where the start gives no row.
         let query = |s: usize, group: PGroup| -> Option<PQuery> {
             #[cfg(feature = "pred-probe")]
@@ -4397,6 +4634,9 @@ impl Engine {
     /// predicted word, which ends at the cursor) at the exact or last-character level; the global level
     /// counts 0 (docs/spec/learning.md §5.3: it never overrides what the model is sure of).
     fn learned_weight(&self, key: &str, next: Option<&str>, reading: &[String], word: &str, today: i64) -> f64 {
+        if !self.learning_read {
+            return 0.0;
+        }
         let key = record_key(key.to_string(), next);
         match self.learner.lookup(&key, reading, today) {
             (Level::Global, _) => 0.0,
@@ -4460,6 +4700,7 @@ impl Engine {
         self.fixed.clear();
         self.display.clear();
         self.path.clear();
+        self.unigram_spans.clear();
         self.cands = None;
         self.run.clear();
         self.run_ascii = false;
@@ -4520,13 +4761,131 @@ impl Engine {
         (text, cursor_utf16, run)
     }
 
+    /// docs/spec/windows-tip.md §3.10, §4.4: active word/span in `preedit` as `(start_utf16, len_utf16)`.
+    fn active_span(&self, preedit: &str, cursor_utf16: u32, english_run: (u32, u32)) -> (u32, u32) {
+        if preedit.is_empty() {
+            return (0, 0);
+        }
+        let chars: Vec<char> = self.display.chars().collect();
+        let total_utf16 = preedit.encode_utf16().count() as u32;
+        let utf16_of = |cs: &[char]| -> u32 { cs.iter().map(|c| c.len_utf16() as u32).sum() };
+        let token_off = |idx: usize| -> usize {
+            (0..idx.min(self.syls.len())).map(|i| self.token_width(i)).sum::<usize>().min(chars.len())
+        };
+        let at = token_off(self.cursor);
+        let before_cursor_utf16 = utf16_of(&chars[..at]);
+        let insert_utf16 = cursor_utf16.saturating_sub(before_cursor_utf16);
+        let span_utf16 = |s: usize, e: usize| -> (u32, u32) {
+            let s = s.min(self.syls.len());
+            let e = e.min(self.syls.len());
+            if s >= e {
+                return (0, 0);
+            }
+            let off_s = token_off(s);
+            let off_e = token_off(e);
+            if off_s >= off_e {
+                return (0, 0);
+            }
+            let shift = if s >= self.cursor { insert_utf16 } else { 0 };
+            let start = utf16_of(&chars[..off_s]) + shift;
+            let len = utf16_of(&chars[off_s..off_e]);
+            (start, len)
+        };
+        let res = if let Some(c) = &self.cands {
+            // 2a. Prediction row item
+            if c.sel < c.rows.len() {
+                let p = &c.rows[c.sel];
+                let pend_str = self.pending();
+                let pend_utf16 = pend_str.encode_utf16().count() as u32;
+                let s = p.start.min(self.cursor).min(self.syls.len());
+                let e = self.cursor.min(self.syls.len());
+                let off_s = token_off(s);
+                let off_e = token_off(e);
+                let disp_len = utf16_of(&chars[off_s..off_e]);
+                if disp_len == 0 && pend_utf16 == 0 {
+                    (0, 0)
+                } else {
+                    let start = if disp_len == 0 {
+                        let drun_utf16 = self.drun.as_ref().map_or(0, |r| {
+                            r.buf[..r.m].iter().map(|ch| ch.len_utf16() as u32).sum()
+                        });
+                        before_cursor_utf16 + drun_utf16
+                    } else {
+                        utf16_of(&chars[..off_s])
+                    };
+                    (start, disp_len + pend_utf16)
+                }
+            } else if let Some(alt) = c.dalt.as_ref().filter(|_| c.sel + 1 == c.list.len() && c.sel >= c.rows.len()) {
+                // 2b. Digit alternative item
+                let s = match alt {
+                    DigitAlt::Syllable { n, .. } => self.cursor.saturating_sub(*n),
+                    DigitAlt::Digits(_) => self.cursor.saturating_sub(1),
+                };
+                span_utf16(s, self.cursor)
+            } else if let Some(&(_, l)) = c.list.get(c.sel) {
+                // 2c. Remaining candidate items
+                let (s, e) = if self.cursor == 0 {
+                    (0, l.min(self.syls.len()))
+                } else {
+                    (self.cursor.saturating_sub(l), self.cursor)
+                };
+                span_utf16(s, e)
+            } else {
+                (0, 0)
+            }
+        } else if english_run.1 > 0 {
+            // 3. Open English run
+            english_run
+        } else {
+            let pend_str = self.pending();
+            if !pend_str.is_empty() {
+                // 4. Unfinished Zhuyin syllable(s)
+                let pend_utf16 = pend_str.encode_utf16().count() as u32;
+                (cursor_utf16.saturating_sub(pend_utf16), pend_utf16)
+            } else if let Some(r) = self.drun.as_ref().filter(|r| r.m > 0) {
+                // 5. Open digit run (`drun.buf[..r.m]`)
+                let drun_utf16: u32 = r.buf[..r.m].iter().map(|ch| ch.len_utf16() as u32).sum();
+                (cursor_utf16.saturating_sub(drun_utf16), drun_utf16)
+            } else if !self.syls.is_empty() {
+                // 6. Decoded segment from `path` (LM) or `unigram_spans` (no LM)
+                let target = if self.cursor == 0 { 0 } else { (self.cursor - 1).min(self.syls.len() - 1) };
+                let found = if self.lm.is_some() {
+                    let mut pos = 0;
+                    let mut hit = None;
+                    for pw in &self.path {
+                        let end = pos + pw.syllables;
+                        if pos <= target && target < end {
+                            hit = Some((pos, end));
+                            break;
+                        }
+                        pos = end;
+                    }
+                    hit
+                } else {
+                    self.unigram_spans.iter().copied().find(|&(s, e)| s <= target && target < e)
+                };
+                found.map_or((0, 0), |(s, e)| span_utf16(s, e))
+            } else {
+                (0, 0)
+            }
+        };
+        debug_assert!(res.0 + res.1 <= total_utf16);
+        res
+    }
+
     fn view(&self, handled: bool, commit: String) -> Output {
         let (preedit, cursor_utf16, (english_run_utf16_start, english_run_utf16_len)) = self.shown();
+        let (active_span_utf16_start, active_span_utf16_len) =
+            self.active_span(&preedit, cursor_utf16, (english_run_utf16_start, english_run_utf16_len));
         let (candidates, selected, columns, first, total) = match &self.cands {
             Some(c) => {
                 let (first, n) = c.window();
                 let list = c.list[first..first + n].iter().map(|(w, _)| w.clone()).collect();
-                let columns = if c.expanded { PAGE_SIZE as u32 } else { 0 };
+                let columns = if c.expanded {
+                    if c.vertical { WIN_EXPAND_COLS as u32 } else { PAGE_SIZE as u32 }
+                } else {
+                    0
+                };
                 (list, Some(c.sel - first), columns, first as u32, c.list.len() as u32)
             }
             None => {
@@ -4538,7 +4897,7 @@ impl Engine {
             Some(c) => c.vertical as u32,
             None => self.pred_vertical(),
         };
-        Output { handled, commit, preedit, cursor_utf16, candidates, selected, columns, first, total, vertical, english_run_utf16_start, english_run_utf16_len }
+        Output { handled, commit, preedit, cursor_utf16, candidates, selected, columns, first, total, vertical, english_run_utf16_start, english_run_utf16_len, active_span_utf16_start, active_span_utf16_len }
     }
 
     /// docs/spec/english-mixed.md §4.7: where the open English run sits among the units (the cursor), if one is open. The decode treats
@@ -4553,30 +4912,41 @@ impl Engine {
         // docs/spec/semantic-rerank.md §6.2: every decode is a new generation; its job (if any) is made at the end of `refresh_lm`.
         self.invalidate();
         if let Some(st) = self.lm.clone() {
+            self.unigram_spans.clear();
             return self.refresh_lm(&st);
         }
         let mut out = String::new();
+        let mut spans = Vec::new();
         let mut pos = 0;
         let cut = self.run_cut();
-        let seg =|from: usize, to: usize, out: &mut String| -> Result<(), EngineError> {
+        let seg = |from: usize, to: usize, out: &mut String, spans: &mut Vec<(usize, usize)>| -> Result<(), EngineError> {
             // docs/spec/english-mixed.md §4.7: an open run splits a stretch, as a token does.
             let mid = cut.filter(|&c| from < c && c < to).unwrap_or(to);
             for (a, b) in [(from, mid), (mid, to)] {
                 if a < b {
                     let best = decode_beam(&self.lex, &self.syls[a..b], &mut NoLearning, BEAM_S1)
                         .map_err(|_| EngineError::Internal)?;
-                    out.push_str(&best.first().ok_or(EngineError::Internal)?.1.concat());
+                    let words = &best.first().ok_or(EngineError::Internal)?.1;
+                    let mut p = a;
+                    for w in words {
+                        out.push_str(w);
+                        let len = w.chars().count();
+                        spans.push((p, p + len));
+                        p += len;
+                    }
                 }
             }
             Ok(())
         };
         for f in &self.fixed {
-            seg(pos, f.start, &mut out)?;
+            seg(pos, f.start, &mut out, &mut spans)?;
             out.push_str(&f.word);
+            spans.push((f.start, f.end));
             pos = f.end;
         }
-        seg(pos, self.syls.len(), &mut out)?;
+        seg(pos, self.syls.len(), &mut out, &mut spans)?;
         self.display = out;
+        self.unigram_spans = spans;
         Ok(())
     }
 
@@ -4590,15 +4960,15 @@ impl Engine {
         let cfg = st.lm.scoring(self.profile);
         let fuzzy = self.effective_fuzzy();
         // The clock (a libc time conversion) is read only when a record could use it.
-        let today = if self.learner.is_empty() { 0 } else { self.today() };
+        let today = if self.learning_read && !self.learner.is_empty() { self.today() } else { 0 };
         // docs/spec/learning.md §8.4: a fixed word the lexicon lacks is a new word picked in the window; once its record is
-        // gone (forgotten, cleared) the span is unfixed and decoded again, never an error.
+        // gone (forgotten, cleared, or hidden by `set_learning_read(false)`) the span is unfixed and decoded again, never an error.
         if self.fixed.iter().any(|f| f.end - f.start >= NEWWORD_MIN) {
-            let (syls, learner, lex, colloq) = (&self.syls, &self.learner, &self.lex, self.tone3);
+            let (syls, learner, lex, colloq) = (&self.syls, self.learning_read.then_some(&self.learner), &self.lex, self.tone3);
             self.fixed.retain(|f| {
                 let r = &syls[f.start..f.end];
                 syls[f.start].starts_with(PUNCT_PREFIX)
-                    || learner.new_word_day(r, &f.word).is_some()
+                    || learner.is_some_and(|l| l.new_word_day(r, &f.word).is_some())
                     || lex.has_with(r, &f.word, colloq)
             });
         }
@@ -4613,7 +4983,8 @@ impl Engine {
                 x
             } else {
                 // A fixed new word scores S(w) of its record, below ACTIVE too (docs/spec/learning.md §8.4).
-                (newword_score(self.learner.new_word_weight(r, &f.word, today).ok_or(EngineError::Internal)?), 0.0)
+                let w = self.read_learner().and_then(|l| l.new_word_weight(r, &f.word, today)).ok_or(EngineError::Internal)?;
+                (newword_score(w), 0.0)
             };
             lp_fixed.push(lp);
             delta_fixed.push(if self.demote { delta } else { 0.0 });
@@ -4670,7 +5041,7 @@ impl Engine {
                 // docs/spec/learning.md §7.2 and §7.3: with a job the pool, its n-gram scores, the anchor and the display before the rerank are the decode that
                 // ignores rule 10 records (`Sinit::Off`); the lift only finds the learned path below. Without a job a rule 10 record has no effect (docs/spec/learning.md §7.6):
                 // the decode is `Sinit::Off` too.
-                let learn = (!self.learner.is_empty()).then(|| Learn {
+                let learn = (self.learning_read && !self.learner.is_empty()).then(|| Learn {
                     learner: &self.learner, before: &before, after, today, eps_global: self.eps_global, sinit: Sinit::Off,
                 });
                 let tone3 = t3_on.map(|_| (&t3[start..stop], crate::tone3::DELTA_TONE3));
@@ -4792,7 +5163,7 @@ impl Engine {
     /// any record that is the answer (the fine layer is used for every candidate); else the mid key, the next two syllables; else the coarse key `^>` plus the
     /// syllable after the first one (the next syllable of the stretch, or `after` for a one-syllable stretch). The longest layer that hits is the only one used.
     fn sinit_chars(&self, start: usize, stop: usize, before: &str, after: Option<&str>, today: i64) -> (SinitLayer, Vec<(char, f64)>) {
-        if self.learner.is_empty() || context_key(before) != SENTINEL {
+        if !self.learning_read || self.learner.is_empty() || context_key(before) != SENTINEL {
             return (SinitLayer::Coarse, Vec::new());
         }
         let first = std::slice::from_ref(&self.syls[start]);
@@ -4827,7 +5198,7 @@ impl Engine {
     /// A word read through the sandhi source (docs/spec/decoder.md §6.6; `t3` is the composition's position table) is compared under the lexicon reading it was
     /// found under, so it is boosted only when learning lifted it there.
     fn boosted(&self, st: &LmState, from: usize, words: &[DecodedWord], t3: &[crate::tone3::Pos]) -> bool {
-        if self.learner.is_empty() {
+        if !self.learning_read || self.learner.is_empty() {
             return false;
         }
         let mut at = from;
@@ -5403,9 +5774,79 @@ impl Engine {
     fn candidate_key_ms(&mut self, k: Key) -> Result<bool, EngineError> {
         let Some(c) = &mut self.cands else { return Ok(false) };
         let (len, sel, first) = (c.list.len(), c.sel, c.first);
-        let last_first = len.saturating_sub(1) / PAGE_SIZE * PAGE_SIZE;
         let digit = (k.kind == KeyKind::Char && k.modifiers == 0 && ('1'..='9').contains(&k.ch)).then(|| k.ch as usize - '1' as usize);
+        if c.expanded {
+            let total = len;
+            let n = (total - first).min(WIN_EXPAND_PAGE);
+            let rel = sel - first;
+            let last_first = total.saturating_sub(1) / WIN_EXPAND_PAGE * WIN_EXPAND_PAGE;
+            match (k.kind, digit) {
+                (KeyKind::Char, Some(d)) => {
+                    let col = rel / PAGE_SIZE;
+                    let idx = first + col * PAGE_SIZE + d;
+                    if idx < first + n {
+                        self.choose(idx)?;
+                    }
+                }
+                (KeyKind::Down, _) => {
+                    c.sel = (sel + 1) % total;
+                    c.first = (c.sel / WIN_EXPAND_PAGE) * WIN_EXPAND_PAGE;
+                }
+                (KeyKind::Up, _) => {
+                    c.sel = if sel == 0 { total - 1 } else { sel - 1 };
+                    c.first = (c.sel / WIN_EXPAND_PAGE) * WIN_EXPAND_PAGE;
+                }
+                (KeyKind::Right, _) => {
+                    let row = rel % PAGE_SIZE;
+                    if sel + PAGE_SIZE < first + n {
+                        c.sel = sel + PAGE_SIZE;
+                    } else {
+                        let next_first = if first + WIN_EXPAND_PAGE < total { first + WIN_EXPAND_PAGE } else { 0 };
+                        let next_n = (total - next_first).min(WIN_EXPAND_PAGE);
+                        c.sel = next_first + row.min(next_n - 1);
+                        c.first = next_first;
+                    }
+                }
+                (KeyKind::Left, _) => {
+                    let row = rel % PAGE_SIZE;
+                    let col = rel / PAGE_SIZE;
+                    if col > 0 {
+                        c.sel = sel - PAGE_SIZE;
+                    } else {
+                        let prev_first = if first >= WIN_EXPAND_PAGE { first - WIN_EXPAND_PAGE } else { last_first };
+                        let prev_n = (total - prev_first).min(WIN_EXPAND_PAGE);
+                        let last_col = (prev_n - 1) / PAGE_SIZE;
+                        c.sel = prev_first + (last_col * PAGE_SIZE + row).min(prev_n - 1);
+                        c.first = prev_first;
+                    }
+                }
+                (KeyKind::Space | KeyKind::PageDown, _) => {
+                    c.first = if first + WIN_EXPAND_PAGE < total { first + WIN_EXPAND_PAGE } else { 0 };
+                    c.sel = c.first;
+                }
+                (KeyKind::PageUp, _) => {
+                    c.first = if first >= WIN_EXPAND_PAGE { first - WIN_EXPAND_PAGE } else { last_first };
+                    c.sel = c.first;
+                }
+                (KeyKind::End, _) => {
+                    c.first = last_first;
+                    c.sel = total - 1;
+                }
+                (KeyKind::Enter, _) if k.modifiers & MOD_SHIFT != 0 => self.cands = None,
+                (KeyKind::Enter, _) => self.choose(sel)?,
+                (KeyKind::Esc, _) => self.cands = None,
+                _ => {}
+            }
+            return Ok(true);
+        }
+        let last_first = len.saturating_sub(1) / PAGE_SIZE * PAGE_SIZE;
         match (k.kind, digit) {
+            (KeyKind::Tab | KeyKind::Right, _) if c.win_expand => {
+                if len > PAGE_SIZE {
+                    c.expanded = true;
+                    c.first = (c.sel / WIN_EXPAND_PAGE) * WIN_EXPAND_PAGE;
+                }
+            }
             (KeyKind::Char, Some(d)) => {
                 if first + d < len {
                     self.choose(first + d)?;
@@ -5824,7 +6265,7 @@ impl Engine {
                 let mut list: Vec<(String, usize)> = Self::english_writings(f.map_or(word, |f| f.word.as_str())).into_iter().map(|w| (w, 1)).collect();
                 let zh = f.and_then(|f| f.zh.clone());
                 let zh = zh.and_then(|syl| self.lex.entries(std::slice::from_ref(&syl)).first().map(|(w, _)| (w.to_string(), syl)));
-                let mut c = Cands::new(Vec::new(), self.cand_vertical, self.key_scheme == 1);
+                let mut c = Cands::new(Vec::new(), self.cand_vertical, self.key_scheme == 1, self.vertical_expand);
                 if let Some((word, syl)) = zh {
                     list.push((word, 1));
                     c.zh = Some(syl);
@@ -5839,7 +6280,7 @@ impl Engine {
                 let mut list: Vec<(String, usize)> = rows.iter().map(|p| (p.word.clone(), p.reading.len())).collect();
                 list.push((d.to_string(), 1));
                 list.push((digit_layer::full_width(d).to_string(), 1));
-                let mut c = Cands::new(Vec::new(), self.cand_vertical, self.key_scheme == 1);
+                let mut c = Cands::new(Vec::new(), self.cand_vertical, self.key_scheme == 1, self.vertical_expand);
                 if let Some((n, syl, word)) = self.digit_syllable_alt(touching + 1) {
                     list.push((word, 1));
                     c.dalt = Some(DigitAlt::Syllable { n, syl });
@@ -5868,7 +6309,7 @@ impl Engine {
                     list.push((w, 1));
                 }
             }
-            self.cands = Some(Cands::new(list, self.cand_vertical, self.key_scheme == 1));
+            self.cands = Some(Cands::new(list, self.cand_vertical, self.key_scheme == 1, self.vertical_expand));
             return;
         }
         self.open_with_rows(rows);
@@ -5902,13 +6343,18 @@ impl Engine {
             return (list, HashMap::new(), rows, None);
         }
         let a = self.cursor;
-        let today = if self.learner.has_new_words() { self.today() } else { 0 };
+        let learner = self.read_learner();
+        let today = if learner.is_some_and(Learner::has_new_words) { self.today() } else { 0 };
         for l in (1..=self.lex.max_len.max(NEWWORD_MAX).min(self.avail())).rev() {
             let key = if a == 0 { &self.syls[..l] } else { &self.syls[a - l..a] };
             let lexicon = self.lex.entries_with(key, self.colloq_on());
             // docs/spec/learning.md §8.4: new words first among the same length, so ⌘⌫ reaches them (any weight: a record
             // under ACTIVE is still on disk); one the lexicon has is listed where the lexicon puts it.
-            let new = if (NEWWORD_MIN..=NEWWORD_MAX).contains(&l) { self.learner.new_words_all(key, today) } else { Vec::new() };
+            let new = if (NEWWORD_MIN..=NEWWORD_MAX).contains(&l) {
+                learner.map_or_else(Vec::new, |lr| lr.new_words_all(key, today))
+            } else {
+                Vec::new()
+            };
             for w in new {
                 if !lexicon.iter().any(|(x, _)| *x == w) && seen.insert(w.to_string()) {
                     list.push((w.to_string(), l));
@@ -6024,7 +6470,7 @@ impl Engine {
             list.push((word.to_ascii_uppercase(), 1));
         }
         if !list.is_empty() {
-            let mut c = Cands::new(list, self.cand_vertical, self.key_scheme == 1);
+            let mut c = Cands::new(list, self.cand_vertical, self.key_scheme == 1, self.vertical_expand);
             c.alt = alt;
             c.rows = rows;
             c.mixed = mixed;
@@ -6098,7 +6544,7 @@ impl Engine {
             return self.handled();
         }
         let i = run.steps.remove(0);
-        self.cands = Some(Cands::new(vec![(run.base[i].clone(), 1)], self.cand_vertical, true));
+        self.cands = Some(Cands::new(vec![(run.base[i].clone(), 1)], self.cand_vertical, true, false));
         self.choose(0)?;
         run.syls.clone_from(&self.syls);
         run.cursor = self.cursor;
@@ -6288,7 +6734,7 @@ impl Engine {
                 // A word the typed reading does not have (one read through a tolerant syllable: fuzzy input, docs/spec/decoder.md §6.2) cannot be
                 // fixed: `refresh_lm` scores a fixed word under the reading it stands over. As `pieces` and `cap_refreeze` do, it is
                 // left to the decoder. (A punctuation token, a learned new word and every lexicon word pass, as ever.)
-                let held = || self.is_punct(p) || st.capped.best_lp_delta_with(&self.syls[p..q], word, self.tone3).is_some() || self.learner.new_word_day(&self.syls[p..q], word).is_some();
+                let held = || self.is_punct(p) || st.capped.best_lp_delta_with(&self.syls[p..q], word, self.tone3).is_some() || (self.learning_read && self.learner.new_word_day(&self.syls[p..q], word).is_some());
                 if !self.fixed.iter().any(|f| f.start == p && f.end == q) && held() {
                     out.push(Fixed::frozen(p, q, word.clone()));
                 }
@@ -6747,8 +7193,10 @@ mod shared_fields {
     #[test]
     fn shared_holds_only_models_tables_and_the_data_folder() {
         fn fields(s: Shared) {
-            let Shared { data_dir, lex_core, capped_core, lm, tinylm, colloquial, reading, src_pack_single, digit_table, en_table, auto_table } = s;
+            let Shared { data_dir, lex_core, capped_core, lm, tinylm, colloquial, reading, src_pack_single, digit_table, en_table, auto_table, word_boost } = s;
             let _: Option<Arc<AutoTable>> = auto_table;
+            // The word-boost table: the rows of the data folder's word-boost.tsv and that file's hash, no user input.
+            let _: Option<Arc<WordBoost>> = word_boost;
             // The always-on lexicon and its capped entries: built from the data folder's files, no user input.
             let _: (Arc<Lexicon>, Arc<crate::lm::CappedCore>) = (lex_core, capped_core);
             let _: (PathBuf, Arc<Lm>, Option<Arc<TinyLm>>, Option<Arc<ColloquialTable>>) = (data_dir, lm, tinylm, colloquial);

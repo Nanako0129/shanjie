@@ -8,7 +8,7 @@
                    scheduled before DeleteSettings.
        Version  MAJOR.MINOR.PATCH, from SHANJIE_VERSION.
        Repo     the repository root (data files and licences).
-       Bin      the folder of shanjie_tip.dll, shanjie-host.exe and installer-ca.dll (release identity, signed there when signing exists).
+       Bin      the folder of shanjie_tip.dll, shanjie-host.exe, shanjie-settings.exe and installer-ca.dll (release identity, signed there when signing exists).
        Gen      the folder of the file build-msi.ps1 writes: CC-BY-SA-4.0-attribution.txt. -->
 <?if $(var.Variant) != "A" AND $(var.Variant) != "T" ?>
 <?error Variant must be A or T ?>
@@ -19,9 +19,9 @@
     <MajorUpgrade Schedule="afterInstallInitialize" AllowSameVersionUpgrades="yes" DowngradeErrorMessage="這台電腦已經裝了較新版本的善解。" />
     <MediaTemplate EmbedCab="yes" />
 
-    <!-- ALLUSERS=2 MSIINSTALLPERUSER=1 would make it a per-user install; blocked on MSIINSTALLPERUSER alone, whatever ALLUSERS has become by now.
-         An installed product can always be repaired or removed. -->
-    <Condition Message="善解只能裝給這台電腦的所有使用者，不能只裝給目前的使用者。">Installed OR MSIINSTALLPERUSER&lt;&gt;1</Condition>
+    <!-- Block any command-line override that clears or downgrades ALLUSERS (e.g. ALLUSERS="" or ALLUSERS=2) or sets MSIINSTALLPERUSER=1,
+         which would redirect ProgramMenuFolder to per-user %APPDATA% or produce a mixed install. An installed product can always be repaired or removed. -->
+    <Condition Message="善解只能裝給這台電腦的所有使用者，不能只裝給目前的使用者。">Installed OR (ALLUSERS="1" AND MSIINSTALLPERUSER&lt;&gt;1)</Condition>
 
     <!-- The two uninstall options: no default value, so "not defined" means the command line did not give it (SetKEEPSETTINGS and SetKEEPMEMORY
          turn anything but 0 into 1 after AskKeep). KEEPMEMORY has nothing to keep yet: accepted and normalised, never asked. -->
@@ -35,7 +35,8 @@
     <!-- The exit page's sentence. check-msi.ps1 checks that WiX's OptionalText control of ExitDialog shows it only when NOT Installed. -->
     <Property Id="WIXUI_EXITDIALOGOPTIONALTEXT" Value="善解已經裝好。已經開著的 App 切一次輸入法就能用。" />
 
-    <!-- Every directory id below has lower-case letters: a private property, so the command line cannot move the install folder. -->
+    <!-- Every non-standard directory id below has lower-case letters: a private property, so the command line cannot move the install folder.
+         ProgramMenuFolder is Windows Installer's standard Start Menu Programs folder (under %ProgramData% because ALLUSERS="1" is enforced). -->
     <Directory Id="TARGETDIR" Name="SourceDir">
       <Directory Id="ProgramFiles64Folder">
         <Directory Id="InstallDir" Name="Shanjie">
@@ -47,12 +48,15 @@
           <Directory Id="LicensesDir" Name="LICENSES" />
         </Directory>
       </Directory>
+      <Directory Id="ProgramMenuFolder" />
     </Directory>
 
-    <!-- The one list of installed files. Each file is its own component, key path in the install folder; the Run value's key path is in HKLM. -->
+    <!-- The one list of installed files. Each file is its own component, key path in the install folder; the Run value's key path is in HKLM.
+         CSettings also owns the single per-machine non-advertised Start Menu shortcut (no HKCU, removed on uninstall). -->
     <Feature Id="Main" Title="善解" Level="1" Absent="disallow" AllowAdvertise="no">
       <Component Id="CTipDll" Directory="InstallDir" Guid="*"><File Id="FTipDll" Source="$(var.Bin)\shanjie_tip.dll" KeyPath="yes" /></Component>
       <Component Id="CHost" Directory="InstallDir" Guid="*"><File Id="FHost" Source="$(var.Bin)\shanjie-host.exe" KeyPath="yes" /></Component>
+      <Component Id="CSettings" Directory="InstallDir" Guid="*"><File Id="FSettings" Source="$(var.Bin)\shanjie-settings.exe" KeyPath="yes"><Shortcut Id="StartMenuSettings" Directory="ProgramMenuFolder" Name="善解輸入法設定" WorkingDirectory="InstallDir" Advertise="no" /></File></Component>
       <Component Id="CLicense" Directory="InstallDir" Guid="*"><File Id="FLicense" Source="$(var.Repo)\LICENSE" KeyPath="yes" /></Component>
 
       <Component Id="CLexMcbpmf" Directory="LexiconDir" Guid="*"><File Id="FLexMcbpmf" Source="$(var.Repo)\data\lexicon\mcbpmf-data.txt" KeyPath="yes" /></Component>
@@ -65,15 +69,24 @@
       <Component Id="CLexVariant" Directory="LexiconDir" Guid="*"><File Id="FLexVariant" Source="$(var.Repo)\data\lexicon\variant-order.tsv" KeyPath="yes" /></Component>
       <Component Id="CLexStdExempt" Directory="LexiconDir" Guid="*"><File Id="FLexStdExempt" Source="$(var.Repo)\data\lexicon\std-exempt.tsv" KeyPath="yes" /></Component>
       <Component Id="CLexProtect" Directory="LexiconDir" Guid="*"><File Id="FLexProtect" Source="$(var.Repo)\data\lexicon\rerank-protect.tsv" KeyPath="yes" /></Component>
+      <Component Id="CLexWordBoost" Directory="LexiconDir" Guid="*"><File Id="FLexWordBoost" Source="$(var.Repo)\data\lexicon\word-boost.tsv" KeyPath="yes" /></Component>
       <Component Id="CLexDigits" Directory="LexiconDir" Guid="*"><File Id="FLexDigits" Source="$(var.Repo)\data\lexicon\digits.tsv" KeyPath="yes" /></Component>
       <Component Id="CLexMixed" Directory="LexiconDir" Guid="*"><File Id="FLexMixed" Source="$(var.Repo)\data\lexicon\mixed-words.tsv" KeyPath="yes" /></Component>
 
       <Component Id="CPackAcgAdd" Directory="PacksDir" Guid="*"><File Id="FPackAcgAdd" Source="$(var.Repo)\data\packs\acg-add.tsv" KeyPath="yes" /></Component>
       <Component Id="CPackAcgSources" Directory="PacksDir" Guid="*"><File Id="FPackAcgSources" Source="$(var.Repo)\data\packs\acg-sources.tsv" KeyPath="yes" /></Component>
       <Component Id="CPackAcgJson" Directory="PacksDir" Guid="*"><File Id="FPackAcgJson" Source="$(var.Repo)\data\packs\acg.json" KeyPath="yes" /></Component>
+      <Component Id="CPackQuotesAdd" Directory="PacksDir" Guid="*"><File Id="FPackQuotesAdd" Source="$(var.Repo)\data\packs\quotes-add.tsv" KeyPath="yes" /></Component>
+      <Component Id="CPackQuotesJson" Directory="PacksDir" Guid="*"><File Id="FPackQuotesJson" Source="$(var.Repo)\data\packs\quotes.json" KeyPath="yes" /></Component>
       <Component Id="CPackItAdd" Directory="PacksDir" Guid="*"><File Id="FPackItAdd" Source="$(var.Repo)\data\packs\it-add.tsv" KeyPath="yes" /></Component>
       <Component Id="CPackItSources" Directory="PacksDir" Guid="*"><File Id="FPackItSources" Source="$(var.Repo)\data\packs\it-sources.tsv" KeyPath="yes" /></Component>
       <Component Id="CPackItJson" Directory="PacksDir" Guid="*"><File Id="FPackItJson" Source="$(var.Repo)\data\packs\it.json" KeyPath="yes" /></Component>
+      <Component Id="CPackMemeAdd" Directory="PacksDir" Guid="*"><File Id="FPackMemeAdd" Source="$(var.Repo)\data\packs\meme-add.tsv" KeyPath="yes" /></Component>
+      <Component Id="CPackMemeSources" Directory="PacksDir" Guid="*"><File Id="FPackMemeSources" Source="$(var.Repo)\data\packs\meme-sources.tsv" KeyPath="yes" /></Component>
+      <Component Id="CPackMemeJson" Directory="PacksDir" Guid="*"><File Id="FPackMemeJson" Source="$(var.Repo)\data\packs\meme.json" KeyPath="yes" /></Component>
+      <Component Id="CPackBeautyAdd" Directory="PacksDir" Guid="*"><File Id="FPackBeautyAdd" Source="$(var.Repo)\data\packs\beauty-add.tsv" KeyPath="yes" /></Component>
+      <Component Id="CPackBeautySources" Directory="PacksDir" Guid="*"><File Id="FPackBeautySources" Source="$(var.Repo)\data\packs\beauty-sources.tsv" KeyPath="yes" /></Component>
+      <Component Id="CPackBeautyJson" Directory="PacksDir" Guid="*"><File Id="FPackBeautyJson" Source="$(var.Repo)\data\packs\beauty.json" KeyPath="yes" /></Component>
 
       <Component Id="CLmBigram" Directory="LmDir" Guid="*"><File Id="FLmBigram" Source="$(var.Repo)\data\lm\bigram.sjlm" KeyPath="yes" /></Component>
       <Component Id="CLmClasses" Directory="LmDir" Guid="*"><File Id="FLmClasses" Source="$(var.Repo)\data\lm\classes.sjc" KeyPath="yes" /></Component>

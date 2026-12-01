@@ -90,7 +90,7 @@ shasum -a 256 -c data/colloquial.sjlm.sha256 data/colloquial-attribution.tsv.sha
   || fail "data/lm/colloquial.sjlm or colloquial-attribution.tsv does not match its data/*.sha256; download sj-cl-2-69k again"
 # The one list of bundled models and their About-page names (docs/spec/models.md): hashes against data/*.sha256 and data/lm.
 scripts/check-models.sh build "$ROOT" || exit 1
-for f in data/lexicon/mcbpmf-data.txt data/lexicon/overlay-add.tsv data/lexicon/sandhi-add.tsv data/lexicon/names-add.tsv data/lexicon/mixed-words.tsv data/lexicon/english.tsv data/lexicon/demote.tsv data/lexicon/variant-order.tsv data/lexicon/std-exempt.tsv data/lexicon/rerank-protect.tsv data/lexicon/digits.tsv data/packs/acg-add.tsv data/packs/acg-sources.tsv data/packs/acg.json data/packs/it-add.tsv data/packs/it-sources.tsv data/packs/it.json data/packs/beauty-add.tsv data/packs/beauty-sources.tsv data/packs/beauty.json data/packs/meme-add.tsv data/packs/meme-sources.tsv data/packs/meme.json data/packs/quotes-add.tsv data/packs/quotes.json LICENSE LICENSES/McBopomofo-MIT.txt LICENSES/data.md LICENSES/name-suggestion-index-BSD-3-Clause.txt LICENSES/Sparkle-MIT.txt LICENSES/MOE-dict-revised-terms.txt LICENSES/MOE-dict-concised-terms.txt; do
+for f in data/lexicon/mcbpmf-data.txt data/lexicon/overlay-add.tsv data/lexicon/sandhi-add.tsv data/lexicon/names-add.tsv data/lexicon/mixed-words.tsv data/lexicon/english.tsv data/lexicon/demote.tsv data/lexicon/variant-order.tsv data/lexicon/std-exempt.tsv data/lexicon/rerank-protect.tsv data/lexicon/word-boost.tsv data/lexicon/digits.tsv data/packs/acg-add.tsv data/packs/acg-sources.tsv data/packs/acg.json data/packs/it-add.tsv data/packs/it-sources.tsv data/packs/it.json data/packs/beauty-add.tsv data/packs/beauty-sources.tsv data/packs/beauty.json data/packs/meme-add.tsv data/packs/meme-sources.tsv data/packs/meme.json data/packs/quotes-add.tsv data/packs/quotes.json LICENSE LICENSES/McBopomofo-MIT.txt LICENSES/data.md LICENSES/name-suggestion-index-BSD-3-Clause.txt LICENSES/Sparkle-MIT.txt LICENSES/MOE-dict-revised-terms.txt LICENSES/MOE-dict-concised-terms.txt; do
   [ -f "$f" ] || fail "$f is missing"
 done
 
@@ -218,6 +218,9 @@ cp data/lexicon/digits.tsv "$RES/"
 # mixed-words.tsv: the English+Chinese words of the candidate list (docs/spec/english-mixed.md §5.7). Optional for the core like digits.tsv,
 # so check-app.sh requires it and compares it with this file.
 cp data/lexicon/mixed-words.tsv "$RES/"
+# word-boost.tsv: the school abbreviations the decoder lifts (docs/spec/decoder.md §4.8). Optional for the core like digits.tsv (a missing table
+# turns the boost off without a word), so check-app.sh requires it and compares it with this file.
+cp data/lexicon/word-boost.tsv "$RES/"
 # english.tsv: the count table of "English or Zhuyin at the closing key" (docs/spec/english-mixed.md §16.5). Optional for the core like digits.tsv
 # (a missing table turns the comparison off without a word), so check-app.sh requires it and compares it with this file.
 cp data/lexicon/english.tsv "$RES/"
@@ -359,10 +362,22 @@ names-add.tsv: common proper nouns (brands, shops, companies, transit stations,
         * 新北市政府地政局：〈新北市公辦市地重劃成果〉（資料集 125432）、〈新北市自辦市地重劃成果〉（資料集 123714）
       上述開放資料依政府資料開放授權條款第 1 版 (Open Government Data License) 進行公眾釋出，
       使用者於遵守本條款各項規定之前提下，得利用之（https://data.gov.tw/license ）。
+  Courtesy note on the school names (rows of names-add.tsv tagged school-list): the candidate school names and
+  abbreviations were drawn with reference to the school-name list of VanguardLexicon
+  (https://github.com/vChewing/vChewing-VanguardLexicon , phrases-custom-schoolnames-cht.txt, commit
+  d2b587032607cbfb483e807c68ac551d298a521c). Only the names themselves were taken, not its frequencies, readings or
+  arrangement; full names are checked against the official school directories listed above (abbreviations have no
+  official directory). Its copyright notice,
+  as in its LICENSE files:
+      © 2021-2022 vChewing Project, Maintained by Shiki Suen.
+      © 2021-2022 vChewing Project (唯音專案). 先鋒語料庫維護：孫志貴 (Shiki Suen)。
+  Its license is 木蘭寬鬆許可證第 2 版 (Mulan Permissive Software License, Version 2, http://license.coscl.org.cn/MulanPSL2 ).
 demote.tsv: written for this project; no third-party data.
 variant-order.tsv: written for this project and dedicated to the public domain (CC0 1.0); no third-party data. It is not part of the CC BY-SA list above.
 rerank-protect.tsv: written for this project and dedicated to the public domain (CC0 1.0); no third-party data. The words the semantic rerank may not
   take out of the n-gram's first choice. It is not part of the CC BY-SA list above.
+word-boost.tsv: written for this project and dedicated to the public domain (CC0 1.0); no third-party data. The school abbreviations the
+  n-gram decoder lifts. It is not part of the CC BY-SA list above.
 std-exempt.tsv: the 16 (reading, character) pairs the decoder's reading term does not charge. Chosen by comparing the readings of
   mcbpmf-data.txt with the first reading of each character in the Ministry of Education's 《國語辭典簡編本》 (12 pairs) and with
   the characters its 《重編國語辭典修訂本》 gives a single reading (4 pairs)

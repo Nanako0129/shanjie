@@ -39,7 +39,7 @@
 ### 2.4 兩種使用方式
 
 - **macOS**：Swift 經 `CShanjie` 模組匯入標頭，連結 `libcore.a`（`core` 的 crate-type 含 `staticlib`）。
-- **Windows**：TSF DLL（`windows/tip`）把核心當 Rust 依賴（crate-type 含 `rlib`），直接呼叫 `core::ffi` 裡同名的 `extern "C"` 函式，不經過標頭；回傳碼、所有權與執行緒規則相同。Windows 目前沒有選字記憶檔：`learning_open` 一律回 3（`learn_store.rs` 在非 Unix 上 `open` 回 I/O 錯誤，且不碰檔案系統）。
+- **Windows**：TSF DLL（`windows/tip`）把核心當 Rust 依賴（crate-type 含 `rlib`），直接呼叫 `core::ffi` 裡同名的 `extern "C"` 函式，不經過標頭；回傳碼、所有權與執行緒規則相同。核心在 Windows 上實作完整的 `LearnStore`（`docs/spec/windows-tip.md` §2.5），`learning_open` 與 `learning_clear` 正常存取 `learning.tsv`。
 
 ## 3. 型別約定
 
@@ -56,9 +56,10 @@
 - `cursor_utf16`：游標在 `preedit` 裡的位置，單位是 UTF-16 code unit（給 `NSRange` 用），在未完成音節之後。
 - `candidate_count`／`candidates`：這次輸出的候選數與陣列（收合時是目前這一頁 0–9 個，展開時是可見的排，直排時是可見的列，預測列最多 9 個）；數量為 0 時 `candidates` 是 NULL。
 - `candidate_selected`：在這次輸出的 `candidates` 裡的位置；沒開候選時為 −1。−1 而 `candidate_count` > 0 是未進入的預測列（不顯示選取）。
-- `candidate_columns`：0 = 收合的一列或直排；展開時一律 9。`candidate_first`、`candidate_total`：`candidates[0]` 在整份清單的位置與清單長度；沒開候選時為 0。
+- `candidate_columns`：0 = 收合的一列或直排；展開時橫排網格為 9、直排三欄展開為 3。`candidate_first`、`candidate_total`：`candidates[0]` 在整份清單的位置與清單長度；沒開候選時為 0。
 - `candidate_vertical`：0 橫排或沒有候選；1 直排候選窗；2 直排預測列。
 - `english_run_utf16_start`、`english_run_utf16_len`：英文段開著時，段在 `preedit` 裡的起點與長度（UTF-16 單位）；沒有英文段時兩個都是 0。
+- `active_span_utf16_start`、`active_span_utf16_len`：組字區目前作用詞段在 `preedit` 裡的起點與長度（UTF-16 單位）；組字區為空時兩個都是 0。
 - 輸出是快照：不論這次呼叫是按鍵、選取、重設或設定函式，欄位意義相同。
 
 ## 4. 回傳碼
@@ -85,12 +86,12 @@
 - **預測列的三個函式**（`pred_take`、`pred_run`、`pred_apply`，§5.5）：同上，沒有對應的按鍵，非 0 不代表直通；`pred_run` 沒有引擎，碼 4 不重設任何東西。`set_pred_async` 只回碼（0、1、2），沒有快照；`pred_pending`、`pred_catch_ups` 是只讀的查詢，碼 1 或 4，4 也不重設。
 - **共用部分的三個函式**（`engine_share`、`engine_new_shared`、`shared_free`，§5.4）：`share` 回 1（NULL）或 3（引擎沒有載入 n-gram 模型，沒有東西可共用）；`new_shared` 的碼同 `new_packs`（1：`shared` 或 `out` 為 NULL、遮罩非 0 而 `packs_dir` 為 NULL；2：排列或遮罩超出範圍、`packs_dir` 不是 UTF-8；3：讀不了或解析不了某個檔；4：內部錯誤）。非 0 時 `*out` 一律是 NULL。
 - **回傳快照的設定函式**：碼 1、2、4，成功回 0 與快照（`handled` 1、`commit` 空，除非這次設定結束了一個英文段而讓組字區到達第 128 個單位，那時 `commit` 是送出的整串）。
-- **不回輸出的函式**（`set_punctuation`、`set_left_context`、`set_learning`、`learning_*`、`rerank_levels`）：只有碼，沒有快照。`set_left_context` 收到不是 UTF-8 的字串回 2 並清掉前文；NULL 或空字串表示沒有前文。核心拿前文做三件事：結尾 ≤ 2 個漢字當 n-gram 的歷史詞與學習的鍵；最後 64 個字元裡兩個都是漢字的相鄰字元對集合給解碼的前文重現項（`docs/spec/decoder.md` §4.6，不保存原文）；會意模型宣告的前文長度，或結尾的英文詞，給重排與英文表。這些都不經 C ABI 回傳。
+- **不回輸出的函式**（`set_punctuation`、`set_left_context`、`set_learning`、`set_learning_read`、`learning_*`、`rerank_levels`）：只有碼，沒有快照。`set_left_context` 收到不是 UTF-8 的字串回 2 並清掉前文；NULL 或空字串表示沒有前文。核心拿前文做三件事：結尾 ≤ 2 個漢字當 n-gram 的歷史詞與學習的鍵；最後 64 個字元裡兩個都是漢字的相鄰字元對集合給解碼的前文重現項（`docs/spec/decoder.md` §4.6，不保存原文）；會意模型宣告的前文長度，或結尾的英文詞，給重排與英文表。這些都不經 C ABI 回傳。
 
 ### 4.3 碼 4 之後
 
 - 解碼、載入、設定、重排工作與按鍵這一類呼叫回 4 時，引擎自動 `reset`（丟棄模式）：組字區、固定詞與前文清空，語言模型、設定與 ASCII 狀態保留，之後的輸出和新建、載入相同模型、使用相同設定的引擎相同。`set_profile` 回 4 時新的設定保留，只丟棄組字（設定是殼的意圖，組字才可能只改一半）。
-- 不重設的例外：`shanjie_rerank_run`、`shanjie_pred_run`（沒有引擎）；沒有改任何狀態的函式（`rerank_levels`、`learning_status`、`pred_pending`、`pred_catch_ups`）；`set_punctuation`、`set_left_context`、`set_learning`、`learning_open`、`learning_clear`（沒有組字狀態在半路上）。
+- 不重設的例外：`shanjie_rerank_run`、`shanjie_pred_run`（沒有引擎）；沒有改任何狀態的函式（`rerank_levels`、`learning_status`、`pred_pending`、`pred_catch_ups`）；`set_punctuation`、`set_left_context`、`set_learning`、`set_learning_read`、`learning_open`、`learning_clear`（沒有組字狀態在半路上）。
 - panic 一律變成碼 4，不會穿過 C 邊界。
 
 ## 5. 所有權與執行緒
@@ -116,7 +117,7 @@
 - `rerank_run` 可在任何執行緒呼叫，不能取消；之後的改變只會讓結果作廢。每次 `run` 開頭先清掉前一次的結果，所以 `run` 回 4 時不留任何結果（連之前那次 run 的也沒有）。
 - `rerank_apply` 在引擎的執行緒、`run` 回傳之後呼叫；不釋放工作；同一個工作再 apply 一律回 5。
 - 未定義行為：同一個工作 `free` 兩次、`free` 之後再 `run` 或 `apply`、`free` 不是 `rerank_take` 交出的指標、同一個工作同時在兩個執行緒使用（`run` 進行中同時 `apply` 或 `free`）。
-- 過期：只有會重新解碼的改變讓結果作廢（完成音節、刪除、選字、預測列選字、標點、⌘⌫ 遺忘、改變解碼的設定、換模型、選字記憶的開檔與清除）；不重新解碼的鍵（游標移動、未完成的注音符號、進入預測列、直通鍵）和 `set_learning` 不讓結果作廢。送出時還沒套用的工作作廢。細節見 `docs/spec/semantic-rerank.md`。
+- 過期：只有會重新解碼的改變讓結果作廢（完成音節、刪除、選字、預測列選字、標點、⌘⌫ 遺忘、改變解碼的設定、換模型、選字記憶的開檔與清除、切換 `set_learning_read`）；不重新解碼的鍵（游標移動、未完成的注音符號、進入預測列、直通鍵）、`set_learning` 與未改變值的 `set_learning_read` 不讓結果作廢。送出時還沒套用的工作作廢。細節見 `docs/spec/semantic-rerank.md`。
 - 工作與結果內含候選文字：不寫進任何紀錄（含指標），`load_tinylm` 的路徑也不寫。
 
 ### 5.4 共用部分的 handle
@@ -125,7 +126,7 @@
 - 內容（`engine::Shared`）：n-gram 模型（內含的通語 `.sjlm`、辨類 `classes.sjc`、承接 `kn.sjkn` 與兩張連文表 `trigram*.sjt3` 皆為唯讀 mmap）、會意的小模型（其 `tinylm.sjtl` 為唯讀 mmap）、常談的表（其 `.sjlm` 為唯讀 mmap）、數字表、英文後接詞表（後四樣來源引擎有載入才有），讀音表，常開的詞庫（主詞庫：基底、疊加層、變調層、名單層，不含詞包列與重排保護詞）、它封頂後的結果（連同預測索引與數字合法表的主詞庫部分，建好之後才有），以及資料目錄的路徑。全部是建好後不變的資料，所以來源引擎釋放之後仍可使用；`Send + Sync` 來自欄位的型別，沒有新增 `unsafe impl`：上述唯讀映射檔皆經同一個 `mmap::Mapped`（它的 `unsafe impl Send + Sync` 只讀不寫）進到模型、常談表與小模型裡；會意在 Apple 平台的可清除記憶體狀態全在 `Mutex` 裡（只有整數），`Send + Sync` 來自欄位型別。會意模型檔在小模型活著的期間一直映射著（handle 與用它建的引擎都算），所以那段時間檔案不可原地改寫或截斷（`docs/spec/models.md` §2.2）。
 - 讀音表只在來源引擎與新引擎的詞包列都沒有單音節讀音的列時沿用（讀音表只讀單音節讀音下的單字詞，鍵是音節編號，詞包的音節編號接在基底之後）；否則照 `load_lm` 從詞庫與檔案重建。出貨的五個詞包都沒有單音節的列（`core/tests/engine_share.rs` 斷言）。
 - `new_shared` 的結果等同 `new_packs`（資料目錄是來源引擎的）之後接 `load_lm`、`load_tinylm`、`load_colloquial`，輸出逐鍵相同（`core/tests/engine_share.rs`）。它建的只有詞包那一層（`docs/spec/lexicon-and-packs.md` §1.5）：詞包層、層的封頂、預測索引與數字合法表的層部分、數字後接詞裡被層改掉的詞；常談的 k 直接讀引擎自己帶層的詞庫；中英混合詞表、降權表與重排保護詞對疊好的詞庫重做。
-  - 讀的檔：啟用的詞包檔（整檔讀進一份暫時的文字，引擎交出之前釋放；層記著封頂與常談 k 要的資料，不留詞包文字）、`demote.tsv`、`variant-order.tsv`、`rerank-protect.tsv`、`mixed-words.tsv` 與 `std-exempt.tsv`（讀音表沿用時也讀一次並解析）。
+  - 讀的檔：啟用的詞包檔（整檔讀進一份暫時的文字，引擎交出之前釋放；層記著封頂與常談 k 要的資料，不留詞包文字）、`demote.tsv`、`variant-order.tsv`、`rerank-protect.tsv`、`mixed-words.tsv`、`word-boost.tsv`（選用，`docs/spec/decoder.md` §4.8：每次都重讀；位元組和來源引擎讀到的相同時沿用它檢查過的表，不同時重新檢查格式並逐行讀 `mcbpmf-data.txt`、`overlay-add.tsv`、`names-add.tsv` 重新檢查；檔案不見就沒有這一項，有一列不成立回 3）與 `std-exempt.tsv`（讀音表沿用時也讀一次並解析）。
   - 不讀的檔：模型與表（上面列的），以及常開詞庫與封頂用的四個檔 `mcbpmf-data.txt`、`overlay-add.tsv`、`sandhi-add.tsv`、`names-add.tsv`。所以取出共用部分之後這四個檔壞掉或不見，`new_shared` 不會發現（從檔案建的 `new_packs`，與 `load_lm` 重新封頂時，照舊逐行讀 `overlay-add.tsv`、`names-add.tsv`）。
   - 例外：讀音表不能沿用而要重建時（上一條），重建照 `load_lm` 的做法逐行讀 `mcbpmf-data.txt`，讀不了回 3。出貨的詞包不會走到這裡。
   - 詞包檔不得有 `colloq` 列（第三聲常談列）：層的建構遇到就失敗，回 3（`docs/spec/lexicon-and-packs.md` §1.5）。
@@ -170,6 +171,7 @@
 | `set_prediction` | 1 |
 | `set_candidate_vertical` | 0（橫排） |
 | `set_key_scheme` | 0（現行規則；1 是微軟注音的按鍵習慣，只有 Windows 版的文字服務呼叫） |
+| `set_vertical_expand` | 0（關閉；1 允許 `key_scheme` 1 的直排候選窗在 `candidate_total > 9` 時以 `Tab` / `Shift+Tab` / `→` 展開為三欄 3×9，最多 27 項） |
 | `set_punct_layout` | 0（蘋果注音的標點鍵；1 是小麥注音的排列，`docs/spec/keys-and-composition.md` §8.1，只有 macOS 的殼呼叫） |
 | `set_half_punct` | `0`（`uint32_t` 27 位元遮罩；`SHANJIE_HALF_PUNCT_DEFAULT_MASK = 0x006099FFu`、`SHANJIE_HALF_PUNCT_ALL_MASK = 0x07FFFFFFu`；未定義位元回 2 且狀態不變；回傳快照 `handled = 1`、`commit = ""`；只有 macOS 的殼呼叫，`docs/spec/keys-and-composition.md` §8.1） |
 | `set_abbreviation` | 0 |
@@ -186,6 +188,7 @@
 | `set_rerank_level` | 1（標準） |
 | `set_pred_async` | 0（預測列在呼叫裡算；只有殼打開，`docs/spec/prediction.md` §12.2） |
 | `set_learning` | 0（失敗時關閉：沒有明確開就不學） |
+| `set_learning_read` | 1（允許解碼、候選窗、預測列與重排讀取記憶體中的學習資料；0 遮蔽所有讀取路徑而不清除記憶體） |
 | 標點候選表 | 核心內建的預設表（`set_punctuation` 成功後才換） |
 
 殼不依賴這些預設值：它把自己持有的值每次都送出。
@@ -203,7 +206,7 @@
 
 - 建立時：`mcbpmf-data.txt`、`overlay-add.tsv`、`sandhi-add.tsv`、`names-add.tsv`、`variant-order.tsv`、`demote.tsv`、`rerank-protect.tsv`。疊加層依 `overlay-add.tsv`、`sandhi-add.tsv`、`names-add.tsv`、啟用的詞包這個固定順序接起來（前一份沒有結尾換行就補一個）。
 - `load_lm`：再讀一次 `overlay-add.tsv`、`names-add.tsv`（這兩個逐行串流）、`demote.tsv`、`variant-order.tsv`（建構之後被移走也是 3）、`std-exempt.tsv`（`rerank-protect.tsv` 只在建立時讀，`load_lm` 不再讀）；模型檔旁必須有 `classes.sjc`；有選用的 `kn.sjkn`、`trigram.sjt3`、`trigram-chat.sjt3` 時，壞了或與模型不配對就整個載入失敗（缺哪張只關哪個設定的那一層）。
-- 選用：`lexicon-core.sjlx`（主詞庫的預編譯檔，`docs/spec/lexicon-binary.md`：不存在就從上面四份文字建主詞庫；存在就唯讀映射它當主詞庫，任何一條檢查不成立、檔頭記的來源檔大小和資料目錄的不同、建檔設定不同都回 3，不退回文字。四份文字照舊必須在：建立時要比它們的大小，`load_lm` 與讀音表要讀。映射期間（引擎，或還沒釋放、可以活得比引擎久的 `ShanjieShared`、`ShanjiePredJob`，以及帶常談項的 `ShanjieRerankJob` 仍持有映射時）檔案不可原地改寫或截斷，換檔一律整個改名換上。函式與參數不變）、`digits.tsv`（缺或壞時數字層靜靜關閉）、`mixed-words.tsv`（缺或壞時沒有中英混合詞：候選清單的那一項、解碼器裡的混合詞、Shift＋字母的切分與預測列都沒有，`docs/spec/english-mixed.md` §5.7）、`english.tsv`（缺或壞時完成鍵上不比較英文或注音，`docs/spec/english-mixed.md` §16.5）、`english-next.tsv`（不存在就關閉；存在卻讀不了或解析失敗回 3，免得出貨錯誤讓功能無聲消失）。
+- 選用：`lexicon-core.sjlx`（主詞庫的預編譯檔，`docs/spec/lexicon-binary.md`：不存在就從上面四份文字建主詞庫；存在就唯讀映射它當主詞庫，任何一條檢查不成立、檔頭記的來源檔大小和資料目錄的不同、建檔設定不同都回 3，不退回文字。四份文字照舊必須在：建立時要比它們的大小，`load_lm` 與讀音表要讀。映射期間（引擎，或還沒釋放、可以活得比引擎久的 `ShanjieShared`、`ShanjiePredJob`，以及帶常談項的 `ShanjieRerankJob` 仍持有映射時）檔案不可原地改寫或截斷，換檔一律整個改名換上。函式與參數不變）、`digits.tsv`（缺或壞時數字層靜靜關閉）、`mixed-words.tsv`（缺或壞時沒有中英混合詞：候選清單的那一項、解碼器裡的混合詞、Shift＋字母的切分與預測列都沒有，`docs/spec/english-mixed.md` §5.7）、`english.tsv`（缺或壞時完成鍵上不比較英文或注音，`docs/spec/english-mixed.md` §16.5）、`english-next.tsv`（不存在就關閉；存在卻讀不了或解析失敗回 3，免得出貨錯誤讓功能無聲消失）、`word-boost.tsv`（指定詞加分表，`docs/spec/decoder.md` §4.8：不存在就關閉；存在卻讀不了、或有一列不成立（格式、重複、層欄、不在它寫的那一層）回 3。只在建立時讀，`load_lm` 不再讀；檢查層的時候逐行讀 `mcbpmf-data.txt`、`overlay-add.tsv`、`names-add.tsv` 裡用得到的檔）。
 - 詞包：`new_packs` 的 `packs` 是位元遮罩（1 動漫與遊戲、2 經典台詞、4 資訊與 AI、8 迷因與實況用語、16 美妝與保養；檔案 `acg-add.tsv`、`quotes-add.tsv`、`it-add.tsv`、`meme-add.tsv`、`beauty-add.tsv` 依這個順序讀）。遮罩有未定義的位元、layout 超出範圍、路徑不是 UTF-8 回 2；`packs` 非 0 而 `packs_dir` 為 NULL 回 1；檔案存在卻讀不了或解析失敗回 3；檔案不存在就什麼都不加（引擎和沒有詞包時逐位元相同）。詞包的詞怎麼計分見 `docs/spec/lexicon-and-packs.md`。
 
 ## 9. 驗證
@@ -217,8 +220,9 @@
   - 各族的碼：`child_lm`（`load_lm` 的碼 1、2、3，失敗時保留原本的模型，`reset` 保留模型與設定）、`rerank_codes_through_the_c_abi`（`load_tinylm`、`set_rerank`、take／run／apply 的所有 NULL 組合、沒有工作時 NULL、還沒 run 就 apply 回 5、同一個工作再 apply 回 5、apply 注入 panic 回 4、引擎釋放後工作仍可 run 與 free）、`r2_rerank_run_panic_is_silent`（第二次 run 在注入點 panic 回 4，不留結果，apply 回 5）、`pred_codes_through_the_c_abi`（`set_pred_async` 的碼、`pred_take`／`pred_run`／`pred_apply`／`pred_free` 的 NULL 組合、預設關時沒有工作、打開後輸出沒有列而套用後的列等於同步模式、Tab 補算後工作過期回 5 且補算次數加一、重新規劃後舊工作過期、`pred_run` 與 `pred_apply` 注入 panic 回 4、引擎釋放後工作仍可 run 與 free）、`rerank_level_through_the_c_abi`（強度的碼與遮罩）、`english_codes_through_the_c_abi`（含 `set_ascii`）、`fuzzy_codes_through_the_c_abi`、`candidate_vertical_through_the_c_abi`、`digits_through_the_c_abi`、`expand_and_pick_through_the_c_abi`、`half_punct_through_the_c_abi`。
 - **C 標頭冒煙測試**（`core/tests/c/abi_smoke.c`）：`cargo test` 只從 Rust 呼叫匯出函式，看不到標頭與 Rust 結構是否一致，所以要用 C 編譯器實際編譯、連結一次。驅動程式只 include `shanjie.h`，參數是資料目錄（第二個參數是語言模型路徑，第三個是學習資料夾）：
   - 兩種排列各做一次：`shanjie_engine_new` 回 0；依排列送出「你好」的按鍵（標準 `s u 3 c l 3`、倚天 `n e 3 h z 3`），每鍵都 `shanjie_output_free`；Enter 之後 `handled == 1`、`commit` 是「你好」、`preedit` 是空字串、`cursor_utf16 == 0`、`candidate_count == 0`、`candidates == NULL`、`candidate_selected == -1`；再送 `ㄋㄧˇ` 和空白鍵，候選已開（`candidate_count` 在 1–9、`candidates[0]` 不是 NULL、`candidate_selected == 0`）；`shanjie_engine_reset(e, 1, &o)` 之後 `commit`、`preedit` 都是空字串；`shanjie_engine_free(e)`，最後對 `shanjie_engine_free(NULL)`、`shanjie_output_free(NULL)` 各呼叫一次。
-  - 有語言模型的檢查（編號 301–317：`load_lm`、`set_profile`、`reset` 保留模型；820–826、870–877：`set_abbreviation` 與 `set_candidate_length_cap` 的回傳碼及預測列重算；860–867：`set_punct_layout` 與 `reset` 模式 2、3）、選字記憶（518–521，要第三個參數）、重排（901–918：沒有 n-gram 時 `load_tinylm` 回 3、NULL 回 1、不存在的檔案回 3；`rerank_free(NULL)`）、預測列工作（919–928：`pred_take`、`pred_run`、`pred_apply` 的 NULL 組合與沒有工作時 NULL、`set_pred_async` 的 0／1／2、`pred_pending` 與 `pred_catch_ups` 的值與 NULL、`pred_free(NULL)`）、強度（951–960）、常談表（961–963）、模糊輸入（1101–1107：位元超出回 2 且 `*out` 為 NULL）、共用部分（1201–1215：沒有模型時 `share` 回 3、NULL 回 1、`new_shared` 的碼 1 與 2 且 `*out` 為 NULL、來源引擎釋放後建出的引擎打得出「你好」、詞包檔不存在時照樣建成、`shared_free(NULL)`）、部分符號使用半形（1216–1226，`run_half_punct`：`SHANJIE_HALF_PUNCT_*` 常數、`shanjie_engine_set_half_punct` 的 NULL 與無效位元回傳碼、`` Shift+` `` 出 `~` 與恢復 `0` 後出 `～`）。
+  - 有語言模型的檢查（編號 301–317：`load_lm`、`set_profile`、`reset` 保留模型；820–826、870–877：`set_abbreviation` 與 `set_candidate_length_cap` 的回傳碼及預測列重算；860–867：`set_punct_layout` 與 `reset` 模式 2、3）、選字記憶（501–526，含 `set_learning_read` 的 NULL／無效值／0／1，518–521 要第三個參數）、重排（901–918：沒有 n-gram 時 `load_tinylm` 回 3、NULL 回 1、不存在的檔案回 3；`rerank_free(NULL)`）、預測列工作（919–928：`pred_take`、`pred_run`、`pred_apply` 的 NULL 組合與沒有工作時 NULL、`set_pred_async` 的 0／1／2、`pred_pending` 與 `pred_catch_ups` 的值與 NULL、`pred_free(NULL)`）、強度（951–960）、常談表（961–963）、模糊輸入（1101–1107：位元超出回 2 且 `*out` 為 NULL）、共用部分（1201–1215：沒有模型時 `share` 回 3、NULL 回 1、`new_shared` 的碼 1 與 2 且 `*out` 為 NULL、來源引擎釋放後建出的引擎打得出「你好」、詞包檔不存在時照樣建成、`shared_free(NULL)`）、部分符號使用半形（1216–1226，`run_half_punct`：`SHANJIE_HALF_PUNCT_*` 常數、`shanjie_engine_set_half_punct` 的 NULL 與無效位元回傳碼、`` Shift+` `` 出 `~` 與恢復 `0` 後出 `～`）。
   - 全部通過時 exit 0；任何一項不符時只印項目編號（不印任何字串內容）並 exit 1。
+  - 新增欄位與介面驗證（`run_w8_core`，編號 1301–1342）：`active_span_utf16_start`／`active_span_utf16_len`、`shanjie_engine_set_vertical_expand` 與 `shanjie_engine_page`。
   - 指令（repo 根目錄，`$T` 是暫存目錄；CI 在 macOS runner 上做同樣的事，另加 `--locked`，並先檢查擷取的連結參數不是空的，因為 macOS 的 `cc` 不帶這些旗標也能連結）：
 
     ```sh
@@ -240,6 +244,5 @@
 - 沒有 ABI 版本號與功能探測；相容只靠同一次建置。
 - panic hook 是行程全域的；把核心嵌進別的宿主行程時會取代宿主的 hook。
 - 引擎 handle 不是 thread-safe，由呼叫端保證同一時間只有一條執行緒在用；重排工作（§5.3）與共用部分 handle（§5.4）的未定義行為不做執行期檢查。
-- Windows 沒有選字記憶檔（`learning_open` 回 3）；選字照常，學習只在這次執行的記憶體裡，不寫檔。
 - 標頭是人讀的註解，沒有機器可讀的 ABI 描述；一致性靠 `ffi.rs` 的測試、C 冒煙測試與審查。
 - `ffi.rs` 的 `shanjie_engine_new_packs` 文件註解只寫了位元 0 與 2，漏了經典台詞（值 2）；以標頭為準。

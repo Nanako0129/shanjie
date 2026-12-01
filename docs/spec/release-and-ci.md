@@ -23,7 +23,7 @@
   - 只有下列路徑時 `run=false`：`docs/*`（含 `docs/spec/*`）、`site/*`（含 `site/data/*`）、`scripts/deploy-site.sh`、`*.md`、`eval/bench/results/*`、`eval/bench/kpi/*`。這些沒有任何建置或測試會讀（`eval/bench/results/` 只有 `tools/bench.py` 讀、`eval/bench/kpi/` 只有 `tools/kpi.py` 讀，CI 不跑它們；`site/data/*` 只有網站頁讀）。
   - `LICENSES/*` 一律三個都 `true`：它會被打包進 App（`scripts/build-app.sh`）與 Windows 安裝程式（`scripts/windows/build-msi.ps1`）。
   - `macos/*`（上一條的文件路徑以外）：`run=true`、`mac_app=true`，不開 `mac_core`。`core`、`cli` 的程式與測試不讀 `macos/`。
-  - `windows/*`、`scripts/windows/*`：只有 `run=true`。沒有 macOS job 讀這兩個資料夾；四個 Windows crate 的測試在 Linux 的 `debug` 與 Windows 的 job 跑（§3.2、§3.3、§3.7）。
+  - `windows/*`、`scripts/windows/*`：只有 `run=true`。沒有 macOS job 讀這兩個資料夾；五個 Windows crate 的測試在 Linux 的 `debug` 與 Windows 的 job 跑（§3.2、§3.3、§3.7）。
   - 其他路徑一律三個都 `true`（含 `tools/`：`cli/tests` 會執行 `tools/build_probe.py`；含沒列到的新路徑）。一個 PR 只要有一個這種路徑，5 個 macOS job 都跑。
   - 只認整段資料夾名：`macosx/…`、`windowsfoo/…`、`scripts/windowsx.sh` 都算「其他路徑」。
   - 沒有輸入（空的或讀不到的 diff）時三個都 `true`：不讓壞掉的 diff 略過測試。
@@ -45,7 +45,7 @@
 |---|---|---|---|
 | `changes` | ubuntu-latest | §1.2 | 5 分 |
 | `core (cli)`、`core (share)`、`core (rest)` | xcode-27（macOS） | 下載並核對模型；`core` 與 `cli` 套件的 release 測試分三片（§3.1）；PR 只改 `macos/` 或 Windows 的資料夾時略過（§1.2） | 各 45 分 |
-| `debug` | ubuntu-24.04 | 下載並核對模型；`cargo build --locked -p core --examples`；`cargo test --locked -p core --lib --bins` 與 `--doc`；`cargo test --locked -p cli --lib --bins`；`cargo test --locked -p shanjie-win-proto`；四個 Windows crate 的 release 測試；評測 CLI 的 release 建置與六份 rowstats（Windows 比對的 Linux 側） | 30 分 |
+| `debug` | ubuntu-24.04 | 下載並核對模型；`cargo build --locked -p core --examples`；`cargo test --locked -p core --lib --bins` 與 `--doc`；`cargo test --locked -p cli --lib --bins`；`cargo test --locked -p shanjie-win-proto`；五個 Windows crate 的 release 測試；評測 CLI 的 release 建置與六份 rowstats（Windows 比對的 Linux 側） | 30 分 |
 | `debug-tests (1)`、`debug-tests (2)` | ubuntu-24.04 | 下載並核對模型；`core/tests/*.rs`（debug）分兩片（§3.2） | 各 45 分 |
 | `windows` | windows-2025 | 見 §3.3；`needs: changes`，和其他 job 同時開跑 | 45 分 |
 | `windows-tests (1)`、`windows-tests (2)` | windows-2025 | 下載並核對模型；`core/tests/*.rs`（release）分兩片，與 `windows` 並行（§3.3） | 各 25 分 |
@@ -79,7 +79,7 @@
 
 ### 3.1 `core`（macOS，三片）
 
-- 三片合起來跑的就是 `cargo test --release --locked -p core -p cli` 跑的全部測試，每個測試恰好一次；都用 release、`--locked`。整個 workspace（`make test-rust` 的那一條）另外還有四個 Windows crate，它們的 release 測試在 Linux 的 `debug`（§3.2）與 Windows 的 `windows`、`windows-msi`（§3.3、§3.7）跑，不在 macOS：
+- 三片合起來跑的就是 `cargo test --release --locked -p core -p cli` 跑的全部測試，每個測試恰好一次；都用 release、`--locked`。整個 workspace（`make test-rust` 的那一條）另外還有五個 Windows crate，它們的 release 測試在 Linux 的 `debug`（§3.2）與 Windows 的 `windows`、`windows-msi`（§3.3、§3.7）跑，不在 macOS：
   - `core (cli)`：`cargo test -p cli --release --locked`（`cli` 套件的全部目標與 doc-test）。
   - `core (share)`：
     1. `cargo build -p core --release --locked --examples`，再 `test -f target/release/examples/pack_switch_bench`（那支 example 只編不跑；指定了測試目標的 `cargo test` 不會順便編它，而 `cargo test --examples` 會把它當成 0 個測試的執行檔來跑，所以另外編）；
@@ -103,7 +103,7 @@
 ### 3.2 `debug`（Linux）
 
 - 目的：debug 才有的檢查（整數溢位、標準函式庫的 debug 專屬檢查），放在 Linux runner 上跑，與 macOS 的 release 測試並行。
-- 跑 `core` 套件的全部測試、`cli` 套件的單元測試（`--lib --bins`），與 Windows 線上格式 `shanjie-win-proto` 的測試（debug）。另外在 `debug` 用 release 跑四個 Windows crate 的測試：`cargo test --release --locked -p shanjie-win-proto -p shanjie-tip -p shanjie-host -p shanjie-installer-ca`（`cfg(windows)` 以外的純 Rust；2026-12 以前在 macOS 的 `core (share)`，搬到這裡是為了只改 Windows 資料夾的 PR 不必用 macOS runner；`shanjie-tip`、`shanjie-win-proto` 有 lib，會跑 doc-test，`shanjie-host` 只有 `main.rs`，`shanjie-installer-ca` 的 lib 只是 cdylib）。CI 在 Linux 與 Windows 測這四個 crate。`core` 套件分在三個 job：
+- 跑 `core` 套件的全部測試、`cli` 套件的單元測試（`--lib --bins`），與 Windows 線上格式 `shanjie-win-proto` 的測試（debug）。另外在 `debug` 用 release 跑五個 Windows crate 的測試：`cargo test --release --locked -p shanjie-win-proto -p shanjie-tip -p shanjie-host -p shanjie-settings -p shanjie-installer-ca`（`cfg(windows)` 以外的純 Rust；2026-12 以前在 macOS 的 `core (share)`，搬到這裡是為了只改 Windows 資料夾的 PR 不必用 macOS runner；`shanjie-tip`、`shanjie-win-proto` 有 lib，會跑 doc-test，`shanjie-host`、`shanjie-settings` 只有 `main.rs`，`shanjie-installer-ca` 的 lib 只是 cdylib）。CI 在 Linux 與 Windows 測這五個 crate。`core` 套件分在三個 job：
   - `debug`：`cargo test --locked -p core --lib --bins` 與 `--doc`；另外 `cargo build --locked -p core --examples`，再 `test -f target/debug/examples/pack_switch_bench`（理由同 §3.1）。
   - `debug-tests (1)`、`debug-tests (2)`（ubuntu-24.04，各逾時 45 分（第 2 片從 11-23 `engine_mixed` 變大以後平常 15–18 分、最慢一次約 21 分；兩次跑滿 25 分被取消，當時 `engine_mixed` 跑了 19 分以上、其他測試執行檔慢 1.16–1.56 倍，推論是慢的 runner，從 log 排除不了卡住），`needs: changes`，`run=false` 時略過）：下載並核對模型，`cargo test --locked -p core` 帶 `scripts/ci-shard.sh debug <片名>` 印出的 `--test` 清單（§3.1 的「分片」）。
 - 評測 CLI（`shanjie-eval`）用 release 建置，再由 `scripts/ci-rowstats.sh rowstats-linux` 跑六份 rowstats：dev302、打字測驗、錯字回報，各在聊天與書面設定下，用出貨的旗標（前文、`acg` 與 `it` 詞包、會意小模型；聊天另加常談表）。檔案以 artifact 上傳（保留 1 天）；比對在 `rowstats` job 做，對象是 `windows` 上傳的那六份。
@@ -162,7 +162,7 @@
 7. 安裝腳本在暫存家目錄與假 App 下的檔案處理（`scripts/test-install-ime.sh`；不可能註冊任何東西）。
 8. 內附 selftest（拋棄式 ID）：執行前該 ID 的 container 不存在、執行後存在（證明在沙盒裡執行）。
 9. 正式 ID 組建的驗收檢查（`scripts/check-app.sh`）。
-10. entitlements 與 Sparkle 的十種變造（`scripts/test-sandbox-mutations.sh`，只檢查變造後的副本，不啟動）。
+10. entitlements 與 Sparkle 的 24 種變造（`scripts/test-sandbox-mutations.sh`，只檢查變造後的副本，不啟動）。
 11. 安裝程式的檢查（`make installer`、`scripts/check-installer.sh`，只檢查不啟動）。
 12. Homebrew cask：`scripts/test-render-cask.sh`，再把 `scripts/render-cask.sh` 產生的 cask 放進 `Casks/` 目錄跑 `brew style`（brew 只在 `Casks/` 目錄下套 cask 規則）。
 
@@ -267,7 +267,7 @@
   - 套件：那一步實際執行的 cargo 指令只有一個 `-p` 時就是它（步驟的 `Run cargo …` 行，或 `set -x` 印出的 `+ cargo …` 行）；沒有 `-p` 或有好幾個時照 cargo 的輸出順序判定（`unittests src/lib.rs` 開新套件；`src/main.rs`、`src/bin/*.rs` 只在執行檔名等於某個沒有 lib 的套件名時開新套件；哪些套件沒有 lib 由 `cargo metadata --no-deps` 決定）。所以 `core` 與 `cli` 同名的 `colloquial`、`reading_decode` 分開列。
   - 配對數不等、數量和 `test result:` 行對不上、有 `FAILED`、或同一個執行檔在給的 log 裡跑了兩次時，結束碼 1 並印出原因。`scripts/ci-testset.py --self-test` 用合成的 log 驗這些情形。
   - `swift` job 的 xUnit testcase 數照舊另外比，不得少於改動前。
-  - 刻意把測試從一個平台搬到另一個時（例如四個 Windows crate 的 release 測試從 macOS 的 `core (share)` 搬到 Linux 的 `debug`，2026-12），兩邊的差異必須恰好是搬走的那些測試；同一個套件在同一個平台用 debug 與 release 各跑一次時（`debug` 的 `shanjie-win-proto`），`ci-testset.py` 的鍵不含 profile，會報 `ran twice`，那兩行是唯一允許的錯誤，release 那一段另外單獨比。
+  - 刻意把測試從一個平台搬到另一個時（例如五個 Windows crate 的 release 測試從 macOS 的 `core (share)` 搬到 Linux 的 `debug`，2026-12），兩邊的差異必須恰好是搬走的那些測試；同一個套件在同一個平台用 debug 與 release 各跑一次時（`debug` 的 `shanjie-win-proto`），`ci-testset.py` 的鍵不含 profile，會報 `ran twice`，那兩行是唯一允許的錯誤，release 那一段另外單獨比。
 
 ## 7. 本機關卡
 
@@ -376,7 +376,7 @@ gh workflow run latency-gate.yml --ref main -f a_tree=<完整 SHA> -f a_release_
 ### 8.4 runner 的限制
 
 - runner 是共用硬體的虛擬機（量到的是 Apple M1 虛擬機、3 核），比出貨目標的 Mac 慢，各次執行之間的快慢也有差。所以 (B) 的關卡以同場交錯的差值為主。
-- **128 音節測試在 runner 上判不了**：這個測試斷言的是絕對門檻（每鍵 p95 < 16 ms）。在 runner 上新舊模型的結束碼都是 101，連語意校正關的每鍵 p95 也量到 25～31 ms。舊模型自己都不過的那一輪，結束碼分不出新舊模型的差別，所以那一輪這一項不當關卡：表上的關卡欄寫 `NOT JUDGED`、判定欄是 `-`，結果最後多一行 `ITEM A, 128-syllable test: NOT JUDGED in round …`。看到這一行，這一項就要在閒置的 Mac 上跑 §5.4 的指令（新模型放在 `data/lm/tinylm.sjtl`）才算量過；`ITEM A: PASS` 不包含它。
+- **128 音節測試在 runner 上判不了**：這個測試斷言的是絕對門檻（每鍵 p95 < 16 ms）。在 runner 上新舊模型的結束碼都是 101，連語意校正關的每鍵 p95 也量到 25～31 ms。舊模型自己都不過的那一輪，結束碼分不出新舊模型的差別，所以那一輪這一項不當關卡：表上的關卡欄寫 `NOT JUDGED`、判定欄是 `-`，結果最後多一行 `ITEM A, 128-syllable test: NOT JUDGED in round …`。看到這一行，這一項就要在閒置的 Mac 上跑 `docs/spec/keys-and-composition.md` §5.4 的指令（新模型放在 `data/lm/tinylm.sjtl`）才算量過；`ITEM A: PASS` 不包含它。
 - 新模型的那一次沒有印出數字或逾時，不論舊模型結果如何，(A) 都算不過。
 - 每個 macOS job 上限 120 分鐘、量測步驟 60 分鐘；輪數越多越久。兩組同時佔 2 個 macOS runner（帳號的名額見 §2）。
 - (A) 的模型由觸發的那個分支的 `scripts/fetch-models.sh` 下載、複製進 `a_tree`，再用 `a_tree` 自己的 `data/*.sha256` 核對；`a_tree` 記的是另一組模型時在這一步失敗，改從 `fetch-models.sh` 記著那一組模型的分支觸發（`--ref`）。(B) 的兩棵樹各跑自己的 `fetch-models.sh`，所以只量得了模型都已發佈的 commit。

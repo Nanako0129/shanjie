@@ -1,14 +1,15 @@
 //! docs/spec/learning.md §13.1 (R5): the learning file's storage, in temporary directories
 //! only. Nothing here touches ~/Library/Application Support.
-//! Unix only: the store tests are about symlinks, FIFOs and file modes, and the store itself is Unix only for now (docs/spec/windows-tip.md §2.5:
-//! off Unix `open` is `Err(StoreError::Io)`).
-#![cfg(unix)]
+//! POSIX-only mode / symlink / FIFO / `/usr` checks stay under `#[cfg(unix)]`; Windows-specific
+//! ACL / junction / symlink / hardlink / integrity-level tests live in `core/tests/learn_store_win.rs`.
 
 use core::learn::{Learner, Record};
 use core::learn_store::{LearnStore, Opened, StoreError, CORRUPT, FILE, HEADER, MAX_BYTES, TMP};
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::Command;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -29,6 +30,7 @@ fn temp() -> (PathBuf, PathBuf) {
     (parent, dir)
 }
 
+#[cfg(unix)]
 fn mode(p: &Path) -> u32 {
     fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777
 }
@@ -69,9 +71,11 @@ fn fresh_directory_is_0700_and_starts_empty() {
     assert_eq!(opened, Opened::Fresh);
     assert!(records.is_empty());
     assert_eq!(store.dir(), dir.as_path());
+    #[cfg(unix)]
     assert_eq!(mode(&dir), 0o700);
 }
 
+#[cfg(unix)]
 #[test]
 fn existing_directory_of_ours_is_chmodded_to_0700() {
     let (_p, dir) = temp();
@@ -81,6 +85,7 @@ fn existing_directory_of_ours_is_chmodded_to_0700() {
     assert_eq!(mode(&dir), 0o700);
 }
 
+#[cfg(unix)]
 #[test]
 fn directory_owned_by_another_user_is_refused() {
     // /usr is root-owned on macOS; the check must refuse it before any write or chmod.
@@ -89,11 +94,14 @@ fn directory_owned_by_another_user_is_refused() {
 
 #[test]
 fn directory_that_is_a_symlink_or_a_file_is_refused() {
-    let (p, dir) = temp();
-    let real = p.join("real");
-    fs::create_dir(&real).unwrap();
-    symlink(&real, &dir).unwrap();
-    assert_eq!(LearnStore::open(&dir).err(), Some(StoreError::Io));
+    let (p, _dir) = temp();
+    #[cfg(unix)]
+    {
+        let real = p.join("real");
+        fs::create_dir(&real).unwrap();
+        symlink(&real, &_dir).unwrap();
+        assert_eq!(LearnStore::open(&_dir).err(), Some(StoreError::Io));
+    }
     let file = p.join("plain");
     fs::write(&file, b"x").unwrap();
     assert_eq!(LearnStore::open(&file).err(), Some(StoreError::Io));
@@ -104,6 +112,7 @@ fn save_then_open_round_trips_with_0600_and_no_temporary_left() {
     let (_p, dir) = temp();
     let (store, _, _) = LearnStore::open(&dir).unwrap();
     store.save(&sample()).unwrap();
+    #[cfg(unix)]
     assert_eq!(mode(&dir.join(FILE)), 0o600);
     assert!(!dir.join(TMP).exists());
     let text = fs::read_to_string(dir.join(FILE)).unwrap();
@@ -329,12 +338,14 @@ fn bad_header_is_renamed_to_corrupt_0600_one_copy() {
     fs::create_dir(&dir).unwrap();
     for (i, body) in ["#shanjie-learning v2\n", "not a header\n中文\tㄅㄚˇ\t把\t1\t1\n", ""].iter().enumerate() {
         fs::write(dir.join(FILE), body).unwrap();
+        #[cfg(unix)]
         fs::set_permissions(dir.join(FILE), fs::Permissions::from_mode(0o644)).unwrap();
         let (_, records, opened) = LearnStore::open(&dir).unwrap();
         assert_eq!(opened, Opened::Corrupt, "case {i}");
         assert!(records.is_empty());
         assert!(!dir.join(FILE).exists());
         assert_eq!(fs::read_to_string(dir.join(CORRUPT)).unwrap(), *body, "the latest copy replaces the older one");
+        #[cfg(unix)]
         assert_eq!(mode(&dir.join(CORRUPT)), 0o600);
     }
     let names: Vec<_> = fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
@@ -352,6 +363,7 @@ fn oversized_file_is_corrupt_without_being_read() {
     let (_, records, opened) = open_within(&dir, 10).unwrap();
     assert_eq!(opened, Opened::Corrupt);
     assert!(records.is_empty());
+    #[cfg(unix)]
     assert_eq!(mode(&dir.join(CORRUPT)), 0o600);
     assert!(!dir.join(FILE).exists());
 }
@@ -368,6 +380,7 @@ fn file_exactly_at_the_cap_still_loads() {
     assert_eq!(records.len(), 1);
 }
 
+#[cfg(unix)]
 #[test]
 fn symlink_in_place_of_the_file_is_not_followed() {
     let (p, dir) = temp();
@@ -387,6 +400,7 @@ fn symlink_in_place_of_the_file_is_not_followed() {
     assert_eq!(fs::read_to_string(&target).unwrap(), content, "nothing written through the link");
 }
 
+#[cfg(unix)]
 #[test]
 fn symlink_in_place_of_the_temporary_is_not_written_through() {
     let (p, dir) = temp();
@@ -400,6 +414,7 @@ fn symlink_in_place_of_the_temporary_is_not_written_through() {
     assert!(LearnStore::open(&dir).unwrap().1 == sample(), "records differ (contents not printed: R2)");
 }
 
+#[cfg(unix)]
 #[test]
 fn fifo_in_place_of_the_file_does_not_block() {
     let (_p, dir) = temp();
@@ -447,6 +462,7 @@ fn clear_removes_the_files_and_keeps_the_directory() {
         assert!(!dir.join(name).exists());
     }
     assert!(dir.is_dir());
+    #[cfg(unix)]
     assert_eq!(mode(&dir), 0o700);
     store.clear().unwrap(); // nothing left: ENOENT is success
     let (_, records, opened) = LearnStore::open(&dir).unwrap();
@@ -490,6 +506,7 @@ fn append_twice_then_open_keeps_the_last_line() {
     store.append(&[rec("管把", "ㄅㄚˇ", "把", 2.0, 20_010)]).unwrap();
     store.append(&[rec("管把", "ㄅㄚˇ", "把", 3.5, 20_020), rec("中文", "ㄅㄚˇ", "吧", 1.0, 20_020)]).unwrap();
     assert_eq!(fs::read_to_string(dir.join(FILE)).unwrap().lines().count(), 1 + 4 + 3);
+    #[cfg(unix)]
     assert_eq!(mode(&dir.join(FILE)), 0o600);
     let (_, records, opened) = LearnStore::open(&dir).unwrap();
     assert_eq!(opened, Opened::Loaded { skipped: 0 });
@@ -506,11 +523,12 @@ fn append_needs_an_existing_file_with_room() {
     let (store, _, _) = LearnStore::open(&dir).unwrap();
     assert_eq!(store.append(&sample()), Err(StoreError::Io));
     assert!(!dir.join(FILE).exists(), "no headerless file created");
-    let f = fs::File::create(dir.join(FILE)).unwrap();
-    std::io::Write::write_all(&mut &f, format!("{HEADER}\n").as_bytes()).unwrap();
+    // Write a valid file through `store.save` first so Windows gives it the strict protected DACL
+    // and the refusal below specifically exercises the `MAX_BYTES` room check.
+    store.save(&[]).unwrap();
+    let f = fs::OpenOptions::new().write(true).open(dir.join(FILE)).unwrap();
     f.set_len(MAX_BYTES - 10).unwrap(); // sparse
     drop(f);
-    fs::set_permissions(dir.join(FILE), fs::Permissions::from_mode(0o600)).unwrap();
     assert_eq!(store.append(&sample()[..1]), Err(StoreError::Io));
     assert_eq!(fs::metadata(dir.join(FILE)).unwrap().len(), MAX_BYTES - 10);
 }

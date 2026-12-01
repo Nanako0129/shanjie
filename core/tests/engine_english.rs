@@ -194,7 +194,6 @@ fn records(e: &Engine) -> Vec<(String, String)> {
 }
 
 #[test]
-#[cfg(unix)] // learning_open fails on Windows for now (docs/spec/windows-tip.md §2.5)
 fn token_next_key_is_the_fixed_en_for_learning_and_lookup() {
     // 我是 (the default) re-picked as 我試, then `rust` kept after it: the record's key holds the fixed reading, not the word.
     let dir = tmp_dir("token-key");
@@ -223,6 +222,7 @@ fn token_next_key_is_the_fixed_en_for_learning_and_lookup() {
     e.key(Key::new(KeyKind::Esc)).unwrap();
     syllable(&mut e, "ㄨㄛˇ");
     assert!(syllable(&mut e, "ㄕˋ").preedit == "我是", "no English after it is another key");
+    drop(e);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -549,7 +549,6 @@ fn space_unit_at_the_unit_limit_and_in_the_middle() {
 }
 
 #[test]
-#[cfg(unix)] // learning_open fails on Windows for now (docs/spec/windows-tip.md §2.5)
 fn space_unit_is_a_punctuation_token_for_learning() {
     // 我是 re-picked as 我試, then a space unit: the record is under `^>_punct_en`, the key every English token
     // has, and the lookup after typing the same finds it.
@@ -563,6 +562,7 @@ fn space_unit_is_a_punctuation_token_for_learning() {
     let o = run(&mut e, "Enter");
     assert!(o.commit == "我試rust ", "{}", o.commit);
     assert!(records(&e) == [("^>_punct_en".to_string(), "我試".to_string())], "{:?}", records(&e));
+    drop(e);
     // The space unit straight after the word (the token between them deleted): it is the same kind of neighbour as an English token.
     let dir2 = tmp_dir("space-unit-key2");
     let mut e = lm_eng_lexicon();
@@ -574,10 +574,12 @@ fn space_unit_is_a_punctuation_token_for_learning() {
     let o = run(&mut e, "Enter");
     assert!(o.commit == "我試 ", "{:?}", o.commit);
     assert!(records(&e) == [("^>_punct_en".to_string(), "我試".to_string())], "{:?}", records(&e));
+    drop(e);
     // And it is read back from the file: a new engine on the same directory looks the record up under that key.
     let mut e = lm_eng();
     e.learning_open(&dir2).unwrap();
     assert!(records(&e) == [("^>_punct_en".to_string(), "我試".to_string())], "after reopening: {:?}", records(&e));
+    drop(e);
     let _ = std::fs::remove_dir_all(&dir2);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1440,7 +1442,6 @@ fn short_list_is_only_for_the_syllable_just_made() {
 }
 
 #[test]
-#[cfg(unix)] // learning_open fails on Windows for now (docs/spec/windows-tip.md §2.5)
 fn english_token_definition_covers_digits() {
     // Backspace behind the token opens the run `gta` (docs/spec/english-mixed.md §5.3); the writings list of the token is the three writings.
     let mut e = eng();
@@ -1462,6 +1463,7 @@ fn english_token_definition_covers_digits() {
     let o = run(&mut e, "Enter");
     assert!(o.commit == "我試gta6", "{}", o.commit);
     assert!(records(&e) == [("^>_punct_en".to_string(), "我試".to_string())], "{:?}", records(&e));
+    drop(e);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

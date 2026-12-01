@@ -1051,7 +1051,6 @@ fn no_run_row_without_its_conditions() {
 
 /// With learning on, a chosen item that is sent as chosen is recorded under `^en:` + the letters, weight 1; the next row has it first even with
 /// the smaller count. Learning off, Esc, a changed word: nothing is recorded. Clearing puts the row back in count order.
-#[cfg(unix)] // `learning_open` (docs/spec/windows-tip.md §2.5)
 #[test]
 fn a_chosen_item_is_learned_under_the_en_key() {
     let dir = std::env::temp_dir().join(format!("shanjie-mixed-learn-{}", std::process::id()));
@@ -1119,6 +1118,7 @@ fn a_chosen_item_is_learned_under_the_en_key() {
     e.learning_clear().unwrap();
     assert!(en_records(&e).is_empty());
     assert_eq!(run(&mut e, "S-k").candidates, ["K書", "K歌", "K金"]);
+    drop((e, again));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

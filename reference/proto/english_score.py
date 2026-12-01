@@ -11,7 +11,8 @@ are scored as an English word against the syllable s. All log10.
                   P_L(n) = (L(n) + 1) / (sum of L + 28);  P(z | xy) = (G(xyz) + 0.5) / (G(xy.) + 13.5) over ^^e$ (|e| + 1 of them).
               anything else: minus infinity (no comparison; Zhuyin).
   lpZ = S + t - kappa n_ow - kappa_dup n_dup - kappa_rev n_rev (subtracted in this order)
-    S = log10 of the sum over the words w compatible with s of P(w | C): digits_score.Scorer.lp_z(C, False, units), the same plain sum;
+    S = log10 of the sum over the words w compatible with s of P(w | C), added word by word in candidate order (`sum_and_best`; digits_score.Scorer.lp_z_whole is
+    the same sum, and lp_z of one unfinished unit adds the same terms in pieces, so it agrees up to the order of the additions);
     t = the reading term of the w with the highest P(w | C) (the first of equals; 0 with the reading term off).
   English when lpE > lpZ + theta (a tie is Zhuyin).
 
@@ -134,7 +135,7 @@ def takes_english(lp_e, lpz, theta=THETA):
 
 
 def sum_and_best(scorer, ctx, units):
-    """S and the word the reading term is read of, over a digits_score.Scorer's candidates (its `lp_z(ctx, False, units)` is the same sum)."""
+    """S and the word the reading term is read of, over a digits_score.Scorer's candidates (its `lp_z_whole(ctx, False, units)` is the same sum)."""
     tot, best = 0.0, None
     for w, _, pb in scorer.candidates(units):
         p = scorer.lm.prob(ctx, w, pb)
