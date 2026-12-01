@@ -256,7 +256,10 @@ impl PaneBuilder {
     }
 
     fn add_checkbox(&mut self, text: &str, x: i32, y: i32, w_px: i32, h_px: i32, id: usize, checked: bool) {
-        let wt = wide_nul(text);
+        // Win32 BUTTON controls interpret single `&` as an accelerator mnemonic prefix, erasing it
+        // (e.g. `&（Shift+7）` renders as `_（Shift+7）`). Double `&` so literal ampersands render.
+        let escaped = text.replace('&', "&&");
+        let wt = wide_nul(&escaped);
         // SAFETY: child checkbox control; zero `APP` borrow held.
         let h = unsafe {
             CreateWindowExW(

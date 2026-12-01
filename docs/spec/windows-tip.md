@@ -24,7 +24,7 @@
 - 模型只在常駐程序裡載一份；DLL 每按一鍵經 named pipe 同步問常駐程序（§5）。
 - 語意校正預設開（標準強度，會意只看組字區裡的字，沒有前文）：按鍵先顯示 n-gram 的字，重排在常駐程序的背景執行緒算，DLL 用計時器來問、算完就換上（§5.2、§5.4）。選字和 Mac 開語意校正、沒有前文時相同；開關與強度可在設定程式調整並熱套用。
 - 組字中按空白鍵或 ↓ 開出直排候選窗（每頁 9 列、編號 1–9），數字鍵、Enter 選字，Esc 關窗；窗在 DLL 裡畫，所以開始功能表與 Windows 搜尋也看得到（§3.15）。
-- 有設定程式（`shanjie-settings.exe`，6 頁原生 Win32 ComCtl v6，§7），從 Windows「設定 › 時間與語言 › 語言與地區 › 善解 › 鍵盤選項」經 `ITfFnConfigure::Show` 開啟；常駐程序監視 HKCU 熱重載，其中 `KeyScheme`（預設 1 微軟注音，0 改回 Mac 版規則）、`DemoteSensitive`、`Rerank`、`RerankLevel`、`Packs`（遮罩 `0x5`＝ACG｜IT）即時生效，其餘欄位先保存於 HKCU 供後續階段啟用。中英切換不做（§3.14）。
+- 有設定程式（`shanjie-settings.exe`，6 頁原生 Win32 ComCtl v6，§7），實作 `ITfFnConfigure::Show` 供標準 TSF COM 呼叫端啟動（Windows 11 現代「設定」`SettingsHandlers_Language.dll` 實測寫死微軟內建輸入法 CLSID、不查詢第三方 `IID_ITfFnConfigure`，見 §3.5 與 §7）；常駐程序監視 HKCU 熱重載，其中 `KeyScheme`（預設 1 微軟注音，0 改回 Mac 版規則）、`DemoteSensitive`、`Rerank`、`RerankLevel`、`Packs`（遮罩 `0x5`＝ACG｜IT）即時生效，其餘欄位先保存於 HKCU 供後續階段啟用。中英切換不做（§3.14）。
 - 有安裝程式：一份每台機器安裝的 MSI，裝正式版身分（含 `shanjie-settings.exe`），和開發版身分可以並存（§6）。真的 MSI 在測試 VM 驗收過大部分的路（§6 寫「真的 MSI」「測試 VM」的那些）；標「推論」與「待驗收」的還沒在真的 MSI 上量過。
 - 沒有預測列、候選窗的底部列與滑鼠操作、學習檔、自動更新與簽章（§3.14）。
 
@@ -175,7 +175,7 @@ Linux `debug` job 在既有步驟之後加三步：
 - `ActivateEx`：記下 thread manager 與 client id；開計時檔（§3.11）；旗標有 `TF_TMAE_SECUREMODE` 時這個執行緒不動作（不載引擎、不註冊 sink）；否則註冊 sink（`AdviseKeyEventSink`、`ITfThreadMgrEventSink`、`ITfThreadFocusSink`），向 `ITfCategoryMgr::RegisterGUID` 取顯示屬性的 atom，把鍵盤隔間設成開。註冊 sink 失敗會撤銷已註冊的並回傳失敗。
 - `Deactivate`：結束自己的組字（§3.8）、撤銷 sink、清掉狀態，之後不動作。
 - 實作的 sink 與用途：`OnTestKeyDown`／`OnKeyDown`（`OnKeyUp`、`OnTestKeyUp`、`OnPreservedKey` 一律不吃）、`OnCompositionTerminated`、`ITfThreadMgrEventSink::OnSetFocus`（換文件時結束組字，非組字且啟用中時經 `T_GET_CONFIG` 同步設定）、`ITfThreadFocusSink::OnSetThreadFocus`（非組字且啟用中時經 `T_GET_CONFIG` 同步設定）、`ITfThreadFocusSink::OnKillThreadFocus`（換到別的執行緒時結束組字）。
-- **設定入口**（`ITfFunctionProvider` + `ITfFnConfigure::Show`，包在 `guard::com`）：Windows「設定 › 時間與語言 › 語言與地區 › 善解 › 鍵盤選項」呼叫 `Show` 時，DLL 先檢查目前程序權杖（必須非工作階段 0、非 SYSTEM／服務帳號、非 AppContainer、非提升權限、非受限權杖、完整性剛好是 Medium，否則回 `E_ACCESSDENIED`），套用每程序 2 秒節流，再以 `CreateProcessW` 啟動同資料夾的 `shanjie-settings.exe`（`bInheritHandles = FALSE`、乾淨使用者環境區塊 `CreateEnvironmentBlock(TOKEN_QUERY | TOKEN_DUPLICATE, FALSE)`、`CREATE_UNICODE_ENVIRONMENT | CREATE_BREAKAWAY_FROM_JOB`；若呼叫端有套件身分（如 `SystemSettings.exe`）則以 `UpdateProcThreadAttribute(PROC_THREAD_ATTRIBUTE_DESKTOP_APP_POLICY, PROCESS_CREATION_DESKTOP_APP_BREAKAWAY_OVERRIDE = 4)` 脫離套件環境；失敗不拋窗、只回 HRESULT）。`ITfFunctionProvider` 只在 `GUID_NULL`（或本機 CLSID）+ `IID_ITfFnConfigure`／`IID_ITfFunction`／`IID_IUnknown` 時回傳自身介面，不另外建立子物件。
+- **設定入口**（`ITfFunctionProvider` + `ITfFnConfigure::Show`，包在 `guard::com`）：標準 TSF COM 呼叫端（或 Windows 10 傳統介面）呼叫 `Show` 時，DLL 先檢查目前程序權杖（必須非工作階段 0、非 SYSTEM／服務帳號、非 AppContainer、非提升權限、非受限權杖、完整性剛好是 Medium，否則回 `E_ACCESSDENIED`），套用每程序 2 秒節流，再以 `CreateProcessW` 啟動同資料夾的 `shanjie-settings.exe`（`bInheritHandles = FALSE`、乾淨使用者環境區塊 `CreateEnvironmentBlock(TOKEN_QUERY | TOKEN_DUPLICATE, FALSE)`、`CREATE_UNICODE_ENVIRONMENT | CREATE_BREAKAWAY_FROM_JOB`；若呼叫端有套件身分則以 `UpdateProcThreadAttribute(PROC_THREAD_ATTRIBUTE_DESKTOP_APP_POLICY, PROCESS_CREATION_DESKTOP_APP_BREAKAWAY_OVERRIDE = 4)` 脫離套件環境；失敗不拋窗、只回 HRESULT）。`ITfFunctionProvider` 只在 `GUID_NULL`（或本機 CLSID）+ `IID_ITfFnConfigure`／`IID_ITfFunction`／`IID_IUnknown` 時回傳自身介面，不另外建立子物件。Windows 11 25H2（build 26200.8037）實測顯示現代「設定」之 `SettingsHandlers_Language.dll` 不連結 `msctf.dll`、不查詢 `IID_ITfFnConfigure`，僅對內建微軟輸入法 CLSID 顯示「鍵盤選項」（第三方 TIP 在語言選項下僅顯示「移除」）；使用者於 Windows 11 的設定入口由後續工作列輸入指示器選單承接。
 - **鍵盤開關隔間**（`GUID_COMPARTMENT_KEYBOARD_OPENCLOSE`）：`ActivateEx` 時設成開；每一份文件（document manager）**第一次**拿到焦點時（`OnSetFocus`、`OnSetThreadFocus`）也設成開，因為 Windows 的開關狀態跟著視窗走，新開的視窗可能是關的；之後回到同一份文件時保留當下的值，不覆蓋使用者自己改的狀態，與微軟注音的中英模式各視窗分開記一致。這個隔間為關時，`OnTestKeyDown`、`OnKeyDown` 一律直通。TIP 不做自己的中英切換（§3.14），所以預設一直是中文模式。
 - 停用的 context：`GUID_COMPARTMENT_KEYBOARD_DISABLED` 或 `GUID_COMPARTMENT_EMPTYCONTEXT` 為真時（例如密碼欄這類 context），`OnTestKeyDown`、`OnKeyDown` 都直通。輸入範圍含 `IS_PASSWORD` 的 context 不開候選窗（§3.15）；按鍵與組字的處理不變。
 - 這個實例未啟用（`ActivateEx` 之前、`Deactivate` 之後、安全模式）、或客戶端被擋住（斷路器、`Refuse { 1 }` 之後、`Refuse { 3 }` 的冷卻，或組字區空時連不上常駐程序，§5.4）時，同樣直通。
@@ -928,7 +928,7 @@ Rust、`cdylib`、靜態 CRT，三個匯出函式（`windows/installer-ca`）：
 
 ## 7. 設定程式（`windows/settings`，`shanjie-settings.exe`）
 
-獨立原生 Win32（ComCtl v6）視窗子系統執行檔，靜態 CRT、零 delay-load、不帶任何第三方 UI 框架，位於與 `shanjie_tip.dll`、`shanjie-host.exe` 相同的安裝資料夾，不建捷徑或開始功能表入口（由 Windows「設定 › 時間與語言 › 語言與地區 › 善解 › 鍵盤選項」經 `ITfFnConfigure::Show` 啟動，§3.5）。
+獨立原生 Win32（ComCtl v6）視窗子系統執行檔，靜態 CRT、零 delay-load、不帶任何第三方 UI 框架，位於與 `shanjie_tip.dll`、`shanjie-host.exe` 相同的安裝資料夾，不建捷徑或開始功能表入口（可由標準 TSF `ITfFnConfigure::Show` 或直接啟動；Windows 11 25H2 現代「設定」`SettingsHandlers_Language.dll` 實測不呼叫第三方 `ITfFnConfigure`，見 §3.5）。
 
 - **啟動與程序安全**（`main.rs`）：
   - 內嵌 `RT_MANIFEST` ID 1（`shanjie-settings.manifest`）：`requestedExecutionLevel level="asInvoker" uiAccess="false"`、ComCtl v6（`6.0.0.0`）、Windows 10/11 `<supportedOS>`、`PerMonitorV2` DPI 感知。
