@@ -6,7 +6,7 @@
        year, DOI and URL; venue names are title-cased, as the PDF has them. Citation numbers and the entries' notes are added by scripts/paper_html.py. -->
   <info>
     <title>Shanjie paper reading page</title>
-    <id>https://bopomola.nyanako.com/paper</id>
+    <id>https://bopomola.dev/paper</id>
     <updated>2026-11-12T00:00:00+00:00</updated>
   </info>
   <citation>
