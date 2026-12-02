@@ -2,14 +2,14 @@
 
 每個檔一列：來源類型與規模／授權／署名。程式碼是 Apache-2.0。「隨 App 內附」指檔案或其衍生檔放進 macOS App 的 `Resources/`；Windows 安裝程式（MSI）帶哪些檔，見最後的「Windows 安裝程式」一節。兩邊都沒有帶的檔是建置輸入或評測資料，不隨安裝檔內附。
 
-通用的署名：Wikipedia 與 Wiktionary 貢獻者（CC BY-SA 4.0，https://creativecommons.org/licenses/by-sa/4.0/ ）。
+通用的署名：Wikipedia 與 Wiktionary 貢獻者、CC-CEDICT 貢獻者（MDBG 發佈，CC BY-SA 4.0，https://creativecommons.org/licenses/by-sa/4.0/ ）。
 
 ## 詞庫與詞包
 
 | 路徑 | 來源類型與規模 | 授權 | 署名 |
 |---|---|---|---|
 | `data/lexicon/mcbpmf-data.txt` | 小麥注音 McBopomofo 3.1.1 的 `data.txt`（片語源自 libtabe `tsi.src`） | MIT（全文 `LICENSES/McBopomofo-MIT.txt`）；libtabe 為 BSD | 小麥注音、libtabe |
-| `data/lexicon/overlay-add.tsv` | 由 `tools/build_overlay.py` 從 Wikimedia 2026-10-01 的標題 dump 產生：中文維基、英文維基詞典、中文維基詞典（`all-titles-in-ns0`）。OpenCC `STCharacters.txt`、`JPShinjitaiCharacters.txt`（Apache-2.0）只用來過濾，不在檔案內。讀音的依據之一是教育部《國語辭典簡編本》（只取詞名、注音一式、變體類型與變體注音來決定讀音，原資料不散布、不在檔案內）。教育部辭典的詞目不當收錄候選、不在檔案內（曾有的「萌典補詞」來源已退場，`docs/spec/lexicon-and-packs.md` §2.7）。含「一」「不」的詞另有依 `tools/build_sandhi.py` 規則推出的變調讀音列；`tools/colloq-words.tsv` 列出的疊字詞另有疊字陰平化的讀音列（標籤 `colloq`，詞由那份詞表決定、讀音由規則從這一層自己的讀音推出，見該檔那一列）；檔尾依序接 `overlay-manual.tsv`（手動加的詞）與 `slang-add.tsv`（網路用語）的列。隨 App 內附 | **CC BY-SA 4.0**（整個檔 share-alike）；《國語辭典簡編本》為 CC BY-ND 3.0 臺灣（教育部，只用於決定讀音，資料本身不散布） | Wikipedia 與 Wiktionary 貢獻者；網路用語列另見 `slang-add.tsv` 一列 |
+| `data/lexicon/overlay-add.tsv` | 由 `tools/build_overlay.py` 從 Wikimedia 2026-10-01 的標題 dump 產生：中文維基、英文維基詞典、中文維基詞典（`all-titles-in-ns0`）；標籤 `補詞` 的列（`--tails-only --supplement`，`docs/spec/lexicon-and-packs.md` §2.14）另取自CC-CEDICT（MDBG 發佈，CC BY-SA 4.0，2026-11-30 版，https://www.mdbg.net/chinese/dictionary?page=cc-cedict ；只取繁體詞頭，不取拼音與釋義）與中文維基標題，只取詞頭字串，用量用語料（維基文字、g0v、台灣公開論壇、口語訓練句）數出來，語料不在檔案內。OpenCC `STCharacters.txt`、`JPShinjitaiCharacters.txt`（Apache-2.0）只用來過濾，不在檔案內。讀音的依據之一是教育部《國語辭典簡編本》（只取詞名、注音一式、變體類型與變體注音來決定讀音，原資料不散布、不在檔案內）。教育部辭典的詞目不當收錄候選、不在檔案內（曾有的「萌典補詞」來源已退場，`docs/spec/lexicon-and-packs.md` §2.7）。含「一」「不」的詞另有依 `tools/build_sandhi.py` 規則推出的變調讀音列；`tools/colloq-words.tsv` 列出的疊字詞另有疊字陰平化的讀音列（標籤 `colloq`，詞由那份詞表決定、讀音由規則從這一層自己的讀音推出，見該檔那一列）；檔尾依序接 `overlay-manual.tsv`（手動加的詞）與 `slang-add.tsv`（網路用語）的列。隨 App 內附 | **CC BY-SA 4.0**（整個檔 share-alike）；《國語辭典簡編本》為 CC BY-ND 3.0 臺灣（教育部，只用於決定讀音，資料本身不散布） | Wikipedia 與 Wiktionary 貢獻者、CC-CEDICT 貢獻者（MDBG）；網路用語列另見 `slang-add.tsv` 一列 |
 | `data/lexicon/overlay-manual.tsv` | 手動加的詞（詞、讀音、備註），建置輸入，接在 `overlay-add.tsv` 檔尾 | CC0；併入 `overlay-add.tsv` 後隨該檔以 CC BY-SA 4.0 散布 | — |
 | `data/lexicon/overlay-drop.tsv` | 疊加層不寫的詞（詞、基底的正確寫法或 -、備註），建置輸入，不隨 App 內附 | CC0 | — |
 | `data/lexicon/overlay-twin-keep.tsv` | 疊加層整詞簡體規則（`phrase_twin`）的台灣正常寫法例外清單（詞、讀音、理由），建置輸入，不隨 App 內附 | CC0 | — |

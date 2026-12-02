@@ -570,7 +570,7 @@ TS = {"list": "2026-10-01T00:00:00Z", "eva": "2026-10-05T00:00:00Z", "games": "2
 PAGES = {
     "Template:CGroup/list": (1, TS["list"], LIST),
     "Template:CGroup/EVA": (2, TS["eva"], "{{CItem|zh-tw:碇源堂; zh-cn:碇源堂}}\n{{CItem|zh-tw:朋友}}\n{{CItem|zh-hant:螢火蟲之墓}}"),
-    "Template:CGroup/Games": (3, TS["games"], "{{CItem|zh-tw:楓之谷}}\n{{CItem|zh-tw:阿庫雷特}}"),
+    "Template:CGroup/Games": (3, TS["games"], "{{CItem|zh-tw:豐之谷}}\n{{CItem|zh-tw:阿庫雷特}}"),
     "Template:CGroup/Movie": (4, TS["movie"], "{{CItem|zh-tw:怪獸電力公司}}"),
     "風之谷 (電影)": (5, "2026-10-02T00:00:00Z", ""),
     "2026年日本動畫列表": (8, "2026-10-09T00:00:00Z", YEAR_LIST),
@@ -625,7 +625,7 @@ class FakeApi:
 
 READINGS = {  # tools/readings.py needs the MOE dictionary; the fixture fixes the readings instead
     "碇源堂": "ㄉㄧㄥˋ ㄩㄢˊ ㄊㄤˊ", "螢火蟲之墓": "ㄧㄥˊ ㄏㄨㄛˇ ㄔㄨㄥˊ ㄓ ㄇㄨˋ", "風之谷": "ㄈㄥ ㄓ ㄍㄨˇ",
-    "楓之谷": "ㄈㄥ ㄓ ㄍㄨˇ", "阿庫雷特": "ㄚ ㄎㄨˋ ㄌㄟˊ ㄊㄜˋ", "奇希莉卡": "ㄑㄧˊ ㄒㄧ ㄌㄧˋ ㄎㄚˇ",
+    "豐之谷": "ㄈㄥ ㄓ ㄍㄨˇ", "阿庫雷特": "ㄚ ㄎㄨˋ ㄌㄟˊ ㄊㄜˋ", "奇希莉卡": "ㄑㄧˊ ㄒㄧ ㄌㄧˋ ㄎㄚˇ",
     "新作動畫": "ㄒㄧㄣ ㄗㄨㄛˋ ㄉㄨㄥˋ ㄏㄨㄚˋ", "傳統作品": "ㄔㄨㄢˊ ㄊㄨㄥˇ ㄗㄨㄛˋ ㄆㄧㄣˇ", "艾蓮娜": "ㄞˋ ㄌㄧㄢˊ ㄋㄚˋ", "卡羅爾": "ㄎㄚˇ ㄌㄨㄛˊ ㄦˇ",
 }
 
@@ -638,7 +638,8 @@ atexit.register(os.unlink, FAKE_V040.name)     # 模組層級的暫存檔，跑�
 
 def build(api, *a, **k):
     """B.build without the committed acg-keep-both.tsv and v0.4.0 word list (they name real pack words, and some fixture words are real ones such as 風之谷
-    and 奇希莉卡; a fake build has none of them shipped) unless a test passes its own."""
+    and 奇希莉卡; a fake build has none of them shipped) unless a test passes its own. The fixture's second 風之谷 spelling is the made-up 豐之谷: the
+    real 楓之谷 is a `補詞` overlay word now, so a pack build drops it before the collision test sees it."""
     k.setdefault("keep_both_tsv", "/nonexistent/acg-keep-both.tsv")
     k.setdefault("v040_words", FAKE_V040.name)
     k.setdefault("v040_sha", hashlib.sha256("沒有這個詞\n".encode()).hexdigest())
@@ -660,10 +661,10 @@ class Build(unittest.TestCase):
         open(cls.manual, "w", encoding="utf-8").write("# m\n奇希莉卡\t無職轉生\t角色\n朋友\t基底已有\t去重\n")
         cls.none = os.path.join(cls.tmp, "none.tsv")                       # 沒有處置檔
         cls.excl = os.path.join(cls.tmp, "collisions.tsv")
-        open(cls.excl, "w", encoding="utf-8").write("# c\nㄈㄥ ㄓ ㄍㄨˇ\t風之谷\t楓之谷\t保留既有的名字\n")
+        open(cls.excl, "w", encoding="utf-8").write("# c\nㄈㄥ ㄓ ㄍㄨˇ\t風之谷\t豐之谷\t保留既有的名字\n")
 
     def build(self, collisions, exclude=None, decode=None, years=()):
-        # 解碼器是假的（真的解碼器每次建置要跑 4 個 CLI 程序，結果還跟著出貨的模型變：通語 SJ-LM-7-9.7M 自己就把 風之谷 排在 楓之谷 前面）；
+        # 解碼器是假的（真的解碼器每次建置要跑 4 個 CLI 程序，結果還跟著出貨的模型變：通語 SJ-LM-7-9.7M 自己就把 風之谷 排在 豐之谷 前面）；
         # 預設每個詞都解成它自己，要測衝突的測試自己給會「換掉第一名」的解碼器。
         return build(FakeApi(), self.groups, collisions, self.manual, readings=fake_readings, exclude_tsv=exclude or self.none, years=years, min_year_works=1,
                        decode=decode or (lambda pairs, prof, packs=None: [w for w, _ in pairs]))
@@ -674,9 +675,9 @@ class Build(unittest.TestCase):
         self.assertEqual(words, {"碇源堂", "螢火蟲之墓", "風之谷", "阿庫雷特", "奇希莉卡"})   # 奇希莉卡 來自手動清單；手動的 朋友 被去重丟掉
         self.assertNotIn("怪獸電力公司", words)        # 排除的組
         self.assertNotIn("朋友", words)                # 基底已有（轉換組與人物都一樣）
-        self.assertNotIn("楓之谷", words)              # acg-collisions.tsv 排除
+        self.assertNotIn("豐之谷", words)              # acg-collisions.tsv 排除
         self.assertIn("怪獸電力公司", ref)             # 但在參考名單裡
-        self.assertIn("楓之谷", ref)
+        self.assertIn("豐之谷", ref)
         self.assertIn("米卡莎的母親", ref)             # 參考名單含所有抽出來的人名，在嚴格過濾之前
         self.assertNotIn("米卡莎的母親", words)
         self.assertEqual(manifest["unclassified_groups"], ["新作 (NewWork)"])
@@ -758,27 +759,27 @@ class Build(unittest.TestCase):
             self.assertEqual(hashlib.sha256(open(os.path.join(out[0], name), "rb").read()).hexdigest(), meta["sha256"])
 
     def test_collisions_are_listed_without_a_disposition(self):
-        # 夾具裡 風之谷（作品標題）與 楓之谷（轉換組）都在詞包、同讀音、來源數相同；開了詞包第一名是 楓之谷（假解碼器：不開是 風之谷），
+        # 夾具裡 風之谷（作品標題）與 豐之谷（轉換組）都在詞包、同讀音、來源數相同；開了詞包第一名是 豐之谷（假解碼器：不開是 風之谷），
         # 所以風之谷被換掉，列為未處置（正式資料由 acg-collisions.tsv 處置）。其他詞開不開都解成自己。
-        displace = lambda pairs, prof, packs=None: [("楓之谷" if packs else "風之谷") if w in ("楓之谷", "風之谷") else w for w, _ in pairs]
+        displace = lambda pairs, prof, packs=None: [("豐之谷" if packs else "風之谷") if w in ("豐之谷", "風之谷") else w for w, _ in pairs]
         _, manifest, col, _, _, _ = self.build(self.none, decode=displace)
         self.assertIn("ㄈㄥ ㄓ ㄍㄨˇ", col)
         self.assertNotIn("ㄉㄧㄥˋ ㄩㄢˊ ㄊㄤˊ", col)                   # 碇源堂：開不開第一名都沒變
         self.assertNotIn("ㄧㄥˊ ㄏㄨㄛˇ ㄔㄨㄥˊ ㄓ ㄇㄨˋ", col)         # 螢火蟲之墓：同上
-        self.assertEqual(manifest["unresolved_collision_readings"], 1)      # 楓之谷／風之谷 那一個，沒有處置檔
+        self.assertEqual(manifest["unresolved_collision_readings"], 1)      # 豐之谷／風之谷 那一個，沒有處置檔
 
     def test_a_collision_counts_only_when_the_pack_changes_the_top1(self):
         # 開了詞包第一名沒變的（只多一個候選），不列為衝突；第一名被換掉的才列。
-        reading = {"芭芭": ("ㄅㄚ", "ㄅㄚ"), "楓之谷": ("ㄈㄥ", "ㄓ", "ㄍㄨˇ")}
+        reading = {"芭芭": ("ㄅㄚ", "ㄅㄚ"), "豐之谷": ("ㄈㄥ", "ㄓ", "ㄍㄨˇ")}
         def decode(pairs, prof, packs=None):
             out = []
             for w, _ in pairs:
                 if w == "芭芭":
                     out.append("巴巴")                         # 開不開都是 巴巴
                 else:
-                    out.append("楓之谷" if packs else "風之谷")  # 開了被換掉
+                    out.append("豐之谷" if packs else "風之谷")  # 開了被換掉
             return out
-        col = B.detect_collisions(["芭芭", "楓之谷"], reading, [], {"巴巴", "風之谷"}, decode=decode)
+        col = B.detect_collisions(["芭芭", "豐之谷"], reading, [], {"巴巴", "風之谷"}, decode=decode)
         self.assertNotIn("ㄅㄚ ㄅㄚ", col)
         self.assertIn("ㄈㄥ ㄓ ㄍㄨˇ", col)
 
@@ -887,7 +888,7 @@ class Build(unittest.TestCase):
                 self.assertNotIn(exclude, pack, exclude)
             self.assertTrue(why)
         self.assertIn("風之谷", pack)
-        self.assertNotIn("楓之谷", pack)
+        self.assertNotIn("豐之谷", pack)
 
     def test_every_decided_readings_keep_word_is_first_with_the_committed_pack(self):
         # 每個有處置列的讀音，只要詞包改變了第一名，新的第一名就必須是 `first_named`（名次最前、還在詞包的點名的詞；聊天與書面；出貨的詞包與真的解碼器）。

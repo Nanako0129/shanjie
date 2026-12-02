@@ -11,7 +11,7 @@
 | 層 | 檔案（`data/lexicon/` 或 `data/packs/`） | 第 4 欄標籤 | 建置工具 | 缺檔 |
 |---|---|---|---|---|
 | 基底 | `mcbpmf-data.txt`（小麥注音詞庫，MIT） | 無（三欄） | 無，原封不動 | 載入失敗 |
-| 疊加層 | `overlay-add.tsv` | `wikt`、`zhwiki`、`manual`、`slang`（已退場的 `萌典補詞`，§2.7） | `tools/build_overlay.py` | 載入失敗 |
+| 疊加層 | `overlay-add.tsv` | `wikt`、`zhwiki`、`補詞`（§2.14）、`manual`、`slang`（已退場的 `萌典補詞`，§2.7） | `tools/build_overlay.py` | 載入失敗 |
 | 變調層 | `sandhi-add.tsv` | `sandhi`、`fusion`、`neutral`、`colloq` | `tools/build_sandhi.py` | 載入失敗 |
 | 名單層 | `names-add.tsv` | `names`、`creator`、`store`、`school-list` | `tools/build_names.py` | 載入失敗（評測 CLI 的 `--no-names` 例外；這時指定詞加分表 `word-boost.tsv` 層為 `school-list` 的列略過，§2.13） |
 | 動漫與遊戲詞包 | `acg-add.tsv` | `acg`、`acg-oov` | `tools/build_acg_pack.py` | 當作沒有這個詞包 |
@@ -103,10 +103,12 @@
 
 1. 維基來源的列（標籤 `wikt`、`zhwiki`），依詞的 code point 排序；
 2. `lexgap` 的列，照 `--lexgap FILE` 詞表的順序；
-3. `manual` 的列（§2.9），照 `overlay-manual.tsv` 的順序；
-4. `slang` 的列（§2.10），照 `slang-add.tsv` 的順序。
+3. `補詞` 的列（§2.14），依詞的 code point 排序；
+4. `colloq` 的列（`docs/spec/decoder.md` §8.7），照產生的列的順序；
+5. `manual` 的列（§2.9），照 `overlay-manual.tsv` 的順序；
+6. `slang` 的列（§2.10），照 `slang-add.tsv` 的順序。
 
-第 2 段只有帶 `--lexgap` 才有；不帶時輸出只有 1、3、4 三段。曾經在第 1、2 段之間的 `萌典補詞` 列已退場（§2.7），檔裡不再有。
+第 2 段只有帶 `--lexgap` 才有，第 3 段只有帶 `--tails-only --supplement` 才有（§2.14）；都不帶時輸出只有 1、4、5、6 幾段（`colloq` 列只在有詞表裡的疊字詞時才有）。曾經在第 1、2 段之間的 `萌典補詞` 列已退場（§2.7），檔裡不再有；`補詞` 是另一個來源（CC-CEDICT 與中文維基標題，不用教育部辭典）。
 
 `--lexgap FILE`（預設關）：詞表是疊加層格式、第四欄 `lexgap`，`#` 開頭與空白行略過，可以有 BOM。每個詞的讀音照給的寫，分數一律是 `length_scores[字數]`（不加 `MANUAL_BONUS`，檔裡的分數不用）；和這個詞前一個主要讀音用 `sandhi_variant` 算出的變調讀音相同的列，放在哪裡都略過（重複幾次也一樣），變調列由建置照規則寫出；其他列都當主要讀音。下列任何一項就中止並指出行號：欄數或標籤不對、不是漢字、字數沒有分數、讀音的音節數不等於字數或有不認得的音節；詞已經在基底、前面各段、名單層或任一詞包（不論讀音）；同一個讀音上和基底、前面各段或詞表前面的詞只差異體寫法；兩個主要讀音列的（讀音, 詞）相同，或主要讀音列和建置寫出的變調列相同。這份詞表的詞要進通語的計數詞表，也要在常開詞庫裡才打得出來。
 
@@ -157,7 +159,7 @@
 
 ### 2.7 萌典補詞（已退場）
 
-標籤 `萌典補詞` 曾是疊加層的一個來源（教育部《重編國語辭典修訂本》的詞目，在語料裡出現 ≥ 2 次的收進來，19,608 列、18,916 個詞）。這份辭典是 CC BY-ND 3.0 臺灣，只准拿來決定讀音與評測，不准拿詞目當收錄候選、隨 App 散布，所以整個來源拿掉（MOEDICT-OUT）：
+標籤 `萌典補詞` 曾是疊加層的一個來源（這個標籤不再產生；後來的 `補詞` 是另一個來源，候選不含教育部辭典的詞目，§2.14）（教育部《重編國語辭典修訂本》的詞目，在語料裡出現 ≥ 2 次的收進來，19,608 列、18,916 個詞）。這份辭典是 CC BY-ND 3.0 臺灣，只准拿來決定讀音與評測，不准拿詞目當收錄候選、隨 App 散布，所以整個來源拿掉（MOEDICT-OUT）：
 
 - `overlay-add.tsv` 不再有這個標籤的列；`tools/build_overlay.py` 不再有 `--moedict-supplement`、`--jobs` 與對應的候選與計數程式，建置不會再產生它。
 - 已提交的檔是用 `--tails-only` 拿掉的：`rebuild_tails` 見到標籤 `RETIRED_SRC`（`萌典補詞`）就丟掉那一列（程式規則，不是詞表；不用 `overlay-drop.tsv`，那會把辭典詞目寫進 CC0 的檔）。舊檔減新檔剛好是舊檔標籤 `萌典補詞` 的列，其他列逐列不變。
@@ -199,7 +201,7 @@
 
 - `python3 tools/build_overlay.py`：產生並寫入（需要 dump；§2.8 與 `--lexgap`（§2.1）的旗標預設關，不帶旗標的輸出只含維基來源的列）。
 - `python3 tools/build_overlay.py --check`：重新產生並與提交的檔案比對（旗標要和建出提交檔的那一組相同）；不同 exit 1。
-- `python3 tools/build_overlay.py --tails-only`：不讀 dump，保留 `overlay-add.tsv` 中標籤不是 `manual`、`slang`、`colloq`、`萌典補詞`（已退場，§2.7）的列，重算 `colloq` 列（`docs/spec/decoder.md` §8.7，接在產生的列之後）與檔尾；改了手動詞、網路用語或 `overlay-drop.tsv` 時用（`--refilter` 及 `tw-conv.tsv` 異動後未重建 `tw-clean` 須設 `SHANJIE_TW_CLEAN=off` 見 §2.3 與 `docs/spec/models.md` §9.8）。不能和 `--lexgap` 一起用（`lexgap` 的列要完整建置才能核對；一起給、或 `--lexgap` 給空字串，都是用法錯誤、exit 2）。
+- `python3 tools/build_overlay.py --tails-only`：不讀 dump，保留 `overlay-add.tsv` 中標籤不是 `manual`、`slang`、`colloq`、`萌典補詞`（已退場，§2.7）的列（含 `補詞`，除非加 `--supplement`，§2.14），重算 `colloq` 列（`docs/spec/decoder.md` §8.7，接在產生的列之後）與檔尾；改了手動詞、網路用語或 `overlay-drop.tsv` 時用（`--refilter` 及 `tw-conv.tsv` 異動後未重建 `tw-clean` 須設 `SHANJIE_TW_CLEAN=off` 見 §2.3 與 `docs/spec/models.md` §9.8）。不能和 `--lexgap` 一起用（`lexgap` 的列要完整建置才能核對；一起給、或 `--lexgap` 給空字串，都是用法錯誤、exit 2）。
 - 沒有 dump 的機器：`tools/test_build_overlay.py` 核對檔尾、粵語詞與各旗標的行為（`make test-python` 與 CI 的「Overlay manual words and readings」步驟都跑）。
 
 ### 2.12 重排保護詞（`data/lexicon/rerank-protect.tsv`）
@@ -219,6 +221,41 @@
 - 名單層沒載入時（只有評測 CLI 的 `--no-names`）：層是 `school-list` 的列略過、不算錯；層是 `base` 的列照常檢查與生效。
 - 拿掉名單層的某個 `school-list` 詞時，同一個改動也要拿掉這張表裡它的那一列，否則載入失敗。
 - 驗證：`core/tests/word_boost.rs`、`cli/tests/word_boost.rs`、`core/src/lm.rs` 的單元測試（清單見 `docs/spec/decoder.md` §10）；`scripts/check-app.sh` 核對 App 內附的檔和 `data/lexicon` 的逐位元組相同。
+
+### 2.14 補詞（`--tails-only --supplement`，預設關）
+
+標籤 `補詞`。候選是 CC-CEDICT 的繁體詞頭與中文維基標題；教育部辭典（萌典、簡編本）的詞目不當候選，也不當任何一步的豁免（§2.7 的授權限制）。只追加：已提交的檔裡 `wikt`、`zhwiki`、`manual`、`slang` 的列一列都不因為補詞而消失或改變（維基來源的列不能重建：完整重建和已提交的檔差好幾千列，原因是 tw-clean 表與基底讀音後來改過）。
+
+**指令**（`SHANJIE_TW_CLEAN=off`，建出已提交的檔時用的就是它；`SHANJIE_MOEDICT`、`SHANJIE_HETERO` 是讀音依據的路徑，見 `tools/readings.py`）：
+
+```
+SHANJIE_TW_CLEAN=off python3 tools/build_overlay.py --tails-only --supplement --jobs 10 \
+  --supplement-wiki <中文維基文字> --supplement-corpus <g0v> <論壇內文> <論壇推文> <口語訓練句>
+```
+
+- `--supplement` 只能和 `--tails-only` 一起用，並要 `--supplement-wiki`、`--supplement-corpus`；`--jobs N` 是數子字串用的程序數（結果和 N 無關）。
+- 做法：保留 `--tails-only` 本來保留的列（順序不變；舊檔裡的 `補詞` 列先丟掉再算，所以重建兩次逐位元組相同）；算出 `補詞` 的列接在這些列後面；再照 `--tails-only` 原本的做法重算 `colloq` 列（含補詞的詞）與檔尾。不帶 `--supplement` 時輸出和沒有這個旗標時相同（已提交的 `補詞` 列照其他產生的列保留）。
+- 候選來源：CC-CEDICT `cedict_1_0_ts_utf-8_mdbg.txt.gz`（MDBG 發佈，CC BY-SA 4.0，2026-11-30 版，只取每行第一欄的繁體詞頭，不取拼音與釋義；建置工具的常數 `CEDICT_SHA256` = `aba81874375dfbb580537dc1e1f19604e90781e26baed33efd9dc5e331b1fe5a`，檔案放 `$SHANJIE_CACHE/sources/cedict/`，不符就中止）與中文維基 2026-10-01 `all-titles-in-ns0`（`SOURCES["zhwiki"]`）。
+- 用量語料與雜湊（子字串、重疊算、跨行不算；語料不進 repo，開工逐檔核對）：維基文字 = 中文維基 2026-10-01 dump 前 200,000 篇的漢字段（31,095,508 行）`c418c00a8f867a3e4a8bd2e7ac074efed5bba537b3218382498052a9ecc5cf5f`；非維基語料 `g0v.gz` `3b548ecdfd8505ec34f80791b6eb268ca70cd15480d7f32aa239f028bcfc5425`、論壇 A 的文章內文檔（`body.gz`）`d7aadacc54d75a86fd2df151d19835c43141e44b465f7b291d3c84cec8463e20`、論壇 A 的推文檔（`push.gz`）`cbcb157e90f0c8376ee3a816cdfef4f3bbf434568afa2357072c4cb7afcd818d`（論壇 A：台灣公開論壇的文章與推文）、`colloquial-train.txt` `eb905936b70d28c942c73263e17ad4b915c30a6d27b0d902c1d59e15ca0757a0`。
+
+**八步**，順序固定，每一步只看前一步留下的候選（`supplement()`，不收的詞記進 `build/overlay/overlay-supplement-removed.tsv`，每步各計數，不進版控；規則是程式，沒有人工收錄或排除清單）：
+
+1. 過濾：純漢字、2–10 字；不在基底、提交的疊加層（任何標籤）、名單層、任何詞包、手動詞、網路用語；每個字都是基底的單字詞；不含簡體專用字（`TRAD_SIMP_ONLY`）；含粵語字（`CANTO_CHARS`）就不收，沒有教育部詞目的例外（§2.6）；讀音（第 2 步）音節數等於字數、每個音節基底都有。
+2. 讀音：寫出的讀音組 = 主讀音、輕聲本調列、第二列（`--moedict-readings` 的 `reading_picker`：簡編本 → 萌典第一讀音 → `tools/readings.py` 的規則；`CHECK`、`GAP` 與讀不出時用 `base.to_syllables` 加 `normalize` 的讀音，§2.4、§2.8）；判斷用的讀音組 `tries` = 寫出的讀音加上 `to_syllables` 加 `normalize` 的讀音。基底詞的讀音 = `base.by_reading` 裡它的所有讀音；提交的疊加層詞的讀音 = 它在 `overlay-add.tsv` 所有列的讀音。寫出的每個讀音都要合條件，不合就不收。CC-CEDICT 的拼音不用。
+3. 日文字形：詞裡有 `jp_drop_set` 的字（字層級，只用來排除，不當收錄條件）就不收。
+4. 用量：在 CC-CEDICT 裡的候選（含兩邊都有）在全部語料（維基文字加非維基語料）的次數 ≥ `SUPPLEMENT_MIN_ALL`（2）；只在維基標題的候選在非維基語料的次數 ≥ `SUPPLEMENT_MIN_OTHER`（20）。維基標題在自己條目的本文裡就會出現多次，全部語料的次數擋不掉它們；門檻依純語料用量的乾跑定，不依任何評測。
+5. S2n 與 twin：`is_simplified(w)` 而且轉換後寫法不同 → 不收（不看是不是辭典詞目，也不需要落點）；基底有讀音和讀音組相交、`fold_w` 相同的詞 → 不收（寫出的讀音和基底異體詞不同、只有 `to_syllables` 的讀音相同時也算）。
+6. fold：`fold_w(w)` ≠ `w`，而且 `fold_w(w)` 是基底詞、提交的疊加層詞，或第 5 步留下的補詞候選，兩者讀音組有交集 → 不收；被第 3、4、5 步拿掉的候選不當落點（落點用量不夠時，原候選照收）。
+7. `phrase_twin`：詞目集合是空集合（§2.3）。
+8. `overlay-drop.tsv`。
+
+**辭典詞目不豁免**：現有程式用萌典詞目放行的三處（`cantonese(w, moe)`、S2n 的 `w not in moe`、`phrase_twin(…, headwords=moe)`），對補詞的候選一律是空集合。
+
+列由 `word_rows` 產生（含 `一`／`不` 的變調列、輕聲本調列與第二列）；分數 = 同字數的 `length_scores`，不加手動詞的加分；排序依詞的 code point。
+
+- 驗證：`tools/test_build_overlay.py` 的 `Supplement`（每一步的條件與順序、兩個順序例（fold 落點用量不夠時原候選照收；只有 `to_syllables` 讀音相同的 twin 不收）、兩條用量門檻、排序與標籤、只追加與建置兩次相同、CC-CEDICT 雜湊不符中止、粵語字／S2n／整詞簡體在詞目集合為萌典詞目時照樣被拿掉）；`ShippedOverlay`（已提交的檔等於 `rebuild_tails()`）。
+- 授權：整個檔是 CC BY-SA 4.0（`LICENSES/data.md`）；CC-CEDICT 同為 CC BY-SA 4.0，署名見 `LICENSES/data.md`、`site/licenses.html` 與 App 內附的 `LICENSES/CC-BY-SA-4.0-attribution.txt`。
+- 模型：通語、辨類、承接、連文、會意不為這批詞重建；對現行模型它們是沒見過的詞，照疊加層一般的處理（§2.2 封頂）。
 
 ## 3. 名單層 `names-add.tsv`
 
