@@ -6,7 +6,8 @@
 //! output. Positive controls prove each capture works: a child with the default hook panics unwrapped (the marker must show on
 //! stderr), a child calls `OutputDebugStringW` (the marker must arrive as a debug event). The marker is ASCII so a debug-output code
 //! page cannot hide it.
-use crate::guard;
+use crate::{engine, guard, profile, testkit, timing};
+use shanjie_win_proto::Key;
 use std::process::Command;
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, DBG_CONTINUE, DBG_EXCEPTION_NOT_HANDLED};
@@ -54,6 +55,33 @@ fn child_debug_string() {
         return;
     }
     debug_string(MARKER);
+}
+
+#[test]
+fn child_left_context_and_app_id_no_leak() {
+    if !is_child("child_left_context_and_app_id_no_leak") {
+        return;
+    }
+    debug_string(RAN);
+    guard::install_hook();
+    testkit::installed();
+    let app_w: Vec<u16> = format!("{MARKER}.exe").encode_utf16().collect();
+    let left_w: Vec<u16> = format!("prefix {MARKER} suffix").encode_utf16().collect();
+    let identity = profile::AppIdentity::from_hello_app_id(&app_w);
+    let allowed = profile::ClientPolicy { allow_left_context: true, is_app_container: false, identity };
+    let blocked = profile::ClientPolicy { allow_left_context: false, is_app_container: true, identity };
+    let owner_a = engine::Owner { conn: 9001, ctx: 1 };
+    let owner_b = engine::Owner { conn: 9002, ctx: 2 };
+    let _ = engine::key_with_context(owner_a, Key { kind: 1, ch: 's' as u32, modifiers: 0 }, allowed, &left_w);
+    let _ = engine::key_with_context(owner_a, Key { kind: 99, ch: 0, modifiers: 0 }, allowed, &left_w);
+    let _ = engine::key_with_context(owner_b, Key { kind: 1, ch: 's' as u32, modifiers: 0 }, blocked, &left_w);
+    engine::release(owner_a);
+    engine::release(owner_b);
+    for (a, b) in [(1u64, 0u64), (0, 0), (0, 1)] {
+        let line = timing::format_line(timing::EV_LEFT_CTX, a, b);
+        assert!(line.bytes().all(|c| c.is_ascii_digit() || c == b'\t' || c == b'\n'));
+        assert!(!line.contains(MARKER));
+    }
 }
 
 fn run_child(name: &str) -> (bool, String, String) {
@@ -144,4 +172,17 @@ fn r2_panic_marker_never_reaches_the_debug_output() {
     let (exit, dbg) = run_under_debugger("child_debug_string");
     assert!(exit == 0, "debug-string child failed");
     assert!(contains(&dbg, MARKER), "positive control: the debug capture did not see OutputDebugStringW");
+}
+
+#[test]
+fn r2_left_context_and_app_id_never_leak_to_stdout_stderr_or_debug_output() {
+    let (ok, out, err) = run_child("child_left_context_and_app_id_no_leak");
+    assert!(ok, "left_context/app_id child failed");
+    assert!(out.contains("1 passed"), "left_context/app_id child actually ran");
+    assert!(!out.contains(MARKER) && !err.contains(MARKER), "marker in left_context/app_id leaked to stdout/stderr");
+
+    let (exit, dbg) = run_under_debugger("child_left_context_and_app_id_no_leak");
+    assert!(exit == 0, "left_context/app_id child failed under debugger");
+    assert!(contains(&dbg, RAN), "left_context/app_id child really ran");
+    assert!(!contains(&dbg, MARKER), "marker in left_context/app_id leaked to OutputDebugString");
 }

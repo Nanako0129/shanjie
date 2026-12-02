@@ -250,6 +250,20 @@ impl Direct {
         }
     }
 
+    pub fn set_left_context(&self, text: Option<&str>) {
+        // SAFETY: a live engine; NUL-terminated UTF-8 or NULL.
+        let rc = unsafe {
+            match text {
+                Some(s) => {
+                    let c = std::ffi::CString::new(s).need("utf8 left context");
+                    core_ffi::shanjie_engine_set_left_context(self.0, c.as_ptr())
+                }
+                None => core_ffi::shanjie_engine_set_left_context(self.0, ptr::null()),
+            }
+        };
+        check(rc == 0, "the core sets left context");
+    }
+
     /// The job the last change left, run and applied here and now. `None` when there was no job; `Some(None)` when the job changed nothing; else the
     /// composition after the rerank.
     pub fn settle(&self) -> Option<Option<Snap>> {

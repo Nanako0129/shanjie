@@ -1,14 +1,16 @@
 //! Everything that touches the TSF document (docs/spec/windows-tip.md §3.7): edit sessions, the composition range, the underline
 //! attribute, the selection. The functions take the edit cookie `ec` of a session that is already running.
 use crate::guard;
+use crate::leftctx;
+use crate::privacy_gate;
 use shanjie_win_proto::Out;
 use std::cell::RefCell;
 use std::mem::ManuallyDrop;
 use std::ptr;
 use windows::Win32::UI::TextServices::{
     ITfComposition, ITfCompositionSink, ITfContext, ITfContextComposition, ITfEditSession, ITfEditSession_Impl, ITfInsertAtSelection, ITfRange, GUID_PROP_ATTRIBUTE,
-    INSERT_TEXT_AT_SELECTION_FLAGS, TF_AE_NONE, TF_ANCHOR_END, TF_ANCHOR_START, TF_CONTEXT_EDIT_CONTEXT_FLAGS, TF_ES_ASYNCDONTCARE, TF_ES_READWRITE, TF_ES_SYNC, TF_IAS_QUERYONLY, TF_SELECTION,
-    TF_SELECTIONSTYLE,
+    INSERT_TEXT_AT_SELECTION_FLAGS, TF_AE_NONE, TF_ANCHOR_END, TF_ANCHOR_START, TF_CONTEXT_EDIT_CONTEXT_FLAGS, TF_DEFAULT_SELECTION, TF_ES_ASYNCDONTCARE, TF_ES_READWRITE, TF_ES_SYNC,
+    TF_IAS_QUERYONLY, TF_SELECTION, TF_SELECTIONSTYLE,
 };
 use windows::Win32::System::Variant::VARIANT;
 use windows_core::{implement, Interface, Result};
@@ -185,6 +187,72 @@ unsafe fn apply_attrs(ec: u32, ctx: &ITfContext, range: &ITfRange, atoms: Atoms,
     }
 }
 
+/// Ensures the `ManuallyDrop<Option<ITfRange>>` inside a `TF_SELECTION` filled by `GetSelection` is always released.
+struct SelGuard([TF_SELECTION; 1]);
+
+impl Drop for SelGuard {
+    fn drop(&mut self) {
+        // SAFETY: `self.0[0].range` was initialized by `Default` or filled by `GetSelection` and is dropped exactly once here.
+        unsafe { ManuallyDrop::drop(&mut self.0[0].range) };
+    }
+}
+
+/// Reads and sanitizes up to 64 scalars (<= 256 UTF-16 units) before the caret inside a synchronous edit session
+/// (WIN-W5 §1.1, §1.2, F3, F5).
+///
+/// Privacy & safety invariants:
+/// - Classifies the active view HWND once (`privacy_gate::classify_context_edit`): rejects Win32 `Edit`/`RichEdit`
+///   controls with `ES_PASSWORD` immediately (style query only; never `SendMessage`), and only allows initial
+///   `GetValue` `E_FAIL` on confirmed non-password RichEdit controls (`HwndEditKind::RichEditNonPassword`, `style != 0`).
+/// - Rejects any selection whose `GetAppProperty(&GUID_PROP_INPUTSCOPE)` matches the 10 sensitive `InputScope` values,
+///   fails property/scope lookup, fails collapsed re-query (unconditionally fail-closed), or reports `n > 256` (fail-closed).
+/// - Clones and collapses to `TF_ANCHOR_START` so highlighted/selected text is NEVER read.
+/// - Performs a single fixed-buffer `GetText` (257 UTF-16 units, no loop, no `TF_TF_MOVESTART`), clamps `fetched`,
+///   sanitizes via `leftctx::sanitize_left_context`, and zeroes the stack buffer before returning.
+/// - Any TSF failure silently degrades to empty left context.
+pub fn read_left_context(ec: u32, ctx: &ITfContext, is_terminal: bool) -> Vec<u16> {
+    // SAFETY: live TSF context and edit cookie `ec` of the active synchronous edit session.
+    unsafe {
+        let allow_e_fail = match privacy_gate::classify_context_edit(ctx) {
+            privacy_gate::HwndEditKind::Password => return Vec::new(),
+            privacy_gate::HwndEditKind::RichEditNonPassword => true,
+            privacy_gate::HwndEditKind::Other => false,
+        };
+        let mut sel = SelGuard([TF_SELECTION::default()]);
+        let mut fetched = 0u32;
+        if ctx.GetSelection(ec, TF_DEFAULT_SELECTION, &mut sel.0, &mut fetched).is_err() || fetched == 0 {
+            return Vec::new();
+        }
+        let Some(range) = sel.0[0].range.as_ref() else {
+            return Vec::new();
+        };
+        if privacy_gate::range_is_sensitive(ec, ctx, range, allow_e_fail) {
+            return Vec::new();
+        }
+        let Ok(cloned) = range.Clone() else {
+            return Vec::new();
+        };
+        if cloned.Collapse(ec, TF_ANCHOR_START).is_err() {
+            return Vec::new();
+        }
+        let mut moved = 0i32;
+        if cloned.ShiftStart(ec, -(leftctx::FETCH_UTF16 as i32), &mut moved, ptr::null()).is_err() || moved == 0 {
+            return Vec::new();
+        }
+        let mut buf = [0u16; leftctx::FETCH_UTF16];
+        let mut got = 0u32;
+        if cloned.GetText(ec, 0, &mut buf, &mut got).is_err() {
+            buf.fill(0);
+            std::hint::black_box(&buf);
+            return Vec::new();
+        }
+        let n = (got as usize).min(buf.len());
+        let cleaned = leftctx::sanitize_left_context(&buf[..n], is_terminal);
+        buf.fill(0);
+        std::hint::black_box(&buf);
+        cleaned
+    }
+}
 /// The composition after a rerank (docs/spec/windows-tip.md §5.4), in an edit session on `c`'s own context: the text of the open composition `c`, its underline and the
 /// caret, nothing else. It never starts a composition, never inserts at the selection and never ends anything: the caller has checked that `out` commits
 /// nothing and has a composition (`proto::snapshot_ok`) and that `c` is the composition it asked about.

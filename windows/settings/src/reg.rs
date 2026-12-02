@@ -219,6 +219,19 @@ pub fn write_dword(name: &str, value: u32) -> Result<(), u32> {
     write_dword_under(hkcu.0, IDS.settings_key, name, value)
 }
 
+/// Writes one entry to `HKCU\<IDS.settings_key>\AppProfiles` without following symlinks (`mode` must be `0` or `1`).
+pub fn write_app_profile(name: &str, mode: u8) -> Result<(), u32> {
+    if mode > 1 {
+        return Err(ERROR_ACCESS_DENIED.0);
+    }
+    let Some(clean) = settings::sanitize_app_profile_name(name) else {
+        return Err(ERROR_ACCESS_DENIED.0);
+    };
+    let hkcu = open_hkcu(KEY_READ | KEY_WRITE)?;
+    let subkey = format!(r"{}\{}", IDS.settings_key, settings::SUBKEY_APP_PROFILES);
+    write_dword_under(hkcu.0, &subkey, &clean, u32::from(mode))
+}
+
 /// Deletes one entry from `HKCU\<IDS.settings_key>\AppProfiles` without following symlinks.
 pub fn delete_app_profile(name: &str) -> Result<(), u32> {
     let Some(clean) = settings::sanitize_app_profile_name(name) else {

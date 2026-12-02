@@ -232,7 +232,8 @@ impl ReloadDriver {
     /// Processes a freshly read `Settings` snapshot. Returns `true` if any active state changed
     /// (`affects_w1_anything` covers W1 engine setters, `Prediction`, `ClientConfig`, and `DiagLog`; `active_packs_mask` covers all 5 packs).
     pub fn apply(&mut self, next: Settings) -> bool {
-        if !engine::affects_w7_anything(&self.current, &next) {
+        let profiles_changed = self.current.app_profiles != next.app_profiles;
+        if !engine::affects_w7_anything(&self.current, &next) && !profiles_changed {
             // Unrelated change (e.g. `Update\*` subkey or unchanged values): do not touch engine or bump config_gen.
             self.current = next;
             return false;
