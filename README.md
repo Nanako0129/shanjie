@@ -29,7 +29,7 @@ brew install --cask nanako0129/tap/bopomola
 
 裝好後在選單列的輸入法選單選「善解輸入法」；選單裡的「善解設定…」打開設定視窗。v0.4.7 起可以在設定的「關於」頁直接更新。
 
-**官方版本只從這裡發佈**：這個 repo 的 Releases、Homebrew 的 `nanako0129/tap/bopomola` 與 https://bopomola.dev 。其他以「善解」為名發佈的版本不是官方版本，與本專案無關，例如 [tavricccc/shanjie-multiplatform](https://github.com/tavricccc/shanjie-multiplatform)（「善解注音」Windows 版）；那些版本的問題請向各自的專案回報。
+**官方版本只從這裡發佈**：這個 repo 的 Releases、Homebrew 的 `nanako0129/tap/bopomola` 與 https://bopomola.dev 。其他以「善解」為名發佈的版本不是官方版本，也不是本專案維護，例如 [tavricccc/shanjie-multiplatform](https://github.com/tavricccc/shanjie-multiplatform)（「善解注音」Windows 版）；那些版本的問題請向各自的專案回報。
 
 ## 給唯音輸入法使用者
 
