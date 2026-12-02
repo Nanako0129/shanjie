@@ -62,6 +62,89 @@ pub fn download_url_for(ver: (u16, u16, u16)) -> String {
     format!("{DOWNLOAD_URL_PREFIX}{}.{}.{}", ver.0, ver.1, ver.2)
 }
 
+/// Target CPU architecture for canonical Windows GitHub Release installer assets.
+#[allow(dead_code)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WinArch {
+    X64,
+    Arm64,
+}
+
+#[allow(dead_code)]
+impl WinArch {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::X64 => "x64",
+            Self::Arm64 => "arm64",
+        }
+    }
+}
+
+/// Canonical Windows GitHub Release installer package kind.
+#[allow(dead_code)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WinInstallerKind {
+    Msi,
+    SetupExe,
+}
+
+/// Canonical GitHub Release asset filename for a Windows installer (zero spaces; matches `.github/workflows/release.yml`).
+#[allow(dead_code)]
+pub fn release_asset_name(arch: WinArch, kind: WinInstallerKind, ver: (u16, u16, u16)) -> String {
+    let arch_s = arch.as_str();
+    match kind {
+        WinInstallerKind::Msi => format!("bopomola-windows-{arch_s}-{}.{}.{}.msi", ver.0, ver.1, ver.2),
+        WinInstallerKind::SetupExe => format!("bopomola-windows-{arch_s}-{}.{}.{}-setup.exe", ver.0, ver.1, ver.2),
+    }
+}
+
+/// Canonical `.sha256` sidecar filename for a Windows GitHub Release installer asset.
+#[allow(dead_code)]
+pub fn release_checksum_asset_name(arch: WinArch, kind: WinInstallerKind, ver: (u16, u16, u16)) -> String {
+    format!("{}.sha256", release_asset_name(arch, kind, ver))
+}
+
+/// Errors returned when parsing a `shasum -a 256` release `.sha256` sidecar file.
+#[allow(dead_code)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Sha256FileError {
+    InvalidAscii,
+    MissingTrailingNewline,
+    MultipleLines,
+    InvalidFormat,
+    InvalidDigest,
+    FilenameMismatch,
+}
+
+/// Strictly parses a `shasum -a 256` release sidecar (`<64-char lowercase hex>  <expected_filename>\n`).
+///
+/// Rejects UTF-8 BOM or any non-ASCII byte, CR/CRLF, missing trailing LF, extra lines, single-space
+/// or binary-mode separators, uppercase hex, wrong digest length, and filename mismatches.
+#[allow(dead_code)]
+pub fn parse_sha256_file(raw: &[u8], expected_filename: &str) -> Result<String, Sha256FileError> {
+    if expected_filename.is_empty() || !expected_filename.bytes().all(|b| (0x21..=0x7E).contains(&b)) {
+        return Err(Sha256FileError::FilenameMismatch);
+    }
+    if !raw.iter().all(|&b| b == b'\n' || (0x20..=0x7E).contains(&b)) {
+        return Err(Sha256FileError::InvalidAscii);
+    }
+    let Some(line_bytes) = raw.strip_suffix(b"\n") else {
+        return Err(Sha256FileError::MissingTrailingNewline);
+    };
+    if line_bytes.contains(&b'\n') {
+        return Err(Sha256FileError::MultipleLines);
+    }
+    let line = std::str::from_utf8(line_bytes).map_err(|_| Sha256FileError::InvalidAscii)?;
+    let (digest, filename) = line.split_once("  ").ok_or(Sha256FileError::InvalidFormat)?;
+    if !is_lower_hex64(digest) {
+        return Err(Sha256FileError::InvalidDigest);
+    }
+    if filename != expected_filename {
+        return Err(Sha256FileError::FilenameMismatch);
+    }
+    Ok(digest.to_owned())
+}
+
 /// Persisted status code stored in `HKCU\<IDS.settings_key>\Update\UpdateStatus`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u32)]
@@ -1072,6 +1155,135 @@ mod tests {
         // Expired deadline returns ERROR_WINHTTP_TIMEOUT (12002) without looping.
         let past = std::time::Instant::now() - std::time::Duration::from_millis(1);
         assert_eq!(read_bounded_body(past, |_| Ok(1)), Err(12002));
+    }
+
+    #[test]
+    fn release_asset_names_match_release_yml_and_have_no_spaces() {
+        let ver = (1, 0, 0);
+        let x64_msi = release_asset_name(WinArch::X64, WinInstallerKind::Msi, ver);
+        let x64_setup = release_asset_name(WinArch::X64, WinInstallerKind::SetupExe, ver);
+
+        assert_eq!(x64_msi, "bopomola-windows-x64-1.0.0.msi");
+        assert_eq!(x64_setup, "bopomola-windows-x64-1.0.0-setup.exe");
+
+        assert_eq!(
+            release_checksum_asset_name(WinArch::X64, WinInstallerKind::Msi, ver),
+            "bopomola-windows-x64-1.0.0.msi.sha256"
+        );
+        assert_eq!(
+            release_checksum_asset_name(WinArch::X64, WinInstallerKind::SetupExe, ver),
+            "bopomola-windows-x64-1.0.0-setup.exe.sha256"
+        );
+
+        // Future ARM64 naming helper remains ready even though v1.0.0 ships x64 only.
+        assert_eq!(
+            release_asset_name(WinArch::Arm64, WinInstallerKind::Msi, ver),
+            "bopomola-windows-arm64-1.0.0.msi"
+        );
+        assert_eq!(
+            release_asset_name(WinArch::Arm64, WinInstallerKind::SetupExe, ver),
+            "bopomola-windows-arm64-1.0.0-setup.exe"
+        );
+
+        for name in [&x64_msi, &x64_setup] {
+            assert!(!name.contains(' '), "asset name must not contain spaces: {name}");
+            assert!(name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_')));
+        }
+        assert_eq!(
+            download_url_for(ver),
+            "https://github.com/Nanako0129/BopoMola/releases/tag/v1.0.0"
+        );
+
+        // Verify .github/workflows/release.yml defines the exact x64-only asset env templates and omits ARM64.
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let release_yml = std::fs::read_to_string(root.join(".github/workflows/release.yml")).expect("read release.yml");
+        for template in [
+            "bopomola-windows-x64-${{ needs.build.outputs.version }}.msi",
+            "bopomola-windows-x64-${{ needs.build.outputs.version }}-setup.exe",
+        ] {
+            assert!(
+                release_yml.contains(template),
+                ".github/workflows/release.yml must declare asset template {template}"
+            );
+        }
+        assert!(
+            !release_yml.contains("bopomola-windows-arm64-"),
+            ".github/workflows/release.yml must not ship ARM64 assets in v1.0.0"
+        );
+    }
+
+    #[test]
+    fn release_sha256_sidecars_feed_ed25519_signed_manifest_and_reject_malformed() {
+        // Test-only Ed25519 keypair + signed v1.0.0 x64-only manifest vector (zero private key material in crate).
+        const V100_PUBKEY_B64: &str = "lsKol8Y+PWZ1qCmwEtNjy2FZfuibIbBRWmu6LCwXXfc=";
+        const V100_X64_MSI_SHA: &str = "c23c5d35a44c0cb25d4240dd36a1597b0938b94fcc2701766d2988a6a5471f07";
+        const V100_X64_SETUP_SHA: &str = "5115555dfdc9f6a5c4a81d16379d5481da2fa877e0d2bfbcfea74a26bb2c9241";
+        const V100_SIG_B64: &str = "d006sHAaabNvEsF82RslL7aHmCfd2zGHXwDq92gt4ur68vjYEFvH8hCmmZXJ8glcCtLDYQWQsy8S66WZtcx2CA==";
+
+        let ver = (1, 0, 0);
+        let x64_msi = release_asset_name(WinArch::X64, WinInstallerKind::Msi, ver);
+        let x64_setup = release_asset_name(WinArch::X64, WinInstallerKind::SetupExe, ver);
+
+        // Exact `shasum -a 256` format: `<64-char lowercase hex>  <filename>\n` (ASCII, no BOM, LF-only).
+        let x64_msi_file = format!("{V100_X64_MSI_SHA}  {x64_msi}\n");
+        let x64_setup_file = format!("{V100_X64_SETUP_SHA}  {x64_setup}\n");
+
+        let parsed_x64_msi = parse_sha256_file(x64_msi_file.as_bytes(), &x64_msi).expect("x64 msi .sha256 valid");
+        let parsed_x64_setup = parse_sha256_file(x64_setup_file.as_bytes(), &x64_setup).expect("x64 setup .sha256 valid");
+        assert_eq!(parsed_x64_msi, V100_X64_MSI_SHA);
+        assert_eq!(parsed_x64_setup, V100_X64_SETUP_SHA);
+
+        // Feed parsed x64 sidecar digest verbatim into signed `windows-update.txt` (x64-only: `sha256_arm64: None`)
+        // and verify with strict Ed25519.
+        let body = format!("{EXPECTED_FORMAT_LINE}\nversion=1.0.0\nsha256_x64={parsed_x64_msi}\n");
+        let manifest = parse_and_verify_manifest(&signed(&body, V100_SIG_B64), V100_PUBKEY_B64)
+            .expect("v1.0.0 x64-only manifest signed over parsed .sha256 digest must verify");
+        assert_eq!(manifest.version, (1, 0, 0));
+        assert_eq!(manifest.sha256_x64, V100_X64_MSI_SHA);
+        assert_eq!(manifest.sha256_arm64, None);
+        assert_eq!(
+            download_url_for(manifest.version),
+            "https://github.com/Nanako0129/BopoMola/releases/tag/v1.0.0"
+        );
+
+        // Malformed `.sha256` sidecars MUST fail closed.
+        let upper_hex = format!("{}  {x64_msi}\n", V100_X64_MSI_SHA.to_ascii_uppercase());
+        assert_eq!(parse_sha256_file(upper_hex.as_bytes(), &x64_msi), Err(Sha256FileError::InvalidDigest));
+
+        let crlf = format!("{V100_X64_MSI_SHA}  {x64_msi}\r\n");
+        assert_eq!(parse_sha256_file(crlf.as_bytes(), &x64_msi), Err(Sha256FileError::InvalidAscii));
+
+        let mut with_bom = vec![0xEF, 0xBB, 0xBF];
+        with_bom.extend_from_slice(x64_msi_file.as_bytes());
+        assert_eq!(parse_sha256_file(&with_bom, &x64_msi), Err(Sha256FileError::InvalidAscii));
+
+        assert_eq!(
+            parse_sha256_file(x64_setup_file.as_bytes(), &x64_msi),
+            Err(Sha256FileError::FilenameMismatch)
+        );
+
+        let single_space = format!("{V100_X64_MSI_SHA} {x64_msi}\n");
+        assert_eq!(parse_sha256_file(single_space.as_bytes(), &x64_msi), Err(Sha256FileError::InvalidFormat));
+
+        let binary_marker = format!("{V100_X64_MSI_SHA} *{x64_msi}\n");
+        assert_eq!(parse_sha256_file(binary_marker.as_bytes(), &x64_msi), Err(Sha256FileError::InvalidFormat));
+
+        let extra_line = format!("{x64_msi_file}{x64_setup_file}");
+        assert_eq!(parse_sha256_file(extra_line.as_bytes(), &x64_msi), Err(Sha256FileError::MultipleLines));
+
+        let trailing_blank = format!("{x64_msi_file}\n");
+        assert_eq!(parse_sha256_file(trailing_blank.as_bytes(), &x64_msi), Err(Sha256FileError::MultipleLines));
+
+        let no_nl = format!("{V100_X64_MSI_SHA}  {x64_msi}");
+        assert_eq!(parse_sha256_file(no_nl.as_bytes(), &x64_msi), Err(Sha256FileError::MissingTrailingNewline));
+
+        let short_hex = format!("{}  {x64_msi}\n", &V100_X64_MSI_SHA[..63]);
+        assert_eq!(parse_sha256_file(short_hex.as_bytes(), &x64_msi), Err(Sha256FileError::InvalidDigest));
+
+        let trailing_space = format!("{V100_X64_MSI_SHA}  {x64_msi} \n");
+        assert_eq!(parse_sha256_file(trailing_space.as_bytes(), &x64_msi), Err(Sha256FileError::FilenameMismatch));
+
+        assert_eq!(parse_sha256_file(b"", &x64_msi), Err(Sha256FileError::MissingTrailingNewline));
     }
 
     #[cfg(windows)]

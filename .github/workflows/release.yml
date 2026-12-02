@@ -1,13 +1,15 @@
 name: Release
 
 # docs/spec/release-and-ci.md, modeled on syrtis's release.yml.
-#   push of a v* tag   gate, build, sign + notarize + verify + Sparkle key pair + EdDSA feed, publish
-#                      (GitHub release, appcast.xml on main, then the Homebrew cask in
-#                      Nanako0129/homebrew-tap)
-#   workflow_dispatch  dry run on main: gate, build, sign + notarize + verify + Sparkle key pair;
-#                      signs no feed and publishes nothing (both signed zips, input method and installer,
-#                      stay a one-day artifact, `signed`, for the VM and device checks of docs/spec/install-and-update.md
-#                      §10.4)
+#   push of a v* tag   gate, build + sign (macOS: sign + notarize + verify + Sparkle key pair + EdDSA feed)
+#                      and build-windows (unsigned Windows x64 MSI + setup.exe + .sha256, verified by
+#                      check-msi.ps1 + check-setup.ps1; ARM64 remains CI-artifact-only until live-verified),
+#                      publish (GitHub release with macOS signed zips and Windows x64 unsigned installers,
+#                      appcast.xml on main, then the Homebrew cask in Nanako0129/homebrew-tap)
+#   workflow_dispatch  dry run on main: gate, build, sign (no feed signed), and build-windows (version 0.0.0);
+#                      publishes nothing (macOS signed zips stay a one-day artifact `signed`, and Windows
+#                      unsigned x64 installers stay a one-day artifact `windows-release`, for the VM and
+#                      device checks of docs/spec/install-and-update.md §10.4)
 on:
   push:
     tags: ["v*"]
@@ -29,8 +31,13 @@ permissions: {}
 # An Environment secret reaches a job only where the job references it: `sign` references only the macOS
 # signing material and the Sparkle key, `publish` only the tap key, and the Windows signing jobs only
 # `SIGNPATH_API_TOKEN` (with zero `actions/checkout` and zero repository scripts). `build`, `build-windows`,
-# `pack-windows-msi`, and `build-windows-setup` run the toolchains with zero secrets. Windows signing jobs
-# are NOT in `publish`'s `needs:`, so they never block macOS releases. The login keychain of any machine is never involved.
+# `pack-windows-msi`, and `build-windows-setup` run the toolchains with zero secrets. `publish` depends on
+# `[build, sign, build-windows]` so the GitHub release atomically attaches both macOS signed zips and
+# unsigned Windows x64 installers (ARM64 remains CI-artifact-only until live-verified); the dormant
+# 6-stage SignPath pipeline (`build-windows` → `sign-windows-binaries` → `pack-windows-msi` →
+# `sign-windows-msi` → `build-windows-setup` → `sign-windows-setup`, covering 5 PEs incl.
+# `shanjie-maintain.exe`) keeps its 5 downstream jobs outside `publish`'s `needs:`, so they never block
+# releases. The login keychain of any machine is never involved.
 #
 # Trust model (docs/spec/install-and-update.md §1.3): with
 # SUVerifyUpdateBeforeExtraction, Sparkle (read in 2.9.3's source; SUUpdateValidator.m differs in
@@ -597,7 +604,7 @@ jobs:
   # (docs/spec/release-and-ci.md). Tags only; a dry run never gets here. Rerunning it with the same artifact
   # finishes a release whose cask bump failed.
   publish:
-    needs: [build, sign]
+    needs: [build, sign, build-windows]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     environment: release
@@ -605,8 +612,11 @@ jobs:
       contents: write
     env:
       VERSION: ${{ needs.build.outputs.version }}
+      WIN_VERSION: ${{ needs.build-windows.outputs.version }}
       ZIP: bopomola-${{ needs.build.outputs.version }}.zip
       IZIP: bopomola-installer-${{ needs.build.outputs.version }}.zip
+      WIN_X64_MSI: bopomola-windows-x64-${{ needs.build.outputs.version }}.msi
+      WIN_X64_SETUP: bopomola-windows-x64-${{ needs.build.outputs.version }}-setup.exe
     steps:
       - name: Require a release tag
         run: |
@@ -634,6 +644,13 @@ jobs:
         with:
           name: signed
           path: ${{ runner.temp }}/signed
+
+      # Downloaded into an isolated directory first so the unprivileged `build-windows` artifact
+      # can never overwrite `signed/appcast.xml` or the signed macOS zips.
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: windows-release
+          path: ${{ runner.temp }}/windows-release
 
       # Before anything is published (Syrtis's pattern, docs/spec/install-and-update.md §2.2, §3.7, §7.2–§7.4): the
       # new feed extends the tagged commit's appcast.xml. If main's has changed since (another release
@@ -663,29 +680,65 @@ jobs:
           fi
           echo "tagged=$TAGGED" >> "$GITHUB_OUTPUT"
 
-      # A rerun of this job (same artifact) finds the release already there: creation is skipped
-      # when both zips (input method and installer) are attached and both .sha256 assets are
-      # identical; anything else fails, so the cask never points at a different zip.
+      # A rerun of this job (same artifacts) finds the release already there: creation is skipped
+      # when all macOS zips and unsigned Windows x64 installers are attached and every .sha256 asset is
+      # identical; anything else fails, so the cask and release checksums never diverge.
       - name: Create the GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
         working-directory: ${{ runner.temp }}/signed
         run: |
           set -euo pipefail
-          ZIPS=("$ZIP" "$IZIP")
-          for z in "${ZIPS[@]}"; do shasum -a 256 -c "$z.sha256"; done
+          [ "$WIN_VERSION" = "$VERSION" ] \
+            || { echo "error: version mismatch between build ($VERSION) and build-windows ($WIN_VERSION)" >&2; exit 1; }
+          MAC_ASSETS=("$ZIP" "$IZIP")
+          WIN_ASSETS=("$WIN_X64_MSI" "$WIN_X64_SETUP")
+          ASSETS=("$ZIP" "$IZIP" "$WIN_X64_MSI" "$WIN_X64_SETUP")
+
+          for a in "${MAC_ASSETS[@]}"; do shasum -a 256 -c "$a.sha256"; done
+
+          # Validate the unprivileged windows-release artifact in isolation before staging into
+          # $RUNNER_TEMP/signed: exact 4 expected regular files, strict ASCII LF-only .sha256 format,
+          # verified SHA-256 digests, and zero filename overlap with signed macOS files or appcast.xml.
+          WIN_DIR="$RUNNER_TEMP/windows-release"
+          EXPECTED_WIN=()
+          for w in "${WIN_ASSETS[@]}"; do EXPECTED_WIN+=("$w" "$w.sha256"); done
+          ACTUAL_WIN=$(find "$WIN_DIR" -mindepth 1 -printf '%P\n' | LC_ALL=C sort)
+          WANT_WIN=$(printf '%s\n' "${EXPECTED_WIN[@]}" | LC_ALL=C sort)
+          [ "$ACTUAL_WIN" = "$WANT_WIN" ] \
+            || { echo "error: unexpected windows-release artifact contents: $ACTUAL_WIN" >&2; exit 1; }
+          for w in "${WIN_ASSETS[@]}"; do
+            [ -f "$WIN_DIR/$w" ] && [ ! -L "$WIN_DIR/$w" ] \
+              || { echo "error: $w is not a regular file" >&2; exit 1; }
+            [ -f "$WIN_DIR/$w.sha256" ] && [ ! -L "$WIN_DIR/$w.sha256" ] \
+              || { echo "error: $w.sha256 is not a regular file" >&2; exit 1; }
+            EXPECTED_BYTES=$((64 + 2 + ${#w} + 1))
+            EXPECTED_RE="^[0-9a-f]{64}  ${w//./\\.}$"
+            if ! [ "$(wc -c < "$WIN_DIR/$w.sha256")" -eq "$EXPECTED_BYTES" ] \
+              || ! [ "$(wc -l < "$WIN_DIR/$w.sha256")" -eq 1 ] \
+              || ! LC_ALL=C grep -qxE "$EXPECTED_RE" "$WIN_DIR/$w.sha256"; then
+              echo "error: malformed checksum file $w.sha256" >&2; exit 1
+            fi
+            (cd "$WIN_DIR" && shasum -a 256 -c "$w.sha256")
+            [ ! -e "$w" ] && [ ! -e "$w.sha256" ] \
+              || { echo "error: filename clash with signed artifact for $w" >&2; exit 1; }
+            cp -P -- "$WIN_DIR/$w" "$WIN_DIR/$w.sha256" .
+          done
+
           if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
             # Captured first: `gh | grep -q` under pipefail can fail on SIGPIPE.
-            ASSETS=$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json assets -q '.assets[].name')
-            for z in "${ZIPS[@]}"; do
-              grep -qxF "$z" <<<"$ASSETS" \
-                || { echo "error: release $GITHUB_REF_NAME exists without $z" >&2; exit 1; }
+            PUBLISHED=$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json assets -q '.assets[].name')
+            for a in "${ASSETS[@]}"; do
+              grep -qxF "$a" <<<"$PUBLISHED" \
+                || { echo "error: release $GITHUB_REF_NAME exists without $a" >&2; exit 1; }
+              grep -qxF "$a.sha256" <<<"$PUBLISHED" \
+                || { echo "error: release $GITHUB_REF_NAME exists without $a.sha256" >&2; exit 1; }
               rm -f "$RUNNER_TEMP/published.sha256"
-              gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" -p "$z.sha256" -O "$RUNNER_TEMP/published.sha256"
-              cmp -s "$RUNNER_TEMP/published.sha256" "$z.sha256" \
-                || { echo "error: release $GITHUB_REF_NAME has a different $z.sha256" >&2; exit 1; }
+              gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" -p "$a.sha256" -O "$RUNNER_TEMP/published.sha256"
+              cmp -s "$RUNNER_TEMP/published.sha256" "$a.sha256" \
+                || { echo "error: release $GITHUB_REF_NAME has a different $a.sha256" >&2; exit 1; }
             done
-            echo "release $GITHUB_REF_NAME already published with these zips; not creating it again"
+            echo "release $GITHUB_REF_NAME already published with these assets; not creating it again"
             # The repo is the source of truth for the notes (docs/releases/README.md): say so when they differ.
             BODY=$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json body -q .body)
             [ "$BODY" = "$(cat "$GITHUB_WORKSPACE/docs/releases/$GITHUB_REF_NAME.md")" ] \
@@ -699,8 +752,10 @@ jobs:
             NEWEST=$(printf '%s\n' "$TAGS" "$GITHUB_REF_NAME" | grep '^v' | sort -V | tail -n 1)
             LATEST=false
             [ "$NEWEST" = "$GITHUB_REF_NAME" ] && LATEST=true
+            UPLOAD_FILES=()
+            for a in "${ASSETS[@]}"; do UPLOAD_FILES+=("$a" "$a.sha256"); done
             gh release create "$GITHUB_REF_NAME" \
-              "${ZIPS[0]}" "${ZIPS[0]}.sha256" "${ZIPS[1]}" "${ZIPS[1]}.sha256" \
+              "${UPLOAD_FILES[@]}" \
               --repo "$GITHUB_REPOSITORY" --title "善解 $VERSION" \
               --notes-file "$GITHUB_WORKSPACE/docs/releases/$GITHUB_REF_NAME.md" --latest="$LATEST"
           fi
@@ -766,17 +821,22 @@ jobs:
             commit -q -m "bopomola $VERSION"
           git push -q origin HEAD
 
-  # ---- Windows SignPath Foundation 6-job isolated pipeline (WIN-W9 + WIN-W11 S7) ----
-  # SignPath Foundation only; never added to macOS `publish.needs:` so it never blocks macOS releases.
+  # ---- Windows unsigned release build & dormant SignPath Foundation 6-job pipeline (WIN-W9 + WIN-W11 S7) ----
+  # `build-windows` builds and checks unsigned x64 MSI + setup.exe installers (uploaded as `windows-release`
+  # for `publish`; ARM64 remains a CI artifact only until live-verified) with ZERO secrets, NO
+  # `environment: release`, and `permissions: contents: read`, while preserving
+  # `windows-unsigned-binaries` (all 5 x64 PEs incl. `shanjie-maintain.exe`) and all 8 outputs required by
+  # the dormant 6-stage SignPath pipeline.
   # Protected `environment: release` jobs (`sign-windows-binaries`, `sign-windows-msi`, `sign-windows-setup`)
   # have ZERO `actions/checkout`, ZERO repo scripts, ZERO macOS secrets, 40-hex SHA-pinned actions,
-  # cross-hop SHA-256 binding, and inline pre/post `Get-AuthenticodeSignature` + `RT_RCDATA` MSI hash verification.
+  # cross-hop SHA-256 binding, and inline pre/post `Get-AuthenticodeSignature` + `RT_RCDATA` MSI hash verification;
+  # all 5 downstream SignPath jobs stay outside `publish.needs:`, so they never block releases.
 
-  # Stage 1: build strictly the 5 self-built PEs (incl. shanjie-maintain.exe) with zero secrets and run the pre-sign binary gate.
+  # Stage 1: build & check unsigned Windows x64 installers + .sha256 and preserve the 5 x64 PEs for SignPath.
   build-windows:
     needs: gate
     runs-on: windows-2025
-    timeout-minutes: 45
+    timeout-minutes: 60
     permissions:
       contents: read
     defaults:
@@ -800,6 +860,12 @@ jobs:
         with:
           toolchain: 1.97.1
 
+      - name: Fetch the language model
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/fetch-models.sh
+
       - name: Version
         id: version
         run: |
@@ -818,7 +884,7 @@ jobs:
           }
           "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
-      - name: Build the five unsigned Windows PEs
+      - name: Build unsigned Windows installers (x64)
         id: build
         env:
           SHANJIE_VERSION: ${{ steps.version.outputs.version }}
@@ -839,22 +905,77 @@ jobs:
           }
           $env:SHANJIE_PRODUCT_NAME = $productName
           "product-name=$productName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          cargo build --release --locked --target-dir build/win/cargo `
-            -p shanjie-tip -p shanjie-host -p shanjie-settings -p shanjie-maintain -p shanjie-installer-ca `
-            --features release-ids
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $out = 'build/win/unsigned-pe'
-          if (Test-Path -LiteralPath $out) { Remove-Item -LiteralPath $out -Recurse -Force }
-          New-Item -ItemType Directory -Force $out | Out-Null
-          $rel = 'build/win/cargo/release'
-          foreach ($pair in @(
-            @('shanjie_tip.dll', 'shanjie_tip.dll'),
-            @('shanjie-host.exe', 'shanjie-host.exe'),
-            @('shanjie-settings.exe', 'shanjie-settings.exe'),
-            @('shanjie-maintain.exe', 'shanjie-maintain.exe'),
-            @('installer_ca.dll', 'installer-ca.dll')
-          )) {
-            Copy-Item -LiteralPath (Join-Path $rel $pair[0]) -Destination (Join-Path $out $pair[1]) -Force
+
+          $releaseDir = 'build/win/release'
+          if (Test-Path -LiteralPath $releaseDir) { Remove-Item -LiteralPath $releaseDir -Recurse -Force }
+          New-Item -ItemType Directory -Force $releaseDir | Out-Null
+
+          $stageDir = 'build/win/stage-x64'
+          if (Test-Path -LiteralPath $stageDir) { Remove-Item -LiteralPath $stageDir -Recurse -Force }
+
+          $global:LASTEXITCODE = 0
+          ./scripts/windows/build-msi.ps1 binaries -Out $stageDir
+          if ($LASTEXITCODE -ne 0) { throw "build-msi.ps1 binaries exited with $LASTEXITCODE" }
+
+          $msiName = "bopomola-windows-x64-$($env:SHANJIE_VERSION).msi"
+          $msiStage = Join-Path $stageDir $msiName
+          $global:LASTEXITCODE = 0
+          ./scripts/windows/build-msi.ps1 msi -Bin (Join-Path $stageDir 'bin') -Out $msiStage -Variant A
+          if ($LASTEXITCODE -ne 0) { throw "build-msi.ps1 msi exited with $LASTEXITCODE" }
+
+          $global:LASTEXITCODE = 0
+          ./scripts/windows/check-msi.ps1 -Msi $msiStage
+          if ($LASTEXITCODE -ne 0) { throw "check-msi.ps1 exited with $LASTEXITCODE" }
+
+          $setupName = "bopomola-windows-x64-$($env:SHANJIE_VERSION)-setup.exe"
+          $setupStage = Join-Path $stageDir $setupName
+          $global:LASTEXITCODE = 0
+          ./scripts/windows/build-msi.ps1 setup -Msi $msiStage -Out $setupStage
+          if ($LASTEXITCODE -ne 0) { throw "build-msi.ps1 setup exited with $LASTEXITCODE" }
+
+          $global:LASTEXITCODE = 0
+          ./scripts/windows/check-setup.ps1 -Setup $setupStage -Msi $msiStage -ExpectedVersion $env:SHANJIE_VERSION
+          if ($LASTEXITCODE -ne 0) { throw "check-setup.ps1 exited with $LASTEXITCODE" }
+
+          # Copy only the final x64 installers into build/win/release (keeping *.work and *.check folders inside stage-x64).
+          $expectedReleaseFiles = [Collections.Generic.List[string]]::new()
+          foreach ($item in @(@($msiStage, $msiName), @($setupStage, $setupName))) {
+            $src = $item[0]
+            $name = $item[1]
+            if ($name -cnotmatch '^[A-Za-z0-9._-]+$') {
+              throw "error: installer filename '$name' contains disallowed characters"
+            }
+            $dst = Join-Path $releaseDir $name
+            Copy-Item -LiteralPath $src -Destination $dst -Force
+            if ((Get-Item -LiteralPath $dst).Length -le 0) {
+              throw "error: installer '$name' is empty"
+            }
+            $sha = (Get-FileHash -Algorithm SHA256 -LiteralPath $dst).Hash.ToLowerInvariant()
+            if ($sha -cnotmatch '^[0-9a-f]{64}$') {
+              throw "error: invalid SHA-256 '$sha' for '$name'"
+            }
+            # Strictly ASCII-only, no BOM, LF-only (`shasum -a 256 -c` compatible on ubuntu-latest).
+            $line = "$sha  $name`n"
+            $shaDst = [IO.Path]::GetFullPath("$dst.sha256", (Get-Location).Path)
+            [IO.File]::WriteAllBytes($shaDst, [Text.Encoding]::ASCII.GetBytes($line))
+            Write-Host "$sha  $name"
+            $expectedReleaseFiles.Add($name)
+            $expectedReleaseFiles.Add("$name.sha256")
+          }
+
+          $actualReleaseFiles = @(Get-ChildItem -LiteralPath $releaseDir -Recurse | ForEach-Object { $_.Name } | Sort-Object)
+          $wantReleaseFiles = @($expectedReleaseFiles | Sort-Object)
+          if ($actualReleaseFiles.Count -ne 4 -or ($actualReleaseFiles -join ',') -cne ($wantReleaseFiles -join ',')) {
+            throw "error: unexpected build/win/release contents: $($actualReleaseFiles -join ', ')"
+          }
+
+          # Preserve the exact 5 x64 PEs in build/win/unsigned-pe for precheck and the dormant SignPath pipeline.
+          $peOut = 'build/win/unsigned-pe'
+          if (Test-Path -LiteralPath $peOut) { Remove-Item -LiteralPath $peOut -Recurse -Force }
+          New-Item -ItemType Directory -Force $peOut | Out-Null
+          $x64Bin = 'build/win/stage-x64/bin'
+          foreach ($pe in @('shanjie_tip.dll', 'shanjie-host.exe', 'shanjie-settings.exe', 'shanjie-maintain.exe', 'installer-ca.dll')) {
+            Copy-Item -LiteralPath (Join-Path $x64Bin $pe) -Destination (Join-Path $peOut $pe) -Force
           }
 
       - name: Pre-sign binary gate and SHA-256
@@ -1018,6 +1139,14 @@ jobs:
         with:
           name: windows-unsigned-binaries
           path: build/win/unsigned-pe
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Upload unsigned Windows release installers
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: windows-release
+          path: build/win/release
           if-no-files-found: error
           retention-days: 1
 
