@@ -432,7 +432,7 @@ jobs:
         # The names scripts/ci-shard.sh knows for `windows`; the first step fails when the two differ.
         shard: [1, 2]
     runs-on: windows-2025
-    # A hung child process should not hold the runner for the 6-hour default (the measured times: docs/spec/release-and-ci.md §4).
+    # A hung child process should not hold the runner for the 6-hour default (the measured times: docs/spec/release-and-ci.md §3.3).
     timeout-minutes: 45
     defaults:
       run:
