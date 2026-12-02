@@ -1,5 +1,8 @@
 //! V3 engine tests (docs/spec/prediction.md §10): the prediction row, its keys, selection, clearing, the
 //! C-facing fields. Real lexicon and model (data/lm/bigram.sjlm); fails loudly without them, never skips.
+#[path = "common/key_budget.rs"]
+mod key_budget;
+
 use core::engine::*;
 use core::learn::context_key;
 use core::lm::{decode_segment, history, CappedLexicon, End, Lm, Profile};
@@ -859,9 +862,9 @@ fn timing_composition_cap_128_syllables() {
     let worst = |v: &[(Duration, usize)]| *v.iter().max().unwrap();
     let (w_on, w_off) = (worst(&on_max), worst(&off_max));
     println!("slowest single key over the 5 rounds: rerank on {:.3} ms (syllable {}), rerank off {:.3} ms (syllable {})", ms(w_on.0), w_on.1, ms(w_off.0), w_off.1);
-    assert!(k_on < Duration::from_millis(16), "rerank on: key path p95 over 16 ms");
+    assert!(k_on < key_budget::key_budget(), "rerank on: key path p95 over the key budget");
     assert!(j_on < Duration::from_millis(300), "RerankJob::run p95 over 300 ms");
-    assert!(k_off < Duration::from_millis(16), "rerank off: key path p95 over 16 ms");
+    assert!(k_off < key_budget::key_budget(), "rerank off: key path p95 over the key budget");
 }
 
 /// The same with the abbreviation composer on (docs/spec/prediction.md §6).
@@ -1103,7 +1106,7 @@ fn timing_digit_keys() {
     times.sort();
     let ms = |d: Duration| d.as_secs_f64() * 1000.0;
     println!("digit keys: {} keys p50 {:.3} ms p95 {:.3} ms max {:.3} ms", times.len(), ms(times[times.len() / 2]), ms(times[times.len() * 95 / 100]), ms(times[times.len() - 1]));
-    assert!(times[times.len() * 95 / 100] < Duration::from_millis(16), "p95 over 16 ms");
+    assert!(times[times.len() * 95 / 100] < key_budget::key_budget(), "p95 over the key budget (common/key_budget.rs)");
 }
 
 /// Keycaps of the reversal-digits probe (cli `english-sim --keys`): `_` Space, `<` Backspace, an upper-case letter Shift+letter.
@@ -1153,7 +1156,7 @@ fn timing_reversed_keys() {
     times.sort();
     let ms = |d: Duration| d.as_secs_f64() * 1000.0;
     println!("reversed keys: {} keys p50 {:.3} ms p95 {:.3} ms max {:.3} ms", times.len(), ms(times[times.len() / 2]), ms(times[times.len() * 95 / 100]), ms(times[times.len() - 1]));
-    assert!(times[times.len() * 95 / 100] < Duration::from_millis(16), "p95 over 16 ms");
+    assert!(times[times.len() * 95 / 100] < key_budget::key_budget(), "p95 over the key budget (common/key_budget.rs)");
 }
 
 fn time_typing76_with(dir: Option<&Path>, abbr: bool, digits: bool) {
@@ -1230,7 +1233,7 @@ fn time_typing76_with(dir: Option<&Path>, abbr: bool, digits: bool) {
         ms(times[times.len() - 1])
     );
     println!("rss after: {} KiB", rss_kb());
-    assert!(times[times.len() * 95 / 100] < Duration::from_millis(16), "p95 over 16 ms");
+    assert!(times[times.len() * 95 / 100] < key_budget::key_budget(), "p95 over the key budget (common/key_budget.rs)");
 }
 
 // ---------- docs/spec/prediction.md §3.3: learning from prediction picks, reordering, switch ----------
