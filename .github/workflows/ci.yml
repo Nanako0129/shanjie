@@ -136,7 +136,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: scripts/fetch-models.sh
 
-      # Release also enforces the per-key p95 < 16 ms assertions in the replays.
+      # Release also enforces the per-key p95 assertions in the replays (25 ms in this job, see `env` above; 16 ms elsewhere).
       - name: Tests (release, cli package)
         if: matrix.shard == 'cli'
         run: cargo test -p cli --release --locked
