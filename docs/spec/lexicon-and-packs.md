@@ -160,12 +160,13 @@
 
 ### 2.7 萌典補詞（固定資料，產生器已停用）
 
-標籤 `萌典補詞`，固定資料：19,608 列、18,916 個詞，收錄教育部《重編國語辭典修訂本》（萌典的 `dict-revised`）的詞目；詞目照原樣收錄，讀音取自辭典，分數照原列，不重算。曾經的產生條件是：詞目純漢字、字數 2–10、不在基底、疊加層候選、名單層、詞包、手動詞與網路用語，讀音音節數等於字數、每個音節基底都有、每個字是基底的單字詞、不含簡體專用字，而且在語料裡作為子字串出現 ≥ 2 次。
+標籤 `萌典補詞`，固定資料：19,607 列、18,915 個詞（原來 19,608 列、18,916 個詞，去掉 `濕濕` 一列，見下），收錄教育部《重編國語辭典修訂本》（萌典的 `dict-revised`）的詞目；詞目照原樣收錄，讀音取自辭典，分數照原列，不重算。曾經的產生條件是：詞目純漢字、字數 2–10、不在基底、疊加層候選、名單層、詞包、手動詞與網路用語，讀音音節數等於字數、每個音節基底都有、每個字是基底的單字詞、不含簡體專用字，而且在語料裡作為子字串出現 ≥ 2 次。
 
 - 這個來源的產生器（`--moedict-supplement`、`--jobs` 與對應的候選與計數程式）不再存在，也不會恢復：完整建置要 Wikimedia dump，而完整建置本來就重現不了維基來源的列（§2.14）。`萌典補詞` 列和 `wikt`、`zhwiki` 的列一樣，只由 `--tails-only` 原樣保留（位置在維基來源的列之後、`lexgap` 與 `補詞` 之前，順序不變）。
 - 授權：這份辭典是 CC BY-ND 3.0 臺灣，署名中華民國教育部；`萌典補詞` 列的詞目另依這個授權，署名寫在 `LICENSES/data.md`、`site/licenses.html` 與 App 內附的 `LICENSES/CC-BY-SA-4.0-attribution.txt`（`overlay-add.tsv` 那一段），範圍是標籤 `萌典補詞` 的列。`補詞`（§2.14）是另一個來源，候選不取辭典詞目。
+- `濕濕`（ㄕ ㄕ）的萌典補詞列由 `overlay-drop.tsv` 拿掉，改由 `overlay-manual.tsv` 的手動詞 `濕濕` 取代：手動詞的分數帶 `MANUAL_BONUS`，`variant-order.tsv` 的 `溼溼 濕濕`（溼／濕的用字慣例）靠這個分數才選得對；`--tails-only` 先套 drop 清單、再寫手動詞，所以兩者不衝突。
 - `補詞` 段把 `萌典補詞` 列當成已提交的疊加層（§2.14）：萌典補詞有收的詞，不論讀音，不再產生 `補詞` 列。
-- 測試：`tools/test_build_overlay.py` 的 `OtherLayersAndMoedictSupplement`（`--tails-only` 保留萌典補詞列且順序不變、旗標已不在）、`Supplement` 的 `test_a_word_in_a_committed_moedict_row_is_taken_and_so_is_its_fold`（補詞不為萌典補詞已收的詞產生列）與 `ShippedOverlay`（提交的檔有 19,608 列、連成一段、位置在維基來源之後與 `補詞` 之前）。
+- 測試：`tools/test_build_overlay.py` 的 `OtherLayersAndMoedictSupplement`（`--tails-only` 保留萌典補詞列且順序不變、旗標已不在）、`test_a_dropped_moedict_word_can_be_a_manual_word`（drop 掉的萌典補詞詞可以是手動詞）、`Supplement` 的 `test_a_word_in_a_committed_moedict_row_is_taken_and_so_is_its_fold`（補詞不為萌典補詞已收的詞產生列）與 `ShippedOverlay`（提交的檔有 19,608 列、連成一段、位置在維基來源之後與 `補詞` 之前）。
 
 ### 2.8 讀音來源旗標（`--moedict-readings`，預設關）
 

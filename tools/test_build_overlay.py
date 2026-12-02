@@ -217,6 +217,23 @@ class OtherLayersAndMoedictSupplement(unittest.TestCase):
         B.rebuild_tails(out=old, supplement=lambda committed: seen.append(committed) or [])
         self.assertEqual(seen[0], rows[:2])                                                           # the supplement sees the 萌典補詞 row as committed, not the old 補詞 one
 
+    def test_a_dropped_moedict_word_can_be_a_manual_word(self):
+        # 濕濕: the 萌典補詞 row is dropped by overlay-drop.tsv and the manual row of the same word is written (the manual tail reads the rows left after the drop)
+        base = ime.Lexicon(B.BASE)
+        chars = sorted(w for w in base.by_word if B.MANUAL_WORD.match(w) and len(w) == 1 and w not in "一不和")[:200]
+        taken = B.other_layers() | B.manual_words()
+        w = next(a + b for a, b in itertools.product(chars, chars) if a + b not in base.by_word and a + b not in taken)
+        syls = B.normalize(w, base.to_syllables(w))
+        d = self.d.name
+        add, drop, manual, slang = (os.path.join(d, n) for n in ("overlay-add.tsv", "overlay-drop.tsv", "overlay-manual.tsv", "slang-add.tsv"))
+        open(add, "w", encoding="utf-8").write(f"{'-'.join(syls)}\t{w}\t-7.0\t萌典補詞\n")
+        open(drop, "w", encoding="utf-8").write(f"{w}\t-\t由手動詞取代\n")
+        open(manual, "w", encoding="utf-8").write(f"{w}\t{' '.join(syls)}\t測試\n")
+        tail = B.tail_rows   # its path defaults are bound at definition, so the test passes its own files
+        with mock.patch.object(B, "DROP", drop), mock.patch.object(B, "tail_rows", lambda *a, **k: tail(*a, **{**k, "manual": manual, "slang": slang})):
+            out = B.rebuild_tails(out=add)
+        self.assertEqual([r.rstrip("\n").split("\t")[3] for r in out if r.split("\t")[1] == w], ["manual"])
+
     def test_the_supplement_flag_is_gone(self):
         with mock.patch.object(sys, "argv", ["build_overlay.py", "--moedict-supplement", "x.txt"]), contextlib.redirect_stderr(io.StringIO()), \
                 self.assertRaises(SystemExit) as e:
@@ -942,7 +959,7 @@ class ShippedOverlay(unittest.TestCase):
         taken = set(base.by_word) | {l.split("\t")[1] for l in lines[:tail]}
         self.assertEqual(lines[tail:], B.tail_rows(taken, B.length_scores(base), B.base_syllables(base), fixed=B.fixed_pairs(base)))
         self.assertEqual(lines, B.rebuild_tails())
-        self.assertEqual(tags.count("萌典補詞"), 19608, "the fixed 萌典補詞 rows stay (docs/spec/lexicon-and-packs.md §2.7)")
+        self.assertEqual(tags.count("萌典補詞"), 19607, "the fixed 萌典補詞 rows stay, minus 濕濕 (a manual word now; docs/spec/lexicon-and-packs.md §2.7)")
         first, last = tags.index("萌典補詞"), len(tags) - 1 - tags[::-1].index("萌典補詞")
         self.assertEqual(set(tags[first:last + 1]), {"萌典補詞"}, "one block")
         self.assertTrue(set(tags[:first]) <= {"wikt", "zhwiki"} and "補詞" not in tags[:last], "after the wiki rows, before the 補詞 rows")
