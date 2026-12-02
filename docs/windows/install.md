@@ -1,10 +1,10 @@
 # 善解 Windows 版：安裝與解除安裝
 
-Windows 版現在是測試版，安裝檔沒有數位簽章，所以 Windows 會多出幾道警告，下面逐一說明。需要 Windows 11（x64）；Windows 10 沒測過。
+Windows 版現在是測試版，安裝檔沒有數位簽章，所以 Windows 會多出幾道警告，下面逐一說明。目前已在 Windows 11（x64）完成實機／VM 驗證；CI 亦建置 ARM64（`bopomola-<版本>-arm64.msi`）產物（ARM64 實機尚未驗證），並已完成 Windows 10 22H2 的系統 API 相容回退（Windows 10 實機尚未完成端對端驗證）；不支援 32 位元（x86）。
 
 ## 先確認拿到的是真的檔
 
-和安裝檔分開的另一個地方會公布這個檔的 SHA-256。在 PowerShell 算出你手上這個檔的：
+和安裝檔分開的另一個地方會公布這個檔的 SHA-256（x64 版檔名為 `bopomola-<版本>-x64.msi`，ARM64 版為 `bopomola-<版本>-arm64.msi`）。在 PowerShell 算出你手上這個檔的：
 
 ```powershell
 Get-FileHash .\bopomola-<版本>-x64.msi -Algorithm SHA256
@@ -12,7 +12,7 @@ Get-FileHash .\bopomola-<版本>-x64.msi -Algorithm SHA256
 
 輸出的 `Hash` 要和公布的那一串完全相同（大小寫不計）。對不上就不要裝。
 
-目前 Windows `.msi` 尚未隨 macOS GitHub Releases 一起發佈，而是與對應的 SHA-256 一起從 GitHub Actions `windows-msi` 建置產物（build artifacts）取得（詳見 `docs/spec/release-and-ci.md` §3.7）。
+目前 Windows `.msi` 尚未隨 macOS GitHub Releases 一起發佈，而是與對應的 SHA-256 一起從 GitHub Actions `windows-msi` 建置產物（`windows-msi-x64`／`windows-msi-arm64`，詳見 `docs/spec/release-and-ci.md` §3.7）取得。
 
 ## 安裝
 

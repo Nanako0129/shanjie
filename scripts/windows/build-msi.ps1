@@ -3,18 +3,20 @@
 Builds the Windows installer (windows/installer/shanjie.wxs) in two stages, so that a signing step can sit between them in the workflow
 that calls this script (ci.yml's windows-msi job; later the release workflow). The signing steps themselves are not in this script.
 
-  build-msi.ps1 binaries -Out <dir> [-Timing]
+  build-msi.ps1 binaries -Out <dir> [-Arch x64|arm64] [-Timing]
       cargo builds shanjie-tip, shanjie-host and shanjie-settings with the release identity (`release-ids`; `-Timing` adds `timing`, for the marker check only,
-      never for a package) and shanjie-installer-ca, in <dir>\cargo (its own --target-dir), then copies the four files a package takes to
-      <dir>\bin: shanjie_tip.dll, shanjie-host.exe, shanjie-settings.exe, installer-ca.dll. SHANJIE_BUILD_ID, when the caller sets it, goes into the build hash.
-      It also builds the evaluation CLI (shanjie-eval, in the repository's own target folder, where check-msi.ps1 finds the same binary) and with it
+      never for a package) and shanjie-installer-ca, in <dir>\cargo (its own --target-dir; `--target aarch64-pc-windows-msvc` when `-Arch arm64`), then copies
+      the four files a package takes to <dir>\bin: shanjie_tip.dll, shanjie-host.exe, shanjie-settings.exe, installer-ca.dll. SHANJIE_BUILD_ID, when the caller sets it,
+      goes into the build hash.
+      It also builds the evaluation CLI (shanjie-eval, native x64 host build in the repository's own target folder, where check-msi.ps1 finds the same binary) and with it
       <dir>\bin\lexicon-core.sjlx from data\lexicon (docs/spec/lexicon-binary.md §7): data, not a program, so nothing signs it.
 
-  build-msi.ps1 msi -Bin <dir> -Out <file.msi> [-Variant A|T] [-Source <wxs>] [-SkipValidation]
+  build-msi.ps1 msi -Bin <dir> -Out <file.msi> [-Arch x64|arm64] [-Variant A|T] [-Source <wxs>] [-SkipValidation]
       Prints and checks the WiX version (the runner's WiX 3, at least 3.14.1), writes the generated file (CC-BY-SA-4.0-attribution.txt;
-      the dialog bitmaps and icons are WiX's own) next to the output, and runs candle and light (zh-TW, -sice:ICE43 -sice:ICE57 for the per-machine
-      Start Menu shortcut; every other ICE on). The version is SHANJIE_VERSION and nothing else (MAJOR.MINOR.PATCH within the MSI limits 255.255.65535); without it
-      the build fails. When -SkipValidation is not set, any ICE\d+ warning other than ICE61 fails the build. -Source and -SkipValidation (light -sval) are for the check's broken
+      the dialog bitmaps and icons are WiX's own) next to the output, and runs candle (-arch $Arch) and light (zh-TW, -sice:ICE43 -sice:ICE57 for the per-machine
+      Start Menu shortcut; plus -sice:ICE80 when -Arch arm64 because WiX 3.14 darice.cub predates ARM64; every other ICE on, including ICE63).
+      The version is SHANJIE_VERSION and nothing else (MAJOR.MINOR.PATCH within the MSI limits 255.255.65535); without it the build fails.
+      When -SkipValidation is not set, any ICE\d+ warning other than ICE61 fails the build. -Source and -SkipValidation (light -sval) are for the check's broken
       copies only (ci.yml), never for a package.
 
 Runs in PowerShell 7 on Windows with cargo, and WiX 3 under %WIX%.
@@ -24,6 +26,7 @@ param(
     [Parameter(Mandatory, Position = 0)][ValidateSet('binaries', 'msi')][string]$Stage,
     [Parameter(Mandatory)][string]$Out,
     [string]$Bin,
+    [ValidateSet('x64', 'arm64')][string]$Arch = 'x64',
     [ValidateSet('A', 'T')][string]$Variant = 'A',
     [string]$Source,
     [switch]$Timing,
@@ -68,12 +71,15 @@ if ($Stage -eq 'binaries') {
     }
     $outDir = [IO.Path]::GetFullPath($Out, (Get-Location).Path)
     $features = if ($Timing) { 'release-ids,timing' } else { 'release-ids' }
-    Write-Host "SHANJIE_VERSION=$version SHANJIE_PRODUCT_NAME=$($env:SHANJIE_PRODUCT_NAME) SHANJIE_BUILD_ID=$($env:SHANJIE_BUILD_ID) features=$features target-dir=$outDir\cargo"
+    Write-Host "SHANJIE_VERSION=$version SHANJIE_PRODUCT_NAME=$($env:SHANJIE_PRODUCT_NAME) SHANJIE_BUILD_ID=$($env:SHANJIE_BUILD_ID) arch=$Arch features=$features target-dir=$outDir\cargo"
     # One cargo call: the features apply to shanjie-tip, shanjie-host and shanjie-settings (shanjie-installer-ca has none and always uses the release identity's table).
-    Invoke-Checked 'cargo' @('build', '--release', '--locked', '--target-dir', "$outDir\cargo", '-p', 'shanjie-tip', '-p', 'shanjie-host', '-p', 'shanjie-settings', '-p', 'shanjie-installer-ca', '--features', $features)
+    $cargoArgs = @('build', '--release', '--locked', '--target-dir', "$outDir\cargo")
+    if ($Arch -eq 'arm64') { $cargoArgs += @('--target', 'aarch64-pc-windows-msvc') }
+    $cargoArgs += @('-p', 'shanjie-tip', '-p', 'shanjie-host', '-p', 'shanjie-settings', '-p', 'shanjie-installer-ca', '--features', $features)
+    Invoke-Checked 'cargo' $cargoArgs
     $binDir = Join-Path $outDir 'bin'
     New-Item -ItemType Directory -Force $binDir | Out-Null
-    $release = Join-Path $outDir 'cargo\release'
+    $release = if ($Arch -eq 'arm64') { Join-Path $outDir 'cargo\aarch64-pc-windows-msvc\release' } else { Join-Path $outDir 'cargo\release' }
     foreach ($pair in @(@('shanjie_tip.dll', 'shanjie_tip.dll'), @('shanjie-host.exe', 'shanjie-host.exe'), @('shanjie-settings.exe', 'shanjie-settings.exe'), @('installer_ca.dll', 'installer-ca.dll'))) {
         Copy-Item -LiteralPath (Join-Path $release $pair[0]) -Destination (Join-Path $binDir $pair[1]) -Force
         '{0}  {1}' -f (Get-Sha256 (Join-Path $binDir $pair[1])), $pair[1]
@@ -146,11 +152,14 @@ if ($attribution -match 'Sparkle') { throw 'the attribution text names Sparkle, 
 # ---- candle and light ----
 $ext = @('-ext', 'WixUIExtension')
 $wixobj = Join-Path $work 'shanjie.wixobj'
-Invoke-Checked $candle (@('-nologo', '-arch', 'x64') + $ext + @("-dVariant=$Variant", "-dVersion=$version", "-dRepo=$Repo", "-dBin=$binDir", "-dGen=$gen", '-out', $wixobj, $Source))
+Invoke-Checked $candle (@('-nologo', '-arch', $Arch) + $ext + @("-dVariant=$Variant", "-dVersion=$version", "-dRepo=$Repo", "-dBin=$binDir", "-dGen=$gen", '-out', $wixobj, $Source))
 # WiX 3.14 darice.cub classifies ProgramMenuFolder as a per-user directory regardless of InstallScope="perMachine", so a per-machine
 # non-advertised Start Menu shortcut with zero HKCU registry rows triggers ICE43 and ICE57. Suppress only those two (never -sval on
 # shipping builds); check-msi.ps1 enforces the closed-world Directory/Component/Shortcut/Package/Property backstop.
+# On -Arch arm64, WiX 3.14 darice.cub also triggers ICE80 because it predates ARM64 packages when checking 64-bit components and ProgramFiles64Folder;
+# suppress ICE80 only for arm64 (ICE63 and all other ICEs stay fatal), and check-msi.ps1 verifies MSI SummaryInformation PID_TEMPLATE, Win64="yes" and PE AA64 headers.
 $lightArgs = @('-nologo') + $ext + @('-cultures:zh-TW', '-sice:ICE43', '-sice:ICE57')
+if ($Arch -eq 'arm64') { $lightArgs += '-sice:ICE80' }
 if ($SkipValidation) { $lightArgs += '-sval' }
 $lightOut = & $light @($lightArgs + @('-out', $msi, $wixobj)) 2>&1
 $lightRc = $LASTEXITCODE
@@ -162,4 +171,4 @@ if (-not $SkipValidation) {
     $badIces = @([regex]::Matches($lightText, '\bICE(?!61\b)\d+\b') | ForEach-Object { $_.Value } | Sort-Object -Unique)
     if ($badIces.Count -gt 0) { throw "light reported unexpected ICE warning(s): $($badIces -join ', ')" }
 }
-Write-Host ('{0}  {1}  (Variant {2}, version {3})' -f (Get-Sha256 $msi), [IO.Path]::GetFileName($msi), $Variant, $version)
+Write-Host ('{0}  {1}  (Variant {2}, arch {3}, version {4})' -f (Get-Sha256 $msi), [IO.Path]::GetFileName($msi), $Variant, $Arch, $version)

@@ -419,6 +419,57 @@ jobs:
       - name: Windows client, host and settings tests (release)
         run: cargo test --release --locked -p shanjie-win-proto -p shanjie-tip -p shanjie-host -p shanjie-settings
 
+      # WIN-W10: ARM64 preflight (MSVC ARM64 static CRT) + build and dumpbin verification of the 4 shipping crates.
+      - name: ARM64 Windows binaries (aarch64-pc-windows-msvc)
+        run: |
+          set -euo pipefail
+          vswhere="/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe"
+          arm64_crt="$("$vswhere" -latest -products '*' -find 'VC/Tools/MSVC/**/lib/arm64/libcmt.lib')"
+          arm64_crt="${arm64_crt%%$'\n'*}"
+          arm64_crt="${arm64_crt%$'\r'}"
+          test -n "$arm64_crt" || { echo "error: MSVC ARM64 libcmt.lib not found on runner" >&2; exit 1; }
+          cargo build --release --locked --target aarch64-pc-windows-msvc -p shanjie-tip -p shanjie-host -p shanjie-settings -p shanjie-installer-ca
+          found="$("$vswhere" -latest -products '*' -find 'VC/Tools/MSVC/**/bin/Hostx64/x64/dumpbin.exe')"
+          first="${found%%$'\n'*}"
+          first="${first%$'\r'}"
+          test -n "$first"
+          dumpbin="$(cygpath -u "$first")"
+          arm64_dir="target/aarch64-pc-windows-msvc/release"
+          for f in "$arm64_dir/shanjie_tip.dll" "$arm64_dir/shanjie-host.exe" "$arm64_dir/shanjie-settings.exe" "$arm64_dir/installer_ca.dll"; do
+            "$dumpbin" -nologo -headers "$f" > headers.txt
+            grep -qiE '^[[:space:]]*AA64[[:space:]]+machine' headers.txt || { echo "error: $f is not AA64 machine" >&2; exit 1; }
+            if [[ "$f" == *.exe ]]; then
+              grep -q 'subsystem (Windows GUI)' headers.txt || { echo "error: $f is not a Windows GUI subsystem executable" >&2; exit 1; }
+            fi
+            "$dumpbin" -nologo -dependents "$f" > deps.txt
+            cat deps.txt
+            grep -qi 'kernel32\.dll' deps.txt || { echo "error: no imports listed for $f" >&2; exit 1; }
+            if grep -iE 'vcruntime|msvcp|ucrtbase|api-ms-win-crt' deps.txt; then
+              echo "error: $f imports a C runtime DLL" >&2
+              exit 1
+            fi
+            "$dumpbin" -nologo -imports "$f" > imports.txt
+            if grep -qi 'delay load' imports.txt; then
+              echo "error: $f has delay-loaded imports" >&2
+              exit 1
+            fi
+          done
+          "$dumpbin" -nologo -dependents "$arm64_dir/shanjie_tip.dll" > deps-tip.txt
+          grep -qi 'd2d1\.dll' deps-tip.txt || { echo "error: arm64 shanjie_tip.dll does not import d2d1.dll" >&2; exit 1; }
+          grep -qi 'dwrite\.dll' deps-tip.txt || { echo "error: arm64 shanjie_tip.dll does not import dwrite.dll" >&2; exit 1; }
+          "$dumpbin" -nologo -exports "$arm64_dir/shanjie_tip.dll" | tr -d '\r' > exports-tip.txt
+          grep -q DllGetClassObject exports-tip.txt || { echo "error: arm64 shanjie_tip.dll export table missing DllGetClassObject" >&2; exit 1; }
+          if grep -iE '[[:space:]]shanjie_[A-Za-z0-9_]*$' exports-tip.txt; then
+            echo "error: arm64 shanjie_tip.dll exports core symbols" >&2
+            exit 1
+          fi
+          "$dumpbin" -nologo -dependents "$arm64_dir/installer_ca.dll" | tr -d '\r' > deps-ca.txt
+          awk '/^[[:space:]]+[^[:space:]]+\.dll$/ { dll = tolower($1); if (dll !~ /^(msi|kernel32|user32|advapi32|imm32|ntdll)\.dll$/ && dll !~ /^api-ms-win-/) { print "disallowed import:", dll; bad=1 } } END { exit bad }' deps-ca.txt
+          "$dumpbin" -nologo -exports "$arm64_dir/installer_ca.dll" | tr -d '\r' > exports-ca.txt
+          for sym in AskKeep KillHost DeleteSettings DeleteMemory; do
+            grep -qE "[[:space:]]${sym}$" exports-ca.txt || { echo "error: arm64 installer_ca.dll missing export $sym" >&2; exit 1; }
+          done
+
   # docs/spec/windows-tip.md §2.9: the core package's test files on x86_64-pc-windows-msvc in release, on two runners beside `windows`
   # (scripts/ci-shards.tsv says which file runs where; an unlisted file runs in shard 2, so a new test file runs without an edit).
   # core/tests/engine_cap.rs is the longest file here (no Accelerate on Windows: the small model's rerank runs on the portable kernels for
@@ -476,13 +527,17 @@ jobs:
             --skip perf_two_thousand_new_words_per_key
 
   # The Windows installer (windows/installer/shanjie.wxs, windows/installer-ca): the release-identity tests, the binaries, three MSIs and
-  # scripts/windows/check-msi.ps1 on the shipped one. A ships; T (A plus a deferred action that fails on WIXFAILWHENDEFERRED=1) and C (version
-  # N+1, binaries built again with another SHANJIE_BUILD_ID so their bytes differ) are for the VM acceptance runs only. The check must also fail
-  # on fifteen broken copies of A and on T, each at the place broken. Skipped when run is false (not with mac_core). The two signing steps are empty: certificates
-  # live only in the release workflow's protected environment, never in pull_request CI.
+  # scripts/windows/check-msi.ps1 on the shipped one across [x64, arm64]. A ships; T (A plus a deferred action that fails on WIXFAILWHENDEFERRED=1)
+  # and C (version N+1, binaries built again with another SHANJIE_BUILD_ID so their bytes differ) are for the VM acceptance runs only.
+  # The check must also fail on fifteen broken copies of A (plus wrong-arch) and on T, each at the place broken. Skipped when run is false (not with mac_core).
+  # The two signing steps are empty: certificates live only in the release workflow's protected environment, never in pull_request CI.
   windows-msi:
     needs: changes
     if: needs.changes.outputs.run == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x64, arm64]
     runs-on: windows-2025
     # Raised from 45 after W9 (14 broken copies + update-test) hit the 45m timeout and ahead of upcoming W4/W10/W11 additions.
     timeout-minutes: 60
@@ -491,6 +546,7 @@ jobs:
         shell: pwsh
     env:
       RUN: ${{ github.run_number }}
+      ARCH: ${{ matrix.arch }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -501,6 +557,16 @@ jobs:
         with:
           toolchain: 1.97.1
 
+      - name: Preflight and target for arm64
+        if: matrix.arch == 'arm64'
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $arm64Crt = @(& $vswhere -latest -products '*' -find 'VC/Tools/MSVC/**/lib/arm64/libcmt.lib') | Select-Object -First 1
+          if (-not $arm64Crt) { throw 'MSVC ARM64 libcmt.lib not found on runner' }
+          Write-Host "Found MSVC ARM64 CRT: $arm64Crt"
+          rustup target add aarch64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       # The one copy of the model download and hash check (see the `windows` job).
       - name: Fetch the language model
         shell: bash
@@ -509,8 +575,9 @@ jobs:
         run: scripts/fetch-models.sh
 
       # The identity table with `release-ids` (each value equals its documented literal) and the custom action DLL's rules. Same target
-      # dir as A's binaries below, so the core is compiled once for both.
+      # dir as x64 A's binaries below, so the core is compiled once for both. (arm64 executables cannot run on the x64 runner.)
       - name: Tests with the release identity
+        if: matrix.arch == 'x64'
         run: |
           cargo test --release --locked --target-dir build/msi/a/cargo -p shanjie-win-proto -p shanjie-host -p shanjie-tip -p shanjie-settings --features release-ids
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -520,10 +587,10 @@ jobs:
       - name: Binaries (A; C's with another build id)
         run: |
           $env:SHANJIE_VERSION = "0.0.$env:RUN"
-          ./scripts/windows/build-msi.ps1 binaries -Out build/msi/a
+          ./scripts/windows/build-msi.ps1 binaries -Arch $env:ARCH -Out build/msi/a
           $env:SHANJIE_VERSION = "0.0.$([int]$env:RUN + 1)"
           $env:SHANJIE_BUILD_ID = "msi-upgrade-test-$env:RUN"
-          ./scripts/windows/build-msi.ps1 binaries -Out build/msi/c
+          ./scripts/windows/build-msi.ps1 binaries -Arch $env:ARCH -Out build/msi/c
 
       # Signing goes here (release workflow only): shanjie_tip.dll, shanjie-host.exe and installer-ca.dll in build/msi/a/bin, before they are
       # packed. Nothing is signed in CI.
@@ -536,10 +603,10 @@ jobs:
           $n = "0.0.$env:RUN"
           $c = "0.0.$([int]$env:RUN + 1)"
           $env:SHANJIE_VERSION = $n
-          ./scripts/windows/build-msi.ps1 msi -Bin build/msi/a/bin -Variant A -Out "build/msi/out/bopomola-$n-x64.msi"
-          ./scripts/windows/build-msi.ps1 msi -Bin build/msi/a/bin -Variant T -Out "build/msi/out/bopomola-$n-x64-test-fail.msi"
+          ./scripts/windows/build-msi.ps1 msi -Arch $env:ARCH -Bin build/msi/a/bin -Variant A -Out "build/msi/out/bopomola-$n-$env:ARCH.msi"
+          ./scripts/windows/build-msi.ps1 msi -Arch $env:ARCH -Bin build/msi/a/bin -Variant T -Out "build/msi/out/bopomola-$n-$env:ARCH-test-fail.msi"
           $env:SHANJIE_VERSION = $c
-          ./scripts/windows/build-msi.ps1 msi -Bin build/msi/c/bin -Variant A -Out "build/msi/out/bopomola-$c-x64-test-upgrade.msi"
+          ./scripts/windows/build-msi.ps1 msi -Arch $env:ARCH -Bin build/msi/c/bin -Variant A -Out "build/msi/out/bopomola-$c-$env:ARCH-test-upgrade.msi"
           # U7 tells A's files from C's by these hashes.
           foreach ($f in 'shanjie_tip.dll', 'shanjie-host.exe', 'shanjie-settings.exe') {
             $ha = (Get-FileHash -Algorithm SHA256 "build/msi/a/bin/$f").Hash.ToLowerInvariant()
@@ -553,7 +620,7 @@ jobs:
         run: Write-Host 'not signed in CI'
 
       - name: Check A
-        run: ./scripts/windows/check-msi.ps1 -Msi "build/msi/out/bopomola-0.0.$env:RUN-x64.msi"
+        run: ./scripts/windows/check-msi.ps1 -Arch $env:ARCH -Msi "build/msi/out/bopomola-0.0.$env:RUN-$env:ARCH.msi"
 
       # Each broken copy changes one place of A's source (the text to change must occur exactly once) and is built without ICE validation
       # (light -sval; never for a package). check-msi.ps1 must fail on it, name the place (the marker), and every failure it adds beyond
@@ -562,10 +629,10 @@ jobs:
         if: ${{ !cancelled() && steps.msis.outcome == 'success' }}
         run: |
           function Fails([string]$Msi) {
-            $out = pwsh -NoProfile -File scripts/windows/check-msi.ps1 -Msi $Msi -Work "$Msi.check" 2>&1 | Out-String
+            $out = pwsh -NoProfile -File scripts/windows/check-msi.ps1 -Arch $env:ARCH -Msi $Msi -Work "$Msi.check" 2>&1 | Out-String
             [pscustomobject]@{ Rc = $LASTEXITCODE; Lines = @($out -split "`r?`n" | Where-Object { $_.StartsWith('FAIL [') }) }
           }
-          $a = Fails "build/msi/out/bopomola-0.0.$env:RUN-x64.msi"
+          $a = Fails "build/msi/out/bopomola-0.0.$env:RUN-$env:ARCH.msi"
           $wxs = [IO.File]::ReadAllText('windows/installer/shanjie.wxs')
           $broken = @(
             @{ Name = 'hkcu-registry'; Area = 'FAIL [Registry]'; Marker = 'Root=HKCU'
@@ -619,6 +686,7 @@ jobs:
           }
           $runnerScript = @'
           param(
+              [Parameter(Mandatory)][string]$Arch,
               [Parameter(Mandatory)][string]$Src,
               [Parameter(Mandatory)][string]$Msi,
               [Parameter(Mandatory)][string]$BuildLogPath,
@@ -635,7 +703,7 @@ jobs:
           try {
               try {
                   $global:LASTEXITCODE = 0
-                  & ./scripts/windows/build-msi.ps1 msi -Bin build/msi/a/bin -Source $Src -SkipValidation -Out $Msi *>&1 |
+                  & ./scripts/windows/build-msi.ps1 msi -Arch $Arch -Bin build/msi/a/bin -Source $Src -SkipValidation -Out $Msi *>&1 |
                       ForEach-Object { [void]$buildLines.Add("$_") }
                   if ($LASTEXITCODE -ne 0) { throw "build-msi.ps1 exited with $LASTEXITCODE" }
               } finally {
@@ -643,7 +711,7 @@ jobs:
               }
 
               $global:LASTEXITCODE = 0
-              $out = & $pwshExe -NoProfile -File scripts/windows/check-msi.ps1 -Msi $Msi -Work "$Msi.check" 2>&1 | Out-String
+              $out = & $pwshExe -NoProfile -File scripts/windows/check-msi.ps1 -Arch $Arch -Msi $Msi -Work "$Msi.check" 2>&1 | Out-String
               $rc = $LASTEXITCODE
               [IO.File]::WriteAllText($CheckLogPath, $out, $utf8)
               [IO.File]::WriteAllText($RcPath, "$rc", $utf8)
@@ -687,6 +755,7 @@ jobs:
                 foreach ($arg in @(
                   '-NoProfile',
                   '-File', $runnerPath,
+                  '-Arch', $env:ARCH,
                   '-Src', $src,
                   '-Msi', $msi,
                   '-BuildLogPath', $buildLog,
@@ -785,7 +854,32 @@ jobs:
               $bad += $err
             }
           }
-          $t = Fails "build/msi/out/bopomola-0.0.$env:RUN-x64-test-fail.msi"
+          # Wrong-arch negative tests: (1) Package Platform mismatch; (2) on arm64, mixing an x64 binary into an arm64 MSI.
+          $otherArch = if ($env:ARCH -eq 'arm64') { 'x64' } else { 'arm64' }
+          ./scripts/windows/build-msi.ps1 msi -Arch $otherArch -Bin build/msi/a/bin -SkipValidation -Out "build/msi/broken/wrong-arch-platform.msi"
+          $wp = Fails "build/msi/broken/wrong-arch-platform.msi"
+          $wpNew = @($wp.Lines | Where-Object { $a.Lines -notcontains $_ })
+          Write-Host "---- wrong-arch-platform: exit $($wp.Rc)"; $wpNew | ForEach-Object { Write-Host "  $_" }
+          if ($wp.Rc -eq 0) { $bad += 'wrong-arch-platform: the check passed' }
+          elseif (-not ($wpNew | Where-Object { $_.StartsWith('FAIL [Arch]') -and $_.Contains("expected '$env:ARCH'") })) { $bad += "wrong-arch-platform: no FAIL [Arch] ... expected '$env:ARCH'" }
+          elseif (@($wpNew | Where-Object { -not $_.StartsWith('FAIL [Arch]') }).Count -gt 0) { $bad += 'wrong-arch-platform: failures outside FAIL [Arch]' }
+          if ($env:ARCH -eq 'arm64') {
+            $mixBin = 'build/msi/broken/mix-bin'
+            Copy-Item -Recurse -Force build/msi/a/bin $mixBin
+            [xml]$wxsXml = Get-Content -LiteralPath windows/installer/shanjie.wxs -Raw -Encoding UTF8
+            $env:SHANJIE_PRODUCT_NAME = $wxsXml.Wix.Product.Name
+            cargo build --release --locked --target-dir build/msi/broken/x64-tip -p shanjie-tip --features release-ids
+            if ($LASTEXITCODE -ne 0) { throw 'cargo build of x64 shanjie-tip for wrong-arch-binary failed' }
+            Copy-Item -Force build/msi/broken/x64-tip/release/shanjie_tip.dll "$mixBin/shanjie_tip.dll"
+            ./scripts/windows/build-msi.ps1 msi -Arch arm64 -Bin $mixBin -SkipValidation -Out 'build/msi/broken/wrong-arch-binary.msi'
+            $wb = Fails 'build/msi/broken/wrong-arch-binary.msi'
+            $wbNew = @($wb.Lines | Where-Object { $a.Lines -notcontains $_ })
+            Write-Host "---- wrong-arch-binary: exit $($wb.Rc)"; $wbNew | ForEach-Object { Write-Host "  $_" }
+            if ($wb.Rc -eq 0) { $bad += 'wrong-arch-binary: the check passed' }
+            elseif (-not ($wbNew | Where-Object { $_.StartsWith('FAIL [Arch]') -and $_.Contains("PE machine is '8664', expected 'AA64'") })) { $bad += "wrong-arch-binary: no FAIL [Arch] ... PE machine is '8664', expected 'AA64'" }
+            elseif (@($wbNew | Where-Object { -not $_.StartsWith('FAIL [Arch]') }).Count -gt 0) { $bad += 'wrong-arch-binary: failures outside FAIL [Arch]' }
+          }
+          $t = Fails "build/msi/out/bopomola-0.0.$env:RUN-$env:ARCH-test-fail.msi"
           Write-Host "---- T: exit $($t.Rc)"; $t.Lines | ForEach-Object { Write-Host "  $_" }
           if ($t.Rc -eq 0 -or -not ($t.Lines | Where-Object { $_.StartsWith('FAIL [CustomAction TestFail]') })) { $bad += 'T: no failure for its extra action TestFail' }
           if ($bad.Count -gt 0) { $bad | ForEach-Object { Write-Host "error: $_" }; exit 1 }
@@ -796,7 +890,7 @@ jobs:
       - name: The timing build has the timing markers
         run: |
           $env:SHANJIE_VERSION = "0.0.$env:RUN"
-          ./scripts/windows/build-msi.ps1 binaries -Out build/msi/timing -Timing
+          ./scripts/windows/build-msi.ps1 binaries -Arch $env:ARCH -Out build/msi/timing -Timing
           $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
           $dumpbin = @(& $vswhere -latest -products '*' -find 'VC/Tools/MSVC/**/bin/Hostx64/x64/dumpbin.exe') | Select-Object -First 1
           foreach ($f in 'shanjie_tip.dll', 'shanjie-host.exe', 'shanjie-settings.exe') {
@@ -812,9 +906,16 @@ jobs:
           $env:SHANJIE_VERSION = "0.0.$env:RUN"
           [xml]$wxsXml = Get-Content -LiteralPath windows/installer/shanjie.wxs -Raw -Encoding UTF8
           $env:SHANJIE_PRODUCT_NAME = $wxsXml.Wix.Product.Name
-          cargo build --release --locked --target-dir build/msi/update-test/cargo -p shanjie-settings --features release-ids,update-test
+          $cargoArgs = @('build', '--release', '--locked', '--target-dir', 'build/msi/update-test/cargo')
+          if ($env:ARCH -eq 'arm64') { $cargoArgs += @('--target', 'aarch64-pc-windows-msvc') }
+          $cargoArgs += @('-p', 'shanjie-settings', '--features', 'release-ids,update-test')
+          & cargo @cargoArgs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $exe = 'build/msi/update-test/cargo/release/shanjie-settings.exe'
+          $exe = if ($env:ARCH -eq 'arm64') {
+            'build/msi/update-test/cargo/aarch64-pc-windows-msvc/release/shanjie-settings.exe'
+          } else {
+            'build/msi/update-test/cargo/release/shanjie-settings.exe'
+          }
           $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
           $dumpbin = @(& $vswhere -latest -products '*' -find 'VC/Tools/MSVC/**/bin/Hostx64/x64/dumpbin.exe') | Select-Object -First 1
           $exports = @(& $dumpbin -nologo /exports $exe | ForEach-Object { $_.TrimEnd("`r") })
@@ -827,8 +928,8 @@ jobs:
             Copy-Item -LiteralPath $item.FullName -Destination (Join-Path build/msi/update-test/bin $item.Name) -Force
           }
           Copy-Item -LiteralPath $exe -Destination build/msi/update-test/bin/shanjie-settings.exe -Force
-          ./scripts/windows/build-msi.ps1 msi -Bin build/msi/update-test/bin -SkipValidation -Out build/msi/update-test/broken-update-test.msi
-          $out = pwsh -NoProfile -File scripts/windows/check-msi.ps1 -Msi build/msi/update-test/broken-update-test.msi -Work build/msi/update-test/check 2>&1 | Out-String
+          ./scripts/windows/build-msi.ps1 msi -Arch $env:ARCH -Bin build/msi/update-test/bin -SkipValidation -Out build/msi/update-test/broken-update-test.msi
+          $out = pwsh -NoProfile -File scripts/windows/check-msi.ps1 -Arch $env:ARCH -Msi build/msi/update-test/broken-update-test.msi -Work build/msi/update-test/check 2>&1 | Out-String
           $rc = $LASTEXITCODE
           $lines = @($out -split "`r?`n" | Where-Object { $_.StartsWith('FAIL [') })
           Write-Host "---- update-test broken MSI: exit $rc"; $lines | ForEach-Object { Write-Host "  $_" }
@@ -843,14 +944,14 @@ jobs:
 
       - name: SHA-256 of A
         run: |
-          $name = "bopomola-0.0.$env:RUN-x64.msi"
+          $name = "bopomola-0.0.$env:RUN-$env:ARCH.msi"
           $line = '{0}  {1}' -f (Get-FileHash -Algorithm SHA256 "build/msi/out/$name").Hash.ToLowerInvariant(), $name
           Write-Host $line
           [IO.File]::WriteAllText("build/msi/out/$name.sha256", "$line`n", [Text.UTF8Encoding]::new($false))
 
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: windows-msi
+          name: windows-msi-${{ matrix.arch }}
           path: |
             build/msi/out/*.msi
             build/msi/out/*.sha256
@@ -862,7 +963,7 @@ jobs:
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: ${{ !cancelled() }}
         with:
-          name: windows-msi-check
+          name: windows-msi-check-${{ matrix.arch }}
           path: |
             build/msi/out/*.check/*.wxs
           if-no-files-found: warn

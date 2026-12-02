@@ -33,7 +33,7 @@ use std::rc::Rc;
 use std::sync::{Mutex, Once};
 use windows::core::{w, BOOL, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, COLORREF, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, RECT, TRUE, WPARAM};
-use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
+use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWINDOWATTRIBUTE, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows::Win32::Graphics::Gdi::{
     CreateFontIndirectW, DeleteObject, GetSysColor, GetSysColorBrush, InvalidateRect, SetBkMode, SetTextColor, COLOR_3DFACE, COLOR_GRAYTEXT, COLOR_WINDOW, COLOR_WINDOWTEXT, HDC, HFONT,
     HGDIOBJ, TRANSPARENT,
@@ -2141,6 +2141,24 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
     })
 }
 
+/// Applies dark title bar to `hwnd` (`DWMWA_USE_IMMERSIVE_DARK_MODE` = 20 on Win10 2004+/Win11,
+/// falling back to attribute 19 on earlier Win10 builds). Failures are ignored gracefully.
+///
+/// # Safety
+/// `hwnd` must be a valid window handle owned by this thread.
+pub(crate) unsafe fn set_immersive_dark_mode(hwnd: HWND, dark: bool) {
+    let dark_val: i32 = i32::from(dark);
+    let ptr = (&dark_val as *const i32).cast::<c_void>();
+    let size = std::mem::size_of::<i32>() as u32;
+    // SAFETY: caller ensures `hwnd` is valid and `dark_val` is live for the call.
+    unsafe {
+        if DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, ptr, size).is_err() {
+            const DWMWA_USE_IMMERSIVE_DARK_MODE_PRE_20H1: DWMWINDOWATTRIBUTE = DWMWINDOWATTRIBUTE(19);
+            let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE_PRE_20H1, ptr, size);
+        }
+    }
+}
+
 /// Creates the main settings window, sidebar, and scrollable pane without showing them or touching `GWLP_USERDATA`.
 fn create_main_windows(hinst: HINSTANCE, dark: bool) -> Option<(HWND, HWND, HWND, HFONT)> {
     register_classes(hinst);
@@ -2164,8 +2182,7 @@ fn create_main_windows(hinst: HINSTANCE, dark: bool) -> Option<(HWND, HWND, HWND
         let dpi = GetDpiForWindow(hwnd).max(96);
         let _ = MoveWindow(hwnd, scale(100, dpi), scale(100, dpi), scale(660, dpi), scale(560, dpi), false);
 
-        let dark_val: i32 = i32::from(dark);
-        let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, (&dark_val as *const i32).cast::<c_void>(), std::mem::size_of::<i32>() as u32);
+        set_immersive_dark_mode(hwnd, dark);
 
         let font = create_ui_font(dpi);
 
