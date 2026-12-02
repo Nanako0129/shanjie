@@ -615,66 +615,172 @@ jobs:
             $src = "build/msi/broken/$($b.Name).wxs"
             [IO.File]::WriteAllText($src, $wxs.Replace($b.Find, $b.With), [Text.UTF8Encoding]::new($false))
           }
-          $results = @($broken | ForEach-Object -ThrottleLimit 4 -Parallel {
-            $b = $_
-            $baseLines = @($using:aLines)
-            $ver = $using:ver
-            $repoDir = $using:repoDir
-            Set-StrictMode -Version Latest
-            $ErrorActionPreference = 'Stop'
-            Set-Location -LiteralPath $repoDir
-            $env:SHANJIE_VERSION = $ver
-            $src = "build/msi/broken/$($b.Name).wxs"
-            $msi = "build/msi/broken/$($b.Name).msi"
-            $buildLines = [Collections.Generic.List[string]]::new()
-            try {
-              $global:LASTEXITCODE = 0
-              & ./scripts/windows/build-msi.ps1 msi -Bin build/msi/a/bin -Source $src -SkipValidation -Out $msi *>&1 | ForEach-Object { [void]$buildLines.Add("$_") }
-              if ($LASTEXITCODE -ne 0) { throw "build-msi.ps1 exited with $LASTEXITCODE" }
-              $out = pwsh -NoProfile -File scripts/windows/check-msi.ps1 -Msi $msi -Work "$msi.check" 2>&1 | Out-String
-              $rc = $LASTEXITCODE
-              $lines = @($out -split "`r?`n" | Where-Object { $_.StartsWith('FAIL [') })
-              $new = @($lines | Where-Object { $baseLines -notcontains $_ })
-              $areas = if ($b.ContainsKey('Areas')) { $b.Areas } else { @($b.Area) }
-              $matched = @($new | Where-Object { $line = $_; (@($areas | Where-Object { $line.StartsWith($_) }).Count -gt 0) -and $line.Contains($b.Marker) })
-              $outside = @($new | Where-Object { $line = $_; @($areas | Where-Object { $line.StartsWith($_) }).Count -eq 0 })
-              $err = $null
-              if ($rc -eq 0) { $err = "$($b.Name): the check passed" }
-              elseif ($matched.Count -eq 0) { $err = "$($b.Name): no '$($areas -join ' | ') ... $($b.Marker)'" }
-              elseif ($outside.Count -gt 0) { $err = "$($b.Name): failures outside $($areas -join ', ')" }
-              [pscustomobject]@{
-                Name = $b.Name
-                Rc = $rc
-                New = $new
-                Error = $err
-                BuildLog = if ($err) { $buildLines -join "`n" } else { $null }
-                CheckOut = if ($err) { $out } else { $null }
+          $runnerScript = @'
+          param(
+              [Parameter(Mandatory)][string]$Src,
+              [Parameter(Mandatory)][string]$Msi,
+              [Parameter(Mandatory)][string]$BuildLogPath,
+              [Parameter(Mandatory)][string]$CheckLogPath,
+              [Parameter(Mandatory)][string]$RcPath,
+              [Parameter(Mandatory)][string]$ErrPath
+          )
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+
+          $utf8 = [Text.UTF8Encoding]::new($false)
+          $pwshExe = (Get-Process -Id $PID).Path
+          $buildLines = [Collections.Generic.List[string]]::new()
+          try {
+              try {
+                  $global:LASTEXITCODE = 0
+                  & ./scripts/windows/build-msi.ps1 msi -Bin build/msi/a/bin -Source $Src -SkipValidation -Out $Msi *>&1 |
+                      ForEach-Object { [void]$buildLines.Add("$_") }
+                  if ($LASTEXITCODE -ne 0) { throw "build-msi.ps1 exited with $LASTEXITCODE" }
+              } finally {
+                  [IO.File]::WriteAllText($BuildLogPath, ($buildLines -join "`n"), $utf8)
               }
-            } catch {
-              [pscustomobject]@{
-                Name = $b.Name
-                Rc = -1
-                New = @()
-                Error = "$($b.Name): build-msi/check-msi failed: $_"
-                BuildLog = ($buildLines -join "`n")
-                CheckOut = $null
+
+              $global:LASTEXITCODE = 0
+              $out = & $pwshExe -NoProfile -File scripts/windows/check-msi.ps1 -Msi $Msi -Work "$Msi.check" 2>&1 | Out-String
+              $rc = $LASTEXITCODE
+              [IO.File]::WriteAllText($CheckLogPath, $out, $utf8)
+              [IO.File]::WriteAllText($RcPath, "$rc", $utf8)
+              exit 0
+          } catch {
+              [IO.File]::WriteAllText($ErrPath, "$_", $utf8)
+              exit 2
+          }
+          '@
+          $runnerRel = 'build/msi/broken/_run-one.ps1'
+          [IO.File]::WriteAllText($runnerRel, $runnerScript, [Text.UTF8Encoding]::new($false))
+          $runnerPath = [IO.Path]::GetFullPath($runnerRel, $repoDir)
+          $pwshExe = (Get-Process -Id $PID).Path
+
+          $maxParallel = 4
+          $queue = [Collections.Generic.Queue[hashtable]]::new()
+          foreach ($b in $broken) { $queue.Enqueue($b) }
+          $active = [Collections.Generic.List[pscustomobject]]::new()
+          $completed = @{}
+
+          try {
+            while ($queue.Count -gt 0 -or $active.Count -gt 0) {
+              while ($queue.Count -gt 0 -and $active.Count -lt $maxParallel) {
+                $b = $queue.Dequeue()
+                $src = "build/msi/broken/$($b.Name).wxs"
+                $msi = "build/msi/broken/$($b.Name).msi"
+                $buildLog = "build/msi/broken/$($b.Name).build.log"
+                $checkLog = "build/msi/broken/$($b.Name).check.log"
+                $rcFile = "build/msi/broken/$($b.Name).rc"
+                $errFile = "build/msi/broken/$($b.Name).err"
+                foreach ($f in $buildLog, $checkLog, $rcFile, $errFile) {
+                  if (Test-Path -LiteralPath $f) { Remove-Item -LiteralPath $f -Force }
+                }
+                $psi = [Diagnostics.ProcessStartInfo]::new()
+                $psi.FileName = $pwshExe
+                $psi.WorkingDirectory = $repoDir
+                $psi.UseShellExecute = $false
+                $psi.CreateNoWindow = $true
+                $psi.RedirectStandardOutput = $false
+                $psi.RedirectStandardError = $false
+                foreach ($arg in @(
+                  '-NoProfile',
+                  '-File', $runnerPath,
+                  '-Src', $src,
+                  '-Msi', $msi,
+                  '-BuildLogPath', $buildLog,
+                  '-CheckLogPath', $checkLog,
+                  '-RcPath', $rcFile,
+                  '-ErrPath', $errFile
+                )) {
+                  [void]$psi.ArgumentList.Add($arg)
+                }
+                $proc = [Diagnostics.Process]::Start($psi)
+                if ($null -eq $proc) { throw "failed to start pwsh process for $($b.Name)" }
+                [void]$active.Add([pscustomobject]@{
+                  Item = $b
+                  Process = $proc
+                  BuildLog = $buildLog
+                  CheckLog = $checkLog
+                  RcFile = $rcFile
+                  ErrFile = $errFile
+                })
+              }
+
+              if ($active.Count -gt 0) {
+                Start-Sleep -Milliseconds 200
+                for ($i = $active.Count - 1; $i -ge 0; $i--) {
+                  $entry = $active[$i]
+                  if ($entry.Process.HasExited) {
+                    $entry.Process.WaitForExit()
+                    $procExit = $entry.Process.ExitCode
+                    $active.RemoveAt($i)
+                    $entry.Process.Dispose()
+                    $completed[$entry.Item.Name] = [pscustomobject]@{
+                      ProcExit = $procExit
+                      BuildLog = $entry.BuildLog
+                      CheckLog = $entry.CheckLog
+                      RcFile = $entry.RcFile
+                      ErrFile = $entry.ErrFile
+                    }
+                  }
+                }
               }
             }
-          })
-          $byName = @{}
-          foreach ($r in $results) { $byName[$r.Name] = $r }
+          } finally {
+            foreach ($entry in $active) {
+              try {
+                if (-not $entry.Process.HasExited) {
+                  $entry.Process.Kill($true)
+                  $entry.Process.WaitForExit()
+                }
+              } catch {
+              } finally {
+                $entry.Process.Dispose()
+              }
+            }
+          }
+
           $bad = @()
+          if ($completed.Count -ne $broken.Count) {
+            $bad += "completed $($completed.Count) of $($broken.Count) broken copies"
+          }
           foreach ($b in $broken) {
-            if (-not $byName.ContainsKey($b.Name)) {
+            if (-not $completed.ContainsKey($b.Name)) {
               $bad += "$($b.Name): missing parallel result"
               continue
             }
-            $r = $byName[$b.Name]
-            Write-Host "---- $($r.Name): exit $($r.Rc)"; $r.New | ForEach-Object { Write-Host "  $_" }
-            if ($r.Error) {
-              if ($r.BuildLog) { Write-Host $r.BuildLog }
-              if ($r.CheckOut) { Write-Host $r.CheckOut }
-              $bad += $r.Error
+            $c = $completed[$b.Name]
+            $buildLogText = if (Test-Path -LiteralPath $c.BuildLog) { [IO.File]::ReadAllText($c.BuildLog) } else { '' }
+            $checkOutText = if (Test-Path -LiteralPath $c.CheckLog) { [IO.File]::ReadAllText($c.CheckLog) } else { '' }
+            $errText = if (Test-Path -LiteralPath $c.ErrFile) { [IO.File]::ReadAllText($c.ErrFile) } else { '' }
+            $rcRaw = if (Test-Path -LiteralPath $c.RcFile) { [IO.File]::ReadAllText($c.RcFile).Trim() } else { '' }
+
+            if ($c.ProcExit -ne 0 -or [string]::IsNullOrEmpty($rcRaw)) {
+              Write-Host "---- $($b.Name): exit -1"
+              if ($buildLogText) { Write-Host $buildLogText }
+              if ($checkOutText) { Write-Host $checkOutText }
+              if ($errText) { Write-Host $errText }
+              $detail = if ($errText) { $errText } else { "child pwsh exited with $($c.ProcExit)" }
+              $bad += "$($b.Name): build-msi/check-msi failed: $detail"
+              continue
+            }
+
+            $rc = [int]$rcRaw
+            $lines = @($checkOutText -split "`r?`n" | Where-Object { $_.StartsWith('FAIL [') })
+            $new = @($lines | Where-Object { $aLines -notcontains $_ })
+            $areas = if ($b.ContainsKey('Areas')) { $b.Areas } else { @($b.Area) }
+            $matched = @($new | Where-Object { $line = $_; (@($areas | Where-Object { $line.StartsWith($_) }).Count -gt 0) -and $line.Contains($b.Marker) })
+            $outside = @($new | Where-Object { $line = $_; @($areas | Where-Object { $line.StartsWith($_) }).Count -eq 0 })
+            $err = $null
+            if ($rc -eq 0) { $err = "$($b.Name): the check passed" }
+            elseif ($matched.Count -eq 0) { $err = "$($b.Name): no '$($areas -join ' | ') ... $($b.Marker)'" }
+            elseif ($outside.Count -gt 0) { $err = "$($b.Name): failures outside $($areas -join ', ')" }
+
+            Write-Host "---- $($b.Name): exit $rc"; $new | ForEach-Object { Write-Host "  $_" }
+            if ($err) {
+              if ($buildLogText) { Write-Host $buildLogText }
+              if ($checkOutText) { Write-Host $checkOutText }
+              $bad += $err
             }
           }
           $t = Fails "build/msi/out/bopomola-0.0.$env:RUN-x64-test-fail.msi"
