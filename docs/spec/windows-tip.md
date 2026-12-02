@@ -139,7 +139,7 @@ Linux `debug` job 在既有步驟之後加三步：
 ### 3.2 COM 進入點與註冊
 
 - 匯出：`DllMain`（只記下模組的 `HINSTANCE`，什麼都不做）、`DllGetClassObject`（只認這個建置的 CLSID，其他回 `CLASS_E_CLASSNOTAVAILABLE`）、`DllCanUnloadNow`、`DllRegisterServer`、`DllUnregisterServer`。`IClassFactory` 不支援聚合（`CLASS_E_NOAGGREGATION`）。
-- GUID 與名稱：值放在 `windows/proto/src/ids.rs` 的名稱表（開發版與正式版各一組，§6.1，兩邊共 10 個 GUID 兩兩零交集），`windows/tip/src/guids.rs` 取這個建置的那一組：CLSID、設定檔 GUID、組字虛線顯示屬性 GUID（`display_attr`）、目前詞段高亮顯示屬性 GUID（`display_attr_active`）、候選清單 UIElement GUID（`ui_element_cand`），以及設定檔名稱（開發版「善解（開發版）」、正式版「善解」）；語言 0x0404（zh-TW）。
+- GUID 與名稱：值放在 `windows/proto/src/ids.rs` 的名稱表（開發版與正式版各一組，§6.1，兩邊共 10 個 GUID 兩兩零交集），`windows/tip/src/guids.rs` 取這個建置的那一組：CLSID、設定檔 GUID、組字虛線顯示屬性 GUID（`display_attr`）、目前詞段高亮顯示屬性 GUID（`display_attr_active`）、候選清單 UIElement GUID（`ui_element_cand`），以及設定檔名稱（開發版「善解輸入法（開發版）」、正式版「善解輸入法」）；語言 0x0404（zh-TW）。
 - 註冊（`DllRegisterServer`，需要系統管理員）：
   - `HKLM\SOFTWARE\Classes\CLSID\{CLSID}`：預設值為設定檔名稱；`InprocServer32` 預設值為 DLL 的完整路徑，`ThreadingModel` 為 `Apartment`。
   - `ITfInputProcessorProfileMgr::RegisterProfile`（語言 0x0404，啟用）。
@@ -786,7 +786,7 @@ Windows 版標點候選註記（`docs/spec/keys-and-composition.md` §8.3）：W
 |---|---|---|
 | 安裝資料夾 | `C:\Program Files\shanjie-dev\`（手動複製） | `C:\Program Files\Shanjie\` |
 | CLSID、設定檔 GUID、顯示屬性 GUID | 一組 | 另一組 |
-| 設定檔名稱 | 善解（開發版） | 善解 |
+| 設定檔名稱 | 善解輸入法（開發版） | 善解輸入法 |
 | pipe 名稱開頭 | `shanjie-dev-` | `shanjie-` |
 | 設定的登錄位置 | `HKCU\Software\shanjie-dev` | `HKCU\Software\Shanjie` |
 | 使用者本機資料夾（選字記憶 `learning\` 與 `host.lock`，§5.5、§6.7；帶 `timing` 建置亦放計時檔，§3.11） | `%LOCALAPPDATA%\shanjie-dev\` | `%LOCALAPPDATA%\Shanjie\` |
@@ -800,10 +800,10 @@ Windows 版標點候選註記（`docs/spec/keys-and-composition.md` §8.3）：W
 
 ### 6.2 MSI 的內容
 
-- 產品名 `Product/@Name="善解輸入法"`（TSF 設定檔名稱於 `ids.rs` 維持「善解」）；每台機器安裝（`perMachine`，要 UAC）；提供 x64 與 ARM64（`windows/installer/shanjie.wxs` 不寫死 `<Package Platform>`，由 `candle -arch x64|arm64` 寫入對應架構並保留 `ProgramFiles64Folder`、`System64Folder` 與 64 位元元件屬性；不支援 32 位元 x86）；除了獨立 MSI（供企業／靜默部署與 ARM64）外，`x64` 另提供自製純 Win32 安裝程式 `bopomola-setup-<版本>-x64.exe`（不用 WiX Burn，見 §8）。
+- 產品名 `Product/@Name`、`Manufacturer`、`CArp` `DisplayName`/`Publisher` 與 `ids.rs` 設定檔名稱皆統一為「善解輸入法」（開發版「善解輸入法（開發版）」）；每台機器安裝（`perMachine`，要 UAC）；提供 x64 與 ARM64（`windows/installer/shanjie.wxs` 不寫死 `<Package Platform>`，由 `candle -arch x64|arm64` 寫入對應架構並保留 `ProgramFiles64Folder`、`System64Folder` 與 64 位元元件屬性；不支援 32 位元 x86）；除了獨立 MSI（供企業／靜默部署與 ARM64）外，`x64` 另提供自製純 Win32 安裝程式 `bopomola-setup-<版本>-x64.exe`（不用 WiX Burn，見 §8）。
 - 語言：一份 MSI，介面與自訂動作的文字只有繁體中文（`Language` 1028、`Codepage` 950，`light -cultures:zh-TW`）。
 - 版本號：唯一來源是建置時的環境變數 `SHANJIE_VERSION`（`MAJOR.MINOR.PATCH`，不超過 MSI 的上限 255.255.65535，和 Mac 版的 `build-app.sh` 同一個變數）；沒給或格式不對，`build-msi.ps1` 失敗。CI 給 `0.0.<run_number>`。
-- 升級：`UpgradeCode` 固定、`ProductCode` 每次建置都換（`Product Id="*"`）；`MajorUpgrade`，`Schedule="afterInstallInitialize"`、`AllowSameVersionUpgrades="yes"`；降版被拒絕，顯示固定的一句「這台電腦已經裝了較新版本的善解。」（`DowngradeErrorMessage`）。量到：新版先開始，接著巢狀跑舊版的移除（`REMOVE=ALL`、`UPGRADINGPRODUCTCODE` 有值），再回到新版裝檔與註冊（§6.5）；降版在 UAC 之前就被擋下，訊息框顯示那一句。
+- 升級：`UpgradeCode` 固定、`ProductCode` 每次建置都換（`Product Id="*"`）；`MajorUpgrade`，`Schedule="afterInstallInitialize"`、`AllowSameVersionUpgrades="yes"`；降版被拒絕，顯示固定的一句「這台電腦已經裝了較新版本的善解輸入法。」（`DowngradeErrorMessage`）。量到：新版先開始，接著巢狀跑舊版的移除（`REMOVE=ALL`、`UPGRADINGPRODUCTCODE` 有值），再回到新版裝檔與註冊（§6.5）；降版在 UAC 之前就被擋下，訊息框顯示那一句。
   - CI 的核對不檢查 `RemoveExistingProducts` 的位置（`dark` 反組譯會把它併進 `MajorUpgrade`，而且排程寫錯）；程式審查直接讀建好的 MSI 的表核對過：`RemoveExistingProducts` 是 1501，緊接 `InstallInitialize`（1500）。
 - **檔案**（`[安裝資料夾]`；逐一列在 `windows/installer/shanjie.wxs`，每個檔一個元件、KeyPath 在安裝資料夾；`scripts/windows/check-msi.ps1` 裡另有一份預期清單，多一個或少一個都失敗，§6.9）：
 
@@ -823,9 +823,9 @@ Windows 版標點候選註記（`docs/spec/keys-and-composition.md` §8.3）：W
 - **安裝位置不能改、只有系統管理員能寫**：安裝資料夾的目錄 Id 含小寫字母（私有屬性，命令列改不到），介面沒有「瀏覽」；帶安裝資料夾的目錄 Id、`TARGETDIR`、`ProgramFiles64Folder` 這類屬性也不改位置（真的 MSI，測試 VM 驗收符合，I1）。資料夾繼承 Program Files 的 ACL，安裝程式不改 ACL；只有系統管理員能寫（真的 MSI，測試 VM 驗收符合，I1）。已知限制：資料夾在安裝前就存在時，安裝程式不重設它的 ACL；只有系統管理員能預先建它。
 - **介面**：WiX 內建的歡迎、確認、進度、完成與維護歡迎頁，加兩頁自己的：「修復或移除」（只有「修復」「移除」，沒有「變更」：沒有功能可選）與「要保留什麼」（兩個勾：「保留設定」與「保留選字記憶」，§6.7）。不引用 `WixUI_Common`（它帶進來的自訂動作與 DLL 不能出現在套件裡），頁面用到的點陣圖與圖示是 WixUIExtension 內建的（WiX 的頁面自己會帶進來；套件自己定義會和它們重複，連結失敗）。沒有授權頁、選資料夾頁、功能樹、`MsiRMFilesInUse`（重新啟動管理員關著，用不到）。有 WiX 的 `FilesInUse` 頁（§6.5）。
   - 連結時僅針對每機開始功能表捷徑精準傳入 `-sice:ICE43 -sice:ICE57`（原因：WiX 3.14 `darice.cub` 不分 per-machine／per-user 一律將 `ProgramMenuFolder` 歸類為使用者目錄，使得 `InstallScope="perMachine"` 且零 HKCU 登錄列之非通告捷徑觸發 `LGHT0204: ICE43` 與 `ICE57`）；`-Arch arm64` 另僅傳入 `-sice:ICE80`（WiX 3.14 `darice.cub` 早於 ARM64 套件規範，對 `-arch arm64` 下的 `Win64="yes"` 元件與 `ProgramFiles64Folder` 觸發 `ICE80`，由 `check-msi.ps1 -Arch arm64` 獨立驗證 `PID_TEMPLATE`（`Arm64;1028`）、`Win64="yes"` 與 PE `AA64` 機器碼）。出貨建置絕不使用 `-sval` 或擴大 `-sice:` 清單，並由 `check-msi.ps1` 的封閉世界白名單完整承接覆蓋面（§6.9）。其餘所有 ICE 驗證照跑，僅允許同版號升級的 `ICE61` 警告；`build-msi.ps1` 在未帶 `-SkipValidation` 時，若 `light` 輸出任何非 `ICE61` 的 `ICE\d+` 警告（含 `ICE63`/`ICE64`/`ICE69`/`ICE91`）即失敗。
-  - 完成頁的固定文字「善解已經裝好。已經開著的 App 切一次輸入法就能用。」只在 `NOT Installed`（全新安裝與升級）時顯示；同一頁在移除與修復結束時不顯示這句（WiX 的 `OptionalText` 控制項，`check-msi.ps1` 核對條件）。量到：註冊前就開著的記事本，在常駐程序已經跑著時，切到善解就打得出字；記事本是封裝 App，自己不會啟動常駐程序（§5.2）。完成頁文字與修復完成頁：待驗收（I1、U4）。
+  - 完成頁的固定文字「善解輸入法已經裝好。已經開著的 App 切一次輸入法就能用。」只在 `NOT Installed`（全新安裝與升級）時顯示；同一頁在移除與修復結束時不顯示這句（WiX 的 `OptionalText` 控制項，`check-msi.ps1` 核對條件）。量到：註冊前就開著的記事本，在常駐程序已經跑著時，切到善解就打得出字；記事本是封裝 App，自己不會啟動常駐程序（§5.2）。完成頁文字與修復完成頁：待驗收（I1、U4）。
 - **不讓 MSI 自我修復、不留使用者可寫的入口**：沒有通告（advertised）捷徑；全套件僅於 `CSettings` 的 `<File Id="FSettings">` 下建立唯一一個每機非通告開始功能表捷徑（`%ProgramData%\Microsoft\Windows\Start Menu\Programs\善解輸入法設定.lnk`，`Id="StartMenuSettings"`、`Directory="ProgramMenuFolder"`、`Target="[#FSettings]"`、`WorkingDirectory="InstallDir"`、無參數、無自訂圖示、隨解除安裝自動移除，`ProgramMenuFolder` 無 `Name` 覆寫亦無子目錄或子元件）；沒有 Class、Extension、SelfReg、`CopyFile`/`IniFile`/`RemoveIniFile`/`Environment`/`ServiceInstall`/`ServiceControl`/`LockPermission`/`Permission`/`ShortcutProperty`/`Icon`/`ProgId`/`MIME`/`Verb`/`TypeLib`/`AppId`/`PublishComponent`/`ReserveCost`/`Registry` 等禁用項目；每個元件皆明確 `Win64="yes"` 且位於 `InstallDir` 子樹下，KeyPath 在安裝資料夾或 HKLM（僅 `CRun` 與 64 位元 `CArp` 兩個元件寫入 HKLM 登錄值，其中 `CArp` 寫入 8 列 ARP 項目）；沒有 HKCU 的 Registry 項目；沒有安裝資料夾以外的 `RemoveFile`、`RemoveFolder`、`CreateFolder`。
-- **屬性與啟動條件**：`ALLUSERS=1`、不定義 `MSIINSTALLPERUSER`、`<Package>` 的 `Platform` 依建置目標為 `x64` 或 `arm64` 且 `InstallPrivileges="elevated"`；`MSIRESTARTMANAGERCONTROL=Disable`、`REBOOT=ReallySuppress`（§6.5）、`ARPSYSTEMCOMPONENT=1`（隱藏 MSI 內建 ARP 項目改由 `CArp` 登記 `shanjie-maintain.exe`，§8）；`KEEPSETTINGS`、`KEEPMEMORY` 公開且 Secure、Property 表沒有值（§6.7）；`SecureCustomProperties` 只有這兩個與升級用的屬性（明確排除 `ALLUSERS`、`MSIINSTALLPERUSER`、`ProgramMenuFolder`、`InstallDir`）。啟動條件 `Installed OR (ALLUSERS="1" AND MSIINSTALLPERUSER<>1)`：同時擋下命令列傳入 `ALLUSERS=""`／`ALLUSERS=2`／`ALLUSERS=0` 或 `MSIINSTALLPERUSER=1`（防止將 `ProgramMenuFolder` 導向使用者可寫的 `%APPDATA%` 或產生混合安裝），已安裝的產品永遠能修復或移除，訊息是「善解只能裝給這台電腦的所有使用者，不能只裝給目前的使用者。」帶 `ALLUSERS=""` 回 1603 拒裝：待驗收記錄（I1）。
+- **屬性與啟動條件**：`ALLUSERS=1`、不定義 `MSIINSTALLPERUSER`、`<Package>` 的 `Platform` 依建置目標為 `x64` 或 `arm64` 且 `InstallPrivileges="elevated"`；`MSIRESTARTMANAGERCONTROL=Disable`、`REBOOT=ReallySuppress`（§6.5）、`ARPSYSTEMCOMPONENT=1`（隱藏 MSI 內建 ARP 項目改由 `CArp` 登記 `shanjie-maintain.exe`，§8）；`KEEPSETTINGS`、`KEEPMEMORY` 公開且 Secure、Property 表沒有值（§6.7）；`SecureCustomProperties` 只有這兩個與升級用的屬性（明確排除 `ALLUSERS`、`MSIINSTALLPERUSER`、`ProgramMenuFolder`、`InstallDir`）。啟動條件 `Installed OR (ALLUSERS="1" AND MSIINSTALLPERUSER<>1)`：同時擋下命令列傳入 `ALLUSERS=""`／`ALLUSERS=2`／`ALLUSERS=0` 或 `MSIINSTALLPERUSER=1`（防止將 `ProgramMenuFolder` 導向使用者可寫的 `%APPDATA%` 或產生混合安裝），已安裝的產品永遠能修復或移除，訊息是「善解輸入法只能裝給這台電腦的所有使用者，不能只裝給目前的使用者。」帶 `ALLUSERS=""` 回 1603 拒裝：待驗收記錄（I1）。
 
 ### 6.3 註冊與輸入法清單
 
@@ -856,7 +856,7 @@ Windows 版標點候選註記（`docs/spec/keys-and-composition.md` §8.3）：W
 
 DLL 幾乎一定被 explorer 等程序載著。設定：Property 表 `MSIRESTARTMANAGERCONTROL=Disable`、`REBOOT=ReallySuppress`；Dialog 表有 WiX 的 `FilesInUse`、沒有 `MsiRMFilesInUse`。
 
-**有視窗的 App 載著 DLL 時，Windows 會跳出它內建的「檔案使用中」視窗**（真的 MSI，測試 VM 量到：從設定頁解除安裝、記事本打過字）：標題「善解」，內文「繼續安裝之前應先關閉下列應用程式:」，清單列出那個 App（例如「*測試 - 記事本」），按鈕「取消」「重試」「略過」。原因：`MSIRESTARTMANAGERCONTROL=Disable` 讓 Windows Installer 改用它內建的檢查（verbose log：`RESTART MANAGER: Disabled by MSIRESTARTMANAGERCONTROL property; Windows Installer will use the built-in FilesInUse functionality.`），它列出用到善解、找得到視窗的程序。按「略過」照常繼續：不關任何程式，被占用的檔案照下面的方式處理。這個視窗是預期的行為，安裝說明教使用者按「略過」。
+**有視窗的 App 載著 DLL 時，Windows 會跳出它內建的「檔案使用中」視窗**（真的 MSI，測試 VM 量到：從設定頁解除安裝、記事本打過字）：標題是產品名（量到時是「善解」，現在是「善解輸入法」），內文「繼續安裝之前應先關閉下列應用程式:」，清單列出那個 App（例如「*測試 - 記事本」），按鈕「取消」「重試」「略過」。原因：`MSIRESTARTMANAGERCONTROL=Disable` 讓 Windows Installer 改用它內建的檢查（verbose log：`RESTART MANAGER: Disabled by MSIRESTARTMANAGERCONTROL property; Windows Installer will use the built-in FilesInUse functionality.`），它列出用到善解、找得到視窗的程序。按「略過」照常繼續：不關任何程式，被占用的檔案照下面的方式處理。這個視窗是預期的行為，安裝說明教使用者按「略過」。
 
 - 基本介面（`/qb`、`/passive`、設定頁的解除安裝）用 Windows 自己畫的那個框；完整介面（雙擊安裝或升級、維護精靈）改用套件裡名為 `FilesInUse` 的頁，所以套件放了 WiX 的那一頁（標題「檔案使用中」，按鈕「結束」「忽略」「重試」；按「忽略」照常繼續）。量到（測試 VM，新 MSI）：雙擊升級與維護精靈的移除都出現這一頁，升級時兩次，log 沒有 2803。量到（測試 VM）：套件沒有這一頁時，完整介面在同樣情況下跳兩次「錯誤碼為 2803」（log：`Dialog View did not find a record for the dialog`），按確定後照常完成。
 - 升級也會跳：`/qb` 升級時跳兩次（裝新版一次、移除舊版一次），略過兩次後照常完成（結束碼 0）。沒有視窗的程序（例如 explorer）載著 DLL 時不跳。
@@ -955,7 +955,7 @@ Rust、`cdylib`、靜態 CRT，四個匯出函式（`windows/installer-ca`）：
 - 每個匯出函式都包 `catch_unwind`，panic hook 在第一次進入時裝（什麼都不印；DLL 沒有 `DllMain`）。`KillHost`、`DeleteSettings`、`DeleteMemory` 出錯時記進 MSI 的 log、回成功，不讓解除安裝因為它們失敗。log 只有固定的 ASCII 字與數字，絕不記錄路徑、使用者名或 SID。
 - **本機驗證**：這個 crate 是 workspace 成員，在 macOS 與 Linux 上編成空的（和 `shanjie-host` 同一個做法），純規則（`DLGTEMPLATE` 對齊與控制項、對話框回答四組合、`ProfileImagePath` 展開與拒絕、路徑比較、設定機碼與記憶目錄層）的測試在 CI 的 Linux `debug` job 跑（本機 macOS 的 `make test-rust` 也跑）；`windows-msi` job 另跑 Windows 的那一份。
 - **`AskKeep`**：
-  - 以純 Rust 建構 4-byte 對齊之記憶體內 `DLGTEMPLATE` 搭配 `DialogBoxIndirectParamW`（`user32.dll`，不需 `comctl32.dll` 執行時載入）：標題「善解」、靜態說明文字、兩個預設勾選之 `BS_AUTOCHECKBOX`（「保留設定」、「保留選字記憶」）、兩顆按鈕（「解除安裝」、「取消」），無輸入框、無超連結、不呼叫 `ShellExecute`。
+  - 以純 Rust 建構 4-byte 對齊之記憶體內 `DLGTEMPLATE` 搭配 `DialogBoxIndirectParamW`（`user32.dll`，不需 `comctl32.dll` 執行時載入）：標題「善解輸入法」、靜態說明文字、兩個預設勾選之 `BS_AUTOCHECKBOX`（「保留設定」、「保留選字記憶」）、兩顆按鈕（「解除安裝」、「取消」），無輸入框、無超連結、不呼叫 `ShellExecute`。
   - 狀態存於 `thread_local!`（以 `HWND` 比對、不放原始指標進視窗資料），`DlgProc` 外包 `catch_unwind`；呼叫前啟用 DLL 內嵌的 ComCtl v6 manifest（資源 2）啟用內容使原生控制項套用現代外觀，建立時以 `ImmAssociateContextEx(hwnd, NULL, IACE_CHILDREN)` 關閉輸入法，並保留計時器觸發之 `CLIENTPROCESSID`＋500 ms `WM_NULL` 探測＋`AttachThreadInput` 前景機制。任何失敗或 panic 一律 fail-closed 保留兩者（不改寫屬性，由 `SetKEEPSETTINGS`／`SetKEEPMEMORY` 正規化為 `1`）。
   - 權杖是 SYSTEM、LocalService、NetworkService，在工作階段 0，或視窗站不是互動的：不顯示，都保留。只有使用者按「取消」／Esc／關閉鈕才回 `ERROR_INSTALL_USEREXIT`。
 - **`DeleteSettings`**：用 `RegOpenCurrentUser` 開使用者的 hive，路徑是名稱表的常數（`Software\Shanjie`）；不跟隨登錄連結：每一層都用 `REG_OPTION_OPEN_LINK` 開出 handle，是連結就只刪連結本身；往下列舉與刪除（`NtDeleteKey`）都經過同一個 handle，不先查名稱再刪；不用 `RegDeleteTree`。往下最多 32 層、每層最多 4096 個子機碼，超過的留著、log 記「not all deleted」（程式只寫一層）。行程權杖或（若有）執行緒權杖是 SYSTEM、LocalService、NetworkService，或查不到權杖時，什麼都不做（量到：SYSTEM 身分的排程工作裡，模擬動作就是 SYSTEM，§6.6）。連結的行為（真的 MSI，測試 VM 驗收符合，L1）：`HKCU\Software\Shanjie` 本身是連結、或連結放在子機碼時，以 `KEEPSETTINGS=0` 解除安裝後被指向的機碼與值都還在。

@@ -14,14 +14,14 @@
 <?error Variant must be A or T ?>
 <?endif ?>
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
-  <Product Id="*" Name="善解輸入法" Language="1028" Codepage="950" Version="$(var.Version)" Manufacturer="善解" UpgradeCode="FB841E3C-8E3D-4303-8BC3-80CF831BF022">
+  <Product Id="*" Name="善解輸入法" Language="1028" Codepage="950" Version="$(var.Version)" Manufacturer="善解輸入法" UpgradeCode="FB841E3C-8E3D-4303-8BC3-80CF831BF022">
     <Package InstallerVersion="500" Compressed="yes" InstallScope="perMachine" Languages="1028" SummaryCodepage="950" />
-    <MajorUpgrade Schedule="afterInstallInitialize" AllowSameVersionUpgrades="yes" DowngradeErrorMessage="這台電腦已經裝了較新版本的善解。" />
+    <MajorUpgrade Schedule="afterInstallInitialize" AllowSameVersionUpgrades="yes" DowngradeErrorMessage="這台電腦已經裝了較新版本的善解輸入法。" />
     <MediaTemplate EmbedCab="yes" />
 
     <!-- Block any command-line override that clears or downgrades ALLUSERS (e.g. ALLUSERS="" or ALLUSERS=2) or sets MSIINSTALLPERUSER=1,
          which would redirect ProgramMenuFolder to per-user %APPDATA% or produce a mixed install. An installed product can always be repaired or removed. -->
-    <Condition Message="善解只能裝給這台電腦的所有使用者，不能只裝給目前的使用者。">Installed OR (ALLUSERS="1" AND MSIINSTALLPERUSER&lt;&gt;1)</Condition>
+    <Condition Message="善解輸入法只能裝給這台電腦的所有使用者，不能只裝給目前的使用者。">Installed OR (ALLUSERS="1" AND MSIINSTALLPERUSER&lt;&gt;1)</Condition>
 
     <!-- The two uninstall options: no default value, so "not defined" means the command line did not give it (SetKEEPSETTINGS and SetKEEPMEMORY
          turn anything but 0 into 1 after AskKeep). Both are asked in AskKeep (basic/reduced UI) and KeepDlg (full UI). -->
@@ -36,7 +36,7 @@
     <!-- Hide the MSI's own Add/Remove Programs entry; CArp below registers shanjie-maintain.exe transactionally (WIN-W11 S4). -->
     <Property Id="ARPSYSTEMCOMPONENT" Value="1" />
     <!-- The exit page's sentence. check-msi.ps1 checks that WiX's OptionalText control of ExitDialog shows it only when NOT Installed. -->
-    <Property Id="WIXUI_EXITDIALOGOPTIONALTEXT" Value="善解已經裝好。已經開著的 App 切一次輸入法就能用。" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALTEXT" Value="善解輸入法已經裝好。已經開著的 App 切一次輸入法就能用。" />
 
     <!-- Every non-standard directory id below has lower-case letters: a private property, so the command line cannot move the install folder.
          ProgramMenuFolder is Windows Installer's standard Start Menu Programs folder (under %ProgramData% because ALLUSERS="1" is enforced). -->
@@ -56,7 +56,7 @@
 
     <!-- The one list of installed files. Each file is its own component, key path in the install folder; the Run value's key path is in HKLM.
          CSettings also owns the single per-machine non-advertised Start Menu shortcut (no HKCU, removed on uninstall). -->
-    <Feature Id="Main" Title="善解" Level="1" Absent="disallow" AllowAdvertise="no">
+    <Feature Id="Main" Title="善解輸入法" Level="1" Absent="disallow" AllowAdvertise="no">
       <Component Id="CTipDll" Directory="InstallDir" Guid="*"><File Id="FTipDll" Source="$(var.Bin)\shanjie_tip.dll" KeyPath="yes" /></Component>
       <Component Id="CHost" Directory="InstallDir" Guid="*"><File Id="FHost" Source="$(var.Bin)\shanjie-host.exe" KeyPath="yes" /></Component>
       <Component Id="CSettings" Directory="InstallDir" Guid="*"><File Id="FSettings" Source="$(var.Bin)\shanjie-settings.exe" KeyPath="yes"><Shortcut Id="StartMenuSettings" Directory="ProgramMenuFolder" Name="善解輸入法設定" WorkingDirectory="InstallDir" Advertise="no" /></File></Component>
@@ -120,7 +120,7 @@
         <RegistryKey Root="HKLM" Key="SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Shanjie">
           <RegistryValue Name="DisplayName" Type="string" Value="善解輸入法" KeyPath="yes" />
           <RegistryValue Name="DisplayVersion" Type="string" Value="$(var.Version)" />
-          <RegistryValue Name="Publisher" Type="string" Value="善解" />
+          <RegistryValue Name="Publisher" Type="string" Value="善解輸入法" />
           <RegistryValue Name="UninstallString" Type="string" Value="&quot;[InstallDir]shanjie-maintain.exe&quot; --uninstall" />
           <RegistryValue Name="ModifyPath" Type="string" Value="&quot;[InstallDir]shanjie-maintain.exe&quot; --modify" />
           <RegistryValue Name="QuietUninstallString" Type="string" Value="&quot;[InstallDir]shanjie-maintain.exe&quot; --uninstall --quiet" />
@@ -223,7 +223,7 @@
           <Publish Property="WixUI_InstallMode" Value="Remove">1</Publish>
           <Publish Event="NewDialog" Value="KeepDlg">1</Publish>
         </Control>
-        <Control Id="RemoveText" Type="Text" X="60" Y="138" Width="280" Height="20" NoPrefix="yes" Text="從這台電腦移除善解。" />
+        <Control Id="RemoveText" Type="Text" X="60" Y="138" Width="280" Height="20" NoPrefix="yes" Text="從這台電腦移除善解輸入法。" />
         <Control Id="Back" Type="PushButton" X="180" Y="243" Width="56" Height="17" Text="!(loc.WixUIBack)">
           <Publish Event="NewDialog" Value="MaintenanceWelcomeDlg">1</Publish>
         </Control>
@@ -235,7 +235,7 @@
         <Control Id="BannerLine" Type="Line" X="0" Y="44" Width="370" Height="0" />
         <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
         <Control Id="Title" Type="Text" X="15" Y="6" Width="340" Height="15" Transparent="yes" NoPrefix="yes" Text="{\WixUI_Font_Title}修復或移除" />
-        <Control Id="Description" Type="Text" X="25" Y="23" Width="340" Height="20" Transparent="yes" NoPrefix="yes" Text="選擇要對善解做的事。" />
+        <Control Id="Description" Type="Text" X="25" Y="23" Width="340" Height="20" Transparent="yes" NoPrefix="yes" Text="選擇要對善解輸入法做的事。" />
       </Dialog>
 
       <!-- After Remove: two check boxes. Next writes an explicit 0 or 1 into KEEPSETTINGS and KEEPMEMORY. -->

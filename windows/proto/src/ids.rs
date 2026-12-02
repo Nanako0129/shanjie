@@ -35,7 +35,7 @@ pub const DEV: Ids = Ids {
     display_attr: 0xe9fa2737_f8d5_4568_892c_d0331c7309a7,
     display_attr_active: 0x7a4c91e2_3b6f_4d8a_9c12_5e8f1a2b4c6d,
     ui_element_cand: 0x2f8e4a19_6c3b_4e75_a81d_9b0c3d5e7f12,
-    profile_name: "善解（開發版）",
+    profile_name: "善解輸入法（開發版）",
     pipe_prefix: "shanjie-dev-",
     settings_key: r"Software\shanjie-dev",
     timing_dir: "shanjie-dev",
@@ -48,7 +48,7 @@ pub const RELEASE: Ids = Ids {
     display_attr: 0xe3fcadab_c242_4981_afd3_a75259ad9881,
     display_attr_active: 0x5b1d8e43_9a2c_4f61_b34e_7c2a9d4e6f80,
     ui_element_cand: 0x9e3a7c51_1d84_4b92_8f56_3a1c6e8b2d49,
-    profile_name: "善解",
+    profile_name: "善解輸入法",
     pipe_prefix: "shanjie-",
     settings_key: r"Software\Shanjie",
     timing_dir: "Shanjie",
@@ -98,10 +98,10 @@ mod tests {
     #[test]
     fn this_build_has_the_documented_literals() {
         if cfg!(feature = "release-ids") {
-            assert!(IDS.pipe_prefix == "shanjie-" && IDS.settings_key == r"Software\Shanjie" && IDS.profile_name == "善解" && IDS.timing_dir == "Shanjie");
+            assert!(IDS.pipe_prefix == "shanjie-" && IDS.settings_key == r"Software\Shanjie" && IDS.profile_name == "善解輸入法" && IDS.timing_dir == "Shanjie");
             assert_eq!(IDS.clsid, RELEASE.clsid);
         } else {
-            assert!(IDS.pipe_prefix == "shanjie-dev-" && IDS.settings_key == r"Software\shanjie-dev" && IDS.profile_name == "善解（開發版）" && IDS.timing_dir == "shanjie-dev");
+            assert!(IDS.pipe_prefix == "shanjie-dev-" && IDS.settings_key == r"Software\shanjie-dev" && IDS.profile_name == "善解輸入法（開發版）" && IDS.timing_dir == "shanjie-dev");
             assert_eq!(IDS.clsid, 0x3e71b7b0_e549_4c6e_b73b_36ddce57fb30, "the development CLSID never changes");
         }
     }

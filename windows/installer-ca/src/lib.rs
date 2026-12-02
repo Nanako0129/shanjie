@@ -143,13 +143,13 @@ pub fn build_ask_keep_template() -> Vec<u32> {
     b.push_i16(128); // cy
     b.push_u16(0); // menu (none)
     b.push_u16(0); // window class (default dialog class)
-    b.push_wstr("善解"); // title
+    b.push_wstr("善解輸入法"); // title
     // DS_SETFONT fields: pointsize + typeface
     b.push_u16(9);
     b.push_wstr("Microsoft JhengHei UI");
 
     // 1-2: Static instructions (no links, no edit controls)
-    b.push_item(WS_CHILD | WS_VISIBLE | SS_LEFT, 12, 10, 236, 14, 0xFFFF, ATOM_STATIC, "要解除安裝善解嗎？");
+    b.push_item(WS_CHILD | WS_VISIBLE | SS_LEFT, 12, 10, 236, 14, 0xFFFF, ATOM_STATIC, "要解除安裝善解輸入法嗎？");
     b.push_item(
         WS_CHILD | WS_VISIBLE | SS_LEFT,
         12,
@@ -158,7 +158,7 @@ pub fn build_ask_keep_template() -> Vec<u32> {
         24,
         0xFFFF,
         ATOM_STATIC,
-        "開著的 App 如果還在用善解，要等那些 App 重新開啟之後，善解才會完全移除。",
+        "開著的 App 如果還在用善解輸入法，要等那些 App 重新開啟之後，善解輸入法才會完全移除。",
     );
     // 3-4: Two checkboxes (checked by default in WM_INITDIALOG)
     b.push_item(WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX, 12, 56, 236, 12, ID_KEEP_SETTINGS, ATOM_BUTTON, "保留設定");
@@ -360,7 +360,7 @@ mod tests {
         assert_eq!(words[9], 0, "no menu");
         assert_eq!(words[10], 0, "default dialog class");
         let (title, mut pos) = read_wstr(11);
-        assert_eq!(title, "善解");
+        assert_eq!(title, "善解輸入法");
         let pt = words[pos];
         assert_eq!(pt, 9);
         let (font, next_pos) = read_wstr(pos + 1);
