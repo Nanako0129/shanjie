@@ -1,12 +1,14 @@
 ﻿#Requires -Version 7
 <#
-Builds the Windows installer (windows/installer/shanjie.wxs) in two stages, so that a signing step can sit between them in the workflow
-that calls this script (ci.yml's windows-msi job; later the release workflow). The signing steps themselves are not in this script.
+Builds the Windows installer (windows/installer/shanjie.wxs and windows/setup) in three stages, so that signing steps can sit between them
+in the workflow that calls this script (ci.yml's windows-msi job and release.yml's 6-job SignPath pipeline). Signing steps themselves are not
+in this script.
 
   build-msi.ps1 binaries -Out <dir> [-Arch x64|arm64] [-Timing]
-      cargo builds shanjie-tip, shanjie-host and shanjie-settings with the release identity (`release-ids`; `-Timing` adds `timing`, for the marker check only,
-      never for a package) and shanjie-installer-ca, in <dir>\cargo (its own --target-dir; `--target aarch64-pc-windows-msvc` when `-Arch arm64`), then copies
-      the four files a package takes to <dir>\bin: shanjie_tip.dll, shanjie-host.exe, shanjie-settings.exe, installer-ca.dll. SHANJIE_BUILD_ID, when the caller sets it,
+      cargo builds shanjie-tip, shanjie-host, shanjie-settings, shanjie-maintain and shanjie-installer-ca with the release identity
+      (`release-ids`; `-Timing` adds `timing`, for the marker check only, never for a package) in <dir>\cargo (its own --target-dir;
+      `--target aarch64-pc-windows-msvc` when `-Arch arm64`), then copies the five PEs a package takes to <dir>\bin: shanjie_tip.dll,
+      shanjie-host.exe, shanjie-settings.exe, shanjie-maintain.exe, installer-ca.dll. SHANJIE_BUILD_ID, when the caller sets it,
       goes into the build hash.
       It also builds the evaluation CLI (shanjie-eval, native x64 host build in the repository's own target folder, where check-msi.ps1 finds the same binary) and with it
       <dir>\bin\lexicon-core.sjlx from data\lexicon (docs/spec/lexicon-binary.md §7): data, not a program, so nothing signs it.
@@ -19,17 +21,24 @@ that calls this script (ci.yml's windows-msi job; later the release workflow). T
       When -SkipValidation is not set, any ICE\d+ warning other than ICE61 fails the build. -Source and -SkipValidation (light -sval) are for the check's broken
       copies only (ci.yml), never for a package.
 
+  build-msi.ps1 setup -Msi <file.msi> -Out <file.exe> [-TestFail]
+      Builds shanjie-setup.exe (--features release-ids; `-TestFail` adds `test-fail`, for VM Variant-T rollback testing only and strictly
+      rejected by check-setup.ps1 and release.yml) with SHANJIE_EMBED_MSI pointing at -Msi, and writes the resulting executable to -Out
+      (e.g., bopomola-setup-<version>-x64.exe).
+
 Runs in PowerShell 7 on Windows with cargo, and WiX 3 under %WIX%.
 #>
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory, Position = 0)][ValidateSet('binaries', 'msi')][string]$Stage,
+    [Parameter(Mandatory, Position = 0)][ValidateSet('binaries', 'msi', 'setup')][string]$Stage,
     [Parameter(Mandatory)][string]$Out,
     [string]$Bin,
     [ValidateSet('x64', 'arm64')][string]$Arch = 'x64',
+    [string]$Msi,
     [ValidateSet('A', 'T')][string]$Variant = 'A',
     [string]$Source,
     [switch]$Timing,
+    [switch]$TestFail,
     [switch]$SkipValidation
 )
 Set-StrictMode -Version Latest
@@ -72,15 +81,21 @@ if ($Stage -eq 'binaries') {
     $outDir = [IO.Path]::GetFullPath($Out, (Get-Location).Path)
     $features = if ($Timing) { 'release-ids,timing' } else { 'release-ids' }
     Write-Host "SHANJIE_VERSION=$version SHANJIE_PRODUCT_NAME=$($env:SHANJIE_PRODUCT_NAME) SHANJIE_BUILD_ID=$($env:SHANJIE_BUILD_ID) arch=$Arch features=$features target-dir=$outDir\cargo"
-    # One cargo call: the features apply to shanjie-tip, shanjie-host and shanjie-settings (shanjie-installer-ca has none and always uses the release identity's table).
+    # One cargo call: release-ids applies to shanjie-tip, shanjie-host, shanjie-settings and shanjie-maintain (shanjie-installer-ca always uses the release identity's table).
     $cargoArgs = @('build', '--release', '--locked', '--target-dir', "$outDir\cargo")
     if ($Arch -eq 'arm64') { $cargoArgs += @('--target', 'aarch64-pc-windows-msvc') }
-    $cargoArgs += @('-p', 'shanjie-tip', '-p', 'shanjie-host', '-p', 'shanjie-settings', '-p', 'shanjie-installer-ca', '--features', $features)
+    $cargoArgs += @('-p', 'shanjie-tip', '-p', 'shanjie-host', '-p', 'shanjie-settings', '-p', 'shanjie-maintain', '-p', 'shanjie-installer-ca', '--features', $features)
     Invoke-Checked 'cargo' $cargoArgs
     $binDir = Join-Path $outDir 'bin'
     New-Item -ItemType Directory -Force $binDir | Out-Null
     $release = if ($Arch -eq 'arm64') { Join-Path $outDir 'cargo\aarch64-pc-windows-msvc\release' } else { Join-Path $outDir 'cargo\release' }
-    foreach ($pair in @(@('shanjie_tip.dll', 'shanjie_tip.dll'), @('shanjie-host.exe', 'shanjie-host.exe'), @('shanjie-settings.exe', 'shanjie-settings.exe'), @('installer_ca.dll', 'installer-ca.dll'))) {
+    foreach ($pair in @(
+        @('shanjie_tip.dll', 'shanjie_tip.dll'),
+        @('shanjie-host.exe', 'shanjie-host.exe'),
+        @('shanjie-settings.exe', 'shanjie-settings.exe'),
+        @('shanjie-maintain.exe', 'shanjie-maintain.exe'),
+        @('installer_ca.dll', 'installer-ca.dll')
+    )) {
         Copy-Item -LiteralPath (Join-Path $release $pair[0]) -Destination (Join-Path $binDir $pair[1]) -Force
         '{0}  {1}' -f (Get-Sha256 (Join-Path $binDir $pair[1])), $pair[1]
     }
@@ -91,10 +106,49 @@ if ($Stage -eq 'binaries') {
     return
 }
 
+if ($Stage -eq 'setup') {
+    if (-not $Msi) { throw '-Msi is required for the setup stage' }
+    $msiPath = (Resolve-Path $Msi).Path
+    $msiItem = Get-Item -LiteralPath $msiPath
+    if ($msiItem.Length -le 0 -or $msiItem.Length -gt 268435456) {
+        throw "embedded MSI size $($msiItem.Length) is out of range (1..268435456)"
+    }
+    $magic = [byte[]]::new(8)
+    $fs = [IO.File]::OpenRead($msiPath)
+    try { $read = $fs.Read($magic, 0, 8) } finally { $fs.Dispose() }
+    $wantMagic = [byte[]]@(0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1)
+    if ($read -ne 8 -or ([BitConverter]::ToString($magic) -cne [BitConverter]::ToString($wantMagic))) {
+        throw "input MSI $msiPath does not begin with OLE2 magic D0-CF-11-E0-A1-B1-1A-E1"
+    }
+    $version = Get-ValidatedVersion
+    $setupOut = [IO.Path]::GetFullPath($Out, (Get-Location).Path)
+    New-Item -ItemType Directory -Force ([IO.Path]::GetDirectoryName($setupOut)) | Out-Null
+    $work = "$setupOut.work"
+    $cargoDir = Join-Path $work 'cargo'
+    New-Item -ItemType Directory -Force $cargoDir | Out-Null
+    $features = if ($TestFail) { 'release-ids,test-fail' } else { 'release-ids' }
+    Write-Host "SHANJIE_VERSION=$version SHANJIE_EMBED_MSI=$msiPath features=$features target-dir=$cargoDir"
+    $prevEmbed = $env:SHANJIE_EMBED_MSI
+    $env:SHANJIE_EMBED_MSI = $msiPath
+    try {
+        Invoke-Checked 'cargo' @('build', '--release', '--locked', '--target-dir', $cargoDir, '-p', 'shanjie-setup', '--features', $features)
+    } finally {
+        if ($null -eq $prevEmbed) {
+            Remove-Item Env:SHANJIE_EMBED_MSI -ErrorAction SilentlyContinue
+        } else {
+            $env:SHANJIE_EMBED_MSI = $prevEmbed
+        }
+    }
+    $built = Join-Path $cargoDir 'release\shanjie-setup.exe'
+    Copy-Item -LiteralPath $built -Destination $setupOut -Force
+    Write-Host ('{0}  {1}  (embedded MSI {2})' -f (Get-Sha256 $setupOut), [IO.Path]::GetFileName($setupOut), (Get-Sha256 $msiPath))
+    return
+}
+
 # ---- msi ----
 if (-not $Bin) { throw '-Bin is required for the msi stage' }
 $binDir = (Resolve-Path $Bin).Path
-foreach ($f in 'shanjie_tip.dll', 'shanjie-host.exe', 'shanjie-settings.exe', 'installer-ca.dll', 'lexicon-core.sjlx') {
+foreach ($f in 'shanjie_tip.dll', 'shanjie-host.exe', 'shanjie-settings.exe', 'shanjie-maintain.exe', 'installer-ca.dll', 'lexicon-core.sjlx') {
     if (-not (Test-Path -LiteralPath (Join-Path $binDir $f) -PathType Leaf)) { throw "missing $f in $binDir" }
 }
 if (-not $Source) { $Source = Join-Path $Repo 'windows\installer\shanjie.wxs' }
@@ -132,7 +186,7 @@ foreach ($line in $buildApp[($starts[0] + 1)..($end - 1)]) {
     $body.Add($line)
     if ($line.EndsWith('Details: data.md.')) {
         $body.Add('')
-        $body.Add('The Windows programs (shanjie_tip.dll, shanjie-host.exe, shanjie-settings.exe) and the installer''s installer-ca.dll statically link the Rust standard')
+        $body.Add('The Windows programs (shanjie_tip.dll, shanjie-host.exe, shanjie-settings.exe, shanjie-maintain.exe) and the installer''s installer-ca.dll statically link the Rust standard')
         $body.Add('library and the Rust crates windows, windows-core and windows-sys with the other windows-* crates they use, each under the')
         $body.Add('MIT license or the Apache License 2.0.')
     }
