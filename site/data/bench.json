@@ -3757,7 +3757,7 @@
      "top1": 73
     }
    },
-   "date": "2026-12-01",
+   "date": "2026-12-02",
    "holdout_chat": {
     "commit": "758ba49e386ad6ff082544c0c3506a23de6d3382",
     "n": 150,
@@ -3765,8 +3765,8 @@
     "top1": 135
    },
    "label": "v0.9.1+v1.0.0",
-   "load_avg_end": 1.12,
-   "load_avg_start": 1.01,
+   "load_avg_end": 1.47,
+   "load_avg_start": 1.67,
    "machine": "MacBookAir10,1",
    "macos": "27.0",
    "models": {
@@ -3783,22 +3783,22 @@
    "speed": {
     "formal": {
      "keys": 8336,
-     "load_ms": 1478.1,
-     "max_us": 11782.0,
-     "p95_us": 2977.0,
+     "load_ms": 1431.2,
+     "max_us": 11929.7,
+     "p95_us": 2964.1,
      "rounds": 3,
      "rows_match": "302/302",
-     "rss_mb": 495.171875
+     "rss_mb": 495.0
     },
     "keys": 8336,
-    "load_ms": 1625.6,
-    "max_us": 11719.8,
-    "p95_us": 2928.1,
-    "rerank_p50_ms": 18.273,
-    "rerank_p95_ms": 27.963,
+    "load_ms": 1432.7,
+    "max_us": 11485.7,
+    "p95_us": 2913.9,
+    "rerank_p50_ms": 18.242,
+    "rerank_p95_ms": 27.941,
     "rounds": 3,
     "rows_match": "302/302",
-    "rss_mb": 495.203125
+    "rss_mb": 495.140625
    },
    "version": "v0.9.1"
   },
@@ -3855,10 +3855,10 @@
      "top1": 73
     }
    },
-   "date": "2026-12-01",
+   "date": "2026-12-02",
    "holdout_chat": {
     "broken": 0,
-    "commit": "2b6055f40e8f2e1961d56a99e36dd8f34da2c278",
+    "commit": "851a365b0fb2d77920c129c02f80a238c5fa6f7d",
     "fixed": 0,
     "n": 150,
     "p": 1.0,
@@ -3866,8 +3866,8 @@
     "top1": 135
    },
    "label": "v0.9.1+v1.0.0",
-   "load_avg_end": 1.12,
-   "load_avg_start": 1.01,
+   "load_avg_end": 1.47,
+   "load_avg_start": 1.67,
    "machine": "MacBookAir10,1",
    "macos": "27.0",
    "models": {
@@ -3879,27 +3879,27 @@
     "trigram-chat.sjt3": "24ee8645817060508f12ec2731995244df00b913b305161f46e46527ea122275",
     "trigram.sjt3": "34305a2d749dcd7f8528250e03f24a8cb7f1042a940669a415374cdfbbc8d8eb"
    },
-   "ref": "2b6055f40e8f2e1961d56a99e36dd8f34da2c278",
-   "sha": "2b6055f40e8f2e1961d56a99e36dd8f34da2c278",
+   "ref": "851a365b0fb2d77920c129c02f80a238c5fa6f7d",
+   "sha": "851a365b0fb2d77920c129c02f80a238c5fa6f7d",
    "speed": {
     "formal": {
      "keys": 8336,
-     "load_ms": 1615.4,
-     "max_us": 11678.7,
-     "p95_us": 3691.4,
+     "load_ms": 1635.1,
+     "max_us": 76032.1,
+     "p95_us": 3701.7,
      "rounds": 3,
      "rows_match": "302/302",
-     "rss_mb": 371.234375
+     "rss_mb": 374.8125
     },
     "keys": 8336,
-    "load_ms": 1649.6,
-    "max_us": 16427.5,
-    "p95_us": 3654.0,
-    "rerank_p50_ms": 19.596,
-    "rerank_p95_ms": 25.044,
+    "load_ms": 1631.7,
+    "max_us": 11239.1,
+    "p95_us": 3664.9,
+    "rerank_p50_ms": 19.657,
+    "rerank_p95_ms": 25.005,
     "rounds": 3,
     "rows_match": "302/302",
-    "rss_mb": 373.734375
+    "rss_mb": 379.140625
    },
    "version": "v1.0.0",
    "vs": "v0.9.1",

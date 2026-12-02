@@ -43,7 +43,7 @@
    "trigram-chat.sjt3": "24ee8645817060508f12ec2731995244df00b913b305161f46e46527ea122275",
    "trigram.sjt3": "34305a2d749dcd7f8528250e03f24a8cb7f1042a940669a415374cdfbbc8d8eb"
   },
-  "sha": "2b6055f40e8f2e1961d56a99e36dd8f34da2c278",
+  "sha": "851a365b0fb2d77920c129c02f80a238c5fa6f7d",
   "user-reported": {
    "learn_broken": 0,
    "learn_fixed": 1,
@@ -80,13 +80,13 @@
   },
   "variants_sha256": "50cb44bd0f1fa33c48624bc0185d03d4e87e99107bc15971d638528bcf69cdb3"
  },
- "sha": "2b6055f40e8f2e1961d56a99e36dd8f34da2c278",
+ "sha": "851a365b0fb2d77920c129c02f80a238c5fa6f7d",
  "version": "v1.0.0",
  "wikitune_clean": {
   "n": 2181,
   "rows_sha256": "d576ea941242e04d718c3d5cf4711c43693588d1089461970293edcec9c5db92",
   "tag": "lm-formal+ctx+recur+pr+kn:880ee87c:θ1:β0.75+tl:ee109fb2+sep:4+acg+it+meme+beauty+tri:34305a2d+rd+rx:d96f1e8f+rm+rn+wb:eaee7468+t3c",
-  "top1": 1707,
-  "top1_sha256": "7d03109ef051e5e2bf66899833c3372ae315de7099bc743cc17de3d154a67ac9"
+  "top1": 1700,
+  "top1_sha256": "0f2819b88c4dd87ea98577bdb264fbad8a5d0cee40dea1904c74ab730a5020b2"
  }
 }
