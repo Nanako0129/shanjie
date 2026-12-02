@@ -60,10 +60,33 @@ pub fn may_get_diag(app_container: bool, restricted: bool, elevated: bool, integ
     !app_container && !restricted && !elevated && integrity == MEDIUM_RID && image_is_settings
 }
 
-/// Self-contained authorization gate for `T_CLEAR_LEARNING` (WIN-W1 §1.2):
+/// Self-contained authorization gate for `T_CLEAR_LEARNING` (WIN-W1 §1.2, WIN-W4 §1.2, F3):
 /// allows ONLY `!app_container && !restricted && integrity >= MEDIUM_RID`.
 pub fn may_clear_learning(app_container: bool, restricted: bool, integrity: u32) -> bool {
     !app_container && !restricted && integrity >= MEDIUM_RID
+}
+
+/// Allowed modifier bits from a TSF client (WIN-W4 §1.2, F2): `MOD_SHIFT (1) | MOD_CONTROL (2) | MOD_CAPS (16)`.
+/// Strips `MOD_OPTION (4)`, `MOD_COMMAND (8)` and all unknown bits so no client can forge `MOD_COMMAND+Backspace`
+/// to bypass `set_learning(0)` and call `forget_entry()`.
+pub const ALLOWED_MODIFIERS: u32 = (1 << 0) | (1 << 1) | (1 << 4);
+
+pub fn sanitize_modifiers(modifiers: u32) -> u32 {
+    modifiers & ALLOWED_MODIFIERS
+}
+
+/// Per-key learning write authorization (WIN-W4 §1.2, F3, F7):
+/// strictly plain Medium desktop client (`integrity == MEDIUM_RID && !app_container && !restricted && !elevated`).
+/// Client-supplied `allow_learning` may only narrow this to `false`, never widen it.
+pub fn may_learn_write(app_container: bool, restricted: bool, elevated: bool, integrity: u32) -> bool {
+    integrity == MEDIUM_RID && !app_container && !restricted && !elevated
+}
+
+/// Per-key learning read authorization (WIN-W4 §1.2, F6):
+/// Medium or higher, non-AppContainer, non-restricted (`integrity >= MEDIUM_RID && !app_container && !restricted`).
+/// Low / AppContainer / Restricted receive `set_learning_read(0)` to prevent candidate-list side-channel probing.
+pub fn may_learn_read(app_container: bool, restricted: bool, integrity: u32) -> bool {
+    integrity >= MEDIUM_RID && !app_container && !restricted
 }
 
 fn fold_ascii(c: u16) -> u16 {
@@ -146,5 +169,39 @@ mod tests {
         assert!(!may_clear_learning(false, true, MEDIUM_RID), "restricted token refused");
         assert!(!may_clear_learning(false, false, LOW_RID), "Low integrity refused");
         assert!(!may_clear_learning(false, false, 0), "Untrusted integrity refused");
+    }
+
+    #[test]
+    fn modifier_allowlist_strips_command_option_and_unknown_bits() {
+        const MOD_SHIFT: u32 = 1 << 0;
+        const MOD_CONTROL: u32 = 1 << 1;
+        const MOD_OPTION: u32 = 1 << 2;
+        const MOD_COMMAND: u32 = 1 << 3;
+        const MOD_CAPS: u32 = 1 << 4;
+        assert_eq!(sanitize_modifiers(MOD_SHIFT | MOD_CONTROL | MOD_CAPS), MOD_SHIFT | MOD_CONTROL | MOD_CAPS);
+        assert_eq!(sanitize_modifiers(MOD_COMMAND), 0, "MOD_COMMAND must be stripped");
+        assert_eq!(sanitize_modifiers(MOD_OPTION), 0, "MOD_OPTION must be stripped");
+        assert_eq!(sanitize_modifiers(u32::MAX), MOD_SHIFT | MOD_CONTROL | MOD_CAPS, "only allowlisted bits survive");
+    }
+
+    #[test]
+    fn learn_write_and_read_auth_follow_token_hierarchy() {
+        const LOW_RID: u32 = 0x1000;
+        const HIGH_RID: u32 = 0x3000;
+        // Plain Medium: read + write.
+        assert!(may_learn_write(false, false, false, MEDIUM_RID));
+        assert!(may_learn_read(false, false, MEDIUM_RID));
+        // Elevated / High: read only, NO write (F7).
+        assert!(!may_learn_write(false, false, true, MEDIUM_RID), "elevated Medium write refused");
+        assert!(!may_learn_write(false, false, true, HIGH_RID), "elevated High write refused");
+        assert!(!may_learn_write(false, false, false, HIGH_RID), "High IL write refused");
+        assert!(may_learn_read(false, false, HIGH_RID), "High IL may read");
+        // Low / AppContainer / Restricted: neither read nor write (F2, F3, F6).
+        assert!(!may_learn_write(false, false, false, LOW_RID));
+        assert!(!may_learn_read(false, false, LOW_RID));
+        assert!(!may_learn_write(true, false, false, MEDIUM_RID));
+        assert!(!may_learn_read(true, false, MEDIUM_RID));
+        assert!(!may_learn_write(false, true, false, MEDIUM_RID));
+        assert!(!may_learn_read(false, true, MEDIUM_RID));
     }
 }

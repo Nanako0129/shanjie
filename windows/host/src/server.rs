@@ -8,11 +8,12 @@
 //! - `T_GET_DIAG` allows ONLY `!app_container && !restricted && !elevated && integrity == MEDIUM_RID`
 //!   and verified `pid` image == `<install_dir>\shanjie-settings.exe`; all others disconnect silently.
 //! - `T_CLEAR_LEARNING` allows ONLY `!app_container && !restricted && integrity >= MEDIUM_RID`; all
-//!   others disconnect silently (W1 returns `Cleared { ok: false }`).
+//!   others disconnect silently (W4 calls `engine::clear_learning()` and returns `Cleared { ok }`).
 
 use crate::diag;
-use crate::engine::{self, Answer, Owner};
+use crate::engine::{self, Answer, LearnAuth, Owner};
 use crate::guard;
+use crate::learn_lock::{self, LockOutcome};
 use crate::pipeio::{self, Pipe};
 use crate::profile::{self, AppIdentity, ClientPolicy};
 use crate::settings_reg;
@@ -174,7 +175,18 @@ pub fn run(launch: Launch) -> ! {
     // Acquire the process's sole `ShanjieShared` before installing `e` (held exclusively by the watcher thread).
     // SAFETY: `e` is live and not yet shared with any other thread.
     let shared = unsafe { engine::share(e) };
-    engine::install_with_settings(e, &initial.settings);
+    // WIN-W4 §1.1 (F9, F12): acquire cross-session `host.lock` and open learning AFTER `WerAddExcludedApplication`
+    // and `warmed_with_settings`, BEFORE `install_with_learning`. Any lock contention or open failure keeps
+    // the host running in memory-only mode with `learning_unavailable = true`.
+    let (_host_lock, learning_dir) = match learn_lock::acquire_default() {
+        LockOutcome::Acquired { lock, learning_dir } => {
+            // SAFETY: `e` is warmed and not yet exposed to any client thread.
+            let opened = unsafe { engine::open_learning_raw(e, &learning_dir) };
+            (Some(lock), opened)
+        }
+        LockOutcome::AlreadyHeld | LockOutcome::Failed => (None, None),
+    };
+    engine::install_with_learning(e, &initial.settings, learning_dir);
     timing::record(timing::EV_LOAD, t0, t1);
     crate::update_sched::spawn(dir.clone());
     settings_reg::spawn_watcher(dir, shared, initial.settings);
@@ -405,12 +417,18 @@ fn serve(p: &Pipe, conn: u64, sctx: &ServerCtx) {
     if !send(p, seq, &ServerMsg::Welcome { build_hash: proto::BUILD_HASH, config: engine::client_config() }) {
         return;
     }
+    // F2/F3/F6/F7: derive per-connection base learning read/write authority strictly from verified client token;
+    // `ClientMsg::Key.allow_learning` (and `g.ctx_allow_learning` for `Pick`/`Page`) may only narrow write authority, never widen it.
+    let may_learn_write = startup::may_learn_write(client.app_container, client.restricted, client.elevated, client.integrity);
+    let may_learn_read = startup::may_learn_read(client.app_container, client.restricted, client.integrity);
     loop {
         let Ok(f) = p.read_frame(None) else { return };
         let t0 = timing::now_us();
         match session.accept(&f) {
-            Accept::Msg(seq, ClientMsg::Key { ctx, key, mut left_context, .. }) => {
-                let m = match engine::key_with_context(Owner { conn, ctx }, key, policy, &left_context) {
+            Accept::Msg(seq, ClientMsg::Key { ctx, key, allow_learning, mut left_context }) => {
+                let auth = LearnAuth { write: may_learn_write && allow_learning, read: may_learn_read };
+                let sanitized = proto::Key { modifiers: startup::sanitize_modifiers(key.modifiers), ..key };
+                let m = match engine::key_with_context_and_auth(Owner { conn, ctx }, sanitized, policy, &left_context, auth) {
                     Answer::Out(o) => ServerMsg::Out(o),
                     Answer::Busy => ServerMsg::Busy,
                     Answer::NotReady => ServerMsg::NotReady,
@@ -434,7 +452,8 @@ fn serve(p: &Pipe, conn: u64, sctx: &ServerCtx) {
                 }
             }
             Accept::Msg(seq, ClientMsg::Pick { ctx, index }) => {
-                let m = match engine::pick(Owner { conn, ctx }, index) {
+                let auth = LearnAuth { write: may_learn_write, read: may_learn_read };
+                let m = match engine::pick_with_auth(Owner { conn, ctx }, index, auth) {
                     Answer::Out(o) => ServerMsg::Out(o),
                     Answer::Busy => ServerMsg::Busy,
                     Answer::NotReady => ServerMsg::NotReady,
@@ -445,7 +464,8 @@ fn serve(p: &Pipe, conn: u64, sctx: &ServerCtx) {
                 timing::record(timing::EV_KEY, t0, timing::now_us());
             }
             Accept::Msg(seq, ClientMsg::Page { ctx, delta }) => {
-                let m = match engine::page(Owner { conn, ctx }, delta) {
+                let auth = LearnAuth { write: may_learn_write, read: may_learn_read };
+                let m = match engine::page_with_auth(Owner { conn, ctx }, delta, auth) {
                     Answer::Out(o) => ServerMsg::Out(o),
                     Answer::Busy => ServerMsg::Busy,
                     Answer::NotReady => ServerMsg::NotReady,
@@ -473,12 +493,13 @@ fn serve(p: &Pipe, conn: u64, sctx: &ServerCtx) {
                 }
             }
             Accept::Msg(seq, ClientMsg::ClearLearning) => {
-                // Self-contained authorization gate (WIN-W1 §1.2): only !app_container && !restricted && integrity >= MEDIUM_RID.
+                // Self-contained authorization gate (WIN-W1 §1.2, WIN-W4 §1.2, F3):
+                // only !app_container && !restricted && integrity >= MEDIUM_RID.
                 if !startup::may_clear_learning(client.app_container, client.restricted, client.integrity) {
                     return;
                 }
-                // W1 stub; W4 connects real learning clear.
-                if !send(p, seq, &ServerMsg::Cleared { ok: false }) {
+                let ok = engine::clear_learning();
+                if !send(p, seq, &ServerMsg::Cleared { ok }) {
                     return;
                 }
             }

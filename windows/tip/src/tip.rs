@@ -309,7 +309,7 @@ impl poll::Port for PollSession<'_> {
                 .comp
                 .borrow()
                 .as_ref()
-                .and_then(|c| cand::capture(self.ec, &c.ctx, &c.composition, out, &cfg, self.t_out.get()))
+                .and_then(|c| cand::capture(self.ec, &c.ctx, &c.composition, out, &cfg, self.t_out.get(), false))
         };
         let action = poll::row_action_for(out, show);
         self.svc.schedule_poll_action(self.expected_ui_gen, action);
@@ -450,7 +450,10 @@ impl Default for Outcome {
 }
 
 #[cfg(windows)]
-fn capture_action(ec: u32, ctx: &ITfContext, comp_slot: &CompSlot, out: &Out, t_out: u64) -> RowAction<cand::Show> {
+fn capture_action(ec: u32, ctx: &ITfContext, comp_slot: &CompSlot, out: &Out, t_out: u64, suppress_cand: bool) -> RowAction<cand::Show> {
+    if suppress_cand {
+        return RowAction::Hide;
+    }
     let cfg = client::config().unwrap_or_default();
     let show = if out.candidates.is_empty() {
         None
@@ -458,7 +461,7 @@ fn capture_action(ec: u32, ctx: &ITfContext, comp_slot: &CompSlot, out: &Out, t_
         comp_slot
             .borrow()
             .as_ref()
-            .and_then(|c| cand::capture(ec, ctx, &c.composition, out, &cfg, t_out))
+            .and_then(|c| cand::capture(ec, ctx, &c.composition, out, &cfg, t_out, false))
     };
     poll::row_action_for(out, show)
 }
@@ -918,7 +921,18 @@ impl TextService_Impl {
         // Step 2: everything happens inside the edit session. If the app refuses the synchronous request nothing is sent to the host.
         let granted = doc::request(&ctx, tid, doc::SYNC_WRITE, move |ec| {
             let svc = svc.get();
+            let comp_range = svc.comp.borrow().as_ref().and_then(|c| {
+                if c.ctx.as_raw() != ctx2.as_raw() {
+                    return None;
+                }
+                // SAFETY: live composition verified to belong to `ctx2` in `ec`.
+                unsafe { c.composition.GetRange().ok() }
+            });
             let composing = svc.comp.borrow().is_some();
+            // WIN-W4 §1.3 (F8): sample `GUID_PROP_INPUTSCOPE` & Win32 Edit/RichEdit `ES_PASSWORD` before every `ClientMsg::Key` inside the sync edit session.
+            // SAFETY: `ec` is the active edit session cookie for `ctx2`.
+            let privacy = unsafe { crate::privacy_gate::sample_context(ec, &ctx2, comp_range.as_ref()) };
+            let allow_learning = svc.active.get() && privacy.allow_learning;
             // WIN-W5 §1.1, §1.2: read left context ONLY at composition start on a character key (no mod or Shift),
             // when active (not TF_TMAE_SECUREMODE), token-allowed, and not a privacy-blocked / unknown app.
             let left_context = if svc.active.get()
@@ -934,7 +948,7 @@ impl TextService_Impl {
             } else {
                 Vec::new()
             };
-            let reply = client::key(me, k, composing, left_context);
+            let reply = client::key(me, k, composing, allow_learning, left_context);
             // Event 66 starts when the answer is in hand.
             let t_out = timing::now_us();
             let out = match reply {
@@ -974,7 +988,7 @@ impl TextService_Impl {
                     // The text rectangle can only be read inside this session; the window itself is touched after it (docs/spec/windows-tip.md §3.15).
                     let page_keys_open = keys::page_keys_open(&out);
                     let sel_open = out.candidate_selected >= 0;
-                    let action = capture_action(ec, &ctx2, &svc.comp, &out, t_out);
+                    let action = capture_action(ec, &ctx2, &svc.comp, &out, t_out, privacy.suppress_cand);
                     o2.set(Outcome { ran: true, eaten: out.handled, page_keys_open, sel_open, action, pending: out.pending, pred_pending: out.pred_pending, keep_ui: false, t_out });
                 }
                 Err(_) => {
@@ -1066,12 +1080,20 @@ impl TextService_Impl {
                     if !svc.comp.borrow().as_ref().is_some_and(|c| c.ctx.as_raw() == ctx2.as_raw()) {
                         return Ok(());
                     }
+                    let comp_range = svc.comp.borrow().as_ref().and_then(|c| {
+                        // SAFETY: live composition verified above to belong to `ctx2` in `ec`.
+                        unsafe { c.composition.GetRange().ok() }
+                    });
+                    // WIN-W4 §1.3 (F8): sample `GUID_PROP_INPUTSCOPE` & Win32 Edit/RichEdit `ES_PASSWORD` inside the sync edit session.
+                    // SAFETY: `ec` is the active edit session cookie for `ctx2`.
+                    let privacy = unsafe { crate::privacy_gate::sample_context(ec, &ctx2, comp_range.as_ref()) };
                     let reply = match action {
                         cand::CandAction::Pick(index) => client::pick(me, index),
                         cand::CandAction::Page(delta) => client::page(me, delta),
                         cand::CandAction::Expand { vertical } => {
                             let kind = if vertical { 13 /* TAB */ } else { 10 /* DOWN */ };
-                            client::key(me, Key { kind, ch: 0, modifiers: 0 }, true, Vec::new())
+                            let allow_learning = svc.active.get() && privacy.allow_learning;
+                            client::key(me, Key { kind, ch: 0, modifiers: 0 }, true, allow_learning, Vec::new())
                         }
                         cand::CandAction::Settings => return Ok(()),
                     };
@@ -1127,7 +1149,7 @@ impl TextService_Impl {
                             }
                             let page_keys_open = keys::page_keys_open(&out);
                             let sel_open = out.candidate_selected >= 0;
-                            let action = capture_action(ec, &ctx2, &svc.comp, &out, t_out);
+                            let action = capture_action(ec, &ctx2, &svc.comp, &out, t_out, privacy.suppress_cand);
                             o2.set(Outcome { ran: true, eaten: out.handled, page_keys_open, sel_open, action, pending: out.pending, pred_pending: out.pred_pending, keep_ui: false, t_out });
                         }
                         Err(_) => {

@@ -186,3 +186,79 @@ fn r2_left_context_and_app_id_never_leak_to_stdout_stderr_or_debug_output() {
     assert!(contains(&dbg, RAN), "left_context/app_id child really ran");
     assert!(!contains(&dbg, MARKER), "marker in left_context/app_id leaked to OutputDebugString");
 }
+
+/// WIN-W4 §3.1 / F12: learning open, write, private-field (IS_PRIVATE / allow_learning=false),
+/// and clear emit zero paths or typed text to stdout, stderr, or debugger output.
+const LEARN_DIR_MARKER: &str = "R2LEARNDIR8C2E";
+
+#[test]
+fn child_learning_r2_flow() {
+    if !is_child("child_learning_r2_flow") {
+        return;
+    }
+    use crate::engine::{self, LearnAuth, Owner};
+    use crate::learn_lock::{self, LockOutcome};
+    use crate::testkit::{chr, kind, parse_keys, repo_root, ENTER, SPACE};
+    use shanjie_win_proto::settings::Settings;
+
+    debug_string(RAN);
+    let base = std::env::temp_dir().join(format!("shanjie-{LEARN_DIR_MARKER}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+
+    let (lock, learning_dir) = match learn_lock::acquire_in_base(&base, LEARN_DIR_MARKER) {
+        LockOutcome::Acquired { lock, learning_dir } => (lock, learning_dir),
+        _ => panic!("acquire_in_base failed"),
+    };
+    let mut s = Settings::default();
+    s.key_scheme = 0;
+    s.rerank = false;
+    s.prediction = false;
+    let e = engine::load_with_settings(repo_root(), &s).unwrap();
+    // SAFETY: unexposed engine.
+    let cdir = unsafe { engine::open_learning_raw(e, &learning_dir) }.unwrap();
+    engine::install_with_learning(e, &s, Some(cdir));
+
+    let owner = Owner { conn: 777, ctx: 1 };
+    // 1. Learning write (normal field).
+    let auth_write = LearnAuth { write: true, read: true };
+    for k in parse_keys("q / 6 c j i 3") {
+        let _ = engine::key_with_auth(owner, k, auth_write);
+    }
+    let _ = engine::key_with_auth(owner, kind(SPACE), auth_write);
+    let _ = engine::key_with_auth(owner, chr('2'), auth_write);
+    let _ = engine::key_with_auth(owner, kind(ENTER), auth_write);
+
+    // 2. IS_PRIVATE / allow_learning = false commit (must not write or log).
+    let auth_priv = LearnAuth { write: false, read: true };
+    for k in parse_keys("s u 3 c l 3") {
+        let _ = engine::key_with_auth(owner, k, auth_priv);
+    }
+    let _ = engine::key_with_auth(owner, kind(SPACE), auth_priv);
+    let _ = engine::key_with_auth(owner, chr('2'), auth_priv);
+    let _ = engine::key_with_auth(owner, kind(ENTER), auth_priv);
+
+    // 3. Learning clear.
+    assert!(engine::clear_learning());
+    engine::release(owner);
+
+    // Release LearnStore dir handle before cleaning up temp dir.
+    let e2 = engine::load_with_settings(repo_root(), &s).unwrap();
+    engine::install_with_settings(e2, &s);
+    drop(lock);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn r2_learning_write_private_and_clear_emit_nothing() {
+    let (ok, out, err) = run_child("child_learning_r2_flow");
+    assert!(ok && out.contains("1 passed"), "learning R2 child failed");
+    assert!(!out.contains(LEARN_DIR_MARKER) && !err.contains(LEARN_DIR_MARKER), "learning dir path leaked to stdout/stderr");
+    assert!(!out.contains("learning.tsv") && !err.contains("learning.tsv"), "learning filename leaked to stdout/stderr");
+
+    let (exit, dbg) = run_under_debugger("child_learning_r2_flow");
+    assert!(exit == 0, "learning R2 child failed under debugger");
+    assert!(contains(&dbg, RAN), "learning R2 child actually ran under debugger");
+    assert!(!contains(&dbg, LEARN_DIR_MARKER), "learning dir path leaked to debug output");
+    assert!(!contains(&dbg, "learning.tsv"), "learning filename leaked to debug output");
+}

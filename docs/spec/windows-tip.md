@@ -27,7 +27,8 @@
 - 組字中按空白鍵或 ↓ 開出候選窗，支援直排 1×9、直排 3×9 展開（習慣 1 預設啟用 `set_vertical_expand(1)`，Tab／→ 展開）、橫排 1×9 與橫排 5×9 展開（依 HKCU `CandidateVertical` 熱切換），含底部列（▲▼／◀▶ 翻頁鈕送 `T_PAGE`、展開鈕、與 `ITfFnConfigure::Show` 共用同一權杖白名單與 2 秒節流之設定齒輪鈕）、右側捲動點、滑鼠點選（`T_PICK`）與滾輪翻頁（`T_PAGE`），並實作 `ITfCandidateListUIElement`（UILess 模式）與組字目前詞段／英文 run 反白底色標示（§3.10、§3.15）。
 - 有設定程式（`shanjie-settings.exe`，6 頁原生 Win32 ComCtl v6，§7），由 MSI 於每機開始功能表建立唯一一份捷徑（`%ProgramData%\Microsoft\Windows\Start Menu\Programs\善解輸入法設定.lnk`，§6.2），並實作 `ITfFnConfigure::Show` 供標準 TSF COM 呼叫端或候選窗設定齒輪鈕啟動（Windows 11 現代「設定」`SettingsHandlers_Language.dll` 實測寫死微軟內建輸入法 CLSID、不查詢第三方 `IID_ITfFnConfigure`，見 §3.5 與 §7）；常駐程序監視 HKCU 熱重載，其中 `KeyScheme`（預設 1 微軟注音，0 改回 Mac 版規則）、`Layout`（0 標準／1 倚天，預設 0）、`PunctLayout`（0 蘋果／1 小麥，預設 0）、`HalfPunct`＋`HalfPunctMask`（27 位元半形標點自訂）、`FuzzyFlags`（6 位元模糊輸入）、`Tone3Sandhi`（變調與口語讀音）、`Abbreviation`（可省略韻母）、`Prediction`、`CandidateVertical`、`DemoteSensitive`、`Rerank`、`RerankLevel`、`ProfileMode`（0 自動／1 聊天／2 書面，預設 0）、`AppProfiles`（各 App 覆寫表，上限 256 筆）、`Packs`（遮罩 `0x1F`，預設 `29`＝ACG｜IT｜迷因｜美妝，經典台詞預設關）與 `BrowserFirstSyllable` 等客戶端設定均於冷啟動與熱重載即時生效；其餘欄位先保存於 HKCU 供後續階段啟用。中英切換不做（§3.14）。
 - 有安裝程式：一份每台機器安裝的 MSI，裝正式版身分（含 `shanjie-settings.exe` 與唯一一份每機開始功能表捷徑），和開發版身分可以並存（§6）。真的 MSI 在測試 VM 驗收過大部分的路（§6 寫「真的 MSI」「測試 VM」的那些）；標「推論」與「待驗收」的還沒在真的 MSI 上量過。
-- 沒有學習檔、自動更新與簽章（§3.14）。
+- 有選字記憶（學習檔，§2.5、§3.5、§5、§6.7–§6.8、§7）：常駐程序以跨工作階段獨占鎖 `host.lock` 保護 `%LOCALAPPDATA%\<IDS.timing_dir>\learning` 並在熱切換後自動續接、依權杖權威分級讀寫並白名單過濾修飾鍵（`T_PICK`／`T_PAGE` 亦依組字當下的 `ctx_allow_learning` 嚴格防呆）；TSF DLL 每鍵以 `ITfContext::GetAppProperty(&GUID_PROP_INPUTSCOPE)` 取樣 10 個敏感 `InputScope` 碼（5 個密碼／PIN、5 個帳號／私密），加上唯讀 Win32 Edit/RichEdit `ES_PASSWORD` 樣式檢查與 10 個密碼管理器名單；設定程式「選字記憶」頁提供線上與加鎖離線清除；MSI 解除安裝提供「保留設定」與「保留選字記憶」雙勾及零提權 `DeleteMemory` 自訂動作。
+- 沒有簽章（§3.14；自動更新與簽章發版流程另見 §7 與 `.github/workflows/release.yml`）。
 
 ## 2. 核心在 Windows
 
@@ -118,7 +119,6 @@ Linux `debug` job 在既有步驟之後加三步：
 
 ### 2.10 已知限制
 
-- `windows/host` 尚未接線開啟核心的 Windows 學習檔（核心實作已完成，見 §2.5）。
 - Windows 上的每鍵 p95 斷言沒有在 CI 驗證（§2.9 第 4 步）。
 - 對映中的 n-gram 模型與伴生表（`.sjlm`、`classes.sjc`、`kn.sjkn`、`trigram*.sjt3`）不能被就地改寫（§2.2）；Windows 另外擋住刪除與 rename 覆蓋，更新這些模型檔要在引擎釋放之後。
 
@@ -158,8 +158,8 @@ Linux `debug` job 在既有步驟之後加三步：
 
 - 引擎只在常駐程序裡、只有一個（§5）。DLL 不載入任何模型。
 - 常駐程序先建好 pipe 再載模型（§5.2）。啟動時依 HKCU 的 `Layout`（0 標準／1 倚天）以 `shanjie_engine_new_packs` 建初始引擎並載入全部模型，接著呼叫 `shanjie_engine_share` 抽出共用只讀資產 handle（`ShanjieShared`，由單一設定監視執行緒持有）；日後詞包或鍵盤排列熱重載時在鎖外以 `shanjie_engine_new_shared(<shared>, layout, <data>\packs, packs & 0x1F)` 重建引擎，不必重複載入模型檔。目前引擎設定邊界：
-  1. **已接入冷啟動與熱生效**：`Layout`（0 標準／1 倚天，預設 0，透過 `ShanjieShared` 背景重建與空閒切換）、`set_key_scheme`（`KeyScheme`，0 或 1，預設 1）、`set_demote`（`DemoteSensitive`，預設 1）、`set_rerank`（`Rerank`，預設 1）、`set_rerank_level`（`RerankLevel`，0..=2，預設 1）、`set_profile`（依 `ProfileMode` 0 自動／1 聊天／2 書面與 `AppProfiles` 覆寫表解析，§5.5 第 5 點；預設 `0` 自動）、`set_left_context`（依 §5.5 第 5 點於組字起點從未受阻的非敏感純 Medium-IL 客戶端帶入最多 64 純量值前文，組字結束／接手／錯誤或受阻客戶端清成 `NULL`）、`set_prediction`（`Prediction`，0 或 1，預設 1）並固定啟用非同步預測 `set_pred_async(1)`、`set_candidate_vertical`（`CandidateVertical`，0 橫排／1 直排，預設 1）並固定啟用直排三欄展開 `set_vertical_expand(1)`、`set_fuzzy`（`FuzzyFlags` 6 位元 `0..=63`，預設 0）、`set_tone3`（`Tone3Sandhi`，預設 1）、`set_abbreviation`（`Abbreviation`，預設 0）、`set_punct_layout`（`PunctLayout`，0 蘋果／1 小麥，預設 0）、`set_half_punct`（`HalfPunct` 為 1 時送 `HalfPunctMask & 0x07FFFFFF`，否則 `0`）、完整五詞包遮罩 `packs & 0x1F`（`SHANJIE_PACK_ACG` (`1`)、`SHANJIE_PACK_QUOTES` (`2`)、`SHANJIE_PACK_IT` (`4`)、`SHANJIE_PACK_MEME` (`8`)、`SHANJIE_PACK_BEAUTY` (`16`)；預設遮罩 `29` = `1|4|8|16`，動漫、資訊、迷因與美妝預設開，經典台詞預設關，與 Mac 一致）；
-  2. **先存於 HKCU、於引擎暫時固定**：`set_english(0)`、`set_learning(0)`、`shanjie_engine_set_punctuation`（寫入 Windows 內建公開標點候選表，見下）、`learning_open`。各 setter 回傳的快照立刻釋放。
+  1. **已接入冷啟動與熱生效**：`Layout`（0 標準／1 倚天，預設 0，透過 `ShanjieShared` 背景重建與空閒切換）、`set_key_scheme`（`KeyScheme`，0 或 1，預設 1）、`set_demote`（`DemoteSensitive`，預設 1）、`set_rerank`（`Rerank`，預設 1）、`set_rerank_level`（`RerankLevel`，0..=2，預設 1）、`set_profile`（依 `ProfileMode` 0 自動／1 聊天／2 書面與 `AppProfiles` 覆寫表解析，§5.5 第 5 點；預設 `0` 自動）、`set_left_context`（依 §5.5 第 5 點於組字起點從未受阻的非敏感純 Medium-IL 客戶端帶入最多 64 純量值前文，組字結束／接手／錯誤或受阻客戶端清成 `NULL`）、`set_prediction`（`Prediction`，0 或 1，預設 1）並固定啟用非同步預測 `set_pred_async(1)`、`set_candidate_vertical`（`CandidateVertical`，0 橫排／1 直排，預設 1）並固定啟用直排三欄展開 `set_vertical_expand(1)`、`set_fuzzy`（`FuzzyFlags` 6 位元 `0..=63`，預設 0）、`set_tone3`（`Tone3Sandhi`，預設 1）、`set_abbreviation`（`Abbreviation`，預設 0）、`set_punct_layout`（`PunctLayout`，0 蘋果／1 小麥，預設 0）、`set_half_punct`（`HalfPunct` 為 1 時送 `HalfPunctMask & 0x07FFFFFF`，否則 `0`）、完整五詞包遮罩 `packs & 0x1F`（`SHANJIE_PACK_ACG` (`1`)、`SHANJIE_PACK_QUOTES` (`2`)、`SHANJIE_PACK_IT` (`4`)、`SHANJIE_PACK_MEME` (`8`)、`SHANJIE_PACK_BEAUTY` (`16`)；預設遮罩 `29` = `1|4|8|16`，動漫、資訊、迷因與美妝預設開，經典台詞預設關，與 Mac 一致），以及選字記憶（`learning_open`、`set_learning`、`set_learning_read`、`learning_clear`、`learning_status`，詞包或鍵盤排列重建後自動續接同一個學習目錄，見 §2.5、§5.2、§5.5）；
+  2. **先存於 HKCU、於引擎暫時固定**：`set_english(0)`、`shanjie_engine_set_punctuation`（寫入 Windows 內建公開標點候選表，見下）。各 setter 回傳的快照立刻釋放。
 - **內建標點候選表**：常駐程序在 `engine::load_with_settings` 與 `engine::rebuild_from_shared` 初始化新引擎時，皆以 `shanjie_engine_set_punctuation` 寫入內建公開標點表（`WINDOWS_PUNCT_TABLE_CSTR`，UTF-8 以 `\n` 分行、`\t` 分欄；回傳非 `0` 視為載入／重建失敗，依 R2 不記內容）。Mac 殼在啟動時讀本機 macOS 私有框架的標點檔，Windows 沒有該系統檔，因此由常駐程序改以純公開表供應擴充候補：完整保留核心 `DEFAULT_PUNCT`（`docs/spec/keys-and-composition.md` §8.3）全部 10 列（`，`、`。`、`：`、`「`、`」`、`、`、`『`、`』`、`‘`、`“`），並僅從 MIT 授權的小麥注音詞庫 `data/lexicon/mcbpmf-data.txt`（`_punctuation__` 的 `…`、`—`）擴充 `。`（附加 `……` U+2026 U+2026、`⋯⋯` U+22EF U+22EF）、`、`（附加 `——` U+2014 U+2014），以及新增 `～`（`——` U+2014 U+2014），共 11 列、零蘋果資料。核心預設表 `DEFAULT_PUNCT` 與 `set_punct_layout` 不變。
 - **按鍵習慣、鍵盤排列與設定熱重載**：設定存在 `HKCU\<這個建置的設定機碼>`（開發版 `Software\shanjie-dev`、正式版 `Software\Shanjie`，路徑取自名稱表 `ids.rs`，§6.1）。常駐程序啟動時以防 symlink 方式讀入一次（§5.2），`engine::load_with_settings` 本身不讀登錄，所以測試不受跑測試那台機器的登錄影響。背景監視執行緒偵測 HKCU 變更後即時套用：
   - 只需 setter 的欄位直接更新目前引擎 `g.eng` 與待換引擎 `pending_eng`（若正排隊），並在 `pending_eng` 換入 `g.eng` 前重新套用最新非重建 `Settings`，確保切換後不遺失設定。
@@ -182,7 +182,22 @@ Linux `debug` job 在既有步驟之後加三步：
 - 實作的 sink 與用途：`OnTestKeyDown`／`OnKeyDown`（`OnKeyUp`、`OnTestKeyUp`、`OnPreservedKey` 一律不吃）、`OnCompositionTerminated`、`ITfThreadMgrEventSink::OnSetFocus`（換文件時結束組字，非組字且啟用中時經 `T_GET_CONFIG` 同步設定）、`ITfThreadFocusSink::OnSetThreadFocus`（非組字且啟用中時經 `T_GET_CONFIG` 同步設定）、`ITfThreadFocusSink::OnKillThreadFocus`（換到別的執行緒時結束組字）。
 - **設定入口**（`ITfFunctionProvider` + `ITfFnConfigure::Show`，包在 `guard::com`）：標準 TSF COM 呼叫端（或 Windows 10 傳統介面）呼叫 `Show` 時，DLL 先檢查目前程序權杖（必須非工作階段 0、非 SYSTEM／服務帳號、非 AppContainer、非提升權限、非受限權杖、完整性剛好是 Medium，否則回 `E_ACCESSDENIED`），套用每程序 2 秒節流，再以 `CreateProcessW` 啟動同資料夾的 `shanjie-settings.exe`（`bInheritHandles = FALSE`、乾淨使用者環境區塊 `CreateEnvironmentBlock(TOKEN_QUERY | TOKEN_DUPLICATE, FALSE)`、優先以 `CREATE_UNICODE_ENVIRONMENT | CREATE_BREAKAWAY_FROM_JOB` 啟動；若呼叫端身處未開放脫離的 Job Object 而使第一次呼叫回傳 `ERROR_ACCESS_DENIED`（5），則保留乾淨環境與套件脫離屬性並移除 `CREATE_BREAKAWAY_FROM_JOB` 重試一次，其餘錯誤碼一律不重試；若呼叫端有套件身分則兩次嘗試皆帶 `EXTENDED_STARTUPINFO_PRESENT` 並以 `UpdateProcThreadAttribute(PROC_THREAD_ATTRIBUTE_DESKTOP_APP_POLICY, PROCESS_CREATION_DESKTOP_APP_BREAKAWAY_OVERRIDE = 4)` 脫離套件環境；失敗不拋窗、只回 HRESULT）。`ITfFunctionProvider` 只在 `GUID_NULL`（或本機 CLSID）+ `IID_ITfFnConfigure`／`IID_ITfFunction`／`IID_IUnknown` 時回傳自身介面，不另外建立子物件。Windows 11 25H2（build 26200.8037）實測顯示現代「設定」之 `SettingsHandlers_Language.dll` 不連結 `msctf.dll`、不查詢 `IID_ITfFnConfigure`，僅對內建微軟輸入法 CLSID 顯示「鍵盤選項」（第三方 TIP 在語言選項下僅顯示「移除」）；使用者於 Windows 11 的設定入口由每機開始功能表捷徑（§6.2、§7）與後續工作列輸入指示器選單承接。
 - **鍵盤開關隔間**（`GUID_COMPARTMENT_KEYBOARD_OPENCLOSE`）：`ActivateEx` 時設成開；每一份文件（document manager）**第一次**拿到焦點時（`OnSetFocus`、`OnSetThreadFocus`）也設成開，因為 Windows 的開關狀態跟著視窗走，新開的視窗可能是關的；之後回到同一份文件時保留當下的值，不覆蓋使用者自己改的狀態，與微軟注音的中英模式各視窗分開記一致。這個隔間為關時，`OnTestKeyDown`、`OnKeyDown` 一律直通。TIP 不做自己的中英切換（§3.14），所以預設一直是中文模式。
-- 停用的 context：`GUID_COMPARTMENT_KEYBOARD_DISABLED` 或 `GUID_COMPARTMENT_EMPTYCONTEXT` 為真時（例如密碼欄這類 context），`OnTestKeyDown`、`OnKeyDown` 都直通。輸入範圍含 `IS_PASSWORD`、`IS_NUMERIC_PASSWORD`、`IS_NUMERIC_PIN`、`IS_ALPHANUMERIC_PIN` 或 `IS_ALPHANUMERIC_PIN_SET` 的 context 不開候選窗也不開預測列（§3.15）；按鍵與組字的處理不變。
+- 停用的 context：`GUID_COMPARTMENT_KEYBOARD_DISABLED` 或 `GUID_COMPARTMENT_EMPTYCONTEXT` 為真時（例如密碼欄這類 context），`OnTestKeyDown`、`OnKeyDown` 都直通。
+- **隱私閘門**（`windows/tip/src/privacy_gate.rs`，供學習與前文讀取共用同一組單一實作；每鍵於同步 edit session 內在送出 `Key` 之前取樣，且只送出布林 `allow_learning` 旗標，不傳也不記錄任何程序名、視窗類別或文字）：
+  - **程序名單閘門**：每個程序啟動時以 `QueryFullProcessImageNameW` 查詢一次映像路徑並快取，基底檔名（ASCII 不分大小寫）命中 10 個密碼管理器名單（`1password.exe`、`bitwarden.exe`、`keepassxc.exe`、`keepass.exe`、`enpass.exe`、`dashlane.exe`、`lastpass.exe`、`protonpass.exe`、`roboform.exe`、`nordpass.exe`）或映像路徑無法取得時，一律 fail-closed（`allow_learning = false`）。
+  - **Win32 Edit/RichEdit 唯讀檢查（`HwndEditKind`）**：透過 `ctx.GetActiveView().and_then(|v| v.GetWnd())` 取得視窗控制代碼（零 `SendMessage`），以 64 個 UTF-16 單位緩衝呼叫 `GetClassNameW`（拒絕空字串、`n >= 63` 的截斷名稱與非 ASCII 字元）並以唯讀 `GetWindowLongW(hwnd, GWL_STYLE)` 讀取樣式，將活動視窗分成三類：
+    - `Password`：類別命中 9 個 Edit／RichEdit 類別白名單（ASCII 不分大小寫：`edit`、`richedit`、`richedit20a`、`richedit20w`、`richedit50a`、`richedit50w`、`richedit60w`、`richeditd2d`、`richeditd2dpt`）且 `GWL_STYLE` 含 `ES_PASSWORD`（`0x0020`），立即判為密碼欄（`allow_learning = false` 且 `suppress_cand = true`）；
+    - `RichEditNonPassword`：類別命中 8 個 RichEdit 類別白名單（上述 9 類扣除 `edit`）且 `GWL_STYLE != 0` 且未設 `ES_PASSWORD`；
+    - `Other`：其餘所有類別（含未設 `ES_PASSWORD` 的 `edit`）、無效／截斷／非 ASCII 類別名、空 `HWND` 或 `GWL_STYLE == 0`。
+  - **`GUID_PROP_INPUTSCOPE` 取樣**：對目前組字範圍（先核對 `comp.ctx` 與目前 `ctx` 為同一介面指標）或預設選取範圍（以 RAII guard 確保 `TF_SELECTION.range` 在 unwind 時也釋放）呼叫 **`ITfContext::GetAppProperty(&GUID_PROP_INPUTSCOPE)`**（回傳 `ITfReadOnlyProperty`，不可用 `GetProperty`）。
+    - `GetAppProperty` 回傳 `S_OK`（`windows_core::Error::empty()`，對應 COM 回傳 `S_FALSE` 搭配 `NULL` 輸出指標）或 `E_NOTIMPL` 時，視為宿主未設定 `InputScope`（`NORMAL`，與 Mac 行為對齊：一般文字 App 未設屬性仍可學習，仍受 `TF_TMAE_SECUREMODE`、程序名單閘門、常駐程序權杖閘門與 `ES_PASSWORD` 保護）；`GetAppProperty` 回傳 `E_FAIL` 等其他任何錯誤一律 fail-closed（`allow_learning = false`）。
+    - 初始 `GetValue(ec, range)` 回傳 `E_NOTIMPL`，或**僅在活動檢視經上述唯讀檢查分類為 `RichEditNonPassword`（8 類 RichEdit、`GWL_STYLE != 0` 且無 `ES_PASSWORD`；實測 Windows 11 25H2 build 26200.8037 MSIX 記事本 `RichEditD2DPT` 於空選取與組字中均回傳 `E_FAIL`）時回傳 `E_FAIL`（`0x80004005`）**，視為宿主未設定 `InputScope`（`NORMAL`）；非 `RichEditNonPassword` 宿主的 `E_FAIL` 與其他所有錯誤碼（`S_OK`、`S_FALSE`、`TF_E_DISCONNECTED`、`TF_E_NOLOCK`、`E_OUTOFMEMORY`、`E_INVALIDARG`、`E_ACCESSDENIED` 等）一律 fail-closed（`allow_learning = false`）。
+    - `GetValue` 回傳 `VT_EMPTY` 且 `range.IsEmpty(ec) == FALSE`（非空範圍可能橫跨多個屬性值）時，必須 `Clone` 並 `Collapse(ec, TF_ANCHOR_START)` 後重查 `GetValue`，**該折疊重查對任何錯誤（含 `E_FAIL` 與 `E_NOTIMPL`）一律無條件 fail-closed**，仍為空才回 `NORMAL`。
+    - `VARIANT` 非空時，若轉型 `IUnknown`／`ITfInputScope` 失敗、`GetInputScopes` 失敗、`n > 0 && scopes.is_null()` 或 `n > 256`（`MAX_INPUT_SCOPES`），一律 fail-closed（凡 `!scopes.is_null()` 必以 `CoTaskMemFree` 釋放）。
+    - 10 個敏感 Windows SDK `InputScope` 碼（全數於 `#[cfg(windows)]` 編譯期 `const assert` 對照 SDK 常數）：
+      - 5 個密碼／PIN 碼（`PASSWORD_OR_PIN`：`allow_learning = false`、`suppress_cand = true`，同時停學並抑制候選窗、預測列與 `ITfUIElementMgr` UILess，§3.15）：`IS_PASSWORD`（31）、`IS_NUMERIC_PASSWORD`（63）、`IS_NUMERIC_PIN`（64）、`IS_ALPHANUMERIC_PIN`（65）、`IS_ALPHANUMERIC_PIN_SET`（66）；
+      - 5 個私密／帳號碼（`PRIVATE_ONLY`：`allow_learning = false`、`suppress_cand = false`，停學且停讀前文但照常開候選窗；滑鼠點選 `T_PICK` 亦受常駐程序 `ctx_allow_learning` 封鎖寫入，§5.5）：`IS_EMAIL_USERNAME`（4）、`IS_EMAIL_SMTPEMAILADDRESS`（5）、`IS_LOGINNAME`（6）、`IS_EMAILNAME_OR_ADDRESS`（60）、`IS_PRIVATE`（61）。
+  - **殘餘限制**：若應用程式僅於執行期呼叫 `EM_SETPASSWORDCHAR` 遮罩一般 Edit／RichEdit、既未於 `GWL_STYLE` 設 `ES_PASSWORD` 也未設敏感 `InputScope`，因在 TSF edit session 內送出 `SendMessage(EM_GETPASSWORDCHAR)` 有重入與死結風險，TIP 不主動查詢該訊息。
 - 這個實例未啟用（`ActivateEx` 之前、`Deactivate` 之後、安全模式）、或客戶端被擋住（斷路器、`Refuse { 1 }` 之後、`Refuse { 3 }` 的冷卻，或組字區空時連不上常駐程序，§5.4）時，同樣直通。
 
 ### 3.6 按鍵對應與 `OnTestKeyDown`
@@ -277,8 +292,8 @@ VM 實測（常駐程序加上的步驟見 §5.11；Hyper-V、zh-TW Windows 11 �
 - 按鍵行為由核心的按鍵習慣（`set_key_scheme`，§3.4）決定：預設 1（微軟注音的做法，§4.6 的差異表），可在設定程式（§7）或登錄值 `KeyScheme` 設 0 改回 Mac 版的做法並熱生效。單按 Shift 切中英、Ctrl+Space、各視窗各自記中英模式都不做；Caps Lock 開著時打字母，核心照規則 1 直通（§3.6）；測試 VM 量到大寫字母直通（§6.10，E 項）。組字中核心照規則 21 送出組字再直通的鍵（兩種 `scheme` 都有：例如不在 `docs/spec/keys-and-composition.md` §8.1 的 Shift＋數字鍵、Shift+-；`scheme` 0 另有 Shift＋字母、Tab、Shift+Tab），在「執行」對話框這類 IMM32 宿主裡會被吞掉（`OnTestKeyDown` 回 TRUE 而 `OnKeyDown` 放行的鍵會消失，§5.4，已接受的限制）。
 - 即時預測列（直排／橫排外觀、100 ms 慣性、滑鼠點選與 `BrowserFirstSyllable`）與完整候選窗（直排 1×9／3×9 展開、橫排 1×9／5×9 展開、底部列、捲動點、滑鼠點選與滾輪翻頁、`ITfCandidateListUIElement` UILess 與目前詞段藍底標示）已啟用；不做完整 UIA 候選節點樹（仍以 `NotifyWinEvent` `EVENT_OBJECT_IME_*` 搭配 `ITfCandidateListUIElement`，§3.15）。
 - 語意校正依 §5.5 第 5 點於組字起點傳入最多 64 純量值左文（未取用前文時僅看組字區裡的字），並依 `ProfileMode`／`AppProfiles` 套用聊天或書面情境；開關（`Rerank`）與強度（`RerankLevel` 0..=2，預設 1 標準）可在設定程式熱調整。重排算完之前按 Enter，最多等 100 ms（§5.2），等不到就送出 n-gram 的字。常駐程序的限制與範圍外見 §5.2、§5.12。
-- 沒有學習檔（§2.5，設定程式「選字記憶」頁與 `T_CLEAR_LEARNING` 已就位，回 `ok = false`）、語言列或工作列的模式圖示；設定程式裡其餘尚未接入的功能（中英混打）先保存於 HKCU（§3.4）。
-- 安裝程式見 §6；沒有自動更新與簽章，DLL、常駐程序與 MSI 都未簽章（建置流程留了簽章步驟的位置，§6.9）。給使用者的建置不能開 `timing`（每個按鍵的時間戳就是打字節奏），要用看得到的方式驗證：feature 開著時多匯出一個符號（`SjMarkTiming`），`check-msi.ps1` 核對 MSI 裡的 DLL 與 exe 沒有它（§6.9），而不是掃原始碼。
+- 沒有語言列或工作列的模式圖示；設定程式裡其餘尚未接入的功能（中英混打）先保存於 HKCU（§3.4）。
+- 安裝程式見 §6；沒有簽章，DLL、常駐程序與 MSI 都未簽章（建置流程留了簽章步驟的位置，§6.9；自動更新見 §7）。給使用者的建置不能開 `timing`（每個按鍵的時間戳就是打字節奏），要用看得到的方式驗證：feature 開著時多匯出一個符號（`SjMarkTiming`），`check-msi.ps1` 核對 MSI 裡的 DLL 與 exe 沒有它（§6.9），而不是掃原始碼。
 - 只出 x64；x86、ARM64 的 TIP、Chrome、Office、遊戲等其他宿主的相容性尚未驗證；CI 裡沒有離螢幕的 TSF 測試宿主。
 - 候選窗（§3.15）在測試 VM 沒量到的宿主：小算盤（AppContainer，切不到善解）、以系統管理員身分執行的記事本與密碼欄（量測時宿主沒有跑到前景）；密碼欄不開窗是程式的行為，在 VM 裡沒有核對到。
 - 候選窗的其他限制：`GetTextExt` 讀不到組字矩形時（例如 `TS_E_NOLAYOUT`），候選窗是開著的狀態但不顯示，只能盲選；`core_error` 時 DLL 收起窗，核心那邊的窗可能還開著；DPI 不感知的 App 在 150% 時 `GetTextExt` 的座標可能是虛擬化後的邏輯座標，窗會偏位（沒有換算，沒量到）；候選窗開著時，核心不處理但 `OnTestKeyDown` 回 TRUE 的鍵（例如 Ctrl＋字母）在 IMM32 宿主裡會被吞掉，和組字中相同（§5.4）。
@@ -306,8 +321,11 @@ DLL 在 App 自己的程序裡畫候選窗與即時預測列（Win32 layered pop
     4. `HorizontalCandExpand`（`vertical == 0, columns == 9, selected >= 0`）：橫排 5×9 展開網格（最多 45 項，目前列顯示 1–9）與底部列（◀▶ 與設定齒輪）及右側捲動點。
     5. `VerticalPred`（`vertical == 2`）：直排預測列（被動首格 `⇥`、已進入 1–9）。
     6. `HorizontalPred`（`vertical == 0, selected == -1`）：橫排被動預測列（首格 `⇥`）。
+- **密碼／PIN 與私密欄位閘門**：
+  - 密碼／PIN 欄：context 的 `GUID_PROP_INPUTSCOPE`（經 `privacy_gate::sample_range` 以 `GetAppProperty` 取樣，§3.5）含 5 個密碼／PIN 碼（`IS_PASSWORD` 31、`IS_NUMERIC_PASSWORD` 63、`IS_NUMERIC_PIN` 64、`IS_ALPHANUMERIC_PIN` 65、`IS_ALPHANUMERIC_PIN_SET` 66），或活動視窗屬於 9 個 Edit／RichEdit 類別且具 `ES_PASSWORD`（`0x0020`）樣式時，停學且同步抑制 D2D 候選窗、預測列與 `ITfUIElementMgr` UILess（`cand::capture` 在按鍵、點選、翻頁與輪詢所有路徑皆檢查；組字與按鍵照常）。
+  - 私密／帳號欄：輸入範圍含 5 個 `PRIVATE_ONLY` 碼（`IS_EMAIL_USERNAME` 4、`IS_EMAIL_SMTPEMAILADDRESS` 5、`IS_LOGINNAME` 6、`IS_EMAILNAME_OR_ADDRESS` 60、`IS_PRIVATE` 61）時停學且停讀前文（`allow_learning = false`），但照常開候選窗（`suppress_cand = false`），讓使用者在瀏覽器私密視窗或帳號欄仍可正常選字；點選候選字（`T_PICK`）由常駐程序 `ctx_allow_learning` 確保不寫入 `learning.tsv`。
 - **UILess（`uielem.rs`）**：
-  - 僅於通過共享密碼／PIN 閘門（`o.show.is_some()`，涵蓋 `IS_PASSWORD`/`IS_NUMERIC_PASSWORD`/`IS_NUMERIC_PIN`/`IS_ALPHANUMERIC_PIN`/`IS_ALPHANUMERIC_PIN_SET`）且 `candidate_selected >= 0` 時觸發（絕不對被動預測列 `candidate_selected == -1` 呼叫 `BeginUIElement`）。
+  - 僅於通過共享密碼／PIN 與 `ES_PASSWORD` 閘門（`o.show.is_some()`）且 `candidate_selected >= 0` 時觸發（絕不對被動預測列 `candidate_selected == -1` 呼叫 `BeginUIElement`）。
   - 呼叫 `BeginUIElement` 前預填 `bshow = TRUE`、`elem_id = TF_INVALID_UIELEMENTID`；失敗或回無效 ID 時立即歸零快取、退回 DLL D2D 窗且絕不對無效 ID 呼 `Update`/`End`；`bshow == FALSE` 時隱藏 D2D 窗由宿主繪製；每次更新送 `UpdateUIElement`；每條關閉路徑必送一次 `EndUIElement`。
   - `GetDescription` 固定回 `"Shanjie Candidates"`；`GetCount` 回可見頁項數；`GetString` 驗界並以安全 `SysAllocStringLen`（OOM 回 `E_OUTOFMEMORY`）；`GetPageIndex` 驗 `pupagecnt`、支援 `pindex == NULL` 查長度、逐格 `.add(i).write(...)` 寫入至多 5 頁起點；`SetPageIndex` 回 `E_NOTIMPL`。所有 COM 方法皆包 `guard::com_with(..., clear_cache)`。
 - **主題與位置**：照 `AppsUseLightTheme` 與 `WM_SETTINGCHANGE` 切換淺／深色；`candlayout::place` 飽和計算組字下方／上方擺位。
@@ -494,7 +512,7 @@ Windows 版的按鍵預設照這張表（核心的按鍵習慣 1，`docs/spec/ke
 
 | 情境 | 微軟注音 | Windows 版（習慣 1） |
 |---|---|---|
-| S2 ↑ 換字、S2 ↓ 開窗的清單 | 窗只列游標前那個字的單字，目前的字排第一 | 照規則 16u、15d（`docs/spec/keys-and-composition.md` §4.1.1）：換字的序號、第三次開窗、目前的字排第一都照微軟；窗照 §6.1 先列多字詞，所以排第一的是「和顯示的那一段相同」的項目（「我們」按 ↓ 時是「我們」）。換字在核心裡等於改選，學習規則相同，但 Windows 版的引擎關掉學習（§3.4 的 `set_learning(0)`、沒有學習檔，§2.5），所以目前不會學；單字清單的字和順序來自善解的詞庫，所以換出來的字可能不同（ㄨㄛˇ 是 婐、䂺，微軟是 捰、婐） |
+| S2 ↑ 換字、S2 ↓ 開窗的清單 | 窗只列游標前那個字的單字，目前的字排第一 | 照規則 16u、15d（`docs/spec/keys-and-composition.md` §4.1.1）：換字的序號、第三次開窗、目前的字排第一都照微軟；窗照 §6.1 先列多字詞，所以排第一的是「和顯示的那一段相同」的項目（「我們」按 ↓ 時是「我們」）。換字在核心裡等於改選，學習規則相同（依隱私閘門與權杖權限決定是否寫入學習檔，§2.5、§3.5、§5.5）；單字清單的字和順序來自善解的詞庫，所以換出來的字可能不同（ㄨㄛˇ 是 婐、䂺，微軟是 捰、婐） |
 | 組字區上限 | 31 個音節，第 32 個起把前段送出 | 128 個單位，到了整段送出（核心沒有「送出前段」的機制） |
 | S3 Tab、→ | 候選窗展開成三欄 | 已實作（`set_vertical_expand(1)`：`total > 9` 時 `Tab`、`Shift+Tab`、`→` 展開為直排 3×9；`total <= 9` 時吃掉、維持未展開；見 §3.15 與 `docs/spec/keys-and-composition.md` §4.1.1 規則 8m） |
 | S1 聲調鍵 | ㄋ＋聲調，整段反藍、不成字 | 照規則 10（完成音節，詞庫沒有的音節不收） |
@@ -565,15 +583,15 @@ Windows 版標點候選註記（`docs/spec/keys-and-composition.md` §8.3）：W
 - 固定寬度、小端，不用自描述的序列化。每則：`u32 len`、`u16 proto`、`u16 type`、`u64 seq`，後面是型別專屬的內容。字串一律 UTF-16 長度加資料，解碼先驗長度上限再配置記憶體。所有線上型別均不實作 `Debug`（R2）。
 - 客戶端 → 常駐程序：
   - `Hello { build_hash, pid, tid, app_id }`（`app_id` 上限 `APP_ID_MAX_UTF16 = 256` UTF-16；`pid`、`tid`、`app_id` 僅供資訊，絕不拿來授權或寫進診斷）；
-  - `Key { ctx, ShanjieKey, allow_learning, left_context }`（`allow_learning` 旗標 0／1，W1 固定 0；`left_context` 上限 `LEFT_MAX_UTF16 = 256` UTF-16，於組字起點從通過 §5.5 第 5 點權杖與隱私閘門的純 Medium-IL 客戶端帶入最多 64 純量值前文（終端機僅取結尾 ≤ 2 連續漢字），其餘按鍵與受阻情境送空）；
+  - `Key { ctx, ShanjieKey, allow_learning, left_context }`（`allow_learning` 旗標 0／1，由 DLL 隱私閘門 §3.5 取樣並由常駐程序依權杖與修飾鍵閘門覆核；`left_context` 上限 `LEFT_MAX_UTF16 = 256` UTF-16，於組字起點從通過 §5.5 第 5 點權杖與隱私閘門的純 Medium-IL 客戶端帶入最多 64 純量值前文（終端機僅取結尾 ≤ 2 連續漢字），其餘按鍵與受阻情境送空）；
   - `Release { ctx }`、`Reset { ctx }`（DLL 接住 panic 後送出並關連線）；
   - `Poll { ctx, snap }`（固定 16 位元組，解碼不配置記憶體）；
   - `GetConfig`（無 payload，請求最新 `ClientConfig`）；
-  - `Pick { ctx, index }`（候選／預測點選，轉進 `engine::pick`，非擁有者或 `rc == 2` 回 `core_error = true, handled = false`；不呼叫 `catch_up()`）；
+  - `Pick { ctx, index }`（候選／預測點選，轉進 `engine::pick_with_auth`，先依連線權杖與組字當下 `ctx_allow_learning` 套用 `set_learning_read`／`set_learning` 再呼 `shanjie_engine_pick`，非擁有者或 `rc == 2` 回 `core_error = true, handled = false`；不呼叫 `catch_up()`）；
   - `SetAscii { ctx, ascii }`（中英模式同步，目前回傳預留空 `Out`，待 W3 接通核心）；
   - `GetDiag`（無 payload，僅限授權的 `shanjie-settings.exe`，§5.5）；
-  - `ClearLearning`（無 payload，僅限授權的非沙箱非受限 Medium 以上客戶端，目前回 `Cleared { ok: false }`）；
-  - `Page { ctx, delta }`（`delta` 僅收 `-1` 或 `+1`，候選翻頁，轉進 `engine::page` 呼叫 `shanjie_engine_page`；非擁有者回 `core_error = true, took_over = true, handled = false`，未開窗時回 `handled = false` 不重設組字，`rc == 2` 回 `core_error = true, handled = false` 且不重設狀態，`rc == 4` 清除擁有者與 `RR`／`PRED` 並於鎖外切換 `pending_eng`）。
+  - `ClearLearning`（無 payload，僅限授權的非沙箱非受限 Medium 以上客戶端，清空記憶體並刪除學習檔，回 `Cleared { ok }`，§5.5）；
+  - `Page { ctx, delta }`（`delta` 僅收 `-1` 或 `+1`，候選翻頁，轉進 `engine::page_with_auth` 依連線權杖與 `ctx_allow_learning` 同步 `set_learning_read`／`set_learning` 後呼叫 `shanjie_engine_page`；非擁有者回 `core_error = true, took_over = true, handled = false`，未開窗時回 `handled = false` 不重設組字，`rc == 2` 回 `core_error = true, handled = false` 且不重設狀態，`rc == 4` 清除擁有者與 `RR`／`PRED`／`ctx_allow_learning` 並於鎖外切換 `pending_eng`）。
 - 常駐程序 → 客戶端：
   - `Welcome { build_hash, config: ClientConfig }`（`ClientConfig` 為固定寬度零字串結構：`config_gen: u64`、`key_scheme`、`layout`、`shift_toggle`、`shift_side`、`prediction`、`english`、`candidate_vertical`、`rerank`、`rerank_level`、`rerank_levels_mask`、`learning_status_flags`、`punct_layout`、`half_punct`、`half_punct_mask`、`flags_reserved`，每個欄位嚴格檢核範圍與保留位元為 0）；
   - `Refuse { reason }`（1 協定版本不同、2 連線數已滿、3 客戶端核對不過；格式在任何版本都不變）；
@@ -635,11 +653,14 @@ Windows 版標點候選註記（`docs/spec/keys-and-composition.md` §8.3）：W
 4. **常駐程序核對客戶端**：讀到 `Hello` 之後 `ImpersonateNamedPipeClient` → `OpenThreadToken(OpenAsSelf = TRUE)` 讀 `TokenUser`（等於常駐程序的使用者）、`TokenSessionId`（等於常駐程序的工作階段）、AppContainer、受限權杖（`TokenRestrictedSids`）、完整性、提升權限 → `RevertToSelf`。任何一項查不到就拒絕（`Refuse { 3 }`）；`RevertToSelf` 失敗就結束程序。查到的類別記在連線的 `Client` 結構（含 `restricted` 與經 `GetNamedPipeClientProcessId` 取得且非 0 才記的 `pid: Option<u32>`，絕不信任 `Hello.pid`）。常駐程序永遠不以客戶端身分做任何事。
    - **特權訊息閘門**：
      - `T_GET_DIAG`：只允許 `!app_container && !restricted && !elevated && integrity == MEDIUM_RID` 且透過主機驗證的 `client.pid` 查詢 `QueryFullProcessImageNameW` 精確等於 `<安裝資料夾>\shanjie-settings.exe`（ASCII 不分大小寫比對）；不符時靜默斷線不回應。
-     - `T_CLEAR_LEARNING`：只允許 `!app_container && !restricted && integrity >= MEDIUM_RID`；不符時靜默斷線不回應（W1 授權通過時回 `Cleared { ok: false }`）。
+     - `T_CLEAR_LEARNING`：只允許 `!app_container && !restricted && integrity >= MEDIUM_RID`；不符時靜默斷線不回應；授權通過時同步清除記憶體與 `LearnStore` 檔案並回 `Cleared { ok }`。
+   - **常駐程序學習隱私與跨工作階段鎖**（`windows/host/src/learn_lock.rs`、`startup.rs`、`engine.rs`）：
+     - 啟動時透過 `SHGetKnownFolderPath(FOLDERID_LocalAppData, KF_FLAG_NO_PACKAGE_REDIRECTION, None)` 定位 `%LOCALAPPDATA%`（不信任環境變數）：第一層以 `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE` 驗 `%LOCALAPPDATA%` 非 reparse point 磁碟目錄（與 `core/src/learn_store.rs` 一致）；第二層以不含 `FILE_SHARE_DELETE` 釘住 `%LOCALAPPDATA%\<IDS.timing_dir>` 並驗非 reparse point 與所有權（防 junction TOCTOU）；第三層以 `share_mode = 0`、`FILE_FLAG_OPEN_REPARSE_POINT` 與受保護 DACL 獨占持有 `host.lock` 至程序結束。若另一登入工作階段已持有鎖或驗證失敗，維持記憶體模式（`learning_unavailable = true`）不觸碰磁碟檔。
+     - 依連線權杖分級控制學習讀寫：寫入權限限 `!app_container && !restricted && !elevated && integrity == MEDIUM_RID`，並與每鍵 `ClientMsg::Key.allow_learning`（DLL 端 §3.5 隱私閘門結果，只能收窄不能放寬）取交集，同步記錄於目前擁有者的 `ctx_allow_learning`（於 `own`、引擎置換、組字結束、`Release`、斷線與任何核心錯誤無條件歸 `false`）；滑鼠點選（`T_PICK`）與翻頁（`T_PAGE`）亦強制以 `auth.write && ctx_allow_learning` 寫入 `set_learning`，確保在仍會顯示候選窗的 `PRIVATE_ONLY` 欄位點選候選絕不寫入 `learning.tsv`。讀取權限限 `!app_container && !restricted && integrity >= MEDIUM_RID`（Low IL、AppContainer、受限權杖固定 `set_learning(0)` 與 `set_learning_read(0)`，防側通道洩露已學詞；提升權限 High IL 可讀不可寫）；修飾鍵於進入核心前依白名單過濾（剝除 `MOD_COMMAND` 等非允許位元）。
 5. **提升權限的 App 與左文／AppContainer 隱私政策**（重審 §5.5 #1、#5，雙端 fail-closed）：
-   - **提升權限／高完整性 App（`elevated || integrity > MEDIUM_RID`，含 High `0x3000`、UIAccess `0x2100`、System）**：連同一支 Medium 常駐程序，絕不啟動它（§5.2 的條件）；常駐程序的自我檢查保證它不會以提升權限執行；客戶端照第 1 點核對伺服器。**左文雙端封鎖**：DLL 絕不呼叫 TSF `GetText` 一律送空前文，常駐程序端對非純 Medium（`elevated || integrity != MEDIUM_RID || restricted`）強制忽略任何非空前文並傳 `NULL` 給核心（避免高完整性文件既有內容外洩至 Medium 常駐程序）。**接受的風險**：管理員 App 的按鍵經 pipe 進到一般權限的常駐程序，送出的字再回到管理員 App，同一個帳號下的一般權限惡意程式可以注入或讀取常駐程序，因此能讀到、也能偽造打進管理員視窗的字（Windows 的 UIPI 原本擋住的事）。Mozc、小狼毫、PIME 都是同樣的設計。縮小的措施：安裝資料夾只有系統管理員能寫（§3.3）、第 1 點的伺服器核對、§5.3 的控制字元檢查。常駐程序維持 Medium（之後的學習要寫 `%LOCALAPPDATA%`，Low 寫不了）。
+   - **提升權限／高完整性 App（`elevated || integrity > MEDIUM_RID`，含 High `0x3000`、UIAccess `0x2100`、System）**：連同一支 Medium 常駐程序，絕不啟動它（§5.2 的條件）；常駐程序的自我檢查保證它不會以提升權限執行；客戶端照第 1 點核對伺服器。**左文雙端封鎖**：DLL 絕不呼叫 TSF `GetText` 一律送空前文，常駐程序端對非純 Medium（`elevated || integrity != MEDIUM_RID || restricted`）強制忽略任何非空前文並傳 `NULL` 給核心（避免高完整性文件既有內容外洩至 Medium 常駐程序）。**接受的風險**：管理員 App 的按鍵經 pipe 進到一般權限的常駐程序，送出的字再回到管理員 App，同一個帳號下的一般權限惡意程式可以注入或讀取常駐程序，因此能讀到、也能偽造打進管理員視窗的字（Windows 的 UIPI 原本擋住的事）。Mozc、小狼毫、PIME 都是同樣的設計。縮小的措施：安裝資料夾只有系統管理員能寫（§3.3）、第 1 點的伺服器核對、§5.3 的控制字元檢查。常駐程序維持 Medium（學習要寫 `%LOCALAPPDATA%`，Low 寫不了）。
    - **AppContainer 客戶端（`app_container.is_some()`）**：因只做得到第 1 點 (a)，為避免擴大 Low 冒充者竊取面，DLL 與常駐程序雙端停用左文並強制傳 `NULL` 給核心；計算聊天／書面風格時不查使用者 `AppProfiles` 覆寫表（僅套全域 `ProfileMode` 與內建清單，防止探測清單）。MSIX 封裝的非 AppContainer Medium 桌面 App（`has_package() && app_container.is_none()`，如 Windows 11 新版記事本）已過完整 `(a)+(b)+(c)` 核對，正常啟用左文與 `AppProfiles`。
-   - **TSF 讀取前隱私閘門**（`windows/tip/src/privacy_gate.rs`，全 fail-closed）：任一成立即不呼叫 `GetText` 並送空前文——`!active`（含 `TF_TMAE_SECUREMODE`）、上述權杖閘門未過、取不到小寫 exe 基名（`GetModuleFileNameW` 倍增緩衝上限 65,536 單位）、命中 10 個密碼管理器黑名單（`1password.exe`、`bitwarden.exe`、`keepassxc.exe`、`keepass.exe`、`enpass.exe`、`dashlane.exe`、`lastpass.exe`、`protonpass.exe`、`roboform.exe`、`nordpass.exe`）、對目前作用中檢視（`GetActiveView()?.GetWnd()`）執行唯讀 `GetClassNameW`（64 UTF-16 單位緩衝，拒接截斷 `n >= 63`）與 `GetWindowLongW(GWL_STYLE)`（不呼叫 `SendMessage`）命中 9 個 Edit／RichEdit 類別（`edit`、`richedit`、`richedit20a`、`richedit20w`、`richedit50a`、`richedit50w`、`richedit60w`、`richeditd2d`、`richeditd2dpt`，ASCII 不分大小寫）且 `GWL_STYLE & ES_PASSWORD != 0`（`HwndEditKind::Password`）、或經 `ITfContext::GetAppProperty(&GUID_PROP_INPUTSCOPE)` 查詢選取範圍（`GetAppProperty` 僅 `S_OK`／`Error::empty()` 與 `E_NOTIMPL` 視為缺省，其餘錯誤含 `E_FAIL` 一律 fail-closed；初次 `GetValue` 遇 `E_NOTIMPL` 視為不支援，遇 `E_FAIL` **僅在**上述檢視分類為 8 個 RichEdit 類別之一（`richedit`、`richedit20a`、`richedit20w`、`richedit50a`、`richedit50w`、`richedit60w`、`richeditd2d`、`richeditd2dpt`，不含一般 `edit`）且 `GWL_STYLE != 0`、`ES_PASSWORD` 未設（`HwndEditKind::RichEditNonPassword`，對應 Windows 11 新版記事本 `RichEditD2DPT` 未設 `InputScope` 時 `GetValue` 回 `E_FAIL` 的實測行為）時視為缺省，其餘視窗／情況與其餘錯誤碼一律 fail-closed；回傳 `VT_EMPTY` 且 `IsEmpty == FALSE` 時 `Clone`＋`Collapse(TF_ANCHOR_START)` 重查，重查的 `GetValue` **任何錯誤（含 `E_FAIL` 與 `E_NOTIMPL`）一律無條件 fail-closed**，僅重查仍為 `VT_EMPTY` 才放行；非空 `VARIANT` 轉 `IUnknown`／`ITfInputScope` 或 `GetInputScopes` 失敗（`scopes` 以 RAII `CoTaskMemGuard` 釋放）、`n > 0` 且指標為空、`n > 256` 一律 fail-closed）命中十個敏感 SDK 常數（`IS_EMAIL_USERNAME (4)`、`IS_EMAIL_SMTPEMAILADDRESS (5)`、`IS_LOGINNAME (6)`、`IS_PASSWORD (31)`、`IS_EMAILNAME_OR_ADDRESS (60)`、`IS_PRIVATE (61)`、`IS_NUMERIC_PASSWORD (63)`、`IS_NUMERIC_PIN (64)`、`IS_ALPHANUMERIC_PIN (65)`、`IS_ALPHANUMERIC_PIN_SET (66)`，編譯期與 `windows::Win32::UI::TextServices::IS_*` 斷言等值，不含 `47` `IS_HANJA` 與 `52` `IS_SEARCH_INCREMENTAL`）。命中 16 個終端機清單時僅傳結尾 ≤ 2 連續漢字。
+   - **TSF 讀取前隱私閘門**（`windows/tip/src/privacy_gate.rs`，與 §3.5 學習隱私閘門共用同一實作，全 fail-closed）：任一成立即不呼叫 `GetText` 並送空前文——`!active`（含 `TF_TMAE_SECUREMODE`）、上述權杖閘門未過、取不到小寫 exe 基名（`GetModuleFileNameW` 倍增緩衝上限 65,536 單位）、命中 10 個密碼管理器黑名單（`1password.exe`、`bitwarden.exe`、`keepassxc.exe`、`keepass.exe`、`enpass.exe`、`dashlane.exe`、`lastpass.exe`、`protonpass.exe`、`roboform.exe`、`nordpass.exe`）、對目前作用中檢視（`GetActiveView()?.GetWnd()`）執行唯讀 `GetClassNameW`（64 UTF-16 單位緩衝，拒接截斷 `n >= 63`）與 `GetWindowLongW(GWL_STYLE)`（不呼叫 `SendMessage`）命中 9 個 Edit／RichEdit 類別（`edit`、`richedit`、`richedit20a`、`richedit20w`、`richedit50a`、`richedit50w`、`richedit60w`、`richeditd2d`、`richeditd2dpt`，ASCII 不分大小寫）且 `GWL_STYLE & ES_PASSWORD != 0`（`HwndEditKind::Password`）、或經 `ITfContext::GetAppProperty(&GUID_PROP_INPUTSCOPE)` 查詢選取範圍（`GetAppProperty` 僅 `S_OK`／`Error::empty()` 與 `E_NOTIMPL` 視為缺省，其餘錯誤含 `E_FAIL` 一律 fail-closed；初次 `GetValue` 遇 `E_NOTIMPL` 視為不支援，遇 `E_FAIL` **僅在**上述檢視分類為 8 個 RichEdit 類別之一（`richedit`、`richedit20a`、`richedit20w`、`richedit50a`、`richedit50w`、`richedit60w`、`richeditd2d`、`richeditd2dpt`，不含一般 `edit`）且 `GWL_STYLE != 0`、`ES_PASSWORD` 未設（`HwndEditKind::RichEditNonPassword`，對應 Windows 11 新版記事本 `RichEditD2DPT` 未設 `InputScope` 時 `GetValue` 回 `E_FAIL` 的實測行為）時視為缺省，其餘視窗／情況與其餘錯誤碼一律 fail-closed；回傳 `VT_EMPTY` 且 `IsEmpty == FALSE` 時 `Clone`＋`Collapse(TF_ANCHOR_START)` 重查，重查的 `GetValue` **任何錯誤（含 `E_FAIL` 與 `E_NOTIMPL`）一律無條件 fail-closed**，僅重查仍為 `VT_EMPTY` 才放行；非空 `VARIANT` 轉 `IUnknown`／`ITfInputScope` 或 `GetInputScopes` 失敗（`scopes` 以 RAII `CoTaskMemGuard` 釋放）、`n > 0` 且指標為空、`n > 256` 一律 fail-closed）命中十個敏感 SDK 常數（`IS_EMAIL_USERNAME (4)`、`IS_EMAIL_SMTPEMAILADDRESS (5)`、`IS_LOGINNAME (6)`、`IS_PASSWORD (31)`、`IS_EMAILNAME_OR_ADDRESS (60)`、`IS_PRIVATE (61)`、`IS_NUMERIC_PASSWORD (63)`、`IS_NUMERIC_PIN (64)`、`IS_ALPHANUMERIC_PIN (65)`、`IS_ALPHANUMERIC_PIN_SET (66)`，編譯期與 `windows::Win32::UI::TextServices::IS_*` 斷言等值，不含 `47` `IS_HANJA` 與 `52` `IS_SEARCH_INCREMENTAL`）。命中 16 個終端機清單時僅傳結尾 ≤ 2 連續漢字。
    - **跨 App 隔離與識別雜湊**：左文只於組字起點（無組字、無候選窗、無修飾或僅 Shift 字元鍵）以單次 257 UTF-16 緩衝讀取（`Clone` + `Collapse(TF_ANCHOR_START)` 不讀反白、清理換行／`\0`／`U+FFFC`／控制字元與代理對，最多 64 純量值），送出後立即歸零丟棄；常駐程序端於 `took_over` 無條件 `reset(e)`、對放行客戶端之空左文（第 2 鍵起）保留第 1 鍵前文、於 `out.is_none()` 或組字結束立即清 `NULL` 與重排工作。`Hello.app_id` 只送小寫 exe 基名（Store 聊天通用宿主依 PFN 前綴對應成規範基名 `whatsapp.exe`／`telegram.exe`／`ms-teams.exe`；密碼管理器或未知程序送空），常駐程序於握手時以每次啟動隨機金鑰雜湊成 `app_id_hash` 後即丟棄明文字串，並於引擎熱切換時重設 `g.profile = 0` 與刷新 `rerank_levels_mask`。
 6. **R2**：線上訊息就是組字內容。兩端都不得把它寫進任何 log、檔案、錯誤訊息或 `OutputDebugString`；型別不 derive `Debug`；錯誤只有 Win32 碼與結束碼；計時檔只有數字，事件 62、63 只放錯誤碼或原因碼。R2 行為測試（§3.13）在常駐程序也跑一份。常駐程序關掉自己的 WER dump（§5.2）。
 7. 常駐程序只用 `LOAD_LIBRARY_SEARCH_SYSTEM32`，正式版不讀環境變數（只有帶 `timing` 的量測版讀 `SHANJIE_HOST_NO_WARM`，§5.2），不開網路。
@@ -701,7 +722,7 @@ Windows 版標點候選註記（`docs/spec/keys-and-composition.md` §8.3）：W
 5. **記憶體**：記事本與 explorer 各做兩組（微軟注音、善解），取樣點相同、兩組之間開「執行」對話框的次數相同。判準：善解的差減掉微軟注音的差 < 10 MB。常駐程序的私有記憶體照實報。
 6. **延遲**：DLL 的每鍵（事件 3）中位數、p95、最大值，p95 < 16 ms；事件 60 的 p95 另報；首鍵分常駐程序已在跑（目標 < 16 ms）與冷啟動兩種報。另報事件 65 的最高值。
 7. **故障**：(k1) 記事本組字中結束常駐程序，下一鍵照 §5.6 第一列（組字結束、字留著、這一鍵被吃掉），記事本沒有當掉、沒有啟動常駐程序；在「執行」對話框送一鍵重起常駐程序後，記事本打同一句逐字相同。只記錄、不擋：(k2) 設定 App 的搜尋框（字對不對、事件 64）；(k3) 以系統管理員身分開的記事本（字對不對、常駐程序沒有換、仍是 Medium；常駐程序沒在跑時直通、不啟動）；(k4) 模型載入期間打字（不卡 200 ms、之後不重複出字）；(k5) Low 完整性的測試程序對真的 pipe 呼叫 `CreateNamedPipeW`，應該被拒絕或拿到 `ERROR_PIPE_BUSY`。
-8. **R2 掃描**照 §3.13 (g)，計時資料夾收 `timing-*.txt` 與 `host-*.txt`、事件代碼收 60～78；`%LOCALAPPDATA%\shanjie-dev\` 底下只有計時檔。
+8. **R2 掃描**照 §3.13 (g)，計時資料夾（`%LOCALAPPDATA%\shanjie-dev\timing\`）收 `timing-*.txt` 與 `host-*.txt`、事件代碼收 60～78，且該計時子資料夾底下只有計時檔（`%LOCALAPPDATA%\shanjie-dev\` 根目錄另放 `host.lock` 與 `learning\`，見 §6.1）。
 9. **取消註冊**照 §3.13 (h)，另外核對重開之後沒有 `shanjie-host` 在跑。
 10. 單元測試（CI）：兩條連線，B 用 A 的 `ctx` 送 `Release`、`Reset`，A 的狀態不變；B 用 A 的 `ctx` 送 `Key`，B 只拿到自己那一鍵、拿不到 A 的 `preedit`（單一引擎下這一鍵接手，A 下一鍵看到 `took_over`）；限流（`Refuse { 2 }`）之後下一條連線照常可用；模擬等級是 `SecurityIdentification`；`proto` 的解析規則。
 11. **量測結果**（測試 VM，常駐程序版；延遲是 DLL 裡花的時間，不含 App 畫字）：
@@ -725,13 +746,13 @@ Windows 版標點候選註記（`docs/spec/keys-and-composition.md` §8.3）：W
 ### 5.12 範圍外
 
 - 自動更新、簽章。安裝與解除安裝見 §6；登入時預先啟動用 Run 值，不用排程工作（§6.4）。
-- 學習檔（含 AppContainer 客戶端的學習政策，以及輸入範圍含 `IS_PRIVATE` 的 context 不學，§3.15）；推送型別的實際使用（號碼保留）；中英混打於核心之啟用。
+- 推送型別的實際使用（號碼保留）；中英混打於核心之啟用。
 - x86、ARM64 的 DLL 與 ARM64 的常駐程序；每個客戶端一個引擎；可 mmap 的零拷貝模型格式；常駐程序在沒有連線時自己結束。
 - 之後新增送往常駐程序的學習查詢資料時，依 §5.5 第 1、5 點與 AppContainer 政策重審。
 
 ## 6. 安裝與解除安裝（`windows/installer`、`windows/installer-ca`、`scripts/windows`）
 
-一份 MSI（Windows Installer 套件，WiX 3.14 建置）把 DLL、常駐程序、資料與授權檔裝進 `C:\Program Files\Shanjie\`、註冊文字服務、設定登入時預先啟動常駐程序，解除安裝時問要不要留設定。給使用者看的說明在 `docs/windows/install.md`。
+一份 MSI（Windows Installer 套件，WiX 3.14 建置）把 DLL、常駐程序、資料與授權檔裝進 `C:\Program Files\Shanjie\`、註冊文字服務、設定登入時預先啟動常駐程序，解除安裝時問要不要留設定與選字記憶。給使用者看的說明在 `docs/windows/install.md`。
 
 **證據的種類**：都在測試 VM（Windows 11，組建 26100 系列，UAC 預設，系統管理員帳號，主要輸入法微軟注音）量。寫「真的 MSI」「測試 VM 量到」或「新 MSI」的，是這份 MSI 的驗收；只寫「量到」的，是先前用一份假安裝檔量到的：它的結構與這份 MSI 相同（每台機器安裝、同樣的屬性、同樣的升級設定、同樣沒有授權頁與瀏覽頁的介面），只裝假 DLL 與假常駐程序，和這份 MSI 用同一個 WiX 版本建；兩者不同的地方在內文寫明（例如 `/passive` 的前景）。標「推論」的是從量到的行為或程式推出來的，標「待驗收」的還沒量。程式本身與 CI 核對的事（§6.9）不標。
 
@@ -746,9 +767,9 @@ Windows 版標點候選註記（`docs/spec/keys-and-composition.md` §8.3）：W
 | 設定檔名稱 | 善解（開發版） | 善解 |
 | pipe 名稱開頭 | `shanjie-dev-` | `shanjie-` |
 | 設定的登錄位置 | `HKCU\Software\shanjie-dev` | `HKCU\Software\Shanjie` |
-| 計時檔資料夾（只有帶 `timing` 的建置用，§3.11） | `%LOCALAPPDATA%\shanjie-dev\` | `%LOCALAPPDATA%\Shanjie\` |
+| 使用者本機資料夾（選字記憶 `learning\` 與 `host.lock`，§5.5、§6.7；帶 `timing` 建置亦放計時檔，§3.11） | `%LOCALAPPDATA%\shanjie-dev\` | `%LOCALAPPDATA%\Shanjie\` |
 
-- 名稱表在 `windows/proto/src/ids.rs`（`DEV`、`RELEASE` 兩組常數，兩組永遠都編；這個建置用的是 `IDS`）。cargo feature `release-ids`（`shanjie-win-proto`、`shanjie-tip`、`shanjie-host`、`shanjie-settings` 各一個，開了其中一個會連動 `shanjie-win-proto` 的）選正式版身分；不開就是開發版身分。`shanjie-tip` 的 `guids.rs`、pipe 名稱（`shanjie_win_proto::pipe_name`）、常駐程序與設定程式讀寫設定的路徑（`startup::settings_subkey`）、設定程式單實例 mutex 與視窗標題（「善解輸入法設定」／「善解輸入法（開發版）設定」）、計時檔資料夾都從 `IDS` 取，程式裡沒有別的字面值。
+- 名稱表在 `windows/proto/src/ids.rs`（`DEV`、`RELEASE` 兩組常數，兩組永遠都編；這個建置用的是 `IDS`）。cargo feature `release-ids`（`shanjie-win-proto`、`shanjie-tip`、`shanjie-host`、`shanjie-settings` 各一個，開了其中一個會連動 `shanjie-win-proto` 的）選正式版身分；不開就是開發版身分。`shanjie-tip` 的 `guids.rs`、pipe 名稱（`shanjie_win_proto::pipe_name`）、常駐程序與設定程式讀寫設定的路徑（`startup::settings_subkey`）、設定程式單實例 mutex 與視窗標題（「善解輸入法設定」／「善解輸入法（開發版）設定」）、使用者本機資料夾（`timing_dir`）都從 `IDS` 取，程式裡沒有別的字面值。
 - 不屬於身分的：安裝資料夾（每個 exe 從自己的路徑找旁邊的檔，§3.3）與候選窗的視窗類別名（DLL 註冊的類別只屬於那個模組，兩個 DLL 在同一個程序裡不衝突）。
 - 標記符號：`release-ids` 開著時，DLL、`shanjie-host.exe` 與 `shanjie-settings.exe` 各多匯出一個 `SjMarkReleaseIds`；`timing` 開著時各多匯出 `SjMarkTiming`。DLL 用 `#[no_mangle]`；兩個 exe 預設不匯出任何符號，由 `windows/host/build.rs` 與 `windows/settings/build.rs` 在 feature 開著時加連結器參數 `/EXPORT:<符號>`。名稱不以 `shanjie_` 開頭（§3.1 的匯出檢查看的是那個開頭）。CI 用 `dumpbin /exports` 看它們（§6.9）。
 - 測試：兩組名稱表互不相同（`ids::tests::the_two_identities_share_nothing`）；這個建置的值等於上表的字面值（`this_build_has_the_documented_literals`，`windows-msi` job 以 `--features release-ids` 跑正式版的那一半，`windows` job 跑開發版的一半）；常駐程序讀設定的路徑是名稱表的值（`startup::tests::the_key_scheme_is_read_from_this_builds_settings_key`）；`pipe_name` 的測試也分兩種身分。
@@ -778,7 +799,7 @@ Windows 版標點候選註記（`docs/spec/keys-and-composition.md` §8.3）：W
   - `lexicon-core.sjlx`（主詞庫的預編譯檔，`docs/spec/lexicon-binary.md`）不進版控：`build-msi.ps1 binaries` 另外用 repo 自己的 target 資料夾編評測 CLI `shanjie-eval`，從 `data\lexicon` 建到 `<dir>\bin\lexicon-core.sjlx`（資料，不簽章），`shanjie.wxs` 從那裡裝到 `data\lexicon\`；`check-msi.ps1` 用同一個評測 CLI 從 `data\lexicon` 重建一次，SHA-256 不同就失敗。常駐程序的核心有這個檔就唯讀映射它（Windows 在映射期間不讓人刪除或覆蓋它，升級前先停常駐程序，和模型檔相同）。
   - `CC-BY-SA-4.0-attribution.txt` 是建置時產生的（`build-msi.ps1`）：內容是 `scripts/build-app.sh` 寫同名檔的那一段，保留迷因詞包（第一段的三個檔名與 `packs/meme-add.tsv:` 署名段落），只拿掉 Windows 版未帶的 `english.tsv`（第一段的檔名；須剛好找到一次，否則建置失敗），在「Details: data.md.」那一行後面多一段，點名靜態連結進來的 Rust 套件（`windows`、`windows-core`、`windows-sys` 與它們用到的其他 `windows-*` 套件、標準函式庫，MIT 或 Apache-2.0），最後接 name-suggestion-index 的聲明全文；文字裡出現 Sparkle 就失敗。`check-msi.ps1` 解析第一段（到「are licensed」為止）的檔名，必須剛好是這 22 個（`check-msi.ps1` 寫死的清單，`build-app.sh` 那一段列的去掉 `english.tsv`），並檢查內文含 `packs/meme-add.tsv:` 署名段落（含 Fandom 迷因 Wiki、PTT 鄉民百科與 Wikipedia 署名）。`LICENSES/data.md` 兩個平台共用。
 - **安裝位置不能改、只有系統管理員能寫**：安裝資料夾的目錄 Id 含小寫字母（私有屬性，命令列改不到），介面沒有「瀏覽」；帶安裝資料夾的目錄 Id、`TARGETDIR`、`ProgramFiles64Folder` 這類屬性也不改位置（真的 MSI，測試 VM 驗收符合，I1）。資料夾繼承 Program Files 的 ACL，安裝程式不改 ACL；只有系統管理員能寫（真的 MSI，測試 VM 驗收符合，I1）。已知限制：資料夾在安裝前就存在時，安裝程式不重設它的 ACL；只有系統管理員能預先建它。
-- **介面**：WiX 內建的歡迎、確認、進度、完成與維護歡迎頁，加兩頁自己的：「修復或移除」（只有「修復」「移除」，沒有「變更」：沒有功能可選）與「要保留什麼」（一個勾，§6.7）。不引用 `WixUI_Common`（它帶進來的自訂動作與 DLL 不能出現在套件裡），頁面用到的點陣圖與圖示是 WixUIExtension 內建的（WiX 的頁面自己會帶進來；套件自己定義會和它們重複，連結失敗）。沒有授權頁、選資料夾頁、功能樹、`MsiRMFilesInUse`（重新啟動管理員關著，用不到）。有 WiX 的 `FilesInUse` 頁（§6.5）。
+- **介面**：WiX 內建的歡迎、確認、進度、完成與維護歡迎頁，加兩頁自己的：「修復或移除」（只有「修復」「移除」，沒有「變更」：沒有功能可選）與「要保留什麼」（兩個勾：「保留設定」與「保留選字記憶」，§6.7）。不引用 `WixUI_Common`（它帶進來的自訂動作與 DLL 不能出現在套件裡），頁面用到的點陣圖與圖示是 WixUIExtension 內建的（WiX 的頁面自己會帶進來；套件自己定義會和它們重複，連結失敗）。沒有授權頁、選資料夾頁、功能樹、`MsiRMFilesInUse`（重新啟動管理員關著，用不到）。有 WiX 的 `FilesInUse` 頁（§6.5）。
   - 連結時僅針對每機開始功能表捷徑精準傳入 `-sice:ICE43 -sice:ICE57`（原因：WiX 3.14 `darice.cub` 不分 per-machine／per-user 一律將 `ProgramMenuFolder` 歸類為使用者目錄，使得 `InstallScope="perMachine"` 且零 HKCU 登錄列之非通告捷徑觸發 `LGHT0204: ICE43` 與 `ICE57`），出貨建置絕不使用 `-sval` 或擴大 `-sice:` 清單，並由 `check-msi.ps1` 的封閉世界白名單完整承接覆蓋面（§6.9）。其餘所有 ICE 驗證照跑，僅允許同版號升級的 `ICE61` 警告；`build-msi.ps1` 在未帶 `-SkipValidation` 時，若 `light` 輸出任何非 `ICE61` 的 `ICE\d+` 警告（含 `ICE63`/`ICE64`/`ICE69`/`ICE91`）即失敗。
   - 完成頁的固定文字「善解已經裝好。已經開著的 App 切一次輸入法就能用。」只在 `NOT Installed`（全新安裝與升級）時顯示；同一頁在移除與修復結束時不顯示這句（WiX 的 `OptionalText` 控制項，`check-msi.ps1` 核對條件）。量到：註冊前就開著的記事本，在常駐程序已經跑著時，切到善解就打得出字；記事本是封裝 App，自己不會啟動常駐程序（§5.2）。完成頁文字與修復完成頁：待驗收（I1、U4）。
 - **不讓 MSI 自我修復、不留使用者可寫的入口**：沒有通告（advertised）捷徑；全套件僅於 `CSettings` 的 `<File Id="FSettings">` 下建立唯一一個每機非通告開始功能表捷徑（`%ProgramData%\Microsoft\Windows\Start Menu\Programs\善解輸入法設定.lnk`，`Id="StartMenuSettings"`、`Directory="ProgramMenuFolder"`、`Target="[#FSettings]"`、`WorkingDirectory="InstallDir"`、無參數、無自訂圖示、隨解除安裝自動移除，`ProgramMenuFolder` 無 `Name` 覆寫亦無子目錄或子元件）；沒有 Class、Extension、SelfReg、`CopyFile`/`IniFile`/`RemoveIniFile`/`Environment`/`ServiceInstall`/`ServiceControl`/`LockPermission`/`Permission`/`ShortcutProperty`/`Icon`/`ProgId`/`MIME`/`Verb`/`TypeLib`/`AppId`/`PublishComponent`/`ReserveCost`/`Registry` 等禁用項目；每個元件皆明確 `Win64="yes"` 且位於 `InstallDir` 子樹下，KeyPath 在安裝資料夾或 HKLM；沒有 HKCU 的 Registry 項目；沒有安裝資料夾以外的 `RemoveFile`、`RemoveFolder`、`CreateFolder`。
@@ -851,27 +872,28 @@ DLL 幾乎一定被 explorer 等程序載著。設定：Property 表 `MSIRESTART
 | `KillHost` | DLL，延後，系統 | `Unregister` 之後、`RemoveFiles` 之前 | `REMOVE="ALL" OR REINSTALL<>""`（升級移除舊版時、修復時也做） | 忽略 |
 | `RegisterRollback` | `regsvr32 /s /u "[#DLL]"`，rollback，系統 | `Register` 之前 | `NOT Installed AND NOT WIX_UPGRADE_DETECTED` | 忽略 |
 | `Register` | `regsvr32 /s "[#DLL]"`，延後，系統 | `InstallFiles` 之後 | `NOT REMOVE="ALL"`（安裝、修復、升級裝新版時） | **中止並 rollback**（註冊失敗而安裝照樣成功，就是裝了卻沒有輸入法） |
-| `DeleteSettings` | DLL，延後，模擬、`TerminalServerAware` | `InstallFinalize` 之前（最後一個延後動作） | `REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE AND KEEPSETTINGS="0"` | 忽略 |
+| `DeleteSettings` | DLL，延後，模擬、`TerminalServerAware` | `DeleteMemory` 之前 | `REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE AND KEEPSETTINGS="0"` | 忽略 |
+| `DeleteMemory` | DLL，延後，模擬、`TerminalServerAware` | `DeleteSettings` 之後、`InstallFinalize` 之前（最後一個延後動作） | `REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE AND KEEPMEMORY="0"` | 忽略 |
 | `StartHost` | 執行檔型（type 34），不等待 | 不在序列裡；只由完成頁的「完成」鈕觸發（§6.4） | `NOT Installed` | 忽略（不等待） |
 
-- 序列裡這幾段各自連續：`InstallValidate`、`AskKeep`、`SetKEEPSETTINGS`、`SetKEEPMEMORY`；`UnregisterRollback`、`Unregister`、`SetKillHost`、`KillHost`、`RemoveFiles`；`InstallFiles`、`RegisterRollback`、`Register`；`DeleteSettings`、`InstallFinalize`（`check-msi.ps1` 核對）。
+- 序列裡這幾段各自連續：`InstallValidate`、`AskKeep`、`SetKEEPSETTINGS`、`SetKEEPMEMORY`；`UnregisterRollback`、`Unregister`、`SetKillHost`、`KillHost`、`RemoveFiles`；`InstallFiles`、`RegisterRollback`、`Register`；`DeleteSettings`、`DeleteMemory`、`InstallFinalize`（`check-msi.ps1` 核對）。
 - **都排在 `InstallValidate` 之後**：量到走「修改 → 移除」時，`InstallValidate` 之前 `REMOVE` 是功能名（`Main`），之後才是 `ALL`。
 - `regsvr32` 的路徑是 `"[System64Folder]regsvr32.exe"`；`[#檔案 Id]` 在移除時解得出路徑（量到：移除時 `DllUnregisterServer` 有被呼叫）。
 - `KillHost` 沒有 rollback：解除安裝失敗還原後，一般桌面程式下一鍵會重新啟動常駐程序；有套件身分的 App 要等重新登入。已知限制。
-- `DeleteSettings` 沒有 rollback：它是最後一個延後動作；不用 commit 型動作（系統政策關掉 rollback 時 commit 動作不會跑）。
+- `DeleteSettings` 與 `DeleteMemory` 都沒有 rollback：`DeleteMemory` 接在 `DeleteSettings` 之後，是最後一個延後動作；不用 commit 型動作（系統政策關掉 rollback 時 commit 動作不會跑）。
 - **通則**：
   - 任何自訂動作都不執行主控台程式。
   - 系統身分的動作不讀、不寫、不刪使用者可寫的位置。
   - 除了 `StartHost`（由完成頁的一個按鈕觸發）之外，自訂動作只排在 `InstallExecuteSequence`；`InstallUISequence` 沒有自訂動作。
   - 延後動作的參數只有安裝好的檔案路徑；不帶其他路徑或鍵名。
-  - 「模擬」的動作實際是誰，看誰啟動安裝（量到：雙擊安裝、`/qb`、`/passive`、修復是使用者、Medium；設定頁「解除安裝」與已提升的命令列是使用者、High；系統身分的排程工作是 SYSTEM；模擬動作沒有執行緒權杖，跑在以使用者權杖啟動的自訂動作宿主裡，`RegOpenCurrentUser` 寫到互動使用者的 hive）。所以 `DeleteSettings` 發現自己的權杖是 SYSTEM、LocalService 或 NetworkService 時什麼都不做。
+  - 「模擬」的動作實際是誰，看誰啟動安裝（量到：雙擊安裝、`/qb`、`/passive`、修復是使用者、Medium；設定頁「解除安裝」與已提升的命令列是使用者、High；系統身分的排程工作是 SYSTEM；模擬動作沒有執行緒權杖，跑在以使用者權杖啟動的自訂動作宿主裡，`RegOpenCurrentUser` 寫到互動使用者的 hive）。所以 `DeleteSettings` 與 `DeleteMemory` 發現自己的權杖是 SYSTEM、LocalService 或 NetworkService 時什麼都不做。
   - 自訂動作 DLL 在執行序列從 `C:\Windows\Installer\MSI*.tmp` 載入（量到），在介面序列從 `%TEMP%` 載入（量到）。真的 MSI（測試 VM，2026-11-21，MSI 0.0.261／0.0.262，S1）：未提升的 `/x /passive` 問話出現時，載著自訂動作 DLL 的是使用者身分、High 的 msiexec，DLL 在 `C:\Windows\Installer\MSI*.tmp`，那個程序沒有載入 `shanjie_tip.dll`；log 記 `AskKeep: front already`，勾著不動解除安裝，結束碼 0、設定保留。
 
 ### 6.7 解除安裝的兩個選項
 
 - 屬性 `KEEPSETTINGS`、`KEEPMEMORY`（公開、Secure），值只認 `0` 與 `1`。Property 表不寫預設值：沒定義＝命令列沒給。問完（或沒問）之後，`SetKEEPSETTINGS`、`SetKEEPMEMORY` 把不是 `0` 的設成 `1`（量到：`abc` → 1、`0` → 0、沒給 → 1；Property 表不放預設值時，「沒給」和「給了 1」分得出來）。
-- 完整介面的頁面按「下一步」時明確寫入 `0` 或 `1`；MSI 的勾選框沒勾是「沒定義」，所以勾選框綁另一個屬性（`KEEPBOX`）。量到：這樣寫的值帶得到延後動作。
-- 還沒有學習檔，所以只問「保留設定」一個勾（預設勾著）；`KEEPMEMORY` 照樣接受與正規化，沒有東西可留或可刪。
+- 完整介面的頁面按「下一步」時明確寫入 `0` 或 `1`；MSI 的勾選框沒勾是「沒定義」，所以兩個勾選框分別綁 `KEEPBOX` 與 `KEEPMEMBOX`（預設皆為 `"1"`），按下一步時明確寫入 `KEEPSETTINGS` 與 `KEEPMEMORY`（`"1"` 或 `"0"`）。
+- 兩個勾分別為「保留設定」（`KEEPSETTINGS`）與「保留選字記憶」（`KEEPMEMORY`），預設皆勾著。
 - **問的地方，共兩處**：
   1. 完整介面的「修改 → 移除」：維護精靈多一頁「要保留什麼」，放勾選框；`AskKeep` 不跑（`UILevel` 5）。
   2. 基本或精簡介面的解除安裝：`AskKeep` 問一次，按「取消」就中止解除安裝。
@@ -890,40 +912,40 @@ DLL 幾乎一定被 explorer 等程序載著。設定：Property 表 `MSIRESTART
   | 「修改 → 移除」 | 在多的那一頁問 | 量到（取消勾 → `KEEPSETTINGS=0` 帶到延後動作） |
   | 精簡介面（`/qr`，`UILevel` 4） | 條件有涵蓋 | 沒量、這一版也不驗；`AskKeep` 出錯時照都保留處理 |
 
-  winget 用哪一種沒量（推論：winget 對 MSI 的預設是 `/passive`，那樣 `winget uninstall` 會停在問話視窗等人按）。完整介面的「要保留什麼」頁的勾預設勾著，會蓋掉命令列給的 `KEEPSETTINGS`（推論，沒量）。
+  winget 用哪一種沒量（推論：winget 對 MSI 的預設是 `/passive`，那樣 `winget uninstall` 會停在問話視窗等人按）。完整介面的「要保留什麼」頁的兩個勾預設勾著，會蓋掉命令列給的 `KEEPSETTINGS` 與 `KEEPMEMORY`（推論，沒量）。
 - **「保留設定」的效果**：值是 `0` 時，`DeleteSettings` 刪掉執行解除安裝的那個使用者的 `HKCU\Software\Shanjie`（包含所有設定值與 `AppProfiles`／`Update` 子機碼，§5.2、§7）；值是 `1` 時留著。其他使用者的設定碰不到，留著。一般帳號請另一個管理員帳號過 UAC 時（真的 MSI，測試 VM，2026-11-21，MSI 0.0.261／0.0.262，O1）：一般帳號執行 `/x /qb KEEPSETTINGS=0`、在 UAC 輸入管理員的密碼，結束碼 0，被刪的是**那個一般帳號**的 `HKCU\Software\Shanjie`，管理員帳號的還在。量的時候管理員帳號沒有登入桌面。
 - **不論哪個選項，解除安裝一律清掉**：檔案與資料夾、每機開始功能表捷徑（`%ProgramData%\Microsoft\Windows\Start Menu\Programs\善解輸入法設定.lnk`）、TSF 註冊（含 `CTF\TIP\{CLSID}`，第 5 時段量到，§3.2）、Run 值、正在跑的正式版常駐程序（`KillHost`）。
-- **不刪**：`%LOCALAPPDATA%\Shanjie\`（MSI 裝的建置不帶 `timing`，不會建它）、常駐程序在 HKCU 留下的 WER 排除項（以檔名 `shanjie-host.exe` 登記，§5.2）。
+- **「保留選字記憶」的效果**：值是 `0` 時，`DeleteMemory` 清除執行解除安裝之使用者的 `%LOCALAPPDATA%\Shanjie\learning`（固定三檔 `learning.tsv`、`learning.tsv.tmp`、`learning.tsv.corrupt`）與 `%LOCALAPPDATA%\Shanjie\host.lock`，並在目錄為空時移除 `learning` 與 `Shanjie`；值是 `1` 時留著。不影響其他使用者，也不影響 Windows 備份或陰影複製中的歷史副本。
+- **不刪**：常駐程序在 HKCU 留下的 WER 排除項（以檔名 `shanjie-host.exe` 登記，§5.2），以及使用者自行放在 `%LOCALAPPDATA%\Shanjie\` 內非白名單的檔案。
 - **`KillHost`**（常駐程序沒有結束指令，會活到登出）：結束映像完整路徑（`QueryFullProcessImageNameW`，ASCII 字母不分大小寫）等於參數那個路徑的每一個程序，所有工作階段都算；不用檔名比對，因為開發版身分的常駐程序也叫 `shanjie-host.exe`。查路徑與結束用同一個 handle（`PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE`）。查映像路徑的緩衝是 1024 個 UTF-16 單位，更長的路徑查不到、不結束。修復時也跑：修復會把執行中的 `shanjie-host.exe` 搬到 `C:\Config.Msi` 再放新檔，之後那支程序的映像路徑變成搬過去的名字，解除安裝時就比對不到。量到（測試 VM，修復時只在移除時跑的那一版）：常駐程序在跑時修復（結束碼 3010）再解除安裝，`KillHost` 記 `ended 0`，產品移除了、常駐程序還在（只放英文直通），安裝資料夾留到重開機後剩一個空資料夾。
 
 ### 6.8 `installer-ca`（自訂動作的 DLL）
 
-Rust、`cdylib`、靜態 CRT，三個匯出函式（`windows/installer-ca`）：
+Rust、`cdylib`、靜態 CRT，四個匯出函式（`windows/installer-ca`）：
 
 | 匯出 | 做什麼 | 參數 |
 |---|---|---|
-| `AskKeep` | 問話，寫 `KEEPSETTINGS` | 沒有（讀寫 MSI 屬性） |
+| `AskKeep` | 問話（雙勾原生對話框），寫 `KEEPSETTINGS` 與 `KEEPMEMORY` | 沒有（讀寫 MSI 屬性） |
 | `KillHost` | 結束正式版的常駐程序 | 常駐程序的完整路徑（`CustomActionData`，必須是 `X:\…\shanjie-host.exe`，否則什麼都不結束） |
 | `DeleteSettings` | 刪 `HKCU\Software\Shanjie` | 沒有 |
+| `DeleteMemory` | 刪使用者的 `%LOCALAPPDATA%\Shanjie\learning`（白名單三檔）與 `host.lock` | 沒有 |
 
-- 每個匯出函式都包 `catch_unwind`，panic hook 在第一次進入時裝（什麼都不印；DLL 沒有 `DllMain`）。`KillHost`、`DeleteSettings` 出錯時記進 MSI 的 log、回成功，不讓解除安裝因為它們失敗；代價是設定可能沒刪掉而使用者不知道。log 只有固定的 ASCII 字與數字。
-- **本機驗證**：這個 crate 是 workspace 成員，在 macOS 與 Linux 上編成空的（和 `shanjie-host` 同一個做法），純規則（對話框的回答、路徑比較、設定機碼的層）的測試在 CI 的 Linux `debug` job 跑（本機 macOS 的 `make test-rust` 也跑）；`windows-msi` job 另跑 Windows 的那一份。
+- 每個匯出函式都包 `catch_unwind`，panic hook 在第一次進入時裝（什麼都不印；DLL 沒有 `DllMain`）。`KillHost`、`DeleteSettings`、`DeleteMemory` 出錯時記進 MSI 的 log、回成功，不讓解除安裝因為它們失敗。log 只有固定的 ASCII 字與數字，絕不記錄路徑、使用者名或 SID。
+- **本機驗證**：這個 crate 是 workspace 成員，在 macOS 與 Linux 上編成空的（和 `shanjie-host` 同一個做法），純規則（`DLGTEMPLATE` 對齊與控制項、對話框回答四組合、`ProfileImagePath` 展開與拒絕、路徑比較、設定機碼與記憶目錄層）的測試在 CI 的 Linux `debug` job 跑（本機 macOS 的 `make test-rust` 也跑）；`windows-msi` job 另跑 Windows 的那一份。
 - **`AskKeep`**：
-  - 用 TaskDialog（系統原生，`TaskDialogIndirect`）：標題「善解」、主要說明「要解除安裝善解嗎？」、內文「開著的 App 如果還在用善解，要等那些 App 重新開啟之後，善解才會完全移除。」、一個勾「保留設定」（預設勾著）、兩個按鈕「解除安裝」「取消」。只有固定文字，沒有連結、展開區、說明按鈕、輸入框，不呼叫 `ShellExecute`，沒有擁有者視窗。基本介面不顯示 Windows Installer 的對話框，所以不能用它們；之後有兩個勾時 TaskDialog 不夠（只有一個勾），要換成自己做、接近原生的視窗，這一版不做。
-  - comctl32 第 6 版：DLL 帶自己的 manifest（資源 2，`build.rs` 嵌入），呼叫前建並啟用自己的啟用內容，從那個內容取 `TaskDialogIndirect`，呼叫後停用；這是唯一的執行時載入。量到：這樣成立，`hr=0`，comctl32 從 WinSxS 的第 6 版載入，勾的值帶到延後動作。
-  - 建立時關掉對話框的輸入法（`ImmAssociateContextEx(…, NULL, IACE_CHILDREN)`），設成置頂並要求前景。量到（那時沒有關輸入法）：注音在中文模式時空白鍵切不動勾選框，Ctrl+Space 切到英數後可以；關掉輸入法後的效果待驗收（U1）。
-    - 第一次計時器通知時（`TDF_CALLBACK_TIMER`，只做一次）：對話框還不是前景，而且前景視窗屬於這次安裝的用戶端程序（Windows Installer 的 `CLIENTPROCESSID`：從命令列或設定頁是 msiexec.exe，從「程式和功能」是 explorer.exe；不用類別或標題找視窗），對話框的執行緒暫時把輸入接到前景視窗的執行緒（`AttachThreadInput`），`BringWindowToTop`＋`SetForegroundWindow` 一次後解開；接之前先送 `WM_NULL`（`SendMessageTimeoutW`，`SMTO_ABORTIFHUNG | SMTO_BLOCK`，500 ms）確認前景執行緒在處理訊息：接上之後，換前景時會同步送訊息給它，不處理訊息的執行緒（例如在 `MsiConfigureProduct` 裡等的 explorer 執行緒）會卡住解除安裝。前景是別的程式、沒有用戶端 PID 或探測失敗時只要求前景。MSI log 記一行：`AskKeep: front attach=1 set=…`，或 `front attach=0 client=none|client=other|busy set=…`，已是前景時 `front already`。已知限制：探測之後才停止處理訊息的執行緒仍會卡住。量到（測試 VM）：按過 Windows 的「檔案使用中」視窗之後，建立時的要求只讓對話框置頂、鍵盤不在它身上（前景留在用戶端的進度框）；接輸入之後設定頁的解除安裝、不帶參數的 `/x` 記 `attach=1 set=1`，焦點在「解除安裝」鈕。只比對 msiexec.exe 的那一版在「程式和功能」記 `attach=0 set=0`（用戶端是 explorer），所以改成比對 `CLIENTPROCESSID`。量到（加了探測的這一版）：「程式和功能」（用戶端 explorer）與設定頁（用戶端 msiexec）按過「檔案使用中」之後都記 `attach=1 set=1`，焦點在「解除安裝」鈕。已知限制：前景的執行緒卡住時，接輸入可能跟著等。
-  - 量到：設定頁「解除安裝」與 `/x /qb` 的對話框是 High、拿到前景；`/x /passive`：假安裝檔量到對話框是 Medium、出現在 UAC 之前、沒有拿到前景；真的 MSI（測試 VM）量到 UAC 在前、對話框是 High、一出來就是前景（`front already`）。Medium 的程式對 High 的對話框送滑鼠點擊無效（UIPI）。
-  - 權杖是 SYSTEM、LocalService、NetworkService，在工作階段 0，或視窗站不是互動的：不顯示，都保留。自己出錯（`TaskDialogIndirect` 回錯誤、panic）：照沒有畫面處理（都保留）、繼續解除安裝、記進 MSI 的 log。只有使用者按「取消」才回「使用者取消」。讀寫的只有 MSI 的屬性。
+  - 以純 Rust 建構 4-byte 對齊之記憶體內 `DLGTEMPLATE` 搭配 `DialogBoxIndirectParamW`（`user32.dll`，不需 `comctl32.dll` 執行時載入）：標題「善解」、靜態說明文字、兩個預設勾選之 `BS_AUTOCHECKBOX`（「保留設定」、「保留選字記憶」）、兩顆按鈕（「解除安裝」、「取消」），無輸入框、無超連結、不呼叫 `ShellExecute`。
+  - 狀態存於 `thread_local!`（以 `HWND` 比對、不放原始指標進視窗資料），`DlgProc` 外包 `catch_unwind`；呼叫前啟用 DLL 內嵌的 ComCtl v6 manifest（資源 2）啟用內容使原生控制項套用現代外觀，建立時以 `ImmAssociateContextEx(hwnd, NULL, IACE_CHILDREN)` 關閉輸入法，並保留計時器觸發之 `CLIENTPROCESSID`＋500 ms `WM_NULL` 探測＋`AttachThreadInput` 前景機制。任何失敗或 panic 一律 fail-closed 保留兩者（不改寫屬性，由 `SetKEEPSETTINGS`／`SetKEEPMEMORY` 正規化為 `1`）。
+  - 權杖是 SYSTEM、LocalService、NetworkService，在工作階段 0，或視窗站不是互動的：不顯示，都保留。只有使用者按「取消」／Esc／關閉鈕才回 `ERROR_INSTALL_USEREXIT`。
 - **`DeleteSettings`**：用 `RegOpenCurrentUser` 開使用者的 hive，路徑是名稱表的常數（`Software\Shanjie`）；不跟隨登錄連結：每一層都用 `REG_OPTION_OPEN_LINK` 開出 handle，是連結就只刪連結本身；往下列舉與刪除（`NtDeleteKey`）都經過同一個 handle，不先查名稱再刪；不用 `RegDeleteTree`。往下最多 32 層、每層最多 4096 個子機碼，超過的留著、log 記「not all deleted」（程式只寫一層）。行程權杖或（若有）執行緒權杖是 SYSTEM、LocalService、NetworkService，或查不到權杖時，什麼都不做（量到：SYSTEM 身分的排程工作裡，模擬動作就是 SYSTEM，§6.6）。連結的行為（真的 MSI，測試 VM 驗收符合，L1）：`HKCU\Software\Shanjie` 本身是連結、或連結放在子機碼時，以 `KEEPSETTINGS=0` 解除安裝後被指向的機碼與值都還在。
-- **載入 DLL 的規則**：沒有 delay-load；不呼叫 `SetDefaultDllDirectories`（它改的是自訂動作宿主整個程序的狀態）；除了 comctl32 沒有別的執行時載入。靜態匯入只能是 msi、kernel32、user32、advapi32、imm32、ntdll 與 API set（`check-msi.ps1` 寫死這份名單）。
+- **`DeleteMemory`**：維持 6-DLL 靜態匯入白名單，不連結 `shell32.dll` 或 `ole32.dll`。拒絕 SYSTEM／LocalService／NetworkService 或不可讀權杖並取 `TokenUser` SID；以 `RegGetValueW(..., RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND)` 讀取 `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\<user_sid>\ProfileImagePath`，僅對開頭 `%SystemDrive%` 用 `GetSystemWindowsDirectoryW` 前兩字元展開（拒絕其他 `%`、`..`、`.`、`/`、NUL、UNC 或裸磁碟機根目錄）。以 `ntdll::NtOpenFile` 逐層開啟 `\??\<profile_root>` → `AppData` → `Local` → `Shanjie` → `learning`（皆帶 `FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT`；`Shanjie` 與 `learning` 另帶 `DELETE` 且不含 `FILE_SHARE_DELETE` 釘住），每層（含 profile root）驗證 `FILE_TYPE_DISK`、`DIRECTORY`、`!REPARSE_POINT`，`Shanjie` 與 `learning` 嚴格驗證 `Owner SID == TokenUser`（不接受 SYSTEM 或 Administrators）。於釘住目錄 handle 下對固定四檔（`learning.tsv`、`learning.tsv.tmp`、`learning.tsv.corrupt`、`host.lock`）以 `NtOpenFile(..., FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT)` 驗 `FILE_TYPE_DISK`、`!DIRECTORY`、`!REPARSE_POINT`、`nNumberOfLinks == 1` 與嚴格 `Owner == TokenUser` 後以 `FileDispositionInfoEx`（退回 `FileDispositionInfo`）刪除，再透過釘住 handle 嘗試移除空的 `learning` 與 `Shanjie`。
+- **載入 DLL 的規則**：沒有 delay-load；不呼叫 `SetDefaultDllDirectories`（它改的是自訂動作宿主整個程序的狀態）。靜態匯入只能是 `msi`、`kernel32`、`user32`、`advapi32`、`imm32`、`ntdll` 與 API set（`check-msi.ps1` 寫死這份名單）。
 
 ### 6.9 建置與 CI 的核對
 
 - 建置在一支腳本 `scripts/windows/build-msi.ps1`（CI 與之後的發版 workflow 都呼叫；它與 `check-msi.ps1` 存成 UTF-8 加 BOM、用 pwsh 7 跑），兩個階段，中間留給簽章：
   - `binaries -Out <資料夾> [-Timing]`：一次 cargo 呼叫以 `release-ids` 建 `shanjie-tip`、`shanjie-host`、`shanjie-settings`、`shanjie-installer-ca`（`-Timing` 多開 `timing`，只用來看標記符號，不做套件），放在自己的 `--target-dir`，把四個檔複製成 `shanjie_tip.dll`、`shanjie-host.exe`、`shanjie-settings.exe`、`installer-ca.dll`。`SHANJIE_BUILD_ID`（呼叫端設）是 `shanjie-win-proto` 的 `BUILD_HASH`（§5.3）的來源，所以另一個值會產出位元組不同的 DLL 與 exe。另外用 repo 自己的 target 資料夾編評測 CLI（`shanjie-eval`，不進套件），從 `data\lexicon` 建 `<資料夾>\bin\lexicon-core.sjlx`（和 `SHANJIE_BUILD_ID` 無關，兩次建出的位元組相同）；`msi` 階段缺它就失敗。
   - `msi -Bin <資料夾> -Out <檔> [-Variant A|T]`：印出並斷言 WiX 的版本（runner 內建的 WiX 3，至少 3.14.1），寫出產生的檔（署名檔），跑 `candle` 與 `light`（傳入 `-sice:ICE43 -sice:ICE57`，未帶 `-SkipValidation` 時拒絕任何非 `ICE61` 的 `ICE\d+` 警告）。
-- CI 的 `windows-msi` job（windows-2025，`needs: changes`，`run=false` 時略過，逾時 45 分鐘，用 pwsh；先裝規定版本的 Rust）依序：下載並核對模型；以 `release-ids` 跑 `shanjie-win-proto`、`shanjie-host`、`shanjie-tip`、`shanjie-settings`、`shanjie-installer-ca` 的測試；建 A 與 C 的 DLL 與 exe（C 另一個 `--target-dir`、另一個 `SHANJIE_BUILD_ID`）；**簽章步驟（空的、有名字：只印「not signed in CI」，之後在這裡簽 `shanjie_tip.dll`、`shanjie-host.exe`、`shanjie-settings.exe`、`installer-ca.dll`）**；建三份 MSI；**簽章步驟（簽 MSI）**；核對 A；核對十四份改壞的複本與 T；帶 `timing` 的建置；`update-test` 正向與負向 MSI 檢查；A 的 SHA-256；上傳 artifact（保留 7 天）。憑證之後只放發版 workflow 的受保護環境，不進 `pull_request` 的 CI。
+- CI 的 `windows-msi` job（windows-2025，`needs: changes`，`run=false` 時略過，逾時 60 分鐘，用 pwsh；先裝規定版本的 Rust）依序：下載並核對模型；以 `release-ids` 跑 `shanjie-win-proto`、`shanjie-host`、`shanjie-tip`、`shanjie-settings`、`shanjie-installer-ca` 的測試；建 A 與 C 的 DLL 與 exe（C 另一個 `--target-dir`、另一個 `SHANJIE_BUILD_ID`）；**簽章步驟（空的、有名字：只印「not signed in CI」，之後在這裡簽 `shanjie_tip.dll`、`shanjie-host.exe`、`shanjie-settings.exe`、`installer-ca.dll`）**；建三份 MSI；**簽章步驟（簽 MSI）**；核對 A；並行核對十五份改壞的複本與 T；帶 `timing` 的建置；`update-test` 正向與負向 MSI 檢查；A 的 SHA-256；上傳 artifact（保留 7 天）。憑證之後只放發版 workflow 的受保護環境，不進 `pull_request` 的 CI。
   - **A**：要出貨的那一份，版號 `0.0.<run_number>`，檔名 `bopomola-<版號>-x64.msi`。
   - **T**：只給 VM 驗收用，版號同 A，多一個延後動作 `TestFail`（`WIXFAILWHENDEFERRED=1` 時啟動一個不存在的檔案而失敗，排在 `DeleteSettings` 之前），檔名 `…-x64-test-fail.msi`。
   - **C**：只給 VM 驗收用，版號 `0.0.<run_number+1>`，DLL 與 exe 另建一次，位元組與 A 不同（job 印出兩組 SHA-256 並斷言不同），檔名 `…-x64-test-upgrade.msi`。
@@ -931,14 +953,14 @@ Rust、`cdylib`、靜態 CRT，三個匯出函式（`windows/installer-ca`）：
 - **`check-msi.ps1`**（對象是建好的 A）：用 WiX 的 `dark.exe` 反組譯成 `.wxs` 並解出檔案（`-x`），讀那份 XML，再用 `dumpbin` 看解出來的檔；每一列讀到的都印出來，任何一條不符就失敗，失敗的行以 `FAIL [<區域>]` 開頭。（量到：用 Windows Installer 的 COM 讀欄位，pwsh 7 丟 `DISP_E_TYPEMISMATCH`、Windows PowerShell 5.1 讀回空字串，所以改讀反組譯的結果。）核對的是：
   - 檔案清單與 §6.2 的表完全相同（含 `shanjie-settings.exe`、全部 14 個詞包檔與 `data\models.tsv`）；模型與 `colloquial-attribution.tsv` 的雜湊符合 `data/*.sha256`；`data\models.tsv` 與 repo 逐位元組相同且每列雜湊符合 `data\*.sha256`；署名檔第一段的檔名剛好是 `build-app.sh` 那一段列的那些去掉 `english.tsv`（22 個），且內文保留 `packs/meme-add.tsv:` 署名段落（含 Fandom 迷因 Wiki／PTT 鄉民百科／Wikipedia 署名）。
   - DLL、`shanjie-host.exe` 與 `shanjie-settings.exe` 沒有 C 執行階段的匯入，且四個自建 PE（含 `installer-ca.dll`）經 `dumpbin /dependents` 與 `/imports` 皆無 delay-load 匯入；`shanjie_tip.dll`、`shanjie-host.exe` 與 `installer-ca.dll` 嚴禁任何網路 DLL（`winhttp.dll`、`wininet.dll`、`ws2_32.dll`、`wsock32.dll`、`dnsapi.dll`、`urlmon.dll`、`iphlpapi.dll`、`mswsock.dll`、`cryptnet.dll`、`httpapi.dll`、`webservices.dll`、`secur32.dll`、`schannel.dll`、`wintrust.dll`、`api-ms-win-*winhttp*`、`api-ms-win-net-*`），僅 `shanjie-settings.exe` 可匯入 `winhttp.dll`；兩個 exe 都是視窗子系統（`dumpbin /headers`）；`SjMarkTiming` 與 `SjMarkUpdateTest` 在四個 PE 皆不存在、`SjMarkReleaseIds` 在三個二進位檔都存在；四個 PE 的 `FileVersionInfo`（`ProductName`、`ProductVersion`、`FileVersion` 及數值 `FileMajor.Minor.Build`、`ProductMajor.Minor.Build`）皆與 MSI `Product/@Name`、`Product/@Version` 一致（由零 `rc.exe` 依賴的純 Rust UTF-16LE `.res` 產生器 `windows/proto/src/winres.rs` 嵌入）；`shanjie-settings.exe` 以 Win32 `LoadLibraryExW(LOAD_LIBRARY_AS_DATAFILE)` 與 `FindResourceW(RT_MANIFEST = 24, ID = 1)` 讀出內嵌 manifest XML，驗證 `requestedExecutionLevel level="asInvoker" uiAccess="false"` 與 ComCtl v6（`6.0.0.0`）相依。
-  - `installer-ca.dll` 是 Binary 表裡唯一的 DLL；靜態匯入在 §6.8 的名單內、沒有 delay-load 與網路 DLL；三個匯出都在；沒有 `SjMarkTiming` 與 `SjMarkUpdateTest`。
+  - `installer-ca.dll` 是 Binary 表裡唯一的 DLL；靜態匯入在 §6.8 的名單內、沒有 delay-load 與網路 DLL；四個匯出（`AskKeep`、`KillHost`、`DeleteSettings`、`DeleteMemory`）都在；沒有 `SjMarkTiming` 與 `SjMarkUpdateTest`。
   - 自訂動作：Id、種類、命令列或匯出名、執行方式（立即、延後、rollback、模擬、`TerminalServerAware`、不等待）、失敗時、排的位置與條件，逐列等於 §6.6 的表；沒有表以外的自訂動作；從對話框觸發的動作剛好一個（`ExitDialog`、`Finish`、`DoAction`、`StartHost`、條件 `NOT Installed`）；`InstallUISequence` 等其他序列沒有自訂動作。
   - Package 與 Directory 封閉白名單：`Package` 為 `x64`、`InstallPrivileges` 缺省（WiX 3.14 `dark.exe` 省略預設 `elevated`）或為 `elevated`（拒收 `limited`）、`InstallScope` 非 `perUser`；所有 `Directory` 僅允許 `TARGETDIR`（`SourceDir`）、`ProgramFiles64Folder`、`ProgramMenuFolder`（為 `TARGETDIR` 直接子項、無 `Name` 覆寫、零子 `Directory`、零子 `Component`）、`InstallDir`（`Shanjie`，Id 含小寫）及其下 `DataDir`/`LexiconDir`/`PacksDir`/`LmDir`/`LicensesDir`。對話框有 `FilesInUse`；沒有授權頁、瀏覽、功能樹、`MsiRMFilesInUse`、`MaintenanceTypeDlg`，沒有 `SelectionTree` 等控制項；完成頁那句只在 `NOT Installed` 時顯示。
   - 全 Component 範疇與 KeyPath 稽核：每個 `Component` 皆位於 `InstallDir` 子樹下、明確具 `Win64="yes"`、元件本身不設 `KeyPath="yes"`、`CRun` 以外無 `RegistryValue`/`RegistryKey`、`CSettings` 以外無 `Shortcut`、非 `CRun` 元件恰含 1 個 `<File KeyPath="yes">`（`CRun` 的列數與內容由 `[Registry]` 檢查、`CSettings` 的捷徑由 `[Shortcut]` 檢查，不跨區重疊報錯）。
   - 唯一 Shortcut 窮舉屬性白名單：全套件恰有 1 個 `Shortcut`，父節點為 `Component[@Id='CSettings']`（或其下 `File[@Id='FSettings']`），僅允許屬性 `{Id, Directory, Name, ShortName, Target, WorkingDirectory, Advertise}`，核對 `Id="StartMenuSettings"`、`Directory="ProgramMenuFolder"`、`Name="善解輸入法設定"`、8.3 `ShortName`、`Target="[#FSettings]"`、`WorkingDirectory="InstallDir"`、`Advertise` 缺省或 `"no"`（WiX 3.14 只要有 `Shortcut` 表即於 `AdvertiseExecuteSequence` 保留標準動作 `CreateShortcuts`，非通告性由 `Advertise` 與 `Target` 核對，`AdvertiseExecuteSequence` 則禁止任何自訂動作）。
   - 禁用表清單為 0：沒有 `Class`、`Extension`、`RemoveFile`、`RemoveFolder`、`CreateFolder`、`CopyFile`、`IniFile`、`RemoveIniFile`、`Environment`、`ServiceInstall`、`ServiceControl`、`LockPermission`、`Permission`、`ShortcutProperty`、`Icon`、`ProgId`、`MIME`、`Verb`、`TypeLib`、`AppId`、`PublishComponent`、`ReserveCost`、`Registry`、`RemoveRegistry*`；Registry 只有 HKLM 的 Run 值那一列，內容相符。
   - Property 與 LaunchCondition：`ALLUSERS=1`、無 `MSIINSTALLPERUSER`、`MSIRESTARTMANAGERCONTROL=Disable`、`REBOOT=ReallySuppress`；兩個 KEEP 屬性沒有值；`SecureCustomProperties` 只有兩個 KEEP 屬性與升級用的屬性（明確排除 `ALLUSERS`/`MSIINSTALLPERUSER`/`ProgramMenuFolder`/`InstallDir`）；啟動條件恰為 `Installed OR (ALLUSERS="1" AND MSIINSTALLPERUSER<>1)`。
-- **核對腳本自己會不會失敗**：同一個 job 做十四份改壞的 A（改 `.wxs` 再用 `light -sval` 建）：既有六份（多一列 HKCU 的 Registry；把 `DeleteSettings` 改成不模擬；拿掉 `StartHost` 的條件；把 `StartHost` 排進 `InstallUISequence`；把 `Register` 改成失敗時忽略；拿掉 `CSettings` 元件對應 `FAIL [Files]` 與 `FAIL [Shortcut]`）、六份安全負向複本（`missing-shortcut` 移除捷徑 → `FAIL [Shortcut]`；`shortcut-arguments` 加 `Arguments="--bad"` → `FAIL [Shortcut]`；`shortcut-advertised` 改 `Advertise="yes"` → `FAIL [Shortcut]`；`program-menu-override` 於 `ProgramMenuFolder` 加 `Name="Shanjie"` → `FAIL [Directory]`；`missing-allusers` 移除 `InstallScope="perMachine"` → `FAIL [Property]` 與 `FAIL [Package]`；`weak-launch-condition` 退回 `Installed OR MSIINSTALLPERUSER<>1` → `FAIL [LaunchCondition]`）以及兩份網路 DLL 禁用負向複本（`host-imports-winhttp`、`tip-imports-winhttp` → `FAIL [Binaries]`），另加一份帶 `update-test` 標記的負向 MSI 檢查（`FAIL [Binaries]`）。腳本對十四份都要失敗，失敗訊息要點到埋進去的那一處，且不能有預期區域以外的新失敗。對 T 也要失敗（多一個自訂動作）。這一步在核對 A 失敗時也會跑，讓一個 run 看得到兩邊。
+- **核對腳本自己會不會失敗**：同一個 job 並行建置並核對十五份改壞的 A（改 `.wxs` 再用 `light -sval` 建）：既有七份（多一列 HKCU 的 Registry；把 `DeleteSettings` 改成不模擬；把 `DeleteMemory` 改成不模擬；拿掉 `StartHost` 的條件；把 `StartHost` 排進 `InstallUISequence`；把 `Register` 改成失敗時忽略；拿掉 `CSettings` 元件對應 `FAIL [Files]` 與 `FAIL [Shortcut]`）、六份安全負向複本（`missing-shortcut` 移除捷徑 → `FAIL [Shortcut]`；`shortcut-arguments` 加 `Arguments="--bad"` → `FAIL [Shortcut]`；`shortcut-advertised` 改 `Advertise="yes"` → `FAIL [Shortcut]`；`program-menu-override` 於 `ProgramMenuFolder` 加 `Name="Shanjie"` → `FAIL [Directory]`；`missing-allusers` 移除 `InstallScope="perMachine"` → `FAIL [Property]` 與 `FAIL [Package]`；`weak-launch-condition` 退回 `Installed OR MSIINSTALLPERUSER<>1` → `FAIL [LaunchCondition]`）以及兩份網路 DLL 禁用負向複本（`host-imports-winhttp`、`tip-imports-winhttp` → `FAIL [Binaries]`），另加一份帶 `update-test` 標記的負向 MSI 檢查（`FAIL [Binaries]`）。腳本對十五份都要失敗，失敗訊息要點到埋進去的那一處，且不能有預期區域以外的新失敗。對 T 也要失敗（多一個自訂動作）。這一步在核對 A 失敗時也會跑，讓一個 run 看得到兩邊。
 - 同一個 job 另建一次帶 `timing` 的版本（另一個 `--target-dir`），用 `dumpbin /exports` 確認 DLL、`shanjie-host.exe` 與 `shanjie-settings.exe` 都有 `SjMarkTiming`，所以 A 裡沒有它是有意義的。
 - job 名稱不影響發版關卡（`check-ci-gate.sh` 只看整個 run 的結論）。MSI 不放上 GitHub Release，也不放網站；簽章與憑證不在 CI。
 
@@ -954,7 +976,7 @@ Rust、`cdylib`、靜態 CRT，三個匯出函式（`windows/installer-ca`）：
 - 資料夾在安裝前就存在時，安裝程式不重設它的 ACL（§6.2）。
 - 已經載著舊 DLL 的 App 用舊的，直到重開 App；線上協定版本有變時只有英文（§6.5）。
 - `KillHost` 沒有 rollback；升級、修復與解除安裝時所有工作階段（含其他登入者）的正式版常駐程序都被結束；還載著 DLL 的 App 可能再把它啟動起來（§6.5、§6.6）。修復時 `KillHost` 到 `InstallFiles` 之間、解除安裝時 `KillHost` 到 `RemoveFiles` 之間，有 App 收到一個鍵就可能從舊的 exe 再啟動常駐程序；接著 exe 被搬到 `C:\Config.Msi`，那一支之後的解除安裝比對不到，活到登出（推論，空檔多長沒量）。
-- `DeleteSettings` 只刪執行解除安裝的那個使用者的設定；`KillHost`、`DeleteSettings` 出錯時解除安裝照常完成，只記進 MSI 的 log（§6.8）。
+- `DeleteSettings`、`DeleteMemory` 只刪執行解除安裝的那個使用者的設定／選字記憶；`KillHost`、`DeleteSettings`、`DeleteMemory` 出錯時解除安裝照常完成，只記進 MSI 的 log（§6.8）。
 - 常駐程序在 HKCU 留下的 WER 排除項，解除安裝後留著（§6.7）。
 - MSI 未簽章：使用者會看到 SmartScreen 的攔阻與 UAC 的「發行者: 未知」（UAC 的畫面量到）。SmartScreen 的畫面沒量。
 
@@ -972,7 +994,7 @@ Rust、`cdylib`、靜態 CRT，三個匯出函式（`windows/installer-ca`）：
     1. **一般**：按鍵習慣（Mac／微軟注音）、鍵盤排列（標準／倚天）、標點排列（蘋果／小麥）、半形標點與分三組的 27 位元項目清單（程式與指令 14 項、括號與引號 9 項、中文句讀鍵位 4 項；附「恢復預設」鈕還原 `0x006099FF`，倚天時灰化 bit 22 `=` 與 bit 26 `'` 並顯示倚天說明行）、聊天／書面切換方式（依 App 自動／一律聊天／一律書面）與個別設定的 App 清單（可從目前同使用者可見視窗程序清單選擇或手動輸入小寫 ASCII 檔名加入，上限 256 筆，可切換聊天／書面與移除，不使用 `IFileOpenDialog`）；
     2. **選字**：即時預測（瀏覽器首字、可省略韻母附範例說明與不存檔之 `EDIT` 試打框）、中英混打與子選項（倚天時灰化，保留勾選值）、單按 Shift 切換與左右側、中英自動空白、降權敏感詞（關閉時灰化語意校正與強度）、語意校正開關與強度（保守／標準／積極，依常駐程序 `ClientConfig.rerank_levels_mask` 決定啟用）、五個詞包勾選（其中「動漫與遊戲詞」下方以灰字顯示「資料更新至 YYYY-MM-DD（維基百科）」，由 `shanjie-settings.exe` 的 `GetModuleFileNameW` 定位 `<install_dir>\data\packs\acg.json`、限讀 ≤ 64 KiB 並嚴格驗證 `latest_source_revision` 為 ISO-8601 UTC 時間戳記；即使未勾選亦顯示，讀不到、超限或格式異常則隱藏）、模糊輸入（6 項，倚天時灰化 bit 4 鄰鍵打錯，保留勾選值）與變調／口語讀音；
     3. **外觀**：候選窗方向（橫排／直排）；
-    4. **選字記憶**：顯示學習狀態與「清除選字記憶…」按鈕（以原生 `TaskDialog` 二次確認後送 `T_CLEAR_LEARNING`）；
+    4. **選字記憶**：透過 `T_GET_CONFIG` 即時顯示學習狀態（正常／`unavailable`／`cannot_save`／未連線）與本機非漫遊、Windows 備份／陰影複製邊界說明；「清除選字記憶…」按鈕經原生 `TaskDialog` 二次確認後送 `T_CLEAR_LEARNING`，若管線回 `ERROR_FILE_NOT_FOUND`（本工作階段無常駐程序）則執行獨立純 Win32 加鎖離線清除（`clear_offline.rs`：目錄不存在直接回成功不建檔、存在時釘住驗證並搶占 `host.lock`，遇鎖或 reparse point 一律 fail-closed），並以 `TaskDialog` 回報真實成敗；
     5. **診斷**：記憶體內診斷紀錄開關（`DiagLog`）與「複製診斷紀錄…」按鈕（開啟預覽視窗，`diag_ui.rs`）；
     6. **關於**：產品名、版本號（`shanjie_win_proto::APP_VERSION`）、自動檢查更新與系統通知開關、更新狀態、「立即檢查更新」與「前往下載 X.Y.Z」按鈕、`data\models.tsv` 語言模型表、安裝資料夾 `LICENSES` 授權位置說明與官網按鈕（固定常數 HTTPS 網址）。
 - **自動檢查更新、純 Rust Ed25519 驗簽與系統通知**（`ed25519.rs`、`updater.rs`、`models.rs`、`windows/host/src/update_sched.rs`）：

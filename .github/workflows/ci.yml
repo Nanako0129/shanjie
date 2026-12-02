@@ -478,7 +478,7 @@ jobs:
   # The Windows installer (windows/installer/shanjie.wxs, windows/installer-ca): the release-identity tests, the binaries, three MSIs and
   # scripts/windows/check-msi.ps1 on the shipped one. A ships; T (A plus a deferred action that fails on WIXFAILWHENDEFERRED=1) and C (version
   # N+1, binaries built again with another SHANJIE_BUILD_ID so their bytes differ) are for the VM acceptance runs only. The check must also fail
-  # on twelve broken copies of A and on T, each at the place broken. Skipped when run is false (not with mac_core). The two signing steps are empty: certificates
+  # on fifteen broken copies of A and on T, each at the place broken. Skipped when run is false (not with mac_core). The two signing steps are empty: certificates
   # live only in the release workflow's protected environment, never in pull_request CI.
   windows-msi:
     needs: changes
@@ -572,7 +572,9 @@ jobs:
                Find = '<Component Id="CRun" Directory="InstallDir" Guid="*">'
                With = '<Component Id="CRun" Directory="InstallDir" Guid="*"><RegistryValue Root="HKCU" Key="Software\Shanjie" Name="BrokenCopy" Type="string" Value="1" />' },
             @{ Name = 'delete-settings-not-impersonated'; Area = 'FAIL [CustomAction DeleteSettings]'; Marker = 'Impersonate is no'
-               Find = 'Impersonate="yes" TerminalServerAware="yes"'; With = 'Impersonate="no"' },
+               Find = 'Id="DeleteSettings" BinaryKey="InstallerCa" DllEntry="DeleteSettings" Execute="deferred" Impersonate="yes" TerminalServerAware="yes"'; With = 'Id="DeleteSettings" BinaryKey="InstallerCa" DllEntry="DeleteSettings" Execute="deferred" Impersonate="no"' },
+            @{ Name = 'delete-memory-not-impersonated'; Area = 'FAIL [CustomAction DeleteMemory]'; Marker = 'Impersonate is no'
+               Find = 'Id="DeleteMemory" BinaryKey="InstallerCa" DllEntry="DeleteMemory" Execute="deferred" Impersonate="yes" TerminalServerAware="yes"'; With = 'Id="DeleteMemory" BinaryKey="InstallerCa" DllEntry="DeleteMemory" Execute="deferred" Impersonate="no"' },
             @{ Name = 'start-host-no-condition'; Area = 'FAIL [DoAction]'; Marker = "StartHost has condition '1'"
                Find = 'Value="StartHost" Order="1">NOT Installed</Publish>'; With = 'Value="StartHost" Order="1">1</Publish>' },
             @{ Name = 'start-host-in-ui-sequence'; Area = 'FAIL [InstallUISequence]'; Marker = 'custom action StartHost'

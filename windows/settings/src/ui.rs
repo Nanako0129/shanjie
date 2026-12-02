@@ -13,10 +13,11 @@
 //!   `show_diag_preview`, `ScrollWindowEx`, `SetScrollInfo`, `EnableWindow`, `SetWindowTextW`,
 //!   `ShowWindow`, `ShellExecuteW`), so re-entrant callbacks can never alias or panic.
 
+use crate::clear_offline;
 use crate::diag_ui;
 use crate::guard;
 use crate::models::{self, ModelRow};
-use crate::pipe;
+use crate::pipe::{self, ClearPipeResult};
 use crate::reg;
 use crate::token::{self, Facts};
 use crate::updater::{self, UpdateState, UpdateStatus};
@@ -43,7 +44,7 @@ use windows::Win32::System::Threading::{
     GetCurrentProcessId, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Controls::{
-    InitCommonControlsEx, SetScrollInfo, TaskDialog, BST_CHECKED, EM_SETCUEBANNER, ICC_LINK_CLASS, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX, TDCBF_NO_BUTTON, TDCBF_YES_BUTTON,
+    InitCommonControlsEx, SetScrollInfo, TaskDialog, BST_CHECKED, EM_SETCUEBANNER, ICC_LINK_CLASS, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX, TDCBF_NO_BUTTON, TDCBF_OK_BUTTON, TDCBF_YES_BUTTON,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
@@ -1359,13 +1360,20 @@ fn rebuild_pane() {
             y += scale(48, dpi);
         }
         3 => {
-            // 選字記憶頁
+            // 選字記憶頁 (WIN-W4 §1.4)
             b.add_label("選字記憶", pad, y, full_w, chk_h, 0);
             y += row;
             b.add_label(memory_status_text(host_cfg), pad, y, full_w, scale(36, dpi), ID_MEMORY_STATUS);
             y += scale(40, dpi);
-            b.add_label("選字記憶僅存放於本機使用者目錄（%LOCALAPPDATA%），不會漫遊或上傳。", pad, y, full_w, scale(40, dpi), 0);
-            y += scale(48, dpi);
+            b.add_label(
+                "選字記憶僅存放於本機使用者目錄（%LOCALAPPDATA%），不會漫遊或上傳；清除不會影響 Windows 備份或陰影複製中的歷史副本。",
+                pad,
+                y,
+                full_w,
+                scale(52, dpi),
+                0,
+            );
+            y += scale(60, dpi);
             b.add_button("清除選字記憶…", pad, y, scale(150, dpi), scale(30, dpi), ID_MEMORY_CLEAR);
             y += scale(40, dpi);
         }
@@ -1839,8 +1847,21 @@ fn handle_pane_command(id: usize, code: u32) {
                 .is_ok()
             };
             if ok && button == IDYES.0 {
-                let _ = pipe::clear_learning(&me);
+                let cleared = match pipe::clear_learning_status(&me) {
+                    ClearPipeResult::HostAnswered(v) => v,
+                    ClearPipeResult::HostNotRunning => clear_offline::clear().unwrap_or(false),
+                    ClearPipeResult::Failed => false,
+                };
                 refresh_external();
+                let (heading, body) = if cleared {
+                    (w!("已清除選字記憶"), w!("本機選字記憶已清除完成。"))
+                } else {
+                    (w!("無法清除選字記憶"), w!("選字記憶清除失敗。可能有其他登入工作階段正在使用，或本機檔案無法存取。"))
+                };
+                // SAFETY: feedback TaskDialog with static NUL-terminated strings; zero `APP` borrow held.
+                unsafe {
+                    let _ = TaskDialog(Some(hwnd), None, window_title(), heading, body, TDCBF_OK_BUTTON, PCWSTR::null(), None);
+                }
             }
         }
         ID_DIAG_LOG => {

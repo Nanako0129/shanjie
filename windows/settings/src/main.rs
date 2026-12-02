@@ -25,6 +25,8 @@ mod pipeio;
 mod token;
 
 #[cfg(windows)]
+mod clear_offline;
+#[cfg(windows)]
 mod diag_ui;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod ed25519;

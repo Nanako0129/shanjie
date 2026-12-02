@@ -58,7 +58,12 @@
   - 判斷不了，例如取不到或讀到空的 bundle ID。
 - 終端機不在 denylist：終端機照樣學，內容仍限於用注音打、有改選的中文詞。
 - bundle ID 只拿來比對，不傳給核心、不記 log、不儲存。denylist 的 ID 沒有逐一在實機上核對（見 14）。
-- **取樣時機**：每次呼叫可能學習的核心函式之前都重新取樣，而且每次都呼叫 `set_learning`，不只在值改變時：`Session.send()`（每個按鍵）、`finish()`（reset）、滑鼠點選候選字（`candidateSelected`）。換排列重建引擎後引擎預設是關的，不每次送就會一直停著。
+- **取樣時機（macOS）**：每次呼叫可能學習的核心函式之前都重新取樣，而且每次都呼叫 `set_learning`，不只在值改變時：`Session.send()`（每個按鍵）、`finish()`（reset）、滑鼠點選候選字（`candidateSelected`）。換排列重建引擎後引擎預設是關的，不每次送就會一直停著。
+- **Windows 版**（`docs/spec/windows-tip.md` §3.5、§5.5）：
+  - TSF 執行緒為 `TF_TMAE_SECUREMODE`、`GUID_COMPARTMENT_KEYBOARD_DISABLED` 或 `GUID_COMPARTMENT_EMPTYCONTEXT` 時直接停用或直通；
+  - 程序映像名單閘門：每個宿主程序以 `QueryFullProcessImageNameW` 查詢一次映像路徑並快取，基底檔名（ASCII 不分大小寫）命中 10 個密碼管理器名單或查不到路徑時一律 fail-closed 停學；
+  - 每鍵於同步 edit session 內先做唯讀 Win32 Edit／RichEdit 分類（經 `GetActiveView().GetWnd()`、`GetClassNameW` 64 單位緩衝拒絕截斷／非 ASCII 與 `GetWindowLongW(GWL_STYLE)`，零 `SendMessage`）：9 類 Edit／RichEdit 白名單含 `ES_PASSWORD`（`0x0020`）立即判密碼欄，8 類 RichEdit 子集（排除 `edit`）且 `GWL_STYLE != 0` 且無 `ES_PASSWORD` 分類為 `RichEditNonPassword`，其餘為 `Other`；接著以 `ITfContext::GetAppProperty(&GUID_PROP_INPUTSCOPE)` 取樣 10 個敏感 Windows SDK `InputScope` 碼（5 個密碼／PIN 碼同時停學並抑制候選窗，5 個帳號／私密碼停學但保留候選窗；`GetAppProperty` 回傳 `S_OK`／`E_NOTIMPL`、或初始 `GetValue` 回傳 `E_NOTIMPL`、或僅在 `RichEditNonPassword` 視窗如 Win11 MSIX 記事本 `RichEditD2DPT` 上初始 `GetValue` 回傳 `E_FAIL` 時視為未設定 `InputScope` 允許學習，而 `GetAppProperty` 的 `E_FAIL`、非 `RichEditNonPassword` 的 `E_FAIL`、非空範圍折疊重查的任何錯誤、其餘 HRESULT 或數量超過 256 一律 fail-closed）；
+  - 常駐程序再依連線權杖分級覆核：`!app_container && !restricted && !elevated && integrity == MEDIUM_RID` 才允許寫入（客戶端 `allow_learning` 只能收窄不能放寬），Low IL／AppContainer／受限權杖另以 `set_learning_read(0)` 遮蔽讀取；修飾鍵依白名單過濾。
 
 ### 3.2 核心語意
 
@@ -329,7 +334,7 @@
 - 格式：第一行 `#shanjie-learning v1`；之後每行五欄，tab 分隔：`前文鍵  讀音  詞  權重  日期`。讀音的音節用 `-` 連接；欄位不含 tab、換行或其他控制字元（中鍵與細鍵的 `FINE_SEP` 是唯一例外，只在前文鍵欄）；讀音沒有空音節。不會讀回成同一筆的紀錄不寫出。
 - 目錄建立時 0700；已存在時檢查是 symlink 就拒絕、不是目錄就拒絕、擁有者不是自己回 `Ownership`，權限不是 0700 就 `chmod 0700`。檔案與暫存檔、`.corrupt` 都是 0600。
 - 檔案內容只有：前文鍵（≤ 2 個漢字、`^>` 加後面 1 到 3 個音節的讀音、空字串、`#`）、讀音、詞、權重、日期。核心沒有 logger，任何路徑與紀錄都不離開這個模組（除了作為資料）。
-- Windows 版：這個型別編得過，但 `open` 在非 Unix 上直接失敗，沒有學習檔（見 14）。
+- Windows 版：常駐程序透過 `SHGetKnownFolderPath(FOLDERID_LocalAppData, KF_FLAG_NO_PACKAGE_REDIRECTION)` 定位 `%LOCALAPPDATA%\<IDS.timing_dir>\learning` 並以跨工作階段獨占鎖 `host.lock` 保護後開啟 `LearnStore`（`learning.tsv`、`.tmp`、`.corrupt` 檔名與格式同 Unix；目錄與檔案套用受保護 `TokenUser`＋`SYSTEM` DACL、`S:(ML;;NRNW;;;ME)` 與 `FILE_ATTRIBUTE_NOT_CONTENT_INDEXED`，兩段式零 TOCTOU 開啟與 `FileRenameInfoEx` 原子寫入，詳見 `docs/spec/windows-tip.md` §2.5、§5.5）。另一登入工作階段已持有 `host.lock` 或安全檢查失敗時，常駐程序降為記憶體模式（`learning_unavailable = true`），不觸碰磁碟檔。
 
 ### 10.2 讀取
 
@@ -346,7 +351,7 @@
 - **完整重寫**（`save`）：先修剪，再寫暫存檔（先 `unlink`、`create_new`、`O_NOFOLLOW`、`mode 0600`），寫完 `F_BARRIERFSYNC`（失敗改 `F_FULLFSYNC`），rename 取代。忘記用 `save_forgetting`：兩種 fsync 都失敗時照樣 rename（隱私優先於耐久）；其他情況 fsync 失敗算寫入失敗，不 rename。
 - **什麼時候完整重寫**（`persist`）：忘記；`must_rewrite` 旗標是 1；上次完整重寫的本地日期不是今天；上次完整重寫後追加的行數會達到 `JOURNAL_MAX`（1,024）；追加失敗。上次完整重寫日期在開啟與清除成功後設為「無」，所以開啟後第一次寫入、清除後第一次寫入、每天第一次寫入都是完整重寫：載入時修剪、去重、略過的行與截斷的檔尾都在這次整理掉。
 - **沒有東西被碰到**時不寫（例如單字配不合規則的鍵），除非有完整重寫在等（失敗過的重寫或忘記）；它由「學習開著而且有待學改選或有新詞紀錄」的送出重試，其他送出讓它繼續等。
-- **沒有 store**（沒開檔或 Windows）：只修剪記憶體；學習只在這個工作階段的記憶體裡有效。
+- **沒有 store**（沒開檔，例如 Windows 另一登入工作階段已持有 `host.lock` 或開啟失敗）：只修剪記憶體；學習只在這個工作階段的記憶體裡有效。
 
 ### 10.4 失敗狀態
 
@@ -465,7 +470,7 @@
 - 學習 denylist 的 bundle ID 未逐一在實機核對；只列了密碼管理器，沒有列其他密碼類 App。
 - 斷電可能丟掉最近的追加；忘記或清除之後不久斷電，舊檔可能回來。
 - 忘記的重寫失敗後，`must_rewrite` 只在該引擎裡，重啟或換排列後該詞會從檔案載回來（選單顯示寫入失敗）。
-- 核心已實作 Windows `LearnStore`（`docs/spec/windows-tip.md` §2.5）；`windows/host` 尚未接線開啟學習檔。
+- Windows 版殘餘限制：僅於執行期呼叫 `EM_SETPASSWORDCHAR` 遮罩且未設 `ES_PASSWORD` 或敏感 `InputScope` 的 Win32 Edit／RichEdit 欄位不會被額外以 `SendMessage` 探測（避免在 TSF edit session 內重入／死結，見 `docs/spec/windows-tip.md` §3.5）；多工作階段同時登入同一帳號時，僅率先取得 `host.lock` 的工作階段讀寫本機學習檔，其餘工作階段降為記憶體模式。
 - 追加路徑一次送出最多寫入的筆數可超過 3 筆：句首單字最多同時寫粗、中、細三筆加三層的減半，新詞每個學到、用到、減半各一筆；`JOURNAL_MAX` 計的是實際追加的行數，不是送出次數。
 
 ## 15. 設計取捨

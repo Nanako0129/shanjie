@@ -3,7 +3,7 @@
 Checks a built installer against the installer contract: decompiles it with WiX's dark.exe (-sras: every action with its sequence number;
 -x: the installed files and the Binary table extracted) and reads that XML, then the extracted files with dumpbin. Prints every row it
 reads, one line per finding, and exits 1 when anything differs. Every failure line starts with "FAIL [<area>]" so a broken copy can be
-matched to the place it was broken (ci.yml's windows-msi job builds fourteen broken copies and the test package T and expects each to fail).
+matched to the place it was broken (ci.yml's windows-msi job builds fifteen broken copies and the test package T and expects each to fail).
 
   check-msi.ps1 -Msi <file.msi> [-Work <dir>]
 
@@ -425,7 +425,7 @@ public static class ShanjieManifestReader {
     }
 }
 
-# installer-ca.dll: the only DLL in the Binary table; its static imports in the list; no delay-load; the three exports.
+# installer-ca.dll: the only DLL in the Binary table; its static imports in the list; no delay-load; the four exports.
 Section 'Binary table and installer-ca.dll'
 $allowedImports = @('msi.dll', 'kernel32.dll', 'user32.dll', 'advapi32.dll', 'imm32.dll', 'ntdll.dll')
 $caPath = $null
@@ -452,7 +452,7 @@ else {
     if ($caImports -match '(?i)delay load') { Fail 'Binary' 'installer-ca.dll has delay-loaded imports' }
     Check-NetworkDlls 'Binary' 'installer-ca.dll' $deps $caImports $false
     $exports = Invoke-Dumpbin '/exports' $caPath
-    foreach ($e in 'AskKeep', 'KillHost', 'DeleteSettings') { if (-not ($exports -match "\s$e$")) { Fail 'Binary' "installer-ca.dll does not export $e" } }
+    foreach ($e in 'AskKeep', 'KillHost', 'DeleteSettings', 'DeleteMemory') { if (-not ($exports -match "\s$e$")) { Fail 'Binary' "installer-ca.dll does not export $e" } }
     if ($exports -match '\sSjMarkTiming$') { Fail 'Binary' 'installer-ca.dll exports SjMarkTiming (a timing build)' }
     if ($exports -match '\sSjMarkUpdateTest$') { Fail 'Binary' 'installer-ca.dll exports SjMarkUpdateTest (an update-test build)' }
     Check-PeVersionInfo 'Binary' 'installer-ca.dll' $caPath $msiProductName $msiVersion
@@ -476,6 +476,7 @@ $expectedCa = [ordered]@{
     RegisterRollback   = @{ Directory = $installId; ExeCommand = "$regsvr /s /u `"[#FTipDll]`""; Execute = 'rollback'; Impersonate = 'no'; Return = 'ignore' }
     Register           = @{ Directory = $installId; ExeCommand = "$regsvr /s `"[#FTipDll]`""; Execute = 'deferred'; Impersonate = 'no'; Return = 'check' }
     DeleteSettings     = @{ BinaryKey = 'InstallerCa'; DllEntry = 'DeleteSettings'; Execute = 'deferred'; Impersonate = 'yes'; TerminalServerAware = 'yes'; Return = 'ignore' }
+    DeleteMemory       = @{ BinaryKey = 'InstallerCa'; DllEntry = 'DeleteMemory'; Execute = 'deferred'; Impersonate = 'yes'; TerminalServerAware = 'yes'; Return = 'ignore' }
     StartHost          = @{ Directory = $installId; ExeCommand = '"[#FHost]" --resident --logon'; Return = 'asyncNoWait' }
 }
 function Normalised([hashtable]$h) {
@@ -525,6 +526,7 @@ $expectedConditions = [ordered]@{
     RegisterRollback   = 'NOT Installed AND NOT WIX_UPGRADE_DETECTED'
     Register           = 'NOT REMOVE="ALL"'
     DeleteSettings     = 'REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE AND KEEPSETTINGS="0"'
+    DeleteMemory       = 'REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE AND KEEPMEMORY="0"'
 }
 $customs = @($exec | Where-Object Custom)
 foreach ($id in $expectedConditions.Keys) {
@@ -539,7 +541,7 @@ foreach ($chain in @(
         @('InstallValidate', 'AskKeep', 'SetKEEPSETTINGS', 'SetKEEPMEMORY'),
         @('UnregisterRollback', 'Unregister', 'SetKillHost', 'KillHost', 'RemoveFiles'),
         @('InstallFiles', 'RegisterRollback', 'Register'),
-        @('DeleteSettings', 'InstallFinalize'))) {
+        @('DeleteSettings', 'DeleteMemory', 'InstallFinalize'))) {
     $i = [array]::IndexOf($order, $chain[0])
     for ($k = 1; $k -lt $chain.Count; $k++) {
         $j = [array]::IndexOf($order, $chain[$k])

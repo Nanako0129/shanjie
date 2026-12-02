@@ -24,11 +24,12 @@
     <Condition Message="善解只能裝給這台電腦的所有使用者，不能只裝給目前的使用者。">Installed OR (ALLUSERS="1" AND MSIINSTALLPERUSER&lt;&gt;1)</Condition>
 
     <!-- The two uninstall options: no default value, so "not defined" means the command line did not give it (SetKEEPSETTINGS and SetKEEPMEMORY
-         turn anything but 0 into 1 after AskKeep). KEEPMEMORY has nothing to keep yet: accepted and normalised, never asked. -->
+         turn anything but 0 into 1 after AskKeep). Both are asked in AskKeep (basic/reduced UI) and KeepDlg (full UI). -->
     <Property Id="KEEPSETTINGS" Secure="yes" />
     <Property Id="KEEPMEMORY" Secure="yes" />
-    <!-- The check box of KeepDlg (an unticked MSI check box is "not defined", so it is not KEEPSETTINGS itself). -->
+    <!-- The check boxes of KeepDlg (an unticked MSI check box is "not defined", so they are not KEEPSETTINGS / KEEPMEMORY themselves). -->
     <Property Id="KEEPBOX" Value="1" />
+    <Property Id="KEEPMEMBOX" Value="1" />
     <!-- Files in use: no Restart Manager, no files-in-use dialog, no reboot (the files in use are moved to C:\Config.Msi and deleted at the next restart). -->
     <Property Id="MSIRESTARTMANAGERCONTROL" Value="Disable" />
     <Property Id="REBOOT" Value="ReallySuppress" />
@@ -114,7 +115,7 @@
     <!-- ===== Custom actions (the whole list; check-msi.ps1 compares every row) ===== -->
     <Binary Id="InstallerCa" SourceFile="$(var.Bin)\installer-ca.dll" />
 
-    <!-- Basic or reduced UI uninstall: the TaskDialog. Cancel ends the uninstall; its own failure keeps both and goes on. -->
+    <!-- Basic or reduced UI uninstall: native Win32 dual-checkbox dialog. Cancel ends the uninstall; its own failure keeps both and goes on. -->
     <CustomAction Id="AskKeep" BinaryKey="InstallerCa" DllEntry="AskKeep" Execute="immediate" Return="check" />
     <SetProperty Id="KEEPSETTINGS" Value="1" After="AskKeep" Sequence="execute">KEEPSETTINGS&lt;&gt;"0"</SetProperty>
     <SetProperty Id="KEEPMEMORY" Value="1" After="SetKEEPSETTINGS" Sequence="execute">KEEPMEMORY&lt;&gt;"0"</SetProperty>
@@ -133,6 +134,8 @@
 
     <!-- As the user who uninstalls: HKCU\Software\Shanjie, only when KEEPSETTINGS is 0. -->
     <CustomAction Id="DeleteSettings" BinaryKey="InstallerCa" DllEntry="DeleteSettings" Execute="deferred" Impersonate="yes" TerminalServerAware="yes" Return="ignore" />
+    <!-- As the user who uninstalls: %LOCALAPPDATA%\Shanjie\learning and host.lock, only when KEEPMEMORY is 0. -->
+    <CustomAction Id="DeleteMemory" BinaryKey="InstallerCa" DllEntry="DeleteMemory" Execute="deferred" Impersonate="yes" TerminalServerAware="yes" Return="ignore" />
 
     <!-- Started by the exit dialog's Finish button only (as the user who ran the UI); not in any sequence. -->
     <CustomAction Id="StartHost" Directory="InstallDir" ExeCommand="&quot;[#FHost]&quot; --resident --logon" Return="asyncNoWait" />
@@ -145,7 +148,8 @@
       <Custom Action="KillHost" Before="RemoveFiles">REMOVE="ALL" OR REINSTALL&lt;&gt;""</Custom>
       <Custom Action="RegisterRollback" Before="Register">NOT Installed AND NOT WIX_UPGRADE_DETECTED</Custom>
       <Custom Action="Register" After="InstallFiles">NOT REMOVE="ALL"</Custom>
-      <Custom Action="DeleteSettings" Before="InstallFinalize">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE AND KEEPSETTINGS="0"</Custom>
+      <Custom Action="DeleteSettings" Before="DeleteMemory">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE AND KEEPSETTINGS="0"</Custom>
+      <Custom Action="DeleteMemory" Before="InstallFinalize">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE AND KEEPMEMORY="0"</Custom>
     </InstallExecuteSequence>
 
 <?if $(var.Variant) = "T" ?>
@@ -216,16 +220,19 @@
         <Control Id="Description" Type="Text" X="25" Y="23" Width="340" Height="20" Transparent="yes" NoPrefix="yes" Text="選擇要對善解做的事。" />
       </Dialog>
 
-      <!-- After Remove: one check box. Next writes an explicit 0 or 1 into KEEPSETTINGS. -->
+      <!-- After Remove: two check boxes. Next writes an explicit 0 or 1 into KEEPSETTINGS and KEEPMEMORY. -->
       <Dialog Id="KeepDlg" Width="370" Height="270" Title="[ProductName] 安裝程式">
         <Control Id="KeepSettings" Type="CheckBox" X="25" Y="60" Width="320" Height="17" Property="KEEPBOX" CheckBoxValue="1" Text="保留設定" />
+        <Control Id="KeepMemory" Type="CheckBox" X="25" Y="82" Width="320" Height="17" Property="KEEPMEMBOX" CheckBoxValue="1" Text="保留選字記憶" />
         <Control Id="Back" Type="PushButton" X="180" Y="243" Width="56" Height="17" Text="!(loc.WixUIBack)">
           <Publish Event="NewDialog" Value="RepairRemoveDlg">1</Publish>
         </Control>
         <Control Id="Next" Type="PushButton" X="236" Y="243" Width="56" Height="17" Default="yes" Text="!(loc.WixUINext)">
           <Publish Property="KEEPSETTINGS" Value="1" Order="1">KEEPBOX</Publish>
           <Publish Property="KEEPSETTINGS" Value="0" Order="2">NOT KEEPBOX</Publish>
-          <Publish Event="NewDialog" Value="VerifyReadyDlg" Order="3">1</Publish>
+          <Publish Property="KEEPMEMORY" Value="1" Order="3">KEEPMEMBOX</Publish>
+          <Publish Property="KEEPMEMORY" Value="0" Order="4">NOT KEEPMEMBOX</Publish>
+          <Publish Event="NewDialog" Value="VerifyReadyDlg" Order="5">1</Publish>
         </Control>
         <Control Id="Cancel" Type="PushButton" X="304" Y="243" Width="56" Height="17" Cancel="yes" Text="!(loc.WixUICancel)">
           <Publish Event="SpawnDialog" Value="CancelDlg">1</Publish>

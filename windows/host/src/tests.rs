@@ -2333,3 +2333,383 @@ fn pipe_hello_app_id_live_profile_reload_and_token_gated_left_context() {
     }
     restore_test_baseline();
 }
+
+// ---- WIN-W4 learning tests (F2, F3, F4, F6, F7, F9, F11, F12) ----
+
+/// Installs a fresh test engine (scheme 0, rerank on, prediction off) with `learning_dir` opened, returning the `ShanjieShared` handle.
+fn install_test_engine_with_learning(learning_dir: &std::path::Path) -> engine::SharedHandle {
+    let mut s = shanjie_win_proto::settings::Settings::default();
+    s.key_scheme = 0;
+    s.rerank = true;
+    s.prediction = false;
+    let e = engine::load_with_settings(crate::testkit::repo_root(), &s).need("load engine");
+    // SAFETY: `e` is live and not yet shared.
+    let shared = unsafe { engine::share(e) }.need("share engine");
+    // SAFETY: `e` is unexposed.
+    let cdir = unsafe { engine::open_learning_raw(e, learning_dir) }.need("open learning dir");
+    engine::install_with_learning(e, &s, Some(cdir));
+    shared
+}
+
+/// Restores the shared test server's default no-store engine (scheme 0, rerank on, prediction off) so earlier tests stay isolated,
+/// draining background rerank/pred workers and releasing any `LearnStore` directory handle before temp dir cleanup.
+fn restore_no_learning_test_engine() {
+    let drain_until = Instant::now() + Duration::from_secs(10);
+    while !engine::probe::idle() || !engine::probe::pred_idle() {
+        check(Instant::now() < drain_until, "background rerank/pred threads drain before baseline restore");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let mut s = shanjie_win_proto::settings::Settings::default();
+    s.key_scheme = 0;
+    s.rerank = true;
+    s.prediction = false;
+    let e = engine::load_with_settings(crate::testkit::repo_root(), &s).need("reload baseline engine");
+    engine::install_with_settings(e, &s);
+}
+
+fn eng_key(me: engine::Owner, k: Key, auth: engine::LearnAuth) -> Out {
+    match engine::key_with_auth(me, k, auth) {
+        engine::Answer::Out(o) => {
+            check(o.ran && !o.core_error && proto::out_ok(&o), "usable Out");
+            o
+        }
+        engine::Answer::Busy => fail("engine busy"),
+        engine::Answer::NotReady => fail("engine not ready"),
+    }
+}
+
+/// Teaches a 2-character new word (`#` record) by typing two syllables whose combined reading has no lexicon word
+/// (`ㄆㄥˊ ㄏㄨㄛˇ`: `q / 6 c j i 3`), opening the candidate window on the second character, picking candidate #2,
+/// and committing with Enter. Returns the committed 2-char word.
+fn teach_newword(owner: engine::Owner, auth: engine::LearnAuth) -> Vec<u16> {
+    // `q / 6` = ㄆㄥˊ, `c j i 3` = ㄏㄨㄛˇ (no 2-char lexicon word under ㄆㄥˊ-ㄏㄨㄛˇ).
+    for k in parse_keys("q / 6 c j i 3") {
+        eng_key(owner, k, auth);
+    }
+    let w_open = eng_key(owner, kind(SPACE), auth);
+    check(w_open.candidate_selected >= 0 && w_open.candidates.len() >= 2, "candidate window opens with >=2 choices");
+    eng_key(owner, chr('2'), auth);
+    let committed = eng_key(owner, kind(ENTER), auth);
+    check(!committed.commit.is_empty(), "Enter commits taught word");
+    committed.commit
+}
+
+/// WIN-W4 §3.1 (F2, F3, F6, F7):
+/// - Plain Medium (`write: true, read: true`) teaches a `#` new word persisted to `learning.tsv`.
+/// - Low/AC/Restricted (`write: false, read: false`) CANNOT see the `#` new word in preedit/candidates (F6).
+/// - Forged `MOD_COMMAND+Backspace` cannot forget the learned word (F2).
+/// - Elevated (`write: false, read: true`) sees the learned word, but its re-pick does NOT write to `learning.tsv` (F7).
+/// - `clear_learning()` drops memory and deletes `learning.tsv` (F3).
+#[test]
+fn learning_auth_isolation_modifier_strip_and_clear() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    server_name();
+    quiet();
+
+    let dir = std::env::temp_dir().join(format!("shanjie-w4-auth-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let _shared = install_test_engine_with_learning(&dir);
+    check(!engine::probe::learning_unavailable(), "learning is available after open");
+
+    let med = engine::Owner { conn: 9001, ctx: 1 };
+    let low = engine::Owner { conn: 9002, ctx: 1 };
+    let elev = engine::Owner { conn: 9003, ctx: 1 };
+    let auth_med = engine::LearnAuth { write: true, read: true };
+    let auth_low = engine::LearnAuth { write: false, read: false };
+    let auth_elev = engine::LearnAuth { write: false, read: true };
+
+    // 1. Plain Medium teaches a `#` new word and persists it to `learning.tsv`.
+    let taught = teach_newword(med, auth_med);
+    let tsv_path = dir.join("learning.tsv");
+    let raw_before = std::fs::read_to_string(&tsv_path).need("learning.tsv exists after Medium commit");
+    check(raw_before.contains("\n#\t"), "learning.tsv persisted a `#` new-word record");
+
+    // 2. Medium re-typing the same syllables sees the learned `#` new word immediately.
+    let med_pre = parse_keys("q / 6 c j i 3").into_iter().map(|k| eng_key(med, k, auth_med)).last().need("med keys");
+    check(med_pre.preedit == taught, "Medium sees taught new word");
+    eng_key(med, kind(ESC), auth_med);
+
+    // 3. F6: Low/AC/Restricted (`read: false`) must NOT see the learned `#` new word in preedit or candidates.
+    let low_pre = parse_keys("q / 6 c j i 3").into_iter().map(|k| eng_key(low, k, auth_low)).last().need("low keys");
+    check(low_pre.preedit != taught, "Low/AC/Restricted preedit does not leak learned `#` new word");
+    let low_win = eng_key(low, kind(SPACE), auth_low);
+    check(!low_win.candidates.contains(&taught), "Low/AC/Restricted candidate list does not leak learned `#` new word");
+    // F2: Forged MOD_COMMAND + Backspace while candidate window is open must be stripped and NOT forget anything.
+    const MOD_COMMAND: u32 = 1 << 3;
+    eng_key(low, Key { kind: 4, ch: 0, modifiers: MOD_COMMAND }, auth_low);
+    eng_key(low, kind(ESC), auth_low);
+
+    // Confirm Medium still sees the taught word (forged MOD_COMMAND+Backspace had zero effect).
+    let med_after_cmd = parse_keys("q / 6 c j i 3").into_iter().map(|k| eng_key(med, k, auth_med)).last().need("med keys after forged cmd");
+    check(med_after_cmd.preedit == taught, "forged MOD_COMMAND+Backspace did not forget learned word");
+    // Also try forged MOD_COMMAND+Backspace from Medium itself with window open on the learned word: must still be stripped!
+    eng_key(med, kind(SPACE), auth_med);
+    eng_key(med, Key { kind: 4, ch: 0, modifiers: MOD_COMMAND }, auth_med);
+    eng_key(med, kind(ESC), auth_med);
+    let med_still = parse_keys("q / 6 c j i 3").into_iter().map(|k| eng_key(med, k, auth_med)).last().need("med keys still");
+    check(med_still.preedit == taught, "MOD_COMMAND is stripped by host allowlist on all connections");
+    eng_key(med, kind(ESC), auth_med);
+
+    // 4. F7: Elevated (`write: false, read: true`) sees the learned word, but re-picking and committing does NOT modify `learning.tsv`.
+    let elev_pre = parse_keys("q / 6 c j i 3").into_iter().map(|k| eng_key(elev, k, auth_elev)).last().need("elev keys");
+    check(elev_pre.preedit == taught, "Elevated may read learned word");
+    let elev_win = eng_key(elev, kind(SPACE), auth_elev);
+    if elev_win.candidates.len() >= 3 {
+        eng_key(elev, chr('3'), auth_elev);
+    }
+    eng_key(elev, kind(ENTER), auth_elev);
+    let raw_after_elev = std::fs::read_to_string(&tsv_path).need("learning.tsv readable after Elevated");
+    check(raw_after_elev == raw_before, "Elevated commit must not write to learning.tsv");
+
+    // 5. F3: `clear_learning()` clears memory and deletes `learning.tsv`.
+    check(engine::clear_learning(), "clear_learning returns true");
+    check(!tsv_path.exists(), "learning.tsv removed by clear_learning");
+    let med_cleared = parse_keys("q / 6 c j i 3").into_iter().map(|k| eng_key(med, k, auth_med)).last().need("med after clear");
+    check(med_cleared.preedit != taught, "cleared memory no longer predicts forgotten new word");
+    eng_key(med, kind(ESC), auth_med);
+
+    engine::release(med);
+    engine::release(low);
+    engine::release(elev);
+    restore_no_learning_test_engine();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// WIN-W4 §3.1 (F3, F6): real pipe client impersonating a Restricted token (`CreateRestrictedToken` +
+/// `ImpersonateLoggedOnUser`) is disconnected without reply on `T_CLEAR_LEARNING` and denied learning reads/writes.
+#[test]
+fn restricted_token_pipe_client_refused_clear_learning_and_learning_read() {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::{
+        CreateRestrictedToken, ImpersonateLoggedOnUser, RevertToSelf, CREATE_RESTRICTED_TOKEN_FLAGS, PSID, SID_AND_ATTRIBUTES, TOKEN_DUPLICATE, TOKEN_IMPERSONATE, TOKEN_QUERY,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    let pipe_w = server_name().to_vec();
+    quiet();
+
+    let dir = std::env::temp_dir().join(format!("shanjie-w4-restr-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let _shared = install_test_engine_with_learning(&dir);
+
+    let med = engine::Owner { conn: 9101, ctx: 1 };
+    let taught = teach_newword(med, engine::LearnAuth { write: true, read: true });
+    engine::release(med);
+
+    let me = token::process_facts().need("own token");
+    let user_sid = me.user.clone();
+    let taught_clone = taught.clone();
+
+    // Run restricted client on a dedicated thread so impersonation never leaks onto the test runner thread.
+    let handle = std::thread::spawn(move || {
+        let mut proc_tok = HANDLE::default();
+        // SAFETY: current process token, closed below.
+        unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_IMPERSONATE | TOKEN_QUERY, &mut proc_tok) }.need("OpenProcessToken");
+        let restrict_sids = [SID_AND_ATTRIBUTES { Sid: PSID(user_sid.as_ptr() as *mut _), Attributes: 0 }];
+        let mut rtok = HANDLE::default();
+        // SAFETY: valid token and SID array; `rtok` closed below.
+        let made = unsafe { CreateRestrictedToken(proc_tok, CREATE_RESTRICTED_TOKEN_FLAGS(0), None, None, Some(&restrict_sids), &mut rtok) };
+        // SAFETY: opened above.
+        unsafe {
+            let _ = CloseHandle(proc_tok);
+        }
+        made.need("CreateRestrictedToken");
+
+        // SAFETY: impersonate restricted token strictly for opening the named pipe.
+        unsafe { ImpersonateLoggedOnUser(rtok) }.need("ImpersonateLoggedOnUser");
+        let access = 0x0000_0001 | 0x0000_0002 | 0x0010_0000 | 0x0002_0000;
+        let flags = FILE_FLAGS_AND_ATTRIBUTES(FILE_FLAG_OVERLAPPED.0 | SECURITY_SQOS_PRESENT.0 | SECURITY_IDENTIFICATION.0);
+        // SAFETY: NUL-terminated pipe name.
+        let h = unsafe { CreateFileW(PCWSTR(pipe_w.as_ptr()), access, FILE_SHARE_MODE(0), None, OPEN_EXISTING, flags, None) }.need("restricted pipe open");
+        // SAFETY: revert immediately after pipe open (the server captured the client token at open/impersonate).
+        unsafe {
+            let _ = RevertToSelf();
+            let _ = CloseHandle(rtok);
+        }
+
+        let mut c = Client { pipe: Pipe::new(h).need("event"), seq: 0 };
+        let wmsg = c.call(&ClientMsg::Hello { build_hash: proto::BUILD_HASH, pid: std::process::id(), tid: 0, app_id: vec![] });
+        check(matches!(wmsg, ServerMsg::Welcome { .. }), "restricted client gets Welcome");
+
+        // 1. Even if client sends `allow_learning: true`, host forces read=0 and write=0.
+        let mut last_pre = Vec::new();
+        for k in parse_keys("q / 6 c j i 3") {
+            match c.call(&ClientMsg::Key { ctx: 55, key: k, allow_learning: true, left_context: vec![] }) {
+                ServerMsg::Out(o) => last_pre = o.preedit,
+                _ => fail("expected Out for restricted key"),
+            }
+        }
+        check(last_pre != taught_clone, "restricted pipe client cannot read learned `#` new word");
+
+        // 2. Sending `T_CLEAR_LEARNING` disconnects immediately without any reply (F3).
+        c.send(&ClientMsg::ClearLearning);
+        check(c.pipe.read_frame(Some(Instant::now() + Duration::from_secs(3))).is_err(), "restricted pipe client disconnected on ClearLearning");
+    });
+    handle.join().expect("restricted client thread");
+
+    // Verify `learning.tsv` is completely intact after restricted client's ClearLearning attempt.
+    check(dir.join("learning.tsv").exists(), "learning.tsv untouched after restricted ClearLearning");
+
+    restore_no_learning_test_engine();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// WIN-W4 §3.1 (F4): during `catch_up()`'s 100 ms `SHARED` unlock window on a private Enter (`write: false`),
+/// another thread flipping `set_learning(1)` cannot cause the pending pick to be learned on commit because
+/// `key_with_auth` always re-applies `set_learning(auth.write)` AFTER `catch_up()` immediately before `send(e, k)`.
+#[test]
+fn catch_up_100ms_window_cannot_leak_private_enter_to_learning() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    server_name();
+    quiet();
+
+    let dir = std::env::temp_dir().join(format!("shanjie-w4-catchup-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let _shared = install_test_engine_with_learning(&dir);
+
+    let a = engine::Owner { conn: 9201, ctx: 1 };
+    let auth_priv = engine::LearnAuth { write: false, read: true };
+    let auth_pub = engine::LearnAuth { write: true, read: true };
+
+    // Hold the rerank worker at `GATE` so `a`'s Enter enters `catch_up()` and drops `SHARED` for ~100 ms.
+    let gate = engine::probe::GATE.lock().unwrap_or_else(PoisonError::into_inner);
+    // Pick with `write: true` so the pick sits in pending learns; append `RERANK_SENTENCE` so a rerank job is guaranteed in-flight.
+    for k in parse_keys("q / 6 c j i 3") {
+        eng_key(a, k, auth_pub);
+    }
+    let w_open = eng_key(a, kind(SPACE), auth_pub);
+    check(w_open.candidate_selected >= 0 && w_open.candidates.len() >= 2, "window open before catch_up test");
+    eng_key(a, chr('2'), auth_pub);
+    for k in parse_keys(RERANK_SENTENCE) {
+        eng_key(a, k, auth_pub);
+    }
+    check(engine::probe::in_flight(a), "rerank job in flight before private Enter");
+
+    let waits_before = engine::probe::ENTER_WAITS.load(std::sync::atomic::Ordering::SeqCst);
+    // Commit arrives with `write: false`: MUST drop pending learns even if `set_learning(1)` is flipped during `catch_up()`.
+    let t_enter = std::thread::spawn(move || eng_key(a, kind(ENTER), auth_priv));
+
+    // Wait until `t_enter` has entered `catch_up()` and released `SHARED`.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while engine::probe::ENTER_WAITS.load(std::sync::atomic::Ordering::SeqCst) == waits_before {
+        check(Instant::now() < deadline, "Enter entered catch_up()");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    // Flip `set_learning(1)` while `SHARED` is released during the 100 ms `catch_up()` wait!
+    engine::probe::force_set_learning(true);
+    let out_enter = t_enter.join().expect("Enter thread");
+    drop(gate);
+    check(!out_enter.commit.is_empty(), "Enter committed the composition");
+
+    let settle_until = Instant::now() + Duration::from_secs(5);
+    while !engine::probe::idle() && Instant::now() < settle_until {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let tsv = dir.join("learning.tsv");
+    check(!tsv.exists(), "private Enter under catch_up race must never write learning.tsv");
+
+    engine::release(a);
+    restore_no_learning_test_engine();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// WIN-W4 §1.1 / §3.1: W1 `ShanjieShared` engine hot-swap preserves learning across BOTH
+/// (1) immediate idle swap (`g.owner.is_none()`) and (2) deferred `pending_eng` swap (active composition),
+/// and concurrent `key_with_auth` / `clear_learning` never observe an un-opened `new_eng`.
+#[test]
+fn hotswap_immediate_and_pending_preserve_learning_continuity() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    server_name();
+    quiet();
+
+    let dir = std::env::temp_dir().join(format!("shanjie-w4-swap-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let shared = install_test_engine_with_learning(&dir);
+
+    let owner = engine::Owner { conn: 9301, ctx: 1 };
+    let auth = engine::LearnAuth { write: true, read: true };
+    let taught = teach_newword(owner, auth);
+    engine::release(owner);
+
+    let mut next_settings = shanjie_win_proto::settings::Settings::default();
+    next_settings.key_scheme = 0;
+    next_settings.rerank = true;
+    next_settings.prediction = false;
+    next_settings.pack_it = false; // pack toggle triggers rebuild
+
+    // Path 1: immediate swap while `g.owner.is_none()`.
+    let gen0 = engine::probe::eng_gen();
+    let rebuilt1 = engine::rebuild_from_shared(&shared, crate::testkit::repo_root(), &next_settings).need("rebuild 1");
+    engine::install_rebuilt(rebuilt1, &next_settings);
+    check(engine::probe::eng_gen() == gen0 + 1, "immediate swap bumped eng_gen");
+    check(!engine::probe::has_pending_eng(), "no pending_eng after immediate swap");
+    check(!engine::probe::learning_unavailable(), "learning stays available after immediate swap");
+
+    // Re-typing on the swapped-in engine immediately recalls `taught` from disk.
+    let pre1 = parse_keys("q / 6 c j i 3").into_iter().map(|k| eng_key(owner, k, auth)).last().need("pre after immediate swap");
+    check(pre1.preedit == taught, "immediate hot-swap preserved learned word");
+
+    // Path 2: deferred swap via `pending_eng` while `owner` holds an active composition (`pre1` is still open!).
+    next_settings.pack_it = true;
+    let gen1 = engine::probe::eng_gen();
+    let rebuilt2 = engine::rebuild_from_shared(&shared, crate::testkit::repo_root(), &next_settings).need("rebuild 2");
+    engine::install_rebuilt(rebuilt2, &next_settings);
+    check(engine::probe::eng_gen() == gen1, "active composition defers swap");
+    check(engine::probe::has_pending_eng(), "rebuilt2 parked in pending_eng");
+
+    // End the active composition (Esc) -> triggers `promote_pending` -> `swap_engine_locked` inside `SHARED`.
+    eng_key(owner, kind(ESC), auth);
+    check(!engine::probe::has_pending_eng(), "pending_eng promoted at composition end");
+    check(engine::probe::eng_gen() == gen1 + 1, "deferred swap bumped eng_gen");
+    check(!engine::probe::learning_unavailable(), "learning stays available after deferred pending_eng swap");
+
+    // Verify new engine immediately recalls `taught` AND `clear_learning()` succeeds (`true`, proving learning_open completed before exposure).
+    let pre2 = parse_keys("q / 6 c j i 3").into_iter().map(|k| eng_key(owner, k, auth)).last().need("pre after pending swap");
+    check(pre2.preedit == taught, "deferred pending_eng swap preserved learned word");
+    eng_key(owner, kind(ESC), auth);
+    check(engine::clear_learning(), "clear_learning succeeds immediately after deferred swap");
+
+    engine::release(owner);
+    restore_no_learning_test_engine();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// WIN-W4 §1.2 / §3.1: `learning_status_flags` reports live `cannot_save` (bit1) when a full rewrite fails,
+/// clears back to 0 after `clear_learning()`, and `proto::decode_server` rejects reserved high bits (`& !0x03 != 0`).
+#[test]
+fn learning_status_flags_reports_cannot_save_live_and_rejects_reserved_bits() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    server_name();
+    quiet();
+
+    let dir = std::env::temp_dir().join(format!("shanjie-w4-flags-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let _shared = install_test_engine_with_learning(&dir);
+    check(engine::client_config().learning_status_flags == 0, "fresh opened store has flags == 0");
+
+    // Place a directory obstacle at `learning.tsv.tmp` so full rewrite fails and sets core status bit0 (`cannot_save` = bit1 on wire).
+    let obstacle = dir.join("learning.tsv.tmp");
+    std::fs::create_dir_all(&obstacle).expect("create obstacle dir");
+    let owner = engine::Owner { conn: 9401, ctx: 1 };
+    let _ = teach_newword(owner, engine::LearnAuth { write: true, read: true });
+    let cfg_err = engine::client_config();
+    check(cfg_err.learning_status_flags == proto::LEARNING_STATUS_CANNOT_SAVE, "failed full rewrite surfaces live LEARNING_STATUS_CANNOT_SAVE (bit1)");
+
+    // Remove obstacle and clear -> bit1 clears back to 0.
+    let _ = std::fs::remove_dir(&obstacle);
+    check(engine::clear_learning(), "clear_learning succeeds after removing obstacle");
+    check(engine::client_config().learning_status_flags == 0, "learning_status_flags returns to 0 after successful clear");
+
+    // Verify wire decoder rejects any reserved bit in `learning_status_flags`.
+    let mut cfg_frame = proto::encode_server(7, &ServerMsg::Config(engine::client_config())).need("encode Config");
+    let last = cfg_frame.len() - 1;
+    for bad in [4u8, 8, 0x80, 0xFF] {
+        cfg_frame[last] = bad;
+        check(proto::decode_server(&cfg_frame).is_none(), "reserved learning_status_flags bit rejected by decode_server");
+    }
+
+    engine::release(owner);
+    restore_no_learning_test_engine();
+    let _ = std::fs::remove_dir_all(&dir);
+}
