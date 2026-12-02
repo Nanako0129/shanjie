@@ -186,6 +186,11 @@ const fn max_eat_cfg(key_scheme: u8) -> ClientConfig {
         diag_log: true,
         rerank_levels_mask: 0,
         learning_status_flags: 0,
+        demote_sensitive: true,
+        rerank: true,
+        loaded_packs_mask: 0,
+        app_chat_state: 0,
+        update_avail: (0, 0, 0),
     }
 }
 

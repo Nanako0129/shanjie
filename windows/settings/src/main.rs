@@ -47,6 +47,8 @@ use shanjie_win_proto::ids::IDS;
 const EXIT_SELF_CHECK: i32 = 2;
 #[cfg(windows)]
 const EXIT_SETUP: i32 = 3;
+#[cfg(windows)]
+const EXIT_ARGS: i32 = 4;
 
 /// `SECURITY_MANDATORY_MEDIUM_RID`, kept portable for unit tests on every platform.
 pub const MEDIUM_RID: u32 = 0x2000;
@@ -61,14 +63,40 @@ pub fn mutex_name(user_sid: &str, session: u32) -> String {
     format!(r"Local\{}settings-{user_sid}-{session}", IDS.pipe_prefix)
 }
 
-/// Independent single-instance mutex name for `--check-update` (never blocks or wakes settings GUI, W9-04).
+/// Independent single-instance mutex name for `--check-update` (never blocks or wakes settings GUI, W9-04, W12 S7).
 pub fn updater_mutex_name(user_sid: &str, session: u32) -> String {
     format!(r"Local\{}updater-{user_sid}-{session}", IDS.pipe_prefix)
 }
 
-/// Returns `true` only for the exact literal single-argument `--check-update` mode.
-pub fn is_check_update_mode(args: &[String]) -> bool {
-    args.len() == 1 && args[0] == "--check-update"
+/// Independent single-instance mutex name for `--clear-learning` (WIN-W12 S4, S7).
+pub fn clear_learning_mutex_name(user_sid: &str, session: u32) -> String {
+    format!(r"Local\{}clear-learning-{user_sid}-{session}", IDS.pipe_prefix)
+}
+
+/// Independent single-instance mutex name for `--open-update` (WIN-W12 S5, S7).
+pub fn open_update_mutex_name(user_sid: &str, session: u32) -> String {
+    format!(r"Local\{}open-update-{user_sid}-{session}", IDS.pipe_prefix)
+}
+
+/// Closed-world CLI dispatch mode (WIN-W12 S4, S5): rejects any unknown or extra argument.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CliMode {
+    Gui,
+    CheckUpdate,
+    ClearLearning,
+    OpenUpdate,
+}
+
+/// Parses CLI arguments (without argv[0]) strictly against the closed allowlist (WIN-W12 S4, S5).
+/// Any unknown or extra argument returns `None` and exits non-zero with zero side effect.
+pub fn parse_cli_mode(args: &[String]) -> Option<CliMode> {
+    match args {
+        [] => Some(CliMode::Gui),
+        [a] if a == "--check-update" => Some(CliMode::CheckUpdate),
+        [a] if a == "--clear-learning" => Some(CliMode::ClearLearning),
+        [a] if a == "--open-update" => Some(CliMode::OpenUpdate),
+        _ => None,
+    }
 }
 
 /// CI marker exports (`build.rs` passes `/EXPORT:*` when the corresponding feature is enabled).
@@ -122,23 +150,61 @@ fn main() {
     // SAFETY: constant Win32 flag.
     unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) }.unwrap_or_else(|_| std::process::exit(EXIT_SETUP));
 
-    // 4. Dispatch `--check-update` on its own independent Mutex (never wakes settings GUI, never connects to host pipe).
+    // 4. Closed-world CLI dispatch with 4 independent single-instance mutexes (W9-04, W12 S4, S5, S7).
+    // Any unknown or extra argument exits non-zero immediately with zero side effect.
     let sid = token::sid_string(&me.user).unwrap_or_else(|| std::process::exit(EXIT_SETUP));
     let args: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
-    if is_check_update_mode(&args) {
-        let mname: Vec<u16> = updater_mutex_name(&sid, me.session).encode_utf16().chain([0]).collect();
-        // SAFETY: NUL-terminated mutex name; closed before exit.
-        let mutex = unsafe { CreateMutexW(None, false, PCWSTR(mname.as_ptr())) }.unwrap_or_else(|_| std::process::exit(EXIT_SETUP));
-        // SAFETY: reads Win32 last error immediately after `CreateMutexW`.
-        let already = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
-        if !already {
-            guard::run((), updater::run_background_check);
+    let mode = parse_cli_mode(&args).unwrap_or_else(|| std::process::exit(EXIT_ARGS));
+
+    match mode {
+        CliMode::CheckUpdate => {
+            let mname: Vec<u16> = updater_mutex_name(&sid, me.session).encode_utf16().chain([0]).collect();
+            // SAFETY: NUL-terminated mutex name; closed before exit.
+            let mutex = unsafe { CreateMutexW(None, false, PCWSTR(mname.as_ptr())) }.unwrap_or_else(|_| std::process::exit(EXIT_SETUP));
+            // SAFETY: reads Win32 last error immediately after `CreateMutexW`.
+            let already = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+            if !already {
+                guard::run((), updater::run_background_check);
+            }
+            // SAFETY: handle created above.
+            unsafe {
+                let _ = CloseHandle(mutex);
+            }
+            std::process::exit(0);
         }
-        // SAFETY: handle created above.
-        unsafe {
-            let _ = CloseHandle(mutex);
+        CliMode::ClearLearning => {
+            let mname: Vec<u16> = clear_learning_mutex_name(&sid, me.session).encode_utf16().chain([0]).collect();
+            // SAFETY: NUL-terminated mutex name; closed before exit.
+            let mutex = unsafe { CreateMutexW(None, false, PCWSTR(mname.as_ptr())) }.unwrap_or_else(|_| std::process::exit(EXIT_SETUP));
+            // SAFETY: reads Win32 last error immediately after `CreateMutexW`.
+            let already = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+            if !already {
+                guard::run((), || {
+                    let _ = ui::run_clear_learning_dialog(None, &me);
+                });
+            }
+            // SAFETY: handle created above.
+            unsafe {
+                let _ = CloseHandle(mutex);
+            }
+            std::process::exit(0);
         }
-        std::process::exit(0);
+        CliMode::OpenUpdate => {
+            let mname: Vec<u16> = open_update_mutex_name(&sid, me.session).encode_utf16().chain([0]).collect();
+            // SAFETY: NUL-terminated mutex name; closed before exit.
+            let mutex = unsafe { CreateMutexW(None, false, PCWSTR(mname.as_ptr())) }.unwrap_or_else(|_| std::process::exit(EXIT_SETUP));
+            // SAFETY: reads Win32 last error immediately after `CreateMutexW`.
+            let already = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+            if !already {
+                guard::run((), updater::run_open_update);
+            }
+            // SAFETY: handle created above.
+            unsafe {
+                let _ = CloseHandle(mutex);
+            }
+            std::process::exit(0);
+        }
+        CliMode::Gui => {}
     }
 
     // 5. Single-instance mutex per user + session + build identity for the settings GUI.
@@ -191,17 +257,40 @@ mod tests {
     #[test]
     fn mutex_name_tracks_build_identity() {
         let prefix = if cfg!(feature = "release-ids") { "shanjie-" } else { "shanjie-dev-" };
-        assert_eq!(mutex_name("S-1-5-21-1-2-3-1001", 2), format!(r"Local\{prefix}settings-S-1-5-21-1-2-3-1001-2"));
-        assert_eq!(updater_mutex_name("S-1-5-21-1-2-3-1001", 2), format!(r"Local\{prefix}updater-S-1-5-21-1-2-3-1001-2"));
-        assert_ne!(mutex_name("S-1-5-21-1-2-3-1001", 2), updater_mutex_name("S-1-5-21-1-2-3-1001", 2));
+        let m_gui = mutex_name("S-1-5-21-1-2-3-1001", 2);
+        let m_upd = updater_mutex_name("S-1-5-21-1-2-3-1001", 2);
+        let m_clr = clear_learning_mutex_name("S-1-5-21-1-2-3-1001", 2);
+        let m_opn = open_update_mutex_name("S-1-5-21-1-2-3-1001", 2);
+        assert_eq!(m_gui, format!(r"Local\{prefix}settings-S-1-5-21-1-2-3-1001-2"));
+        assert_eq!(m_upd, format!(r"Local\{prefix}updater-S-1-5-21-1-2-3-1001-2"));
+        assert_eq!(m_clr, format!(r"Local\{prefix}clear-learning-S-1-5-21-1-2-3-1001-2"));
+        assert_eq!(m_opn, format!(r"Local\{prefix}open-update-S-1-5-21-1-2-3-1001-2"));
+        let all = [&m_gui, &m_upd, &m_clr, &m_opn];
+        for i in 0..all.len() {
+            for j in (i + 1)..all.len() {
+                assert_ne!(all[i], all[j], "all 4 single-instance mutexes must be distinct");
+            }
+        }
     }
 
     #[test]
-    fn check_update_mode_requires_exact_single_flag() {
-        assert!(is_check_update_mode(&["--check-update".to_owned()]));
-        assert!(!is_check_update_mode(&[]));
-        assert!(!is_check_update_mode(&["--check-update".to_owned(), "--extra".to_owned()]));
-        assert!(!is_check_update_mode(&["--other".to_owned()]));
+    fn cli_mode_allowlist_accepts_only_four_modes_and_rejects_extra_or_unknown() {
+        assert_eq!(parse_cli_mode(&[]), Some(CliMode::Gui));
+        assert_eq!(parse_cli_mode(&["--check-update".to_owned()]), Some(CliMode::CheckUpdate));
+        assert_eq!(parse_cli_mode(&["--clear-learning".to_owned()]), Some(CliMode::ClearLearning));
+        assert_eq!(parse_cli_mode(&["--open-update".to_owned()]), Some(CliMode::OpenUpdate));
+
+        for bad in [
+            vec!["--check-update".to_owned(), "--extra".to_owned()],
+            vec!["--clear-learning".to_owned(), "--yes".to_owned()],
+            vec!["--open-update".to_owned(), "https://evil.example".to_owned()],
+            vec!["--other".to_owned()],
+            vec!["--CLEAR-LEARNING".to_owned()],
+            vec!["".to_owned()],
+            vec!["--open-update".to_owned(), "--clear-learning".to_owned()],
+        ] {
+            assert_eq!(parse_cli_mode(&bad), None, "unexpected args {bad:?} must be rejected");
+        }
     }
 }
 

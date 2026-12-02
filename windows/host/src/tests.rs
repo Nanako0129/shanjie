@@ -187,21 +187,23 @@ fn the_rerank_comes_back_through_a_poll_and_only_to_its_owner() {
     check(sent.commit == w("我等一下再過去") && !sent.pending, "Enter sends the reranked text");
 }
 
-/// A client of the protocol before this one (PROTO 4) is told so, and nothing else (WIN-W1 §1.2).
+/// A client of an older protocol (PROTO 4 or PROTO 5) is told so with `Refuse { 1 }`, and nothing else (WIN-W12 §1.3).
 #[test]
-fn a_proto_4_hello_is_refused_with_reason_1() {
+fn a_proto_5_hello_is_refused_with_reason_1() {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
     let name = server_name();
     let access = 0x0000_0001 | 0x0000_0002 | 0x0010_0000 | 0x0002_0000;
     let flags = FILE_FLAGS_AND_ATTRIBUTES(FILE_FLAG_OVERLAPPED.0 | SECURITY_SQOS_PRESENT.0 | SECURITY_IDENTIFICATION.0);
-    // SAFETY: NUL-terminated name.
-    let h = unsafe { CreateFileW(PCWSTR(name.as_ptr()), access, FILE_SHARE_MODE(0), None, OPEN_EXISTING, flags, None) }.need("the test pipe opens");
-    let pipe = Pipe::new(h).need("event");
-    let mut hello = proto::encode_client(5, &ClientMsg::Hello { build_hash: proto::BUILD_HASH, pid: std::process::id(), tid: 0, app_id: vec![] }).need("encode");
-    hello[4..6].copy_from_slice(&4u16.to_le_bytes());
-    pipe.write_all(&hello, deadline()).need("write");
-    let f = pipe.read_frame(deadline()).need("an answer");
-    check(proto::decode_server(&f) == Some((5, ServerMsg::Refuse { reason: proto::REFUSE_PROTO })), "Refuse { 1 } with the seq of the Hello");
+    for old_proto in [4u16, 5u16] {
+        // SAFETY: NUL-terminated name.
+        let h = unsafe { CreateFileW(PCWSTR(name.as_ptr()), access, FILE_SHARE_MODE(0), None, OPEN_EXISTING, flags, None) }.need("the test pipe opens");
+        let pipe = Pipe::new(h).need("event");
+        let mut hello = proto::encode_client(5, &ClientMsg::Hello { build_hash: proto::BUILD_HASH, pid: std::process::id(), tid: 0, app_id: vec![] }).need("encode");
+        hello[4..6].copy_from_slice(&old_proto.to_le_bytes());
+        pipe.write_all(&hello, deadline()).need("write");
+        let f = pipe.read_frame(deadline()).need("an answer");
+        check(proto::decode_server(&f) == Some((5, ServerMsg::Refuse { reason: proto::REFUSE_PROTO })), "Refuse { 1 } with the seq of the Hello");
+    }
 }
 
 // ---- the candidate window (docs/spec/windows-tip.md §3.15) ----
@@ -992,7 +994,14 @@ fn proto_5_config_and_stubs_work_over_pipe() {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
     let mut c = Client::welcomed();
     match c.call(&ClientMsg::GetConfig) {
-        ServerMsg::Config(cfg) => check(cfg == engine::client_config() && cfg.config_gen == engine::config_gen(), "GetConfig returns live ClientConfig"),
+        ServerMsg::Config(cfg) => {
+            let mut stripped = cfg;
+            stripped.app_chat_state = proto::APP_CHAT_HIDDEN;
+            check(stripped == engine::client_config() && cfg.config_gen == engine::config_gen(), "GetConfig returns live ClientConfig");
+            let me = token::process_facts().need("own token");
+            let eligible = crate::startup::may_toggle_app_chat(me.app_container.is_some(), me.restricted, me.elevated, me.integrity);
+            check((cfg.app_chat_state != proto::APP_CHAT_HIDDEN) == eligible, "GetConfig overlays per-connection app_chat_state");
+        }
         _ => fail("GetConfig did not return Config"),
     }
     for req in [ClientMsg::Pick { ctx: 1, index: 0 }, ClientMsg::SetAscii { ctx: 1, on: true }, ClientMsg::Page { ctx: 1, delta: 1 }, ClientMsg::Page { ctx: 1, delta: -1 }] {
@@ -2732,11 +2741,11 @@ fn learning_status_flags_reports_cannot_save_live_and_rejects_reserved_bits() {
     check(engine::clear_learning(), "clear_learning succeeds after removing obstacle");
     check(engine::client_config().learning_status_flags == 0, "learning_status_flags returns to 0 after successful clear");
 
-    // Verify wire decoder rejects any reserved bit in `learning_status_flags`.
+    // Verify wire decoder rejects any reserved bit in `learning_status_flags` (body offset 26 in PROTO 6).
     let mut cfg_frame = proto::encode_server(7, &ServerMsg::Config(engine::client_config())).need("encode Config");
-    let last = cfg_frame.len() - 1;
+    let flags_off = proto::HEADER_LEN + 26;
     for bad in [4u8, 8, 0x80, 0xFF] {
-        cfg_frame[last] = bad;
+        cfg_frame[flags_off] = bad;
         check(proto::decode_server(&cfg_frame).is_none(), "reserved learning_status_flags bit rejected by decode_server");
     }
 
@@ -2808,4 +2817,139 @@ fn t_set_ascii_pipe_isolation_and_diag_hygiene() {
     a.send(&ClientMsg::Release { ctx: 1 });
     diag::init(true);
     crate::testkit::restore_test_baseline();
+}
+
+/// WIN-W12 S2, S3 / §3.1: real restricted-token pipe client receives `app_chat_state == 0` in `Welcome`
+/// and is silently disconnected with zero reply and zero side effect on `T_MENU_ACTION`.
+#[test]
+fn w12_restricted_client_menu_action_drops_without_reply_and_app_chat_hidden() {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::{
+        CreateRestrictedToken, ImpersonateLoggedOnUser, RevertToSelf, CREATE_RESTRICTED_TOKEN_FLAGS, PSID, SID_AND_ATTRIBUTES, TOKEN_DUPLICATE, TOKEN_IMPERSONATE, TOKEN_QUERY,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    let pipe_w = server_name().to_vec();
+    quiet();
+    crate::testkit::restore_test_baseline();
+
+    let before_pred = engine::client_config().prediction;
+    let me = token::process_facts().need("own token");
+    let user_sid = me.user.clone();
+
+    let handle = std::thread::spawn(move || {
+        let mut proc_tok = HANDLE::default();
+        // SAFETY: current process token, closed below.
+        unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_IMPERSONATE | TOKEN_QUERY, &mut proc_tok) }.need("OpenProcessToken");
+        let restrict_sids = [SID_AND_ATTRIBUTES { Sid: PSID(user_sid.as_ptr() as *mut _), Attributes: 0 }];
+        let mut rtok = HANDLE::default();
+        // SAFETY: valid token and SID array; closed below.
+        let made = unsafe { CreateRestrictedToken(proc_tok, CREATE_RESTRICTED_TOKEN_FLAGS(0), None, None, Some(&restrict_sids), &mut rtok) };
+        // SAFETY: opened above.
+        unsafe {
+            let _ = CloseHandle(proc_tok);
+        }
+        made.need("CreateRestrictedToken");
+
+        // SAFETY: impersonate restricted token strictly for opening the named pipe.
+        unsafe { ImpersonateLoggedOnUser(rtok) }.need("ImpersonateLoggedOnUser");
+        let access = 0x0000_0001 | 0x0000_0002 | 0x0010_0000 | 0x0002_0000;
+        let flags = FILE_FLAGS_AND_ATTRIBUTES(FILE_FLAG_OVERLAPPED.0 | SECURITY_SQOS_PRESENT.0 | SECURITY_IDENTIFICATION.0);
+        // SAFETY: NUL-terminated pipe name.
+        let h = unsafe { CreateFileW(PCWSTR(pipe_w.as_ptr()), access, FILE_SHARE_MODE(0), None, OPEN_EXISTING, flags, None) }.need("restricted pipe open");
+        // SAFETY: revert immediately.
+        unsafe {
+            let _ = RevertToSelf();
+            let _ = CloseHandle(rtok);
+        }
+
+        let mut c = Client { pipe: Pipe::new(h).need("event"), seq: 0 };
+        match c.call(&ClientMsg::Hello { build_hash: proto::BUILD_HASH, pid: std::process::id(), tid: 0, app_id: w("notepad.exe") }) {
+            ServerMsg::Welcome { config, .. } => {
+                check(config.app_chat_state == proto::APP_CHAT_HIDDEN, "restricted client gets app_chat_state == 0");
+            }
+            _ => fail("restricted client did not get Welcome"),
+        }
+        // S2: sending T_MENU_ACTION disconnects silently with zero reply and zero side effect.
+        c.send(&ClientMsg::MenuAction { action: proto::MenuAction::TogglePrediction as u8 });
+        check(c.pipe.read_frame(Some(Instant::now() + Duration::from_secs(3))).is_err(), "restricted client disconnected silently on MenuAction");
+    });
+    handle.join().expect("restricted client thread");
+
+    check(engine::client_config().prediction == before_pred, "restricted MenuAction caused zero side effect");
+}
+
+/// WIN-W12 S2, S3, S8 / §3.1: authorized client receives same-`seq` `ServerMsg::Config` on `T_MENU_ACTION`,
+/// authoritative server-side preconditions reject `ToggleRerank` when `rerank_levels_mask == 0`,
+/// `ToggleAbbreviation` when `!prediction`, and `ToggleEnglish` when `layout == 1`, and a spoofed
+/// `Hello.app_id` can NEVER pollute `AppProfiles`.
+#[test]
+fn w12_menu_action_same_seq_config_preconditions_and_no_hello_spoof() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    server_name();
+    quiet();
+    crate::testkit::restore_test_baseline();
+
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            crate::testkit::restore_test_baseline();
+        }
+    }
+    let _restore = Restore;
+
+    // Connect with a spoofed `Hello.app_id` to prove S3 ignores it completely.
+    let mut c = {
+        let name = server_name();
+        let access = 0x0000_0001 | 0x0000_0002 | 0x0010_0000 | 0x0002_0000;
+        let flags = FILE_FLAGS_AND_ATTRIBUTES(FILE_FLAG_OVERLAPPED.0 | SECURITY_SQOS_PRESENT.0 | SECURITY_IDENTIFICATION.0);
+        // SAFETY: NUL-terminated pipe name.
+        let h = unsafe { CreateFileW(PCWSTR(name.as_ptr()), access, FILE_SHARE_MODE(0), None, OPEN_EXISTING, flags, None) }.need("pipe open");
+        let mut cli = Client { pipe: Pipe::new(h).need("event"), seq: 0 };
+        match cli.call(&ClientMsg::Hello { build_hash: proto::BUILD_HASH, pid: std::process::id(), tid: 0, app_id: w("spoofed_evil.exe") }) {
+            ServerMsg::Welcome { .. } => cli,
+            _ => fail("expected Welcome"),
+        }
+    };
+
+    // 1. ToggleRerank with rerank_levels_mask == 0 is rejected (no mutation), still returns same-seq Config.
+    let orig_rerank = engine::client_config().rerank;
+    let orig_mask = engine::probe::rerank_levels_mask();
+    engine::probe::set_test_rerank_levels_mask(0);
+    match c.call(&ClientMsg::MenuAction { action: proto::MenuAction::ToggleRerank as u8 }) {
+        ServerMsg::Config(cfg) => check(cfg.rerank == orig_rerank && cfg.rerank_levels_mask == 0, "ToggleRerank with rerank_levels_mask == 0 rejected"),
+        _ => fail("expected Config for ToggleRerank"),
+    }
+    engine::probe::set_test_rerank_levels_mask(orig_mask);
+
+    // 2. ToggleAbbreviation with prediction == false is rejected, returns same-seq Config.
+    let orig_abbr = engine::client_config().abbreviation;
+    check(!engine::client_config().prediction, "baseline has prediction == false");
+    match c.call(&ClientMsg::MenuAction { action: proto::MenuAction::ToggleAbbreviation as u8 }) {
+        ServerMsg::Config(cfg) => check(cfg.abbreviation == orig_abbr, "ToggleAbbreviation with !prediction rejected"),
+        _ => fail("expected Config for ToggleAbbreviation"),
+    }
+
+    // 3. ToggleEnglish with layout == 1 (ETen) is rejected, returns same-seq Config.
+    let orig_english = engine::client_config().english;
+    engine::probe::set_test_layout_abbr(1, false);
+    match c.call(&ClientMsg::MenuAction { action: proto::MenuAction::ToggleEnglish as u8 }) {
+        ServerMsg::Config(cfg) => check(cfg.english == orig_english, "ToggleEnglish with layout == 1 rejected"),
+        _ => fail("expected Config for ToggleEnglish"),
+    }
+    engine::probe::set_test_layout_abbr(0, false);
+
+    // 4. ToggleThisAppChat with profile_mode == 1 (forced chat) is rejected and NEVER writes spoofed Hello.app_id.
+    engine::update_in_place_field(|s| s.profile_mode = 1);
+    match c.call(&ClientMsg::MenuAction { action: proto::MenuAction::ToggleThisAppChat as u8 }) {
+        ServerMsg::Config(_) => {}
+        _ => fail("expected Config for ToggleThisAppChat"),
+    }
+    let hkcu_settings = crate::settings_reg::read_initial_settings().settings;
+    check(!hkcu_settings.app_profiles.contains_key("spoofed_evil.exe"), "spoofed Hello.app_id must NEVER enter AppProfiles");
+
+    // 5. Blocked/AppContainer/shanjie-settings.exe always compute app_chat_state == 0 (S3 / W5 F10).
+    check(engine::app_chat_state_for(None) == proto::APP_CHAT_HIDDEN, "None identity gives app_chat_state == 0");
+    check(crate::startup::is_app_chat_blocked("shanjie-settings.exe") && crate::startup::is_app_chat_blocked("shanjie-host.exe"), "settings/host blocked from app_chat");
 }

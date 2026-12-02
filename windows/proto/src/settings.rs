@@ -345,6 +345,11 @@ impl Settings {
             diag_log: self.diag_log,
             rerank_levels_mask: rerank_levels_mask & 0x07,
             learning_status_flags: learning_status_flags & 0x03,
+            demote_sensitive: self.demote_sensitive,
+            rerank: self.rerank,
+            loaded_packs_mask: 0,
+            app_chat_state: crate::APP_CHAT_HIDDEN,
+            update_avail: (0, 0, 0),
         }
     }
 

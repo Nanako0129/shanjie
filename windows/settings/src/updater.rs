@@ -380,6 +380,17 @@ pub fn is_newer(candidate: (u16, u16, u16), current: (u16, u16, u16)) -> bool {
     candidate > current
 }
 
+/// Authoritative S5 gate for `shanjie-settings.exe --open-update` (WIN-W12 S5):
+/// permits opening ONLY when `release_ids && !timing`, `state.status == UpdateStatus::Available`,
+/// and `state.available_version` is strictly newer than `current`.
+pub fn validated_open_update_version(release_ids: bool, timing: bool, current: (u16, u16, u16), state: &UpdateState) -> Option<(u16, u16, u16)> {
+    if !release_ids || timing || state.status != UpdateStatus::Available {
+        return None;
+    }
+    let avail = state.available_version?;
+    is_newer(avail, current).then_some(avail)
+}
+
 /// Formats fixed local zh-TW notification strings interpolating ONLY numeric `(major, minor, patch)` (W9-05).
 pub fn notification_text(ver: (u16, u16, u16)) -> (&'static str, String) {
     (
@@ -643,6 +654,15 @@ mod win_impl {
         }
     }
 
+    /// Re-reads and re-validates `HKCU\<IDS.settings_key>\Update` (anti-link) and opens ONLY
+    /// `download_url_for(ver)` when every S5 precondition holds; otherwise does nothing (WIN-W12 S5).
+    pub fn run_open_update() {
+        let st = reg::read_update_state();
+        if let Some(ver) = validated_open_update_version(cfg!(feature = "release-ids"), cfg!(feature = "timing"), shanjie_win_proto::APP_VERSION.tuple(), &st) {
+            open_download_page(None, ver);
+        }
+    }
+
     // ---- Native Shell_NotifyIconW (NIF_INFO) notification (W9-05) ----
 
     struct NotifyState {
@@ -831,7 +851,7 @@ mod win_impl {
 }
 
 #[cfg(windows)]
-pub use win_impl::{check_now, open_download_page, run_background_check};
+pub use win_impl::{check_now, open_download_page, run_background_check, run_open_update};
 #[cfg(all(windows, test))]
 use win_impl::fetch_https_manifest;
 
@@ -1001,6 +1021,18 @@ mod tests {
         assert!(is_newer((1, 2, 4), (1, 2, 3)));
         assert!(!is_newer((1, 2, 3), (1, 2, 3)));
         assert!(!is_newer((1, 2, 2), (1, 2, 3)));
+
+        // WIN-W12 S5: validated_open_update_version enforces release_ids && !timing, Available, and strictly newer.
+        let avail_st = UpdateState { status: UpdateStatus::Available, available_version: Some((2, 0, 0)), ..UpdateState::default() };
+        assert_eq!(validated_open_update_version(true, false, (1, 0, 0), &avail_st), Some((2, 0, 0)));
+        assert_eq!(validated_open_update_version(false, false, (1, 0, 0), &avail_st), None, "dev build rejected");
+        assert_eq!(validated_open_update_version(true, true, (1, 0, 0), &avail_st), None, "timing build rejected");
+        assert_eq!(validated_open_update_version(true, false, (2, 0, 0), &avail_st), None, "equal version rejected");
+        assert_eq!(validated_open_update_version(true, false, (2, 1, 0), &avail_st), None, "older version rejected");
+        let never_st = UpdateState { status: UpdateStatus::Never, available_version: Some((2, 0, 0)), ..UpdateState::default() };
+        assert_eq!(validated_open_update_version(true, false, (1, 0, 0), &never_st), None, "non-Available status rejected");
+        let poisoned_st = UpdateState { status: UpdateStatus::Available, available_version: None, ..UpdateState::default() };
+        assert_eq!(validated_open_update_version(true, false, (1, 0, 0), &poisoned_st), None, "poisoned/missing version never triggers ShellExecuteW");
     }
 
     #[test]

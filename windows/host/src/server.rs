@@ -22,19 +22,21 @@ pub use crate::startup::exit;
 use crate::timing;
 use crate::token::{self, Facts};
 use shanjie_win_proto::ids::IDS;
-use shanjie_win_proto::{self as proto, Accept, ClientMsg, HostSession, ServerMsg};
+use shanjie_win_proto::settings;
+use shanjie_win_proto::{self as proto, Accept, ClientMsg, HostSession, MenuAction, ServerMsg};
 use std::collections::BTreeMap;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use windows::core::{GUID, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, LocalFree, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, HANDLE, HLOCAL, INVALID_HANDLE_VALUE};
+use windows::Win32::Foundation::{CloseHandle, GetLastError, LocalFree, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, HANDLE, HLOCAL, INVALID_HANDLE_VALUE};
 use windows::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
-use windows::Win32::Security::{RevertToSelf, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY};
+use windows::Win32::Security::{RevertToSelf, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_DUPLICATE, TOKEN_QUERY};
 use windows::Win32::Storage::FileSystem::{FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX};
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
 use windows::Win32::System::ErrorReporting::WerAddExcludedApplication;
 use windows::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, SetDefaultDllDirectories, LOAD_LIBRARY_SEARCH_SYSTEM32};
@@ -43,9 +45,15 @@ use windows::Win32::System::Pipes::{
     PIPE_WAIT,
 };
 use windows::Win32::System::Threading::{
-    GetCurrentThread, OpenProcess, OpenThreadToken, QueryFullProcessImageNameW, ResetEvent, WaitForSingleObject, INFINITE, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    CreateProcessW, GetCurrentProcess, GetCurrentThread, OpenProcess, OpenProcessToken, OpenThreadToken, QueryFullProcessImageNameW, ResetEvent, WaitForSingleObject, INFINITE,
+    PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, STARTUPINFOW,
 };
 use windows::Win32::UI::TextServices::{CLSID_TF_InputProcessorProfiles, ITfInputProcessorProfiles};
+
+const MENU_LAUNCH_MIN_GAP: Duration = Duration::from_secs(2);
+const MENU_WRITE_MIN_GAP: Duration = Duration::from_millis(150);
+static MENU_LAUNCH_LAST: Mutex<Option<Instant>> = Mutex::new(None);
+static MENU_WRITE_LAST: Mutex<Option<Instant>> = Mutex::new(None);
 
 pub const INSTANCES: u32 = 64;
 const PER_CLIENT: u32 = 4;
@@ -142,6 +150,92 @@ fn pid_image_matches(pid: Option<u32>, want_utf16: &[u16]) -> bool {
     ok && len > 0 && startup::same_path(&buf[..len as usize], want_utf16)
 }
 
+/// Queries the OS Win32 image path for `pid` (strictly non-zero) and extracts a sanitized lowercase ASCII
+/// executable basename via `startup::extract_exe_basename` (WIN-W12 S3; NEVER falls back to `Hello.app_id`).
+fn query_pid_exe_basename(pid: Option<u32>) -> Option<String> {
+    let pid = pid.filter(|&p| p != 0)?;
+    // SAFETY: query-only process handle, closed below.
+    let proc_h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let mut buf = vec![0u16; 32_768];
+    let mut len = buf.len() as u32;
+    // SAFETY: `buf` holds `len` UTF-16 code units.
+    let ok = unsafe { QueryFullProcessImageNameW(proc_h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len) }.is_ok();
+    // SAFETY: opened above.
+    unsafe {
+        let _ = CloseHandle(proc_h);
+    }
+    if !ok || len == 0 || (len as usize) > buf.len() {
+        return None;
+    }
+    startup::extract_exe_basename(&buf[..len as usize])
+}
+
+/// Spawns `<host_dir>\shanjie-settings.exe` with zero inherited handles, clean user environment block,
+/// `CREATE_UNICODE_ENVIRONMENT | CREATE_BREAKAWAY_FROM_JOB` (single fallback without breakaway on
+/// `ERROR_ACCESS_DENIED`), and compile-time literal argument only (WIN-W12 S1, S4, S5).
+fn spawn_settings_child(host_dir: &Path, literal_arg: Option<&'static str>) -> bool {
+    let exe = host_dir.join("shanjie-settings.exe");
+    let app_w: Vec<u16> = exe.as_os_str().encode_wide().chain([0]).collect();
+    let dir_w: Vec<u16> = host_dir.as_os_str().encode_wide().chain([0]).collect();
+    let mut cmd_w: Option<Vec<u16>> = literal_arg.map(|arg| {
+        let q = u16::from(b'"');
+        std::iter::once(q)
+            .chain(exe.as_os_str().encode_wide())
+            .chain([q, u16::from(b' ')])
+            .chain(arg.encode_utf16())
+            .chain([0])
+            .collect()
+    });
+
+    let mut htok = HANDLE::default();
+    // SAFETY: pseudo handle of current process; closed immediately after `CreateEnvironmentBlock`.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &mut htok) }.is_err() {
+        return false;
+    }
+    let mut env_block: *mut std::ffi::c_void = std::ptr::null_mut();
+    // SAFETY: `htok` has TOKEN_QUERY | TOKEN_DUPLICATE; `bInherit = false`; freed below.
+    let env_ok = unsafe { CreateEnvironmentBlock(&mut env_block, Some(htok), false) };
+    // SAFETY: opened above.
+    unsafe {
+        let _ = CloseHandle(htok);
+    }
+    if env_ok.is_err() || env_block.is_null() {
+        return false;
+    }
+
+    let si = STARTUPINFOW { cb: std::mem::size_of::<STARTUPINFOW>() as u32, ..Default::default() };
+    let mut pi = PROCESS_INFORMATION::default();
+    let primary = PROCESS_CREATION_FLAGS(startup::host_settings_launch_flags());
+    // SAFETY: pinned app path, NUL-terminated optional writable command line, clean user env block, bInheritHandles = false.
+    let started = unsafe {
+        let cmd_ptr = cmd_w.as_mut().map(|v| PWSTR(v.as_mut_ptr()));
+        if CreateProcessW(PCWSTR(app_w.as_ptr()), cmd_ptr, None, None, false, primary, Some(env_block), PCWSTR(dir_w.as_ptr()), &si, &mut pi).is_ok() {
+            true
+        } else {
+            let last_err = GetLastError().0;
+            if let Some(fb) = startup::host_settings_launch_fallback_flags(last_err) {
+                pi = PROCESS_INFORMATION::default();
+                let cmd_ptr_fb = cmd_w.as_mut().map(|v| PWSTR(v.as_mut_ptr()));
+                CreateProcessW(PCWSTR(app_w.as_ptr()), cmd_ptr_fb, None, None, false, PROCESS_CREATION_FLAGS(fb), Some(env_block), PCWSTR(dir_w.as_ptr()), &si, &mut pi).is_ok()
+            } else {
+                false
+            }
+        }
+    };
+    // SAFETY: allocated by `CreateEnvironmentBlock` above.
+    unsafe {
+        let _ = DestroyEnvironmentBlock(env_block);
+    }
+    if started {
+        // SAFETY: handles returned by `CreateProcessW`.
+        unsafe {
+            let _ = CloseHandle(pi.hThread);
+            let _ = CloseHandle(pi.hProcess);
+        }
+    }
+    started
+}
+
 pub fn run(launch: Launch) -> ! {
     guard::install_hook();
     let me = token::process_facts().filter(self_check).unwrap_or_else(|| exit(EXIT_SELF_CHECK));
@@ -162,8 +256,9 @@ pub fn run(launch: Launch) -> ! {
     if !start_with_settings_exe(&name, INSTANCES, me, settings_exe) {
         exit(EXIT_PIPE);
     }
-    // Anti-symlink HKCU read of all settings (W1-03).
+    // Anti-symlink HKCU read of all settings and validated Update subkey (W1-03, W12 S5).
     let initial = settings_reg::read_initial_settings();
+    let initial_update_avail = settings_reg::read_update_avail();
     timing::record(timing::EV_KEY_SCHEME, u64::from(initial.settings.key_scheme), initial.key_scheme_source);
     timing::record(timing::EV_RERANK_SETTING, u64::from(initial.settings.rerank), initial.rerank_source);
     diag::init(initial.settings.diag_log);
@@ -187,9 +282,10 @@ pub fn run(launch: Launch) -> ! {
         LockOutcome::AlreadyHeld | LockOutcome::Failed => (None, None),
     };
     engine::install_with_learning(e, &initial.settings, learning_dir);
+    let _ = engine::set_update_avail(initial_update_avail);
     timing::record(timing::EV_LOAD, t0, t1);
     crate::update_sched::spawn(dir.clone());
-    settings_reg::spawn_watcher(dir, shared, initial.settings);
+    settings_reg::spawn_watcher(dir, shared, initial.settings, initial_update_avail);
     loop {
         std::thread::park();
     }
@@ -197,6 +293,8 @@ pub fn run(launch: Launch) -> ! {
 
 struct ServerCtx {
     me: Facts,
+    /// Host install directory (`<host_dir>`), used strictly to locate sibling `shanjie-settings.exe` (WIN-W12 S1).
+    host_dir: PathBuf,
     /// Full Win32 UTF-16 path (no NUL) of `<install_dir>\shanjie-settings.exe` authorized for `T_GET_DIAG`.
     settings_exe: Vec<u16>,
 }
@@ -212,7 +310,12 @@ pub fn start(name: &str, n: u32, me: Facts) -> bool {
 
 /// Starts `n` pipe instances with an explicit expected `shanjie-settings.exe` UTF-16 path.
 pub fn start_with_settings_exe(name: &str, n: u32, me: Facts, settings_exe: Vec<u16>) -> bool {
-    let ctx: &'static ServerCtx = Box::leak(Box::new(ServerCtx { me, settings_exe }));
+    let host_dir = PathBuf::from(std::ffi::OsString::from_wide(&settings_exe))
+        .parent()
+        .map(PathBuf::from)
+        .or_else(|| exe_path().and_then(|p| p.parent().map(PathBuf::from)))
+        .unwrap_or_default();
+    let ctx: &'static ServerCtx = Box::leak(Box::new(ServerCtx { me, host_dir, settings_exe }));
     let Some(sid) = token::sid_string(&ctx.me.user) else { return false };
     let sddl: Vec<u16> = sddl(&sid).encode_utf16().chain([0]).collect();
     let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
@@ -338,7 +441,7 @@ impl Drop for Slot {
     }
 }
 
-/// Verified client token facts and OS-verified PID, kept on the connection (WIN-W1 §1.3, W1-02).
+/// Verified client token facts and OS-verified PID, kept on the connection (WIN-W1 §1.3, W1-02; WIN-W12 S3).
 struct Client {
     who: Who,
     app_container: bool,
@@ -347,6 +450,9 @@ struct Client {
     elevated: bool,
     /// Non-zero PID from `GetNamedPipeClientProcessId`; `None` on failure or 0 (never falls back to 0).
     pid: Option<u32>,
+    /// Per-boot hashed OS-verified exe identity ONLY when `may_toggle_app_chat` passed and exe is non-blocked (WIN-W12 S3 / W5 F8).
+    /// `None` for AppContainer, Low, Restricted, Elevated, password managers, `shanjie-settings.exe`, `shanjie-host.exe`, or unresolved PID.
+    verified_app_chat: Option<AppIdentity>,
 }
 
 fn check_client(p: &Pipe, me: &Facts) -> Option<Client> {
@@ -375,14 +481,145 @@ fn check_client(p: &Pipe, me: &Facts) -> Option<Client> {
         Some(sid) => Who::AppContainer(sid.clone()),
         None => Who::Pid(pid.unwrap_or(0)),
     };
+    let app_container = facts.app_container.is_some();
+    let verified_app_chat = if startup::may_toggle_app_chat(app_container, facts.restricted, facts.elevated, facts.integrity) {
+        query_pid_exe_basename(pid)
+            .as_deref()
+            .filter(|exe| !startup::is_app_chat_blocked(exe))
+            .map(AppIdentity::from_name)
+    } else {
+        None
+    };
     Some(Client {
         who,
-        app_container: facts.app_container.is_some(),
+        app_container,
         restricted: facts.restricted,
         integrity: facts.integrity,
         elevated: facts.elevated,
         pid,
+        verified_app_chat,
     })
+}
+
+/// Returns global `engine::client_config()` with this connection's OS-verified `app_chat_state` overlaid (WIN-W12 §1.3, S3).
+fn client_config_for(client: &Client) -> proto::ClientConfig {
+    let mut cfg = engine::client_config();
+    cfg.app_chat_state = engine::app_chat_state_for(client.verified_app_chat);
+    cfg
+}
+
+/// Handles an authorized `ClientMsg::MenuAction` (WIN-W12 S1, S3, S4, S5, S7, S8).
+/// Connection threads NEVER touch `SharedHandle`; all HKCU writes are serialized and rate-limited (`>= 150 ms`),
+/// and UI launches are globally rate-limited (`>= 2 s`).
+fn handle_menu_action(client: &Client, sctx: &ServerCtx, action: MenuAction) {
+    let live_cfg = engine::client_config();
+    let may_toggle_chat = startup::may_toggle_app_chat(client.app_container, client.restricted, client.elevated, client.integrity);
+    if !startup::menu_action_precondition_ok(
+        action,
+        &live_cfg,
+        may_toggle_chat,
+        cfg!(feature = "release-ids"),
+        cfg!(feature = "timing"),
+        proto::APP_VERSION.tuple(),
+    ) {
+        return;
+    }
+
+    match action {
+        MenuAction::OpenSettings | MenuAction::OpenClearLearning | MenuAction::OpenUpdatePage => {
+            {
+                let mut last = MENU_LAUNCH_LAST.lock().unwrap_or_else(PoisonError::into_inner);
+                if !startup::rate_limit_allow(&mut last, Instant::now(), MENU_LAUNCH_MIN_GAP) {
+                    return;
+                }
+            }
+            let arg = match action {
+                MenuAction::OpenSettings => None,
+                MenuAction::OpenClearLearning => Some("--clear-learning"),
+                MenuAction::OpenUpdatePage => Some("--open-update"),
+                _ => return,
+            };
+            let _ = spawn_settings_child(&sctx.host_dir, arg);
+        }
+        MenuAction::SetLayoutStandard
+        | MenuAction::SetLayoutEten
+        | MenuAction::ToggleDemoteSensitive
+        | MenuAction::TogglePrediction
+        | MenuAction::ToggleAbbreviation
+        | MenuAction::ToggleEnglish
+        | MenuAction::ToggleRerank
+        | MenuAction::ToggleThisAppChat => {
+            // Single mutex serializes ALL HKCU toggle writes and enforces >= 150 ms global monotonic rate limit (S7).
+            let mut last = MENU_WRITE_LAST.lock().unwrap_or_else(PoisonError::into_inner);
+            if !startup::rate_limit_allow(&mut last, Instant::now(), MENU_WRITE_MIN_GAP) {
+                return;
+            }
+            // Re-read authoritative `live_cfg` inside the write mutex so back-to-back toggles never race.
+            let cfg = engine::client_config();
+            if !startup::menu_action_precondition_ok(
+                action,
+                &cfg,
+                may_toggle_chat,
+                cfg!(feature = "release-ids"),
+                cfg!(feature = "timing"),
+                proto::APP_VERSION.tuple(),
+            ) {
+                return;
+            }
+            match action {
+                MenuAction::SetLayoutStandard => {
+                    // Layout rebuild is performed exclusively by the single `settings_reg` watcher thread (S7).
+                    let _ = settings_reg::write_dword(settings::VAL_LAYOUT, 0);
+                }
+                MenuAction::SetLayoutEten => {
+                    let _ = settings_reg::write_dword(settings::VAL_LAYOUT, 1);
+                }
+                MenuAction::ToggleDemoteSensitive => {
+                    let next = !cfg.demote_sensitive;
+                    if settings_reg::write_dword(settings::VAL_DEMOTE_SENSITIVE, u32::from(next)).is_ok() {
+                        engine::update_in_place_field(|s| s.demote_sensitive = next);
+                    }
+                }
+                MenuAction::TogglePrediction => {
+                    let next = !cfg.prediction;
+                    if settings_reg::write_dword(settings::VAL_PREDICTION, u32::from(next)).is_ok() {
+                        engine::update_in_place_field(|s| s.prediction = next);
+                    }
+                }
+                MenuAction::ToggleAbbreviation => {
+                    let next = !cfg.abbreviation;
+                    if settings_reg::write_dword(settings::VAL_ABBREVIATION, u32::from(next)).is_ok() {
+                        engine::update_in_place_field(|s| s.abbreviation = next);
+                    }
+                }
+                MenuAction::ToggleEnglish => {
+                    let next = !cfg.english;
+                    if settings_reg::write_dword(settings::VAL_ENGLISH, u32::from(next)).is_ok() {
+                        engine::update_in_place_field(|s| s.english = next);
+                    }
+                }
+                MenuAction::ToggleRerank => {
+                    let next = !cfg.rerank;
+                    if settings_reg::write_dword(settings::VAL_RERANK, u32::from(next)).is_ok() {
+                        engine::update_in_place_field(|s| s.rerank = next);
+                    }
+                }
+                MenuAction::ToggleThisAppChat => {
+                    // S3: OS-verified client PID image basename ONLY; NEVER fall back to `Hello.app_id`.
+                    let Some(exe) = query_pid_exe_basename(client.pid) else {
+                        return;
+                    };
+                    if startup::is_app_chat_blocked(&exe) {
+                        return;
+                    }
+                    if let Ok(Some(updated_map)) = settings_reg::toggle_app_profile(&exe) {
+                        engine::update_app_profiles(updated_map);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 fn serve(p: &Pipe, conn: u64, sctx: &ServerCtx) {
@@ -414,7 +651,7 @@ fn serve(p: &Pipe, conn: u64, sctx: &ServerCtx) {
     if !pid_image_matches(client.pid, &sctx.settings_exe) {
         diag::record_app_switch(&diag::process_basename(client.pid));
     }
-    if !send(p, seq, &ServerMsg::Welcome { build_hash: proto::BUILD_HASH, config: engine::client_config() }) {
+    if !send(p, seq, &ServerMsg::Welcome { build_hash: proto::BUILD_HASH, config: client_config_for(&client) }) {
         return;
     }
     // F2/F3/F6/F7: derive per-connection base learning read/write authority strictly from verified client token;
@@ -447,7 +684,7 @@ fn serve(p: &Pipe, conn: u64, sctx: &ServerCtx) {
                 }
             }
             Accept::Msg(seq, ClientMsg::GetConfig) => {
-                if !send(p, seq, &ServerMsg::Config(engine::client_config())) {
+                if !send(p, seq, &ServerMsg::Config(client_config_for(&client))) {
                     return;
                 }
             }
@@ -510,6 +747,19 @@ fn serve(p: &Pipe, conn: u64, sctx: &ServerCtx) {
                 }
                 let ok = engine::clear_learning();
                 if !send(p, seq, &ServerMsg::Cleared { ok }) {
+                    return;
+                }
+            }
+            Accept::Msg(seq, ClientMsg::MenuAction { action }) => {
+                // WIN-W12 S2: unauthorized clients silently disconnect with zero reply and zero side effect.
+                if !startup::may_menu_action(client.app_container, client.restricted, client.integrity) {
+                    return;
+                }
+                let Some(act) = MenuAction::from_u8(action) else {
+                    return;
+                };
+                handle_menu_action(&client, sctx, act);
+                if !send(p, seq, &ServerMsg::Config(client_config_for(&client))) {
                     return;
                 }
             }

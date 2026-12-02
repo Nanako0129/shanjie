@@ -1731,18 +1731,26 @@ fn w3_set_ascii_isolation_and_lifecycle() {
     probe::set_test_layout_abbr(0, false);
     engine::release(a);
 
-    // 7. ShiftToggle=0 hot reload resets self.ascii to 0.
-    let mut s_on = Settings::default();
-    s_on.key_scheme = 0;
-    s_on.shift_toggle = true;
-    engine::apply_settings_in_place(&s_on);
-    let _ = type_keys(a, "s u 3");
-    let _ = engine::set_ascii(a, true);
-    let mut s_off = s_on.clone();
+    // 7. WIN-W12 §1.1: `set_ascii` is decoupled from `ShiftToggle`: `ShiftToggle = 0` still allows
+    //    entering and maintaining ASCII mode (for taskbar left-click `OnClick`) and does NOT reset `self.ascii` on reload.
+    let mut s_off = Settings::default();
+    s_off.key_scheme = 0;
     s_off.shift_toggle = false;
     engine::apply_settings_in_place(&s_off);
-    let o_zh = key(a, parse_keys("s")[0]);
-    check(o_zh.preedit == w("你ㄋ"), "ShiftToggle=0 hot reload resets core self.ascii to 0");
+    let _ = type_keys(a, "s u 3");
+    let a_on_st0 = match engine::set_ascii(a, true) {
+        Answer::Out(o) => o,
+        _ => fail("expected Out for owner set_ascii(true) with shift_toggle=false"),
+    };
+    check(!a_on_st0.core_error && a_on_st0.handled, "set_ascii(true) works with shift_toggle=false");
+    let o_en = key(a, Key { kind: 1, ch: u32::from('x'), modifiers: 0 });
+    check(o_en.preedit == w("你x") && o_en.english_run_utf16_len == 1, "ASCII mode persists with shift_toggle=false");
+    // Unrelated in-place reload with shift_toggle=false does not drop ASCII mode.
+    let mut s_off2 = s_off.clone();
+    s_off2.demote_sensitive = false;
+    engine::apply_settings_in_place(&s_off2);
+    let o_en2 = key(a, Key { kind: 1, ch: u32::from('y'), modifiers: 0 });
+    check(o_en2.preedit == w("你xy") && o_en2.english_run_utf16_len == 2, "reload with shift_toggle=false preserves taskbar ASCII mode");
     engine::release(a);
 
     restore_test_baseline();

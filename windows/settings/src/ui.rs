@@ -44,21 +44,76 @@ use windows::Win32::System::Threading::{
     GetCurrentProcessId, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Controls::{
-    InitCommonControlsEx, SetScrollInfo, TaskDialog, BST_CHECKED, EM_SETCUEBANNER, ICC_LINK_CLASS, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX, TDCBF_NO_BUTTON, TDCBF_OK_BUTTON, TDCBF_YES_BUTTON,
+    InitCommonControlsEx, SetScrollInfo, TaskDialog, TaskDialogIndirect, BST_CHECKED, EM_SETCUEBANNER, ICC_LINK_CLASS, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX, TASKDIALOGCONFIG,
+    TASKDIALOG_BUTTON, TDCBF_OK_BUTTON, TDF_ALLOW_DIALOG_CANCELLATION,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows, GetClientRect, GetDlgCtrlID, GetMessageW, GetScrollInfo, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, IsWindow, IsWindowVisible, LoadCursorW, MoveWindow, PostMessageW, PostQuitMessage, RegisterClassExW, ScrollWindowEx, SendMessageW, SetWindowTextW,
-    ShowWindow, SystemParametersInfoW, TranslateMessage, BM_GETCHECK, BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX, BS_PUSHBUTTON, CBN_SELCHANGE, CBS_AUTOHSCROLL, CBS_DROPDOWN,
-    CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL, CB_LIMITTEXT, CB_RESETCONTENT, CB_SETCURSEL, CS_HREDRAW, CS_VREDRAW, ES_AUTOHSCROLL, HMENU, IDC_ARROW, IDYES, LBN_DBLCLK,
-    LBN_SELCHANGE, LBS_NOTIFY, LB_ADDSTRING, LB_GETCURSEL, LB_GETTEXT, LB_GETTEXTLEN, LB_RESETCONTENT, LB_SETCURSEL, MSG, NONCLIENTMETRICSW, SB_LINEDOWN, SB_LINEUP, SB_PAGEDOWN,
-    SB_PAGEUP, SB_THUMBTRACK, SB_VERT, SCROLLBAR_COMMAND, SCROLLINFO, SIF_ALL, SIF_POS, SPI_GETNONCLIENTMETRICS, SW_HIDE, SW_INVALIDATE, SW_SCROLLCHILDREN, SW_SHOW, SW_SHOWNORMAL,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WINDOW_STYLE, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC, WM_DESTROY, WM_MOUSEWHEEL, WM_NCDESTROY, WM_SETFONT, WM_SIZE,
-    WM_VSCROLL, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    GetWindowThreadProcessId, IsWindow, IsWindowVisible, LoadCursorW, MoveWindow, PostMessageW, PostQuitMessage, RegisterClassExW, ScrollWindowEx, SendMessageW, SetWindowTextW, ShowWindow,
+    SystemParametersInfoW, TranslateMessage, BM_GETCHECK, BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX, BS_PUSHBUTTON, CBN_SELCHANGE, CBS_AUTOHSCROLL, CBS_DROPDOWN, CBS_DROPDOWNLIST,
+    CB_ADDSTRING, CB_GETCURSEL, CB_LIMITTEXT, CB_RESETCONTENT, CB_SETCURSEL, CS_HREDRAW, CS_VREDRAW, ES_AUTOHSCROLL, HMENU, IDCANCEL, IDC_ARROW, IDYES, LBN_DBLCLK, LBN_SELCHANGE, LBS_NOTIFY,
+    LB_ADDSTRING, LB_GETCURSEL, LB_GETTEXT, LB_GETTEXTLEN, LB_RESETCONTENT, LB_SETCURSEL, MSG, NONCLIENTMETRICSW, SB_LINEDOWN, SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP, SB_THUMBTRACK, SB_VERT,
+    SCROLLBAR_COMMAND, SCROLLINFO, SIF_ALL, SIF_POS, SPI_GETNONCLIENTMETRICS, SW_HIDE, SW_INVALIDATE, SW_SCROLLCHILDREN, SW_SHOW, SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    WINDOW_STYLE, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC, WM_DESTROY, WM_MOUSEWHEEL, WM_NCDESTROY, WM_SETFONT, WM_SIZE, WM_VSCROLL, WNDCLASSEXW, WS_BORDER, WS_CAPTION,
+    WS_CHILD, WS_CLIPCHILDREN, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
+
+/// Runs the ComCtl v6 `TaskDialogIndirect` confirmation (default button = Cancel) and clears learned
+/// choice memory ONLY on explicit user confirmation (WIN-W4 §1.2, WIN-W12 S4).
+/// Shared by both `shanjie-settings.exe --clear-learning` (standalone) and the Settings GUI button.
+pub fn run_clear_learning_dialog(owner: Option<HWND>, me: &token::Facts) -> bool {
+    if owner.is_none() {
+        let icc = INITCOMMONCONTROLSEX {
+            dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
+            dwICC: ICC_STANDARD_CLASSES,
+        };
+        // SAFETY: plain ComCtl v6 initialization for standalone `--clear-learning` dialog.
+        unsafe {
+            let _ = InitCommonControlsEx(&icc);
+        }
+    }
+    let buttons = [
+        TASKDIALOG_BUTTON { nButtonID: IDYES.0, pszButtonText: w!("清除") },
+        TASKDIALOG_BUTTON { nButtonID: IDCANCEL.0, pszButtonText: w!("取消") },
+    ];
+    let cfg = TASKDIALOGCONFIG {
+        cbSize: std::mem::size_of::<TASKDIALOGCONFIG>() as u32,
+        hwndParent: owner.unwrap_or_default(),
+        dwFlags: TDF_ALLOW_DIALOG_CANCELLATION,
+        pszWindowTitle: window_title(),
+        pszMainInstruction: w!("清除選字記憶？"),
+        pszContent: w!("確定要清除所有已學習的選字記憶嗎？此操作無法復原。"),
+        cButtons: buttons.len() as u32,
+        pButtons: buttons.as_ptr(),
+        nDefaultButton: IDCANCEL.0,
+        ..Default::default()
+    };
+    let mut button = 0i32;
+    // SAFETY: ComCtl v6 `TaskDialogIndirect` with static NUL-terminated strings and live `buttons`;
+    // caller holds zero `APP` RefCell borrow (re-entry safe).
+    let ok = unsafe { TaskDialogIndirect(&cfg, Some(&mut button), None, None).is_ok() };
+    if !(ok && button == IDYES.0) {
+        return false;
+    }
+    let cleared = match pipe::clear_learning_status(me) {
+        ClearPipeResult::HostAnswered(v) => v,
+        ClearPipeResult::HostNotRunning => clear_offline::clear().unwrap_or(false),
+        ClearPipeResult::Failed => false,
+    };
+    let (heading, body) = if cleared {
+        (w!("已清除選字記憶"), w!("本機選字記憶已清除完成。"))
+    } else {
+        (w!("無法清除選字記憶"), w!("選字記憶清除失敗。可能有其他登入工作階段正在使用，或本機檔案無法存取。"))
+    };
+    // SAFETY: feedback TaskDialog with static NUL-terminated strings; zero `APP` borrow held.
+    unsafe {
+        let _ = TaskDialog(owner, None, window_title(), heading, body, TDCBF_OK_BUTTON, PCWSTR::null(), None);
+    }
+    cleared
+}
 
 pub fn window_class_name() -> PCWSTR {
     if cfg!(feature = "release-ids") {
@@ -1831,37 +1886,8 @@ fn handle_pane_command(id: usize, code: u32) {
             let Some((hwnd, me)) = APP.with(|cell| cell.borrow().as_ref().map(|s| (s.hwnd, Rc::clone(&s.me)))) else {
                 return;
             };
-            let mut button = 0i32;
-            // SAFETY: ComCtl v6 TaskDialog with static NUL-terminated strings; zero `APP` borrow held (WM_ACTIVATE re-entry safe).
-            let ok = unsafe {
-                TaskDialog(
-                    Some(hwnd),
-                    None,
-                    window_title(),
-                    w!("清除選字記憶？"),
-                    w!("確定要清除所有已學習的選字記憶嗎？此操作無法復原。"),
-                    TDCBF_YES_BUTTON | TDCBF_NO_BUTTON,
-                    PCWSTR::null(),
-                    Some(&mut button),
-                )
-                .is_ok()
-            };
-            if ok && button == IDYES.0 {
-                let cleared = match pipe::clear_learning_status(&me) {
-                    ClearPipeResult::HostAnswered(v) => v,
-                    ClearPipeResult::HostNotRunning => clear_offline::clear().unwrap_or(false),
-                    ClearPipeResult::Failed => false,
-                };
+            if run_clear_learning_dialog(Some(hwnd), &me) {
                 refresh_external();
-                let (heading, body) = if cleared {
-                    (w!("已清除選字記憶"), w!("本機選字記憶已清除完成。"))
-                } else {
-                    (w!("無法清除選字記憶"), w!("選字記憶清除失敗。可能有其他登入工作階段正在使用，或本機檔案無法存取。"))
-                };
-                // SAFETY: feedback TaskDialog with static NUL-terminated strings; zero `APP` borrow held.
-                unsafe {
-                    let _ = TaskDialog(Some(hwnd), None, window_title(), heading, body, TDCBF_OK_BUTTON, PCWSTR::null(), None);
-                }
             }
         }
         ID_DIAG_LOG => {

@@ -85,7 +85,17 @@ pub(crate) fn sanitize_mismatched_config(mut cfg: ClientConfig) -> ClientConfig 
     cfg.browser_first_syllable = false;
     cfg.abbreviation = false;
     cfg.cjk_spacing = false;
+    // PROTO 6 fields degraded safely on build_hash mismatch (WIN-W12).
+    cfg.loaded_packs_mask = 0;
+    cfg.app_chat_state = shanjie_win_proto::APP_CHAT_HIDDEN;
+    cfg.update_avail = (0, 0, 0);
     cfg
+}
+
+/// Pure token eligibility predicate matching host `startup::may_menu_action` (WIN-W12 S2):
+/// `!app_container && !restricted && integrity >= MEDIUM_RID (0x2000)`.
+pub(crate) const fn token_may_menu_action(app_container: bool, restricted: bool, integrity: u32) -> bool {
+    !app_container && !restricted && integrity >= 0x2000
 }
 
 /// Degrades an `Out` from a mismatched host build into safe single-column vertical form
@@ -225,6 +235,24 @@ fn me() -> Option<&'static Me> {
 #[cfg(windows)]
 pub fn allows_left_context() -> bool {
     me().is_some_and(|m| m.allows_left_context)
+}
+
+/// Whether this process is eligible to connect to the resident host (WIN-W12 S6).
+#[cfg(windows)]
+pub fn may_connect() -> bool {
+    me().is_some_and(|m| m.may_connect)
+}
+
+/// Whether this process's token satisfies `S2` (`!app_container && !restricted && integrity >= MEDIUM_RID`).
+#[cfg(windows)]
+pub fn may_menu_action() -> bool {
+    me().is_some_and(|m| token_may_menu_action(m.facts.app_container.is_some(), m.facts.restricted, m.facts.integrity))
+}
+
+/// Whether this process is NOT on the 10-entry password manager list (cached once in `Me`, WIN-W4 F8 / WIN-W12 §1.2).
+#[cfg(windows)]
+pub fn allow_learning_process() -> bool {
+    me().is_some_and(|m| m.allow_learning_process)
 }
 
 /// Milliseconds since this process first asked (for the process-wide deadlines below, kept in atomics, and for the poll timer of `tip.rs`).
@@ -432,6 +460,63 @@ fn get_config_on(link: &mut Link) -> bool {
             code == ERR_TIMEOUT && link.late.timed_out(seq, read)
         }
     }
+}
+
+/// Sends `T_MENU_ACTION` on `link` with a 40 ms deadline (`POLL_MS`), following `get_config_on` semantics:
+/// 0-byte timeout keeps the connection and never trips the key circuit breaker; partial-frame timeout or
+/// malformed answer closes the connection; `ServerMsg::Config` updates `link.config` and `LAST_CONFIG` (WIN-W12 §1.3).
+#[cfg(windows)]
+fn menu_action_on(link: &mut Link, action: proto::MenuAction) -> (Option<ClientConfig>, bool) {
+    let deadline = Instant::now() + Duration::from_millis(POLL_MS);
+    let note = |code: u32| timing::diag_value(timing::EV_IO_FAILED, u64::from(code));
+    let seq = match link.send(&ClientMsg::MenuAction { action: action as u8 }, deadline) {
+        Ok(seq) => seq,
+        Err(e) => {
+            note(e);
+            return (None, false);
+        }
+    };
+    match link.answer_counted(seq, deadline) {
+        Ok(ServerMsg::Config(cfg)) => {
+            let effective = if link.version_mismatch { sanitize_mismatched_config(cfg) } else { cfg };
+            link.config = effective;
+            cache_last_config(effective);
+            link.last = Instant::now();
+            (Some(effective), true)
+        }
+        Ok(m) => {
+            refused(&m);
+            (None, false)
+        }
+        Err((code, read)) => {
+            note(code);
+            let keep = code == ERR_TIMEOUT && link.late.timed_out(seq, read);
+            (None, keep)
+        }
+    }
+}
+
+/// Sends a closed-enum taskbar menu action (`T_MENU_ACTION`) to the host and returns the refreshed `ClientConfig`.
+/// Caller MUST hold zero `TextService` / `LangBarButton` `RefCell` borrows (WIN-W12 §1.3, S2, S8).
+#[cfg(windows)]
+pub fn menu_action(action: proto::MenuAction) -> Option<ClientConfig> {
+    if blocked() || !may_menu_action() {
+        return None;
+    }
+    if !ready() {
+        return None;
+    }
+    LINK.try_with(|cell| {
+        let Ok(mut slot) = cell.try_borrow_mut() else { return None };
+        let link = slot.as_mut()?;
+        let (cfg, keep) = menu_action_on(link, action);
+        if !keep {
+            *slot = None;
+        }
+        cfg
+    })
+    .ok()
+    .flatten()
 }
 
 /// Zeroes a temporary UTF-16 left-context buffer on every exit path (R2 / F5 defense-in-depth).
@@ -1342,13 +1427,14 @@ mod tests {
         let mut expanded = composition("你", false);
         expanded.config_gen = 7;
         expanded.pred_pending = true;
-        expanded.candidate_vertical = 0;
+        expanded.candidate_vertical = 1;
         expanded.candidate_columns = 3;
         expanded.candidate_selected = 15;
         expanded.candidate_total = 27;
         expanded.candidates = (0..27).map(|i| vec![0x4E00 + i as u16]).collect();
         expanded.english_run_utf16_len = 1;
         expanded.active_span_utf16_len = 1;
+        assert!(proto::out_ok(&expanded));
         server.write_all(&proto::encode_server(2, &ServerMsg::Out(expanded)).unwrap(), soon()).expect("out written");
         let Ok((o, keep)) = super::call(&mut l, 7, Key { kind: 1, ch: 's' as u32, modifiers: 0 }, true, &[]) else { panic!("key call") };
         assert!(keep);
@@ -1475,6 +1561,47 @@ mod tests {
         drop(server);
         assert!(matches!(super::pick(7, 0), Reply::Pass));
         assert!(super::LINK.with(|cell| cell.borrow().is_none()), "failed pick clears LINK without retrying");
+    }
+
+    #[test]
+    fn menu_action_updates_config_and_zero_byte_timeout_preserves_link() {
+        use shanjie_win_proto::{self as proto, ClientConfig, ClientMsg, MenuAction, ServerMsg};
+        let (server, client) = pair("menu-action");
+        let soon = || Some(Instant::now() + Duration::from_secs(5));
+        let mut l = link(client);
+
+        // 1. Normal reply updates `l.config` and keeps the link.
+        let updated = ClientConfig {
+            config_gen: 12,
+            prediction: false,
+            rerank: false,
+            app_chat_state: proto::APP_CHAT_CHAT,
+            ..ClientConfig::default()
+        };
+        server
+            .write_all(&proto::encode_server(1, &ServerMsg::Config(updated)).unwrap(), soon())
+            .expect("config reply written");
+        let (ok, keep) = super::menu_action_on(&mut l, MenuAction::TogglePrediction);
+        assert!(ok.is_some() && keep, "normal Config reply succeeds and keeps link");
+        assert_eq!(l.config.config_gen, 12);
+        assert!(!l.config.prediction && !l.config.rerank);
+        assert_eq!(l.config.app_chat_state, proto::APP_CHAT_CHAT);
+
+        let req_frame = server.read_frame(soon()).expect("server reads T_MENU_ACTION request");
+        assert!(matches!(
+            proto::decode_client(&req_frame),
+            Some((1, ClientMsg::MenuAction { action })) if action == MenuAction::TogglePrediction as u8
+        ));
+
+        // 2. 0-byte timeout (server does not answer within 40 ms): returns (None, true) and does NOT trip TIMEOUTS breaker.
+        let before_timeouts = super::TIMEOUTS.load(std::sync::atomic::Ordering::Relaxed);
+        let (ok2, keep2) = super::menu_action_on(&mut l, MenuAction::OpenSettings);
+        assert!(ok2.is_none() && keep2, "0-byte 40ms timeout must preserve link");
+        assert_eq!(
+            super::TIMEOUTS.load(std::sync::atomic::Ordering::Relaxed),
+            before_timeouts,
+            "menu_action timeout must never increment key-path TIMEOUTS breaker"
+        );
     }
 }
 
@@ -1641,6 +1768,9 @@ mod guard_tests {
             browser_first_syllable: true,
             abbreviation: true,
             cjk_spacing: true,
+            loaded_packs_mask: 0x1F,
+            app_chat_state: 2,
+            update_avail: (1, 2, 3),
             ..ClientConfig::default()
         };
         let sanitized = sanitize_mismatched_config(cfg);
@@ -1651,9 +1781,21 @@ mod guard_tests {
         assert!(!sanitized.browser_first_syllable);
         assert!(!sanitized.abbreviation);
         assert!(!sanitized.cjk_spacing);
+        assert_eq!(sanitized.loaded_packs_mask, 0);
+        assert_eq!(sanitized.app_chat_state, 0);
+        assert_eq!(sanitized.update_avail, (0, 0, 0));
         assert_eq!(sanitized.key_scheme, 0);
         assert_eq!(sanitized.layout, 1);
         assert_eq!(sanitized.config_gen, 42);
+    }
+
+    #[test]
+    fn token_may_menu_action_matches_s2_policy() {
+        assert!(token_may_menu_action(false, false, 0x2000));
+        assert!(token_may_menu_action(false, false, 0x3000));
+        assert!(!token_may_menu_action(true, false, 0x2000));
+        assert!(!token_may_menu_action(false, true, 0x2000));
+        assert!(!token_may_menu_action(false, false, 0x1000));
     }
 
     #[test]

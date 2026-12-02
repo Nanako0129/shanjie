@@ -24,6 +24,8 @@ use crate::guids::{CLSID_SHANJIE, DISPLAY_ATTR_ACTIVE, DISPLAY_ATTR_COMPOSING, L
 #[cfg(windows)]
 use crate::keys::{self, map_key, may_eat, may_eat_either, Key, Mods};
 #[cfg(windows)]
+use crate::langbar::{self, LangBarButton, LearningPause};
+#[cfg(windows)]
 use crate::leftctx;
 #[cfg(windows)]
 use crate::modehint;
@@ -73,12 +75,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState;
 use windows::Win32::UI::TextServices::{
     CLSID_TF_CategoryMgr, IEnumTfDisplayAttributeInfo, ITfCategoryMgr, ITfCompartmentMgr, ITfComposition, ITfCompositionSink, ITfCompositionSink_Impl, ITfContext, ITfDisplayAttributeInfo,
     ITfDisplayAttributeProvider, ITfDisplayAttributeProvider_Impl, ITfDocumentMgr, ITfFnConfigure, ITfFnConfigure_Impl, ITfFunction, ITfFunctionProvider, ITfFunctionProvider_Impl,
-    ITfFunction_Impl, ITfKeyEventSink, ITfKeyEventSink_Impl, ITfKeystrokeMgr, ITfSource, ITfTextInputProcessorEx, ITfTextInputProcessorEx_Impl, ITfTextInputProcessor_Impl, ITfThreadFocusSink,
-    ITfThreadFocusSink_Impl, ITfThreadMgr, ITfThreadMgrEventSink, ITfThreadMgrEventSink_Impl, ITfUIElementMgr, GUID_COMPARTMENT_EMPTYCONTEXT, GUID_COMPARTMENT_KEYBOARD_DISABLED,
-    GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, GUID_PROP_ATTRIBUTE, TF_TMAE_SECUREMODE,
+    ITfFunction_Impl, ITfKeyEventSink, ITfKeyEventSink_Impl, ITfKeystrokeMgr, ITfLangBarItem, ITfLangBarItemButton, ITfLangBarItemMgr, ITfSource, ITfTextInputProcessorEx,
+    ITfTextInputProcessorEx_Impl, ITfTextInputProcessor_Impl, ITfThreadFocusSink, ITfThreadFocusSink_Impl, ITfThreadMgr, ITfThreadMgrEventSink, ITfThreadMgrEventSink_Impl, ITfUIElementMgr,
+    GUID_COMPARTMENT_EMPTYCONTEXT, GUID_COMPARTMENT_KEYBOARD_DISABLED, GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, GUID_PROP_ATTRIBUTE, TF_TMAE_SECUREMODE,
 };
 #[cfg(windows)]
-use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer, USER_TIMER_MINIMUM};
+use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, IsWindow, KillTimer, SetTimer, USER_TIMER_MINIMUM};
 #[cfg(windows)]
 use windows_core::{implement, ComObject, Error, IUnknown, IUnknownImpl, Interface, Ref, Result, GUID};
 
@@ -166,9 +168,15 @@ pub struct TextService {
     /// the user changed later (for example Ctrl+Space in that window) is kept. Holding the references keeps their addresses unique;
     /// a manager is removed when TSF uninitialises it (`OnUninitDocumentMgr`), and the list is cleared on Deactivate.
     seen_dims: RefCell<Vec<ITfDocumentMgr>>,
-    /// Document managers currently in per-document temporary ASCII mode (`ShiftToggle = 1`).
-    /// Cleaned on `OnUninitDocumentMgr` / `Deactivate` and cleared whenever `!cfg.shift_toggle`.
+    /// Document managers currently in per-document ASCII mode (toggled by taskbar `OnClick` or W3 lone Shift tap).
+    /// Decoupled from `cfg.shift_toggle` (WIN-W12 §1.1); cleaned on `OnUninitDocumentMgr` / `Deactivate`.
     ascii_dims: RefCell<Vec<ITfDocumentMgr>>,
+    /// Most recently focused document manager on this thread: fallback when taskbar `OnClick` / `InitMenu` steals focus (§1.1).
+    last_focus_dim: RefCell<Option<ITfDocumentMgr>>,
+    /// Cached per-field privacy verdict from the latest key in the current focus; cleared on focus change / Deactivate.
+    last_field_sensitive: Cell<bool>,
+    /// Native TSF taskbar input-indicator button (`GUID_LBI_INPUTMODE`, WIN-W12).
+    langbar: RefCell<Option<ComObject<LangBarButton>>>,
     /// Lone Shift tap state machine (`shift_tap.rs`).
     shift_tap: RefCell<ShiftTap>,
     /// Memory-only previous-character category for `CjkSpacing` (strictly zero TSF `GetText` calls).
@@ -367,6 +375,9 @@ impl TextService {
             sel_open: Cell::new(false),
             seen_dims: RefCell::new(Vec::new()),
             ascii_dims: RefCell::new(Vec::new()),
+            last_focus_dim: RefCell::new(None),
+            last_field_sensitive: Cell::new(false),
+            langbar: RefCell::new(None),
             shift_tap: RefCell::new(ShiftTap::default()),
             last_char_kind: Cell::new(LastCharKind::Unknown),
             poller: RefCell::new(Poller::default()),
@@ -379,6 +390,11 @@ impl TextService {
 #[cfg(windows)]
 impl Drop for TextService {
     fn drop(&mut self) {
+        if let Ok(mut slot) = self.langbar.try_borrow_mut() {
+            if let Some(btn) = slot.take() {
+                btn.detach();
+            }
+        }
         crate::dll::OBJECTS.fetch_sub(1, Ordering::AcqRel);
     }
 }
@@ -916,31 +932,227 @@ impl TextService_Impl {
 
     fn doc_mgr_for(&self, ctx: &ITfContext) -> Option<ITfDocumentMgr> {
         // SAFETY: live interface.
-        unsafe { ctx.GetDocumentMgr() }
-            .ok()
-            .or_else(|| self.thread_mgr.borrow().as_ref().and_then(|m| unsafe { m.GetFocus() }.ok()))
+        unsafe { ctx.GetDocumentMgr() }.ok().or_else(|| {
+            let mgr = self.thread_mgr.borrow().clone()?;
+            // SAFETY: live interface; `thread_mgr` borrow dropped before COM call.
+            unsafe { mgr.GetFocus() }.ok()
+        })
     }
 
-    fn is_ascii_mode(&self, ctx: &ITfContext) -> bool {
-        if client::last_config().is_some_and(|c| !c.shift_toggle) {
-            self.ascii_dims.borrow_mut().clear();
-            return false;
+    fn focused_dim(&self) -> Option<ITfDocumentMgr> {
+        let mgr = self.thread_mgr.borrow().clone();
+        if let Some(m) = mgr {
+            // SAFETY: live interface; `thread_mgr` borrow dropped before COM call.
+            if let Ok(d) = unsafe { m.GetFocus() } {
+                return Some(d);
+            }
         }
+        self.last_focus_dim.borrow().clone()
+    }
+
+    pub(crate) fn is_active(&self) -> bool {
+        self.active.get()
+    }
+
+    /// Returns the focused document's active view window if it is a live `HWND` on this UI thread.
+    pub(crate) fn popup_owner_hwnd(&self) -> Option<HWND> {
+        let dim = self.focused_dim()?;
+        // SAFETY: live `ITfDocumentMgr` / `ITfContext` / `ITfContextView`; zero `RefCell` borrow held across COM calls.
+        unsafe {
+            let ctx = dim.GetTop().ok()?;
+            let view = ctx.GetActiveView().ok()?;
+            let hwnd = view.GetWnd().ok()?;
+            if !hwnd.is_invalid() && IsWindow(Some(hwnd)).as_bool() && GetWindowThreadProcessId(hwnd, None) == GetCurrentThreadId() {
+                Some(hwnd)
+            } else {
+                None
+            }
+        }
+    }
+
+    fn is_ascii_dim(&self, dim: &ITfDocumentMgr) -> bool {
+        self.ascii_dims.borrow().iter().any(|x| same_com_identity(x, dim))
+    }
+
+    /// WIN-W12 §1.1: `ShiftToggle = 0` ONLY disables single-Shift keyboard toggling.
+    /// Per-document English mode toggled via the taskbar button stays active regardless of `shift_toggle`.
+    fn is_ascii_mode(&self, ctx: &ITfContext) -> bool {
         let Some(dim) = self.doc_mgr_for(ctx) else {
             return false;
         };
-        self.ascii_dims.borrow().iter().any(|x| same_com_identity(x, &dim))
+        self.is_ascii_dim(&dim)
+    }
+
+    fn toggle_ascii_dim(&self, dim: &ITfDocumentMgr) -> bool {
+        let mut dims = self.ascii_dims.borrow_mut();
+        if let Some(pos) = dims.iter().position(|x| same_com_identity(x, dim)) {
+            dims.remove(pos);
+            false
+        } else {
+            dims.push(dim.clone());
+            true
+        }
     }
 
     fn toggle_ascii_mode(&self, ctx: &ITfContext) -> Option<bool> {
         let dim = self.doc_mgr_for(ctx)?;
-        let mut dims = self.ascii_dims.borrow_mut();
-        if let Some(pos) = dims.iter().position(|x| same_com_identity(x, &dim)) {
-            dims.remove(pos);
-            Some(false)
+        Some(self.toggle_ascii_dim(&dim))
+    }
+
+    fn current_ascii_mode(&self) -> bool {
+        self.focused_dim().is_some_and(|d| self.is_ascii_dim(&d))
+    }
+
+    /// Registers the taskbar mode indicator button (`GUID_LBI_INPUTMODE`) when permitted by `S6`.
+    /// Must be called ONLY after `TF_TMAE_SECUREMODE` early-exit and after `self.advise()` succeeds.
+    fn register_langbar(&self, mgr: &ITfThreadMgr) {
+        if !langbar::process_may_register_langbar() {
+            return;
+        }
+        let Ok(lbm) = mgr.cast::<ITfLangBarItemMgr>() else {
+            return;
+        };
+        let initial_ascii = self.current_ascii_mode();
+        let btn = ComObject::new(LangBarButton::new(self.to_object(), initial_ascii));
+        let item: ITfLangBarItem = btn.to_interface::<ITfLangBarItemButton>().into();
+        // Zero `RefCell` borrows held across `AddItem`, because TSF synchronously calls `GetInfo`/`GetStatus`/`GetIcon`/`AdviseSink`.
+        // SAFETY: live `ITfLangBarItemMgr` and live COM `ITfLangBarItem`.
+        let added = unsafe { lbm.AddItem(&item) };
+        if added.is_ok() {
+            btn.register_thread_active();
+            *self.langbar.borrow_mut() = Some(btn);
         } else {
-            dims.push(dim);
-            Some(true)
+            // Rollback on failure: break reference cycle back to `TextService` immediately (S9).
+            btn.detach();
+        }
+    }
+
+    /// Synchronizes the taskbar icon and tooltip with the focused document's current mode (zero borrow across `OnUpdate`).
+    pub(crate) fn sync_langbar_icon(&self, force_notify: bool) {
+        let btn = self.langbar.try_borrow().ok().and_then(|slot| slot.clone());
+        if let Some(btn) = btn {
+            btn.sync_state(self.current_ascii_mode(), force_notify);
+        }
+    }
+
+    /// Left-click handler from `LangBarButton::OnClick` (WIN-W12 §1.1, S10).
+    /// Toggles Chinese/English for the focused document regardless of `ShiftToggle`, across Win32/MSIX/Elevated/AppContainer apps.
+    pub(crate) fn toggle_ascii_from_langbar(&self) {
+        if !self.active.get() || client::blocked() || !self.keyboard_open() {
+            return;
+        }
+        let Some(dim) = self.focused_dim() else {
+            return;
+        };
+        // SAFETY: live `ITfDocumentMgr`; zero `RefCell` borrow held.
+        let top_ctx = unsafe { dim.GetTop() }.ok();
+        if let Some(ctx) = top_ctx.as_ref() {
+            if !Self::context_usable(ctx) {
+                return;
+            }
+        }
+        let new_on = self.toggle_ascii_dim(&dim);
+        let tid = self.tid.get();
+        let comp_ctx = self.comp.borrow().as_ref().map(|c| c.ctx.clone());
+        let Some(ctx) = comp_ctx else {
+            // Empty composition: do NOT send `T_SET_ASCII`; show floating mode hint when a context is available.
+            if let Some(ctx) = top_ctx {
+                let target = Rc::new(Cell::new(None));
+                let (t2, ctx2) = (target.clone(), ctx.clone());
+                let granted = doc::request(&ctx, tid, doc::SYNC_READ, move |ec| {
+                    t2.set(modehint::capture_from_context(ec, &ctx2, None));
+                    Ok(())
+                });
+                if granted.is_ok() {
+                    if let Some(hint_target) = target.take() {
+                        modehint::show(hint_target, new_on);
+                    }
+                }
+            }
+            self.sync_langbar_icon(false);
+            return;
+        };
+
+        // Composition is open: send `T_SET_ASCII` inside a synchronous write edit session.
+        self.poller.borrow_mut().key();
+        self.invalidate_presentation();
+        let me = ctx_id(&ctx);
+        let atoms = self.atoms();
+        let sink: ITfCompositionSink = self.to_interface();
+        let svc = self.to_object();
+        let spacing_on = self.cjk_spacing_active();
+        let outcome = Rc::new(Cell::new(Outcome::default()));
+        let (o2, ctx2) = (outcome.clone(), ctx.clone());
+        let granted = doc::request(&ctx, tid, doc::SYNC_WRITE, move |ec| {
+            let svc = svc.get();
+            let reply = client::set_ascii(me, new_on);
+            let t_out = timing::now_us();
+            let mut port = RealSetAsciiPort { svc, ec, ctx: &ctx2, tid, me, atoms, sink: &sink, spacing_on };
+            o2.set(process_set_ascii_reply(&mut port, reply, t_out));
+            Ok(())
+        });
+        if granted.is_err() {
+            // Edit session refused: revert local per-document toggle so TIP and host do not diverge.
+            let _ = self.toggle_ascii_dim(&dim);
+            if let Err(e) = &granted {
+                timing::diag_value(timing::EV_KEY_SESSION_REFUSED, e.code().0 as u32 as u64);
+            }
+            return;
+        }
+        let o = outcome.take();
+        if o.ran {
+            cand::prewarm();
+        }
+        if let Some(hint_target) = finish_set_ascii(self, granted.is_ok(), o) {
+            modehint::show(hint_target, new_on);
+        }
+        self.sync_langbar_icon(false);
+    }
+
+    /// Samples whether personal learning is paused for the active field or host process (`InitMenu` Item 1, WIN-W12 §1.2).
+    pub(crate) fn sample_learning_pause_for_menu(&self) -> LearningPause {
+        let mut field_sensitive = self.last_field_sensitive.get();
+        if let Some(dim) = self.focused_dim() {
+            // SAFETY: live `ITfDocumentMgr`; zero `RefCell` borrows held.
+            if let Ok(ctx) = unsafe { dim.GetTop() } {
+                // SAFETY: live `ITfContext`; read-only TSF view/window query (zero `SendMessage`).
+                if unsafe { crate::privacy_gate::classify_context_edit(&ctx) }
+                    == crate::privacy_gate::HwndEditKind::Password
+                {
+                    self.last_field_sensitive.set(true);
+                    return LearningPause::SecureInput;
+                }
+                let sampled = Rc::new(Cell::new(None));
+                let (s2, ctx2) = (sampled.clone(), ctx.clone());
+                let svc = self.to_object();
+                let granted = doc::request(&ctx, self.tid.get(), doc::SYNC_READ, move |ec| {
+                    let svc = svc.get();
+                    let comp_range = svc.comp.borrow().as_ref().and_then(|c| {
+                        if c.ctx.as_raw() != ctx2.as_raw() {
+                            return None;
+                        }
+                        // SAFETY: live composition verified to belong to `ctx2` in `ec`.
+                        unsafe { c.composition.GetRange().ok() }
+                    });
+                    // SAFETY: `ec` is the active read edit session for `ctx2`.
+                    let verdict = unsafe { crate::privacy_gate::sample_context(ec, &ctx2, comp_range.as_ref()) };
+                    s2.set(Some(!verdict.allow_learning));
+                    Ok(())
+                });
+                if granted.is_ok() {
+                    if let Some(sens) = sampled.get() {
+                        self.last_field_sensitive.set(sens);
+                        field_sensitive = sens;
+                    }
+                }
+            }
+        }
+        if field_sensitive {
+            LearningPause::SecureInput
+        } else if !client::allow_learning_process() {
+            LearningPause::ThisApp
+        } else {
+            LearningPause::None
         }
     }
 
@@ -971,8 +1183,11 @@ impl TextService_Impl {
             // advise() opened the keyboard for the document that has focus now: count it as seen, so a later visit keeps its state.
             // SAFETY: live interface.
             if let Ok(d) = unsafe { mgr.GetFocus() } {
+                *self.last_focus_dim.borrow_mut() = Some(d.clone());
                 self.seen_dims.borrow_mut().push(d);
             }
+            // Register taskbar input-indicator button AFTER `TF_TMAE_SECUREMODE`, `advise()`, and `active.set(true)` (S6/S9).
+            self.register_langbar(&mgr);
             timing::record(timing::EV_ACTIVATE, t0, timing::now_us());
             Ok(())
         })
@@ -1038,6 +1253,20 @@ impl TextService_Impl {
 
     fn unadvise(&self) {
         let mgr = self.thread_mgr.borrow().clone();
+        // Take `langbar` out of `RefCell` BEFORE calling `RemoveItem` or `detach()` (S8/S9).
+        let old_langbar = self.langbar.borrow_mut().take();
+        if let Some(btn) = old_langbar {
+            if let Some(mgr_ref) = mgr.as_ref() {
+                if let Ok(lbm) = mgr_ref.cast::<ITfLangBarItemMgr>() {
+                    let item: ITfLangBarItem = btn.to_interface::<ITfLangBarItemButton>().into();
+                    // SAFETY: live `ITfLangBarItemMgr` and live COM `ITfLangBarItem`; zero `RefCell` borrows held.
+                    unsafe {
+                        let _ = lbm.RemoveItem(&item);
+                    }
+                }
+            }
+            btn.detach();
+        }
         let Some(mgr) = mgr else { return };
         // SAFETY: live interfaces; failures at teardown are ignored.
         unsafe {
@@ -1074,6 +1303,7 @@ impl TextService_Impl {
             self.end_own_composition();
             self.shift_tap.borrow_mut().interrupt();
             self.last_char_kind.set(LastCharKind::Unknown);
+            self.last_field_sensitive.set(false);
             cand::destroy();
             self.kill_present_timer();
             self.kill_inertia_timer();
@@ -1082,6 +1312,7 @@ impl TextService_Impl {
             client::close();
             self.seen_dims.borrow_mut().clear();
             self.ascii_dims.borrow_mut().clear();
+            *self.last_focus_dim.borrow_mut() = None;
             *self.thread_mgr.borrow_mut() = None;
             self.active.set(false);
             Ok(())
@@ -1238,7 +1469,7 @@ impl TextService_Impl {
             }
         };
         if !cfg.shift_toggle {
-            self.ascii_dims.borrow_mut().clear();
+            // WIN-W12 §1.1: `ShiftToggle = 0` only disables keyboard Shift-tap; never clears taskbar-toggled `ascii_dims`.
             return Ok(false);
         }
         if !shift_tap::side_allowed(cfg.shift_side, side) {
@@ -1261,6 +1492,7 @@ impl TextService_Impl {
                     modehint::show(hint_target, new_on);
                 }
             }
+            self.sync_langbar_icon(false);
             return Ok(false);
         }
 
@@ -1297,6 +1529,7 @@ impl TextService_Impl {
         if let Some(hint_target) = finish_set_ascii(self, granted.is_ok(), o) {
             modehint::show(hint_target, new_on);
         }
+        self.sync_langbar_icon(false);
         Ok(false)
     }
 
@@ -1405,6 +1638,7 @@ impl TextService_Impl {
             // WIN-W4 §1.3 (F8): sample `GUID_PROP_INPUTSCOPE` & Win32 Edit/RichEdit `ES_PASSWORD` before every `ClientMsg::Key` inside the sync edit session.
             // SAFETY: `ec` is the active edit session cookie for `ctx2`.
             let privacy = unsafe { crate::privacy_gate::sample_context(ec, &ctx2, comp_range.as_ref()) };
+            svc.last_field_sensitive.set(!privacy.allow_learning);
             let allow_learning = svc.active.get() && privacy.allow_learning;
             // WIN-W5 §1.1, §1.2: read left context ONLY at composition start on a character key (no mod or Shift),
             // when active (not TF_TMAE_SECUREMODE), token-allowed, and not a privacy-blocked / unknown app.
@@ -1581,6 +1815,7 @@ impl TextService_Impl {
                     // WIN-W4 §1.3 (F8): sample `GUID_PROP_INPUTSCOPE` & Win32 Edit/RichEdit `ES_PASSWORD` inside the sync edit session.
                     // SAFETY: `ec` is the active edit session cookie for `ctx2`.
                     let privacy = unsafe { crate::privacy_gate::sample_context(ec, &ctx2, comp_range.as_ref()) };
+                    svc.last_field_sensitive.set(!privacy.allow_learning);
                     let reply = match action {
                         cand::CandAction::Pick(index) => client::pick(me, index),
                         cand::CandAction::Page(delta) => client::page(me, delta),
@@ -1806,12 +2041,27 @@ impl ITfThreadMgrEventSink_Impl for TextService_Impl {
     fn OnInitDocumentMgr(&self, _pdim: Ref<'_, ITfDocumentMgr>) -> Result<()> {
         Ok(())
     }
-    /// The document manager goes away: it leaves `seen_dims` and `ascii_dims` (a new one may later get the same address).
+    /// The document manager goes away: it leaves `seen_dims`, `ascii_dims`, and `last_focus_dim` (a new one may later get the same address).
     fn OnUninitDocumentMgr(&self, pdim: Ref<'_, ITfDocumentMgr>) -> Result<()> {
         self.guarded(|| {
+            let mut removed_ascii = false;
             if let Ok(d) = pdim.ok() {
                 self.seen_dims.borrow_mut().retain(|x| !same_com_identity(x, d));
-                self.ascii_dims.borrow_mut().retain(|x| !same_com_identity(x, d));
+                {
+                    let mut dims = self.ascii_dims.borrow_mut();
+                    let before = dims.len();
+                    dims.retain(|x| !same_com_identity(x, d));
+                    removed_ascii = dims.len() != before;
+                }
+                {
+                    let mut last = self.last_focus_dim.borrow_mut();
+                    if last.as_ref().is_some_and(|x| same_com_identity(x, d)) {
+                        *last = None;
+                    }
+                }
+            }
+            if removed_ascii {
+                self.sync_langbar_icon(false);
             }
             Ok(())
         })
@@ -1821,14 +2071,17 @@ impl ITfThreadMgrEventSink_Impl for TextService_Impl {
         self.guarded(|| {
             self.shift_tap.borrow_mut().interrupt();
             self.last_char_kind.set(LastCharKind::Unknown);
+            self.last_field_sensitive.set(false);
             modehint::hide();
             self.end_own_composition();
             if let Ok(d) = pdimfocus.ok() {
+                *self.last_focus_dim.borrow_mut() = Some(d.clone());
                 self.open_if_new(Some(d));
             }
             if self.active.get() && self.comp.borrow().is_none() {
                 client::get_config();
             }
+            self.sync_langbar_icon(false);
             Ok(())
         })
     }
@@ -1846,10 +2099,18 @@ impl ITfThreadFocusSink_Impl for TextService_Impl {
         self.guarded(|| {
             self.shift_tap.borrow_mut().interrupt();
             self.last_char_kind.set(LastCharKind::Unknown);
+            self.last_field_sensitive.set(false);
+            if let Some(m) = self.thread_mgr.borrow().clone() {
+                // SAFETY: live interface; `thread_mgr` borrow dropped before COM call.
+                if let Ok(d) = unsafe { m.GetFocus() } {
+                    *self.last_focus_dim.borrow_mut() = Some(d);
+                }
+            }
             self.open_if_new(None);
             if self.active.get() && self.comp.borrow().is_none() {
                 client::get_config();
             }
+            self.sync_langbar_icon(false);
             Ok(())
         })
     }
@@ -1858,6 +2119,7 @@ impl ITfThreadFocusSink_Impl for TextService_Impl {
         self.guarded(|| {
             self.shift_tap.borrow_mut().interrupt();
             self.last_char_kind.set(LastCharKind::Unknown);
+            self.last_field_sensitive.set(false);
             modehint::hide();
             self.end_own_composition();
             Ok(())
@@ -2621,6 +2883,91 @@ mod tests {
             let mut port = MockPollPort { comp_id: 7, asked: Cell::new(false) };
             svc.poller.borrow_mut().session(req, &mut port);
             assert!(port.asked.get(), "Shift OnKeyDown must not invalidate pending poll generation");
+        }
+
+        #[implement(ITfDocumentMgr)]
+        struct FakeDocMgr;
+
+        impl windows::Win32::UI::TextServices::ITfDocumentMgr_Impl for FakeDocMgr_Impl {
+            fn CreateContext(
+                &self,
+                _tidowner: u32,
+                _dwflags: u32,
+                _punk: Ref<'_, IUnknown>,
+                _ppic: windows_core::OutRef<'_, ITfContext>,
+                _pectextstore: *mut u32,
+            ) -> Result<()> {
+                Err(Error::from_hresult(E_INVALIDARG))
+            }
+            fn Push(&self, _pic: Ref<'_, ITfContext>) -> Result<()> {
+                Ok(())
+            }
+            fn Pop(&self, _dwflags: u32) -> Result<()> {
+                Ok(())
+            }
+            fn GetTop(&self) -> Result<ITfContext> {
+                Err(Error::from_hresult(E_INVALIDARG))
+            }
+            fn GetBase(&self) -> Result<ITfContext> {
+                Err(Error::from_hresult(E_INVALIDARG))
+            }
+            fn EnumContexts(&self) -> Result<windows::Win32::UI::TextServices::IEnumTfContexts> {
+                Err(Error::from_hresult(E_INVALIDARG))
+            }
+        }
+
+        #[implement(windows::Win32::UI::TextServices::ITfLangBarItemSink)]
+        struct CountingLangBarSink {
+            flags: RefCell<Vec<u32>>,
+        }
+
+        impl windows::Win32::UI::TextServices::ITfLangBarItemSink_Impl for CountingLangBarSink_Impl {
+            fn OnUpdate(&self, dwflags: u32) -> Result<()> {
+                self.flags.borrow_mut().push(dwflags);
+                Ok(())
+            }
+        }
+
+        /// WIN-W12 §1.1: verifies that taskbar `OnClick` toggles per-document ASCII mode and fires
+        /// `OnUpdate(TF_LBI_ICON | TF_LBI_TOOLTIP)` even without `ShiftToggle`, and that `ascii_dims`
+        /// survives across focus checks.
+        #[test]
+        fn langbar_onclick_toggles_ascii_mode_and_notifies_sink_decoupled_from_shift_toggle() {
+            use windows::Win32::Foundation::POINT;
+            use windows::Win32::UI::TextServices::{ITfLangBarItemSink, TF_LBI_CLK_LEFT, TF_LBI_ICON, TF_LBI_TOOLTIP};
+
+            let svc = ComObject::new(TextService::new());
+            svc.active.set(true);
+            let dim: ITfDocumentMgr = ComObject::new(FakeDocMgr).to_interface();
+            *svc.last_focus_dim.borrow_mut() = Some(dim.clone());
+
+            let btn = ComObject::new(LangBarButton::new(svc.clone(), false));
+            *svc.langbar.borrow_mut() = Some(btn.clone());
+
+            let sink_obj = ComObject::new(CountingLangBarSink { flags: RefCell::new(Vec::new()) });
+            let sink_unk: IUnknown = sink_obj.to_interface::<ITfLangBarItemSink>().cast().unwrap();
+            let src: ITfSource = btn.to_interface();
+            // SAFETY: live COM objects.
+            let cookie = unsafe { src.AdviseSink(&ITfLangBarItemSink::IID, &sink_unk) }.expect("AdviseSink");
+
+            assert!(!svc.is_ascii_dim(&dim));
+            let btn_if: ITfLangBarItemButton = btn.to_interface();
+            // SAFETY: live COM object, left click.
+            unsafe { btn_if.OnClick(TF_LBI_CLK_LEFT, POINT::default(), std::ptr::null()) }.expect("OnClick 1");
+            assert!(svc.is_ascii_dim(&dim), "left click must switch document to English mode");
+            assert_eq!(sink_obj.flags.borrow().last().copied(), Some(TF_LBI_ICON | TF_LBI_TOOLTIP));
+
+            // Second left click returns to Chinese mode.
+            // SAFETY: live COM object, left click.
+            unsafe { btn_if.OnClick(TF_LBI_CLK_LEFT, POINT::default(), std::ptr::null()) }.expect("OnClick 2");
+            assert!(!svc.is_ascii_dim(&dim), "second left click must return document to Chinese mode");
+            assert_eq!(sink_obj.flags.borrow().len(), 2);
+
+            // Cleanup: unadvise and detach to break cycle cleanly.
+            // SAFETY: live COM objects.
+            let _ = unsafe { src.UnadviseSink(cookie) };
+            btn.detach();
+            *svc.langbar.borrow_mut() = None;
         }
     }
 }
