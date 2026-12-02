@@ -197,23 +197,25 @@ class LexgapRows(unittest.TestCase):
         self.assertEqual(len(self.rows("ㄐㄧㄚˇ-ㄧˇ\t臺乙\t0\tlexgap\n", by_reading={("ㄅㄧㄥˇ", "ㄧˇ"): [("台乙", -5.0)]})), 1)   # the same fold on another reading is no variant
 
 
-class OtherLayersAndRetiredSupplement(unittest.TestCase):
-    """docs/spec/lexicon-and-packs.md §2.7: the source 萌典補詞 is retired; nothing builds it and --tails-only drops what an old file still has."""
+class OtherLayersAndMoedictSupplement(unittest.TestCase):
+    """docs/spec/lexicon-and-packs.md §2.7: the 萌典補詞 rows are fixed data; nothing builds them and --tails-only keeps them like the wikt and zhwiki rows."""
 
     def setUp(self):
         self.d = tempfile.TemporaryDirectory(); self.addCleanup(self.d.cleanup)
 
-    def test_tails_only_drops_the_retired_rows_and_keeps_the_others(self):
+    def test_tails_only_keeps_the_moedict_rows_in_place(self):
         base = ime.Lexicon(B.BASE)
         chars = sorted(w for w in base.by_word if B.MANUAL_WORD.match(w) and len(w) == 1 and w not in "一不和")[:200]
         taken = B.other_layers() | B.manual_words()
-        new = [a + b for a, b in itertools.product(chars, chars) if a + b not in base.by_word and a + b not in taken][:2]
+        new = [a + b for a, b in itertools.product(chars, chars) if a + b not in base.by_word and a + b not in taken][:3]
         row = lambda w, tag: f"{'-'.join(B.normalize(w, base.to_syllables(w)))}\t{w}\t-7.0\t{tag}\n"
         old = os.path.join(self.d.name, "overlay-add.tsv")
-        open(old, "w", encoding="utf-8").write(row(new[0], "wikt") + row(new[1], B.RETIRED_SRC))
-        out = B.rebuild_tails(out=old)
-        self.assertEqual([r for r in out if r.split("\t")[1] in new], [row(new[0], "wikt")])
-        self.assertFalse([r for r in out if r.rstrip("\n").endswith(B.RETIRED_SRC)])
+        rows = [row(new[0], "wikt"), row(new[1], "萌典補詞"), row(new[2], "補詞")]
+        open(old, "w", encoding="utf-8").writelines(rows)
+        self.assertEqual([r for r in B.rebuild_tails(out=old) if r.split("\t")[1] in new], rows)      # kept, same order
+        seen = []
+        B.rebuild_tails(out=old, supplement=lambda committed: seen.append(committed) or [])
+        self.assertEqual(seen[0], rows[:2])                                                           # the supplement sees the 萌典補詞 row as committed, not the old 補詞 one
 
     def test_the_supplement_flag_is_gone(self):
         with mock.patch.object(sys, "argv", ["build_overlay.py", "--moedict-supplement", "x.txt"]), contextlib.redirect_stderr(io.StringIO()), \
@@ -319,6 +321,21 @@ class Supplement(unittest.TestCase):
         self.assertEqual(self.written(res), {c1, c3, w1, w3, both})
         self.assertEqual(res[2]["drop"]["4"], 2)
         self.assertEqual(res[2]["words"][both][0], "both")
+
+    def test_a_word_in_a_committed_moedict_row_is_taken_and_so_is_its_fold(self):
+        # docs §2.7/§2.14: 萌典補詞 rows count as committed overlay rows: step 1 takes the word whatever its reading, step 6 takes a variant that folds onto it
+        line = lambda w, r: f"{'-'.join(r)}\t{w}\t-7.0\t萌典補詞\n"
+        w1, w2 = self.fresh(2)
+        other = tuple(reversed(B.normalize(w1, self.base.to_syllables(w1))))
+        res = self.run_sup(cedict=[w1, w2], committed=[line(w1, other)])
+        self.assertEqual(self.written(res), {w2})                                  # w1 is taken although the candidate's reading differs from the row's
+        self.assertEqual(res[2]["drop"]["1 taken"], 1)
+        c = next(c for c in self.chars if "臺" + c not in self.taken and "台" + c not in self.taken
+                 and self.base.to_syllables("臺" + c)[0] == self.base.to_syllables("台" + c)[0])
+        a, f = "臺" + c, "台" + c
+        res = self.run_sup(cedict=[a], committed=[line(f, B.normalize(f, self.base.to_syllables(f)))])
+        self.assertEqual(self.written(res), set())
+        self.assertIn(("6", a, f), res[1])
 
     def test_a_fold_target_that_the_usage_rule_removed_does_not_remove_the_word(self):
         # 臺X and 台X fold to the same string and share a reading; only the Taiwan-form target 台X being a kept candidate removes 臺X (docs §2.14 step 6)
@@ -904,12 +921,12 @@ class Cantonese(unittest.TestCase):
 
     def test_the_shipped_overlay_keeps_only_these_cantonese_character_words(self):
         """The rule's observed result on the committed overlay (the build reads the MOE dictionary, which CI does not have): the
-        non-manual words with a CANTO_CHARS character are exactly these dictionary headwords (the retired Moedict supplement, docs/spec/lexicon-and-packs.md §2.7, brought a tenth, 從諗, that is gone with it). Regenerating with another rule or
+        non-manual words with a CANTO_CHARS character are exactly these dictionary headwords (the 萌典補詞 rows, docs/spec/lexicon-and-packs.md §2.7, bring the tenth, 從諗). Regenerating with another rule or
         dictionary changes this set and has to update it here on purpose."""
         with open(B.OUT, encoding="utf-8") as f:
             words = {l.split("\t")[1] for l in f if l.rstrip("\n").split("\t")[3] not in ("manual", "slang")}
         self.assertEqual({w for w in words if not B.CANTO_CHARS.isdisjoint(w)},
-                         {"付畀", "凝睇", "咿唔", "唔篤", "噏呷", "投畀豺虎", "曼睩", "睇眄", "迎睇"})
+                         {"付畀", "凝睇", "咿唔", "唔篤", "噏呷", "投畀豺虎", "曼睩", "睇眄", "迎睇", "從諗"})
 
 
 class ShippedOverlay(unittest.TestCase):
@@ -925,7 +942,10 @@ class ShippedOverlay(unittest.TestCase):
         taken = set(base.by_word) | {l.split("\t")[1] for l in lines[:tail]}
         self.assertEqual(lines[tail:], B.tail_rows(taken, B.length_scores(base), B.base_syllables(base), fixed=B.fixed_pairs(base)))
         self.assertEqual(lines, B.rebuild_tails())
-        self.assertNotIn(B.RETIRED_SRC, tags, "the retired source must not come back (docs/spec/lexicon-and-packs.md §2.7)")
+        self.assertEqual(tags.count("萌典補詞"), 19608, "the fixed 萌典補詞 rows stay (docs/spec/lexicon-and-packs.md §2.7)")
+        first, last = tags.index("萌典補詞"), len(tags) - 1 - tags[::-1].index("萌典補詞")
+        self.assertEqual(set(tags[first:last + 1]), {"萌典補詞"}, "one block")
+        self.assertTrue(set(tags[:first]) <= {"wikt", "zhwiki"} and "補詞" not in tags[:last], "after the wiki rows, before the 補詞 rows")
 
     def test_no_slang_file_leaves_the_manual_tail_alone(self):
         base = ime.Lexicon(B.BASE)

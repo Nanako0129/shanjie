@@ -73,10 +73,12 @@ const DUMP_BEFORE: [(&str, &str, &str); 4] = [
     // Remade again when EXTSUPP added the `補詞` rows (CC-CEDICT and zhwiki titles, docs/spec/lexicon-and-packs.md §2.14) to overlay-add.tsv: 13 / 10 / 12 / 10 rows
     // (chat dev302, chat typing76, formal dev302, formal typing76) list other lower-rank candidates; every first candidate (string and score) is unchanged
     // (was e47b4ce5… / 15afc3b6… / c3a14822… / 978db889… on MOEDICT-OUT).
-    ("chat", "dev302", "e92acd953f43c97c4fda764f1d0a11c09a9daf73d7903a3c500da16c518ed622"),
-    ("chat", "typing76", "aa2cfa1c4b4675b04357aa582da4a1fd1262c567198ffd308ac2b688f6db0b3b"),
-    ("formal", "dev302", "d24d16698398dad17075a37b76ad7de10547fe32e7afdd535a525adbec239913"),
-    ("formal", "typing76", "ccef211f5fcff1d81adabb2be79a14ea618a9be98b18b5cd0cfa04695a6e2084"),
+    // Remade again when MOEDICT-BACK put the 萌典補詞 rows back into overlay-add.tsv (docs/spec/lexicon-and-packs.md §2.7; was e92acd95… / aa2cfa1c… / d24d1669… / ccef211f… on main ca702197):
+    // the summary pins of this test (n, top1, oracle@64, top1_sha256) did not change, so every first candidate string is unchanged; the dumps differ in lower-rank candidates.
+    ("chat", "dev302", "54645b1ffb80044dfc7a1a14fdb8a7ed5fb69f3e00549f69d73509654218a155"),
+    ("chat", "typing76", "1d3d6ba502957131797bef94714132b36670554bfba282c8f7ca8dfc094b1645"),
+    ("formal", "dev302", "94268ab3c6994d394919a03cf8017690d101f7075bca7c06fcb30dd48595a125"),
+    ("formal", "typing76", "a70bc5832953874adc5eda2e1160212e19fb048ae2bfc2883dd31fe44916d15e"),
 ];
 
 fn args<'a>(profile: &'a str, tinylm: bool, rows: &'a str) -> Vec<&'a str> {

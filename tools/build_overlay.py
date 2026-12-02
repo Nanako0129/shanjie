@@ -5,6 +5,9 @@
       python3 tools/build_overlay.py --check  重新產生並和 repo 裡的檔案比對，不同就 exit 1
 來源下載到 ~/.cache/shanjie/sources/，SHA-256 不符就中止。
 
+標籤 `萌典補詞` 的列是固定資料（docs/spec/lexicon-and-packs.md §2.7）：這支腳本不產生它們（產生器 --moedict-supplement 已不在），--tails-only 和 wikt、zhwiki 的列一樣原樣留著，
+--supplement 把它們算成已提交的疊加層（補詞按詞、按 fold 都不再重複收）。
+
 docs/spec/lexicon-and-packs.md §2.8（預設關，不加旗標時輸出和原來逐位元組相同）：
       --moedict-readings          讀音依序：教育部《國語辭典簡編本》（CONCISED，SHANJIE_CONCISED 可改路徑）→ 萌典第一讀音 → tools/readings.py 的規則（Reader，規則 3b 開）；
                                   萌典路徑見 readings.MOEDICT（SHANJIE_MOEDICT）。簡編本的「變」輕聲與「語音」另寫第二列；讀音有輕聲的詞另寫輕聲換成本調的一列（排在前面）；
@@ -58,7 +61,6 @@ SANDHI_ADD = os.path.join(ROOT, "data", "lexicon", "sandhi-add.tsv")   # 手動�
 SLANG = os.path.join(ROOT, "data", "lexicon", "slang-add.tsv")   # 網路用語（docs/spec/lexicon-and-packs.md §2.10），接在手動詞後面（來源 slang）；沒有這個檔時輸出和以前相同
 PACKS = os.path.join(ROOT, "data", "packs")
 NAMES = os.path.join(ROOT, "data", "lexicon", "names-add.tsv")
-RETIRED_SRC = "萌典補詞"   # 已退場的來源標籤（docs/spec/lexicon-and-packs.md §2.7）：rebuild_tails 見到就丟，建置不再產生
 SUPPLEMENT_SRC = "補詞"   # docs/spec/lexicon-and-packs.md §2.14：CC-CEDICT 與中文維基標題的補詞；--tails-only --supplement 才產生，rebuild_tails 重建時先丟掉再算
 PACK = os.path.join(ROOT, "data", "packs", "acg-add.tsv")   # 手動詞也不能是詞包的詞：引擎把詞包接在疊加層後面，同詞同讀音重複就整個載入失敗
 IT_PACK = os.path.join(ROOT, "data", "packs", "it-add.tsv")
@@ -387,7 +389,7 @@ def prune(rows, twin):
 
 
 def rebuild_tails(out=OUT, refilter=False, supplement=None):
-    """保留 overlay-add.tsv 產生的列（標籤不是 manual、slang、colloq、已退場的萌典補詞），套用 overlay-drop.tsv（drop_list），再重算 colloq 列與檔尾（manual、slang）；
+    """保留 overlay-add.tsv 產生的列（標籤不是 manual、slang、colloq；`萌典補詞` 是固定資料，和 wikt、zhwiki 一樣原樣留著，docs/spec/lexicon-and-packs.md §2.7），套用 overlay-drop.tsv（drop_list），再重算 colloq 列與檔尾（manual、slang）；
     給只改了手動詞、網路用語或 overlay-drop.tsv 時用，不必有 dump。
     supplement（--tails-only --supplement）：函式，收提交的疊加層裡不是補詞的列、回補詞的列（run_supplement）；補詞的列接在留著的列後面、colloq 與檔尾之前，
     舊檔裡的補詞列先丟掉（所以重建兩次逐位元組相同）；不給時補詞列和其他產生的列一樣留著。
@@ -395,7 +397,7 @@ def rebuild_tails(out=OUT, refilter=False, supplement=None):
     會呼叫 build_counts.load_conv() 與 moe_titles()，需要 OpenCC 表、tw-clean 表（或 SHANJIE_TW_CLEAN=off，見 docs/spec/models.md §9.8）與 SHANJIE_MOEDICT，缺了就中止。"""
     with open(out, encoding="utf-8") as f:
         lines = f.readlines()
-    kept = [l for l in lines if l.rstrip("\n").split("\t")[3] not in ("manual", "slang", "colloq", RETIRED_SRC, *([SUPPLEMENT_SRC] if supplement else []))]   # 已退場的萌典補詞列在這裡丟掉（教育部辭典 CC BY-ND，docs/spec/lexicon-and-packs.md §2.7）
+    kept = [l for l in lines if l.rstrip("\n").split("\t")[3] not in ("manual", "slang", "colloq", *([SUPPLEMENT_SRC] if supplement else []))]
     base = ime.Lexicon(BASE)
     words, syllables = set(base.by_word), base_syllables(base)
     kept, _ = prune(kept, drop_list(words).get)     # 清單是 repo 裡的檔，不必有 dump：改了清單用 --tails-only 就生效
@@ -404,7 +406,7 @@ def rebuild_tails(out=OUT, refilter=False, supplement=None):
         kept, gone = prune(kept, lambda w: phrase_twin(w, phrase, words, moe, keep))
         print(f"--refilter: {len(gone)} rows of {len({g.split(chr(9))[0] for g in gone})} words are whole-word Simplified forms of a base word")
     if supplement:
-        kept += supplement([l for l in lines if l.rstrip("\n").split("\t")[3] not in (SUPPLEMENT_SRC, RETIRED_SRC)])
+        kept += supplement([l for l in lines if l.rstrip("\n").split("\t")[3] != SUPPLEMENT_SRC])   # 萌典補詞列算進已提交的疊加層：補詞段按詞、按 fold 都不再為它們產生列
     return kept + colloq_rows(kept) + tail_rows(words | {l.split("\t")[1] for l in kept}, length_scores(base), syllables, fixed=fixed_pairs(base))
 
 

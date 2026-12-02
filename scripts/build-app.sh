@@ -288,6 +288,10 @@ overlay-add.tsv: built from Wikipedia and Wiktionary page titles; its `slang` ro
   Its `補詞` rows also use the Traditional headwords of CC-CEDICT (published by MDBG, CC BY-SA 4.0, version of 2026-11-30,
   https://www.mdbg.net/chinese/dictionary?page=cc-cedict ); only the Traditional headwords are taken, not the pinyin or the definitions.
   Attribution: CC-CEDICT contributors (MDBG).
+  Its `萌典補詞` rows take their headwords as they are from the 《重編國語辭典修訂本》 (Revised Mandarin Chinese Dictionary) of the
+  Ministry of Education of the Republic of China (中華民國教育部), published under CC BY-ND 3.0 臺灣 (Taiwan); the readings come from the
+  dictionary. That license applies to the headwords of the `萌典補詞` rows.
+  Attribution: 中華民國教育部《重編國語辭典修訂本》.
 packs/acg-add.tsv: the optional anime and game word pack, built from Chinese Wikipedia (common
   conversion groups, anime article titles, character names in those articles). The page and revision
   every word comes from are listed in packs/acg-sources.tsv.
