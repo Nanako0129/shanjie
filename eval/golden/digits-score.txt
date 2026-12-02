@@ -1,16 +1,16 @@
 # digits-score golden (reference/proto/golden_digits.py). Python is the baseline; Rust must match the scores as f64 bits.
 # digits.tsv sha256=a75a328ba4e30d13d5773cdc6f4c5e61a606bfc35e7459d16114c288dc6a6800
 # models: bigram.sjlm sha256=e3fb60561ea0c9a1908e8c4fc2cd8c28c36ffacd015ba45c17223a046148eb5a classes.sjc sha256=4c1071f2d6fb609c47724ddb1aace69f9b458c2cc69026ea9fe4d4b749a8ff43 kn.sjkn sha256=880ee87c6cbedf4097a8f73540de335a5bfe6abb48413513a83e7f75254e985a
-# lexicon: mcbpmf-data.txt sha256=25b3ecb0033c4177831480971fc26e8f2086ca02bce8615ff28e97ac59639553 overlay-add.tsv sha256=8e88837c3f3810a339c7bf47086d53c21096ab60b283223ccc8e3532589fdfc1 sandhi-add.tsv sha256=50855a26f60d3a54b7c91120ab1625b9ab48cf31c58672472687774b1fcb73ee names-add.tsv sha256=4af62525d2e2c0b6ef1b3fd65677f43b768b8cd5f632e3c9479b5c81760f2e02 demote.tsv sha256=973cbf433561c20a3c15ef64b1d7cac80828ce469d623a44cfb1c4968c101920 variant-order.tsv sha256=c9ef138e7491bd53a912bcd312b0b533dcff62c5ed3d3fb90348d4bdda6439b3
+# lexicon: mcbpmf-data.txt sha256=25b3ecb0033c4177831480971fc26e8f2086ca02bce8615ff28e97ac59639553 overlay-add.tsv sha256=a9dcbe7d36c4e5f68004315d2bd4498548f26d2d842b6e65a56985894274a1c4 sandhi-add.tsv sha256=50855a26f60d3a54b7c91120ab1625b9ab48cf31c58672472687774b1fcb73ee names-add.tsv sha256=4af62525d2e2c0b6ef1b3fd65677f43b768b8cd5f632e3c9479b5c81760f2e02 demote.tsv sha256=973cbf433561c20a3c15ef64b1d7cac80828ce469d623a44cfb1c4968c101920 variant-order.tsv sha256=c9ef138e7491bd53a912bcd312b0b533dcff62c5ed3d3fb90348d4bdda6439b3
 # theta=3.0 beta=1.0 gamma=1.0 mode=score max_buffer=4
 # generated on Darwin arm64, python 3.15.2
 # format: see the module docstring of reference/proto/golden_digits.py
 ## 1	left=	keys=1⏎	chars=
-0	1	flush=0	ctx=<s>	buf=1	splits=1,0,-1.6360617648817457;0,1,-1.2342360823363288	choice=0,1	cls=Z
+0	1	flush=0	ctx=<s>	buf=1	splits=1,0,-1.6360617648817457;0,1,-1.2342416616126897	choice=0,1	cls=Z
 1	⏎	flush=1	ctx=-	buf=	splits=	choice=-	cls=DS
 ## 2	left=	keys=2026su06⏎	chars=年
-0	2	flush=0	ctx=<s>	buf=2	splits=1,0,-1.7757221866328048;0,1,-1.119620718521226	choice=0,1	cls=Z
-1	0	flush=0	ctx=<s>	buf=20	splits=2,0,-2.6811887400253003;1,1,-6.283535642759402;0,2,-1.8224110807996867	choice=0,2	cls=ZZ
+0	2	flush=0	ctx=<s>	buf=2	splits=1,0,-1.7757221866328048;0,1,-1.119629058615416	choice=0,1	cls=Z
+1	0	flush=0	ctx=<s>	buf=20	splits=2,0,-2.6811887400253003;1,1,-6.283535642759402;0,2,-1.8224133811665615	choice=0,2	cls=ZZ
 2	2	flush=0	ctx=<s>	buf=202	splits=3,0,-3.675415934763953;2,1,-5.002838931754963	choice=3,0	cls=DDD
 3	6	flush=0	ctx=<s>	buf=2026	splits=4,0,-5.061923386929491	choice=4,0	cls=DDDD
 4	s	flush=0	ctx=<s>	buf=2026	splits=4,1,-5.268452294100262	choice=4,1	cls=DDDDZ
@@ -23,53 +23,53 @@
 1	⏎	flush=0	ctx=-	buf=	splits=	choice=-	cls=DS
 ## 4	left=下午	keys=32u03⏎	chars=點
 0	3	flush=0	ctx=下午	buf=	splits=	choice=-	cls=D
-1	2	flush=0	ctx=下午	buf=2	splits=1,0,-2.462674817685419;0,1,-2.7404425853291543	choice=1,0	cls=DD
-2	u	flush=0	ctx=下午	buf=2	splits=1,1,-8.640535757987127;0,2,-2.740446271886028	choice=0,2	cls=DZZ
+1	2	flush=0	ctx=下午	buf=2	splits=1,0,-2.462674817685419;0,1,-2.7404425853291556	choice=1,0	cls=DD
+2	u	flush=0	ctx=下午	buf=2	splits=1,1,-8.640535758055826;0,2,-2.7404462718860283	choice=0,2	cls=DZZ
 3	0	flush=0	ctx=-	buf=	splits=	choice=-	cls=DZZZ
 4	3	flush=0	ctx=-	buf=	splits=	choice=-	cls=DZZZZ
 5	⏎	flush=0	ctx=-	buf=	splits=	choice=-	cls=DZZZZS
 ## 5	left=	keys=84⏎	chars=
-0	8	flush=0	ctx=<s>	buf=8	splits=1,0,-2.162319940244133;0,1,-2.426579824638859	choice=1,0	cls=D
+0	8	flush=0	ctx=<s>	buf=8	splits=1,0,-2.162319940244133;0,1,-2.426580389595681	choice=1,0	cls=D
 1	4	flush=0	ctx=<s>	buf=84	splits=2,0,-3.5548004777525355;0,2,-2.758099371796114	choice=0,2	cls=ZZ
 2	⏎	flush=0	ctx=-	buf=	splits=	choice=-	cls=ZZS
 ## 6	left=	keys=84␣⏎	chars=
-0	8	flush=0	ctx=<s>	buf=8	splits=1,0,-2.162319940244133;0,1,-2.426579824638859	choice=1,0	cls=D
+0	8	flush=0	ctx=<s>	buf=8	splits=1,0,-2.162319940244133;0,1,-2.426580389595681	choice=1,0	cls=D
 1	4	flush=0	ctx=<s>	buf=84	splits=2,0,-3.5548004777525355;0,2,-2.758099371796114	choice=0,2	cls=ZZ
 2	␣	flush=0	ctx=-	buf=	splits=	choice=-	cls=ZZS
 3	⏎	flush=0	ctx=-	buf=	splits=	choice=-	cls=ZZSS
 ## 7	left=	keys=504⏎	chars=
-0	5	flush=0	ctx=<s>	buf=5	splits=1,0,-2.165394846599943;0,1,-1.095733817792978	choice=0,1	cls=Z
-1	0	flush=0	ctx=<s>	buf=50	splits=2,0,-3.070861399992438;1,1,-6.6732083027265405;0,2,-2.6685648443968226	choice=0,2	cls=ZZ
-2	4	flush=0	ctx=<s>	buf=504	splits=3,0,-4.489217524606617;1,2,-7.280945419426147;0,3,-2.7781924418344186	choice=0,3	cls=ZZZ
+0	5	flush=0	ctx=<s>	buf=5	splits=1,0,-2.165394846599943;0,1,-1.0957419455178798	choice=0,1	cls=Z
+1	0	flush=0	ctx=<s>	buf=50	splits=2,0,-3.070861399992438;1,1,-6.6732083027265405;0,2,-2.668565820724619	choice=0,2	cls=ZZ
+2	4	flush=0	ctx=<s>	buf=504	splits=3,0,-4.489217524606617;1,2,-7.280945419426148;0,3,-2.778193624745609	choice=0,3	cls=ZZZ
 3	⏎	flush=0	ctx=-	buf=	splits=	choice=-	cls=ZZZS
 ## 8	left=	keys=1984⏎	chars=
-0	1	flush=0	ctx=<s>	buf=1	splits=1,0,-1.6360617648817457;0,1,-1.2342360823363288	choice=0,1	cls=Z
-1	9	flush=0	ctx=<s>	buf=19	splits=2,0,-2.7348775741766516;1,1,-6.367608157122634;0,2,-2.670388790665677	choice=0,2	cls=ZZ
-2	8	flush=0	ctx=<s>	buf=198	splits=3,0,-4.115702522526632;2,1,-7.5105570879312635	choice=3,0	cls=DDD
+0	1	flush=0	ctx=<s>	buf=1	splits=1,0,-1.6360617648817457;0,1,-1.2342416616126897	choice=0,1	cls=Z
+1	9	flush=0	ctx=<s>	buf=19	splits=2,0,-2.7348775741766516;1,1,-6.367608157122634;0,2,-2.6704637619002187	choice=0,2	cls=ZZ
+2	8	flush=0	ctx=<s>	buf=198	splits=3,0,-4.115702522526632;2,1,-7.510557087931264	choice=3,0	cls=DDD
 3	4	flush=0	ctx=<s>	buf=1984	splits=4,0,-5.477166164820423;2,2,-7.572009579652823	choice=4,0	cls=DDDD
 4	⏎	flush=4	ctx=-	buf=	splits=	choice=-	cls=DDDDS
 ## 9	left=	keys=20u⏎	chars=
-0	2	flush=0	ctx=<s>	buf=2	splits=1,0,-1.7757221866328048;0,1,-1.119620718521226	choice=0,1	cls=Z
-1	0	flush=0	ctx=<s>	buf=20	splits=2,0,-2.6811887400253003;1,1,-6.283535642759402;0,2,-1.8224110807996867	choice=0,2	cls=ZZ
+0	2	flush=0	ctx=<s>	buf=2	splits=1,0,-1.7757221866328048;0,1,-1.119629058615416	choice=0,1	cls=Z
+1	0	flush=0	ctx=<s>	buf=20	splits=2,0,-2.6811887400253003;1,1,-6.283535642759402;0,2,-1.8224133811665615	choice=0,2	cls=ZZ
 2	u	flush=0	ctx=<s>	buf=20	splits=2,1,-5.243202860716316	choice=2,1	cls=DDZ
 3	⏎	flush=0	ctx=-	buf=	splits=	choice=-	cls=DDZS
 ## 10	left=	keys=101o4⏎	chars=倍
-0	1	flush=0	ctx=<s>	buf=1	splits=1,0,-1.6360617648817457;0,1,-1.2342360823363288	choice=0,1	cls=Z
-1	0	flush=0	ctx=<s>	buf=10	splits=2,0,-2.541528318274241;1,1,-6.143875221008344;0,2,-2.606531930409551	choice=2,0	cls=DD
+0	1	flush=0	ctx=<s>	buf=1	splits=1,0,-1.6360617648817457;0,1,-1.2342416616126897	choice=0,1	cls=Z
+1	0	flush=0	ctx=<s>	buf=10	splits=2,0,-2.541528318274241;1,1,-6.143875221008344;0,2,-2.6065329350317294	choice=2,0	cls=DD
 2	1	flush=0	ctx=<s>	buf=101	splits=3,0,-3.3960950912618353;2,1,-5.199959490584669	choice=3,0	cls=DDD
 3	o	flush=0	ctx=<s>	buf=101	splits=3,1,-20.959547337014094;2,2,-6.251814705189282	choice=2,2	cls=DDZZ
 4	4	flush=0	ctx=-	buf=	splits=	choice=-	cls=DDZZZ
 5	⏎	flush=0	ctx=-	buf=	splits=	choice=-	cls=DDZZZS
 ## 11	left=	keys=100m06⏎	chars=元
-0	1	flush=0	ctx=<s>	buf=1	splits=1,0,-1.6360617648817457;0,1,-1.2342360823363288	choice=0,1	cls=Z
-1	0	flush=0	ctx=<s>	buf=10	splits=2,0,-2.541528318274241;1,1,-6.143875221008344;0,2,-2.606531930409551	choice=2,0	cls=DD
+0	1	flush=0	ctx=<s>	buf=1	splits=1,0,-1.6360617648817457;0,1,-1.2342416616126897	choice=0,1	cls=Z
+1	0	flush=0	ctx=<s>	buf=10	splits=2,0,-2.541528318274241;1,1,-6.143875221008344;0,2,-2.6065329350317294	choice=2,0	cls=DD
 2	0	flush=0	ctx=<s>	buf=100	splits=3,0,-3.4728704587725128;2,1,-6.987019565641034	choice=3,0	cls=DDD
 3	m	flush=0	ctx=<s>	buf=100	splits=3,1,-5.240834168660744	choice=3,1	cls=DDDZ
 4	0	flush=0	ctx=-	buf=	splits=	choice=-	cls=DDDZZ
 5	6	flush=0	ctx=-	buf=	splits=	choice=-	cls=DDDZZZ
 6	⏎	flush=0	ctx=-	buf=	splits=	choice=-	cls=DDDZZZS
 ## 12	left=	keys=1m,4⏎	chars=月
-0	1	flush=0	ctx=<s>	buf=1	splits=1,0,-1.6360617648817457;0,1,-1.2342360823363288	choice=0,1	cls=Z
+0	1	flush=0	ctx=<s>	buf=1	splits=1,0,-1.6360617648817457;0,1,-1.2342416616126897	choice=0,1	cls=Z
 1	m	flush=0	ctx=<s>	buf=1	splits=1,1,-3.308468665382072	choice=1,1	cls=DZ
 2	,	flush=0	ctx=-	buf=	splits=	choice=-	cls=DZZ
 3	4	flush=0	ctx=-	buf=	splits=	choice=-	cls=DZZZ
@@ -81,30 +81,30 @@
 3	4	flush=0	ctx=<s>	buf=.14	splits=3,0,-6.390064460298632	choice=3,0	cls=DDDD
 4	⏎	flush=3	ctx=-	buf=	splits=	choice=-	cls=DDDDS
 ## 14	left=	keys=25␣⏎	chars=
-0	2	flush=0	ctx=<s>	buf=2	splits=1,0,-1.7757221866328048;0,1,-1.119620718521226	choice=0,1	cls=Z
+0	2	flush=0	ctx=<s>	buf=2	splits=1,0,-1.7757221866328048;0,1,-1.119629058615416	choice=0,1	cls=Z
 1	5	flush=0	ctx=<s>	buf=25	splits=2,0,-3.1337464542328197;1,1,-4.2828874576969005	choice=2,0	cls=DD
 2	␣	flush=0	ctx=<s>	buf=25	splits=1,2,-5.299622405392212;2,0,-3.6358346889620012	choice=2,0	cls=DDS
 3	⏎	flush=0	ctx=-	buf=	splits=	choice=-	cls=DDSS
 ## 15	left=	keys=2.␣⏎	chars=
-0	2	flush=0	ctx=<s>	buf=2	splits=1,0,-1.7757221866328048;0,1,-1.119620718521226	choice=0,1	cls=Z
-1	.	flush=0	ctx=<s>	buf=2.	splits=2,0,-3.800519746298534;1,1,-5.319993121516818;0,2,-2.361693054656856	choice=0,2	cls=ZZ
-2	␣	flush=0	ctx=<s>	buf=2.	splits=1,2,-5.320606965333118;0,3,-2.3932611386975755;2,0,-4.302607981027715	choice=0,3	cls=ZZZ
+0	2	flush=0	ctx=<s>	buf=2	splits=1,0,-1.7757221866328048;0,1,-1.119629058615416	choice=0,1	cls=Z
+1	.	flush=0	ctx=<s>	buf=2.	splits=2,0,-3.800519746298534;1,1,-5.319993121516818;0,2,-2.361693196478779	choice=0,2	cls=ZZ
+2	␣	flush=0	ctx=<s>	buf=2.	splits=1,2,-5.320606965333118;0,3,-2.3932611971766344;2,0,-4.302607981027715	choice=0,3	cls=ZZZ
 3	⏎	flush=0	ctx=-	buf=	splits=	choice=-	cls=ZZZS
 ## 16	left=	keys=1258901258⏎	chars=
-0	1	flush=0	ctx=<s>	buf=1	splits=1,0,-1.6360617648817457;0,1,-1.2342360823363288	choice=0,1	cls=Z
+0	1	flush=0	ctx=<s>	buf=1	splits=1,0,-1.6360617648817457;0,1,-1.2342416616126897	choice=0,1	cls=Z
 1	2	flush=0	ctx=<s>	buf=12	splits=2,0,-2.604413372514623;1,1,-4.020034165371213	choice=2,0	cls=DD
 2	5	flush=0	ctx=<s>	buf=125	splits=3,0,-3.9883132272204147;2,1,-5.049256434818914	choice=3,0	cls=DDD
-3	8	flush=0	ctx=<s>	buf=1258	splits=4,0,-5.3122456932500075;3,1,-8.921871759122736;2,2,-7.427865684397021	choice=4,0	cls=DDDD
+3	8	flush=0	ctx=<s>	buf=1258	splits=4,0,-5.3122456932500075;3,1,-8.921871759122737;2,2,-7.427865684397021	choice=4,0	cls=DDDD
 4	9	flush=1	ctx=<s>	buf=2589	splits=4,0,-7.233813927495799;3,1,-9.529696454371438	choice=4,0	cls=DDDDD
 5	0	flush=1	ctx=<s>	buf=5890	splits=4,0,-8.218132018955664;3,1,-11.582375609229652	choice=4,0	cls=DDDDDD
 6	1	flush=1	ctx=<s>	buf=8901	splits=4,0,-9.00217080669637;3,1,-11.086950769255193	choice=4,0	cls=DDDDDDD
 7	2	flush=1	ctx=<s>	buf=9012	splits=4,0,-9.980877765964744;3,1,-11.359667224705316	choice=4,0	cls=DDDDDDDD
 8	5	flush=1	ctx=<s>	buf=0125	splits=4,0,-11.27902284711395;3,1,-12.705855916442818	choice=4,0	cls=DDDDDDDDD
-9	8	flush=1	ctx=<s>	buf=1258	splits=4,0,-12.701171241948309;3,1,-15.976375813654261;2,2,-15.084465166020927	choice=4,0	cls=DDDDDDDDDD
+9	8	flush=1	ctx=<s>	buf=1258	splits=4,0,-12.701171241948309;3,1,-15.976375813654263;2,2,-15.084465166020927	choice=4,0	cls=DDDDDDDDDD
 10	⏎	flush=4	ctx=-	buf=	splits=	choice=-	cls=DDDDDDDDDDS
 ## 17	left=	keys=2026/10/15⏎	chars=
-0	2	flush=0	ctx=<s>	buf=2	splits=1,0,-1.7757221866328048;0,1,-1.119620718521226	choice=0,1	cls=Z
-1	0	flush=0	ctx=<s>	buf=20	splits=2,0,-2.6811887400253003;1,1,-6.283535642759402;0,2,-1.8224110807996867	choice=0,2	cls=ZZ
+0	2	flush=0	ctx=<s>	buf=2	splits=1,0,-1.7757221866328048;0,1,-1.119629058615416	choice=0,1	cls=Z
+1	0	flush=0	ctx=<s>	buf=20	splits=2,0,-2.6811887400253003;1,1,-6.283535642759402;0,2,-1.8224133811665615	choice=0,2	cls=ZZ
 2	2	flush=0	ctx=<s>	buf=202	splits=3,0,-3.675415934763953;2,1,-5.002838931754963	choice=3,0	cls=DDD
 3	6	flush=0	ctx=<s>	buf=2026	splits=4,0,-5.061923386929491	choice=4,0	cls=DDDD
 4	/	flush=1	ctx=<s>	buf=026/	splits=4,0,-8.740912672653028;3,1,-24.273216865055026	choice=4,0	cls=DDDDD
@@ -115,15 +115,15 @@
 9	5	flush=1	ctx=<s>	buf=0/15	splits=4,0,-15.569897064882927;3,1,-16.511190278782752	choice=4,0	cls=DDDDDDDDDD
 10	⏎	flush=4	ctx=-	buf=	splits=	choice=-	cls=DDDDDDDDDDS
 ## 18	left=	keys=1-2⏎	chars=
-0	1	flush=0	ctx=<s>	buf=1	splits=1,0,-1.6360617648817457;0,1,-1.2342360823363288	choice=0,1	cls=Z
+0	1	flush=0	ctx=<s>	buf=1	splits=1,0,-1.6360617648817457;0,1,-1.2342416616126897	choice=0,1	cls=Z
 1	-	flush=0	ctx=<s>	buf=1-	splits=2,0,-3.8081985874432247;1,1,-6.066578157791275	choice=2,0	cls=DD
 2	2	flush=0	ctx=<s>	buf=1-2	splits=3,0,-4.802425782181878;2,1,-6.129848779172888	choice=3,0	cls=DDD
 3	⏎	flush=3	ctx=-	buf=	splits=	choice=-	cls=DDDS
 ## 19	left=價格	keys=300m06⏎	chars=元
 0	3	flush=0	ctx=價格	buf=	splits=	choice=-	cls=D
-1	0	flush=0	ctx=價格	buf=0	splits=1,0,-4.34474802450844;0,1,-9.750709242765517	choice=1,0	cls=DD
-2	0	flush=0	ctx=價格	buf=00	splits=2,0,-5.276090165006711;1,1,-10.593853587398208	choice=2,0	cls=DDD
-3	m	flush=0	ctx=價格	buf=00	splits=2,1,-6.471153253856969	choice=2,1	cls=DDDZ
+1	0	flush=0	ctx=價格	buf=0	splits=1,0,-4.34474802450844;0,1,-9.750709243378697	choice=1,0	cls=DD
+2	0	flush=0	ctx=價格	buf=00	splits=2,0,-5.276090165006711;1,1,-10.593853588011388	choice=2,0	cls=DDD
+3	m	flush=0	ctx=價格	buf=00	splits=2,1,-6.471153253856988	choice=2,1	cls=DDDZ
 4	0	flush=0	ctx=-	buf=	splits=	choice=-	cls=DDDZZ
 5	6	flush=0	ctx=-	buf=	splits=	choice=-	cls=DDDZZZ
 6	⏎	flush=0	ctx=-	buf=	splits=	choice=-	cls=DDDZZZS
@@ -133,18 +133,18 @@
 2	4	flush=0	ctx=-	buf=	splits=	choice=-	cls=ZZZ
 3	g	flush=0	ctx=-	buf=	splits=	choice=-	cls=ZZZZ
 4	4	flush=0	ctx=-	buf=	splits=	choice=-	cls=ZZZZZ
-5	1	flush=0	ctx=測試	buf=1	splits=1,0,-3.012589203122623;0,1,-1.413232809455217	choice=0,1	cls=ZZZZZZ
-6	2	flush=0	ctx=測試	buf=12	splits=2,0,-3.9809408107555;1,1,-7.078612597667668	choice=2,0	cls=ZZZZZDD
+5	1	flush=0	ctx=測試	buf=1	splits=1,0,-3.012589203122623;0,1,-1.4132497504105663	choice=0,1	cls=ZZZZZZ
+6	2	flush=0	ctx=測試	buf=12	splits=2,0,-3.9809408107555;1,1,-7.078612597737802	choice=2,0	cls=ZZZZZDD
 7	3	flush=0	ctx=測試	buf=123	splits=3,0,-5.348682304212867	choice=3,0	cls=ZZZZZDDD
 8	⏎	flush=3	ctx=-	buf=	splits=	choice=-	cls=ZZZZZDDDS
 ## 21	left=你	keys=5j03⏎	chars=轉
-0	5	flush=0	ctx=你	buf=5	splits=1,0,-3.9405446445130883;0,1,-1.0920096315279604	choice=0,1	cls=Z
-1	j	flush=0	ctx=你	buf=5	splits=1,1,-7.716050601717202;0,2,-1.9809513766869085	choice=0,2	cls=ZZ
+0	5	flush=0	ctx=你	buf=5	splits=1,0,-3.9405446445130883;0,1,-1.0920119105311243	choice=0,1	cls=Z
+1	j	flush=0	ctx=你	buf=5	splits=1,1,-7.71605060176958;0,2,-1.980958050912299	choice=0,2	cls=ZZ
 2	0	flush=0	ctx=-	buf=	splits=	choice=-	cls=ZZZ
 3	3	flush=0	ctx=-	buf=	splits=	choice=-	cls=ZZZZ
 4	⏎	flush=0	ctx=-	buf=	splits=	choice=-	cls=ZZZZS
 ## 22	left=	keys=1␣⏎	chars=
-0	1	flush=0	ctx=<s>	buf=1	splits=1,0,-1.6360617648817457;0,1,-1.2342360823363288	choice=0,1	cls=Z
+0	1	flush=0	ctx=<s>	buf=1	splits=1,0,-1.6360617648817457;0,1,-1.2342416616126897	choice=0,1	cls=Z
 1	␣	flush=0	ctx=<s>	buf=1	splits=1,0,-2.2004722083707313	choice=1,0	cls=DS
 2	⏎	flush=0	ctx=-	buf=	splits=	choice=-	cls=DSS
 ## 23	left=	keys=3⏎	chars=
@@ -156,44 +156,44 @@
 2	5	flush=0	ctx=<s>	buf=.5	splits=2,0,-5.633592340751599;1,1,-6.694535548350099	choice=2,0	cls=DDD
 3	⏎	flush=2	ctx=-	buf=	splits=	choice=-	cls=DDDS
 ## 25	left=	keys=0.5⏎	chars=
-0	0	flush=0	ctx=<s>	buf=0	splits=1,0,-1.712837132392423;0,1,-2.725593595081833	choice=1,0	cls=D
+0	0	flush=0	ctx=<s>	buf=0	splits=1,0,-1.712837132392423;0,1,-2.7255945043126752	choice=1,0	cls=D
 1	.	flush=0	ctx=<s>	buf=0.	splits=2,0,-3.737634692058152;1,1,-5.257108067276436	choice=2,0	cls=DD
 2	5	flush=0	ctx=<s>	buf=0.5	splits=3,0,-5.121534546763944;2,1,-6.182477754362444	choice=3,0	cls=DDD
 3	⏎	flush=3	ctx=-	buf=	splits=	choice=-	cls=DDDS
 ## 26	left=我們	keys=2026su062k7⏎	chars=年的
-0	2	flush=0	ctx=我們	buf=2	splits=1,0,-3.758545822787953;0,1,-1.0953158067989908	choice=0,1	cls=Z
-1	0	flush=0	ctx=我們	buf=20	splits=2,0,-4.664012376180448;1,1,-9.893882335381845;0,2,-2.4314323298014093	choice=0,2	cls=ZZ
-2	2	flush=0	ctx=我們	buf=202	splits=3,0,-5.658239570919102;2,1,-8.553770209658852	choice=3,0	cls=DDD
+0	2	flush=0	ctx=我們	buf=2	splits=1,0,-3.758545822787953;0,1,-1.0953225845843308	choice=0,1	cls=Z
+1	0	flush=0	ctx=我們	buf=20	splits=2,0,-4.664012376180448;1,1,-9.893882335995025;0,2,-2.4314455139302655	choice=0,2	cls=ZZ
+2	2	flush=0	ctx=我們	buf=202	splits=3,0,-5.658239570919102;2,1,-8.553770209728988	choice=3,0	cls=DDD
 3	6	flush=0	ctx=我們	buf=2026	splits=4,0,-7.044747023084641	choice=4,0	cls=DDDD
-4	s	flush=0	ctx=我們	buf=2026	splits=4,1,-9.088592502088643	choice=4,1	cls=DDDDZ
+4	s	flush=0	ctx=我們	buf=2026	splits=4,1,-9.088592502089561	choice=4,1	cls=DDDDZ
 5	u	flush=0	ctx=-	buf=	splits=	choice=-	cls=DDDDZZ
 6	0	flush=0	ctx=-	buf=	splits=	choice=-	cls=DDDDZZZ
 7	6	flush=0	ctx=-	buf=	splits=	choice=-	cls=DDDDZZZZ
-8	2	flush=0	ctx=年	buf=2	splits=1,0,-1.1463239853985923;0,1,-0.8988015984127584	choice=0,1	cls=DDDDZZZZZ
-9	k	flush=0	ctx=年	buf=2	splits=1,1,-12.175467110054297;0,2,-1.1519564445555308	choice=0,2	cls=DDDDZZZZZZ
+8	2	flush=0	ctx=年	buf=2	splits=1,0,-1.1463239853985923;0,1,-0.8988043651718389	choice=0,1	cls=DDDDZZZZZ
+9	k	flush=0	ctx=年	buf=2	splits=1,1,-12.175467110609928;0,2,-1.1519566523536438	choice=0,2	cls=DDDDZZZZZZ
 10	7	flush=0	ctx=-	buf=	splits=	choice=-	cls=DDDDZZZZZZZ
 11	⏎	flush=0	ctx=-	buf=	splits=	choice=-	cls=DDDDZZZZZZZS
 ## 27	left=	keys=10⏎	chars=
-0	1	flush=0	ctx=<s>	buf=1	splits=1,0,-1.6360617648817457;0,1,-1.2342360823363288	choice=0,1	cls=Z
-1	0	flush=0	ctx=<s>	buf=10	splits=2,0,-2.541528318274241;1,1,-6.143875221008344;0,2,-2.606531930409551	choice=2,0	cls=DD
+0	1	flush=0	ctx=<s>	buf=1	splits=1,0,-1.6360617648817457;0,1,-1.2342416616126897	choice=0,1	cls=Z
+1	0	flush=0	ctx=<s>	buf=10	splits=2,0,-2.541528318274241;1,1,-6.143875221008344;0,2,-2.6065329350317294	choice=2,0	cls=DD
 2	⏎	flush=2	ctx=-	buf=	splits=	choice=-	cls=DDS
 ## 28	left=下午	keys=2⏎	chars=
-0	2	flush=0	ctx=下午	buf=2	splits=1,0,-1.1208089113338282;0,1,-1.3067238915991055	choice=1,0	cls=D
+0	2	flush=0	ctx=下午	buf=2	splits=1,0,-1.1208089113338282;0,1,-1.3067412116047836	choice=1,0	cls=D
 1	⏎	flush=1	ctx=-	buf=	splits=	choice=-	cls=DS
 ## 29	left=下午	keys=20⏎	chars=
-0	2	flush=0	ctx=下午	buf=2	splits=1,0,-1.1208089113338282;0,1,-1.3067238915991055	choice=1,0	cls=D
-1	0	flush=0	ctx=下午	buf=20	splits=2,0,-2.0262754647263232;1,1,-9.404233694589939;0,2,-3.228541146602911	choice=2,0	cls=DD
+0	2	flush=0	ctx=下午	buf=2	splits=1,0,-1.1208089113338282;0,1,-1.3067412116047836	choice=1,0	cls=D
+1	0	flush=0	ctx=下午	buf=20	splits=2,0,-2.0262754647263232;1,1,-9.40423369520312;0,2,-3.2286700482586017	choice=2,0	cls=DD
 2	⏎	flush=2	ctx=-	buf=	splits=	choice=-	cls=DDS
 ## 30	left=	keys=2020␣⏎	chars=
-0	2	flush=0	ctx=<s>	buf=2	splits=1,0,-1.7757221866328048;0,1,-1.119620718521226	choice=0,1	cls=Z
-1	0	flush=0	ctx=<s>	buf=20	splits=2,0,-2.6811887400253003;1,1,-6.283535642759402;0,2,-1.8224110807996867	choice=0,2	cls=ZZ
+0	2	flush=0	ctx=<s>	buf=2	splits=1,0,-1.7757221866328048;0,1,-1.119629058615416	choice=0,1	cls=Z
+1	0	flush=0	ctx=<s>	buf=20	splits=2,0,-2.6811887400253003;1,1,-6.283535642759402;0,2,-1.8224133811665615	choice=0,2	cls=ZZ
 2	2	flush=0	ctx=<s>	buf=202	splits=3,0,-3.675415934763953;2,1,-5.002838931754963	choice=3,0	cls=DDD
 3	0	flush=0	ctx=<s>	buf=2020	splits=4,0,-4.549865592941837;3,1,-8.278786200278455;2,2,-6.690951421273745	choice=4,0	cls=DDDD
 4	␣	flush=0	ctx=<s>	buf=2020	splits=3,2,-8.401848934351472;2,3,-7.095402721069549;4,0,-4.600180405311366	choice=4,0	cls=DDDDS
 5	⏎	flush=0	ctx=-	buf=	splits=	choice=-	cls=DDDDSS
 ## 31	left=比賽用嗎	keys=1ul3⏎	chars=表
-0	1	flush=0	ctx=嗎	buf=1	splits=1,0,-1.9167278944195933;0,1,-2.224397673233058	choice=1,0	cls=D
-1	u	flush=0	ctx=嗎	buf=1	splits=1,1,-4.531701518099226;0,2,-3.128359390444718	choice=0,2	cls=ZZ
+0	1	flush=0	ctx=嗎	buf=1	splits=1,0,-1.9167278944195933;0,1,-2.2244075458232975	choice=1,0	cls=D
+1	u	flush=0	ctx=嗎	buf=1	splits=1,1,-4.531701518167924;0,2,-3.1283686174338374	choice=0,2	cls=ZZ
 2	l	flush=0	ctx=-	buf=	splits=	choice=-	cls=ZZZ
 3	3	flush=0	ctx=-	buf=	splits=	choice=-	cls=ZZZZ
 4	⏎	flush=0	ctx=-	buf=	splits=	choice=-	cls=ZZZZS

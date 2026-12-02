@@ -721,6 +721,8 @@ def other_layers():
 def load_cedict(path=None):
     """CC-CEDICT（cedict_1_0_ts_utf-8_mdbg.txt.gz）的繁體詞頭（每行第一欄，# 開頭的是說明）。先核對 SHA-256；不取拼音與釋義（docs/spec/lexicon-and-packs.md §2.14）。"""
     path = path or CEDICT
+    if not os.path.exists(path):
+        sys.exit(f"CC-CEDICT is missing: {path}\nput cedict_1_0_ts_utf-8_mdbg.txt.gz (MDBG, the 2026-11-30 version, SHA-256 {CEDICT_SHA256}) there; MDBG only serves the newest version")
     check_sha(path, CEDICT_SHA256, "CC-CEDICT")
     with gzip.open(path, "rt", encoding="utf-8") as f:
         return {l.split(" ", 1)[0] for l in f if l.strip() and not l.startswith("#")}
@@ -744,6 +746,8 @@ def _count_chunk(lines):
         for i, c in enumerate(line):
             if c in _FIRST:
                 for L in _LENS:
+                    if i + L > len(line):           # 行尾的切片會被截短，截短後可能剛好等於另一個較短的候選：不是這一行的子字串，不數
+                        break
                     if line[i:i + L] in _CAND:
                         n[line[i:i + L]] += 1
     return n
@@ -1021,7 +1025,7 @@ def main():
     ap.add_argument("--supplement", action="store_true", help="（搭配 --tails-only）追加來源「補詞」：CC-CEDICT 與中文維基標題，過八步，只追加、不改現有的列")
     ap.add_argument("--supplement-wiki", metavar="FILE", help="（搭配 --supplement）維基文字，一行一段")
     ap.add_argument("--supplement-corpus", nargs="+", metavar="FILE", help="（搭配 --supplement）非維基語料，一行一段")
-    ap.add_argument("--jobs", type=int, default=1, help="（搭配 --supplement）數子字串用幾個程序")
+    ap.add_argument("--jobs", type=int, default=None, help="（搭配 --supplement）數子字串用幾個程序，預設 1")
     a = ap.parse_args()
     if a.reading_report and not a.moedict_readings:
         ap.error("--reading-report needs --moedict-readings")
@@ -1033,10 +1037,10 @@ def main():
         ap.error("--refilter needs --tails-only (a full build applies the rule itself)")
     if a.supplement and not (a.tails_only and a.supplement_wiki and a.supplement_corpus):
         ap.error("--supplement needs --tails-only, --supplement-wiki and --supplement-corpus (it only appends)")
-    if (a.supplement_wiki or a.supplement_corpus) and not a.supplement:
-        ap.error("--supplement-wiki and --supplement-corpus need --supplement")
+    if (a.supplement_wiki or a.supplement_corpus or a.jobs is not None) and not a.supplement:
+        ap.error("--supplement-wiki, --supplement-corpus and --jobs need --supplement")
     if a.tails_only:
-        rows = rebuild_tails(refilter=a.refilter, supplement=(lambda committed: run_supplement(committed, a.supplement_wiki, a.supplement_corpus, a.jobs)) if a.supplement else None)
+        rows = rebuild_tails(refilter=a.refilter, supplement=(lambda committed: run_supplement(committed, a.supplement_wiki, a.supplement_corpus, a.jobs or 1)) if a.supplement else None)
         with open(OUT + ".tmp", "w", encoding="utf-8") as f:
             f.writelines(rows)
         os.replace(OUT + ".tmp", OUT)

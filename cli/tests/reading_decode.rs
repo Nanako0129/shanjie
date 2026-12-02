@@ -70,13 +70,13 @@ const DUMP_BEFORE: [(&str, &str, &str); 4] = [
     // candidate is unchanged (was 1c78649a…, the value origin/main still gives).
     // Remade again when MOEDICT-OUT removed 萌典補詞 from overlay-add.tsv (was 00c70bb6… / cb58ab34… / a10e7e96… / 8cefd23c… on db5b8e06):
     // lower-rank candidates with removed 萌典補詞 words disappeared (and dev302 row 151 老同學 now segments as 老 同學); every first candidate string is unchanged.
-    // Remade again when EXTSUPP added the `補詞` rows (CC-CEDICT and zhwiki titles, docs/spec/lexicon-and-packs.md §2.14) to overlay-add.tsv: 14 / 10 / 13 / 11 rows
+    // Remade again when EXTSUPP added the `補詞` rows (CC-CEDICT and zhwiki titles, docs/spec/lexicon-and-packs.md §2.14) to overlay-add.tsv: 13 / 10 / 12 / 10 rows
     // (chat dev302, chat typing76, formal dev302, formal typing76) list other lower-rank candidates; every first candidate (string and score) is unchanged
     // (was e47b4ce5… / 15afc3b6… / c3a14822… / 978db889… on MOEDICT-OUT).
-    ("chat", "dev302", "fb352e93df2392794f7c2518dbf649c47d2ed0cf7e54204ff15432dda0a7d76d"),
+    ("chat", "dev302", "e92acd953f43c97c4fda764f1d0a11c09a9daf73d7903a3c500da16c518ed622"),
     ("chat", "typing76", "aa2cfa1c4b4675b04357aa582da4a1fd1262c567198ffd308ac2b688f6db0b3b"),
-    ("formal", "dev302", "458307c11073b57c09c33d55ac2652f38de6db5ebc126d0f3ae8382c46c36ea4"),
-    ("formal", "typing76", "55ddcdb339de6ebe863293117aec993a5542b9fcf591f58988fe5e8ef4036c03"),
+    ("formal", "dev302", "d24d16698398dad17075a37b76ad7de10547fe32e7afdd535a525adbec239913"),
+    ("formal", "typing76", "ccef211f5fcff1d81adabb2be79a14ea618a9be98b18b5cd0cfa04695a6e2084"),
 ];
 
 fn args<'a>(profile: &'a str, tinylm: bool, rows: &'a str) -> Vec<&'a str> {

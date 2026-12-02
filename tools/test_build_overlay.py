@@ -394,9 +394,26 @@ class Supplement(unittest.TestCase):
             self.assertEqual(B.rebuild_tails(out=old, supplement=sup), got)          # a second build over its own output is the same
             self.assertEqual(B.rebuild_tails(out=old), got)                          # without the flag the 補詞 rows are kept like the other generated rows
 
+    def test_the_count_is_the_substring_count_even_at_the_end_of_a_line(self):
+        # a slice at the end of a line is cut short; cut short to an equal of a shorter candidate it used to count once per longer length (3 became 19)
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "c.txt")
+            open(p, "w", encoding="utf-8").write("甲乙\n丙甲乙\n甲乙丁\n")
+            cand = {"甲乙", "甲乙丁", "丙甲乙", "丙甲乙丁甲乙", "乙丁", "甲乙丁戊己庚辛壬癸子"}
+            want = collections.Counter({"甲乙": 3, "甲乙丁": 1, "丙甲乙": 1, "乙丁": 1})
+            for jobs in (1, 2):
+                self.assertEqual(+B.count_substrings([p], cand, jobs), want, jobs)
+            with open(p, "a", encoding="utf-8") as f:
+                f.write("甲乙甲乙甲\n")                                              # overlapping occurrences count, a candidate never spans two lines
+            self.assertEqual(B.count_substrings([p], {"甲乙", "乙甲"}, 1), collections.Counter({"甲乙": 5, "乙甲": 2}))
+
+    def test_a_missing_cedict_says_where_to_put_it(self):
+        with tempfile.TemporaryDirectory() as d, self.assertRaisesRegex(SystemExit, "put cedict_1_0_ts_utf-8_mdbg.txt.gz"):
+            B.load_cedict(os.path.join(d, "absent.gz"))
+
     def test_the_flags(self):
         for argv in (["--supplement"], ["--tails-only", "--supplement"], ["--tails-only", "--supplement", "--supplement-wiki", "w"],
-                     ["--supplement-wiki", "w"], ["--supplement-corpus", "c"], ["--supplement", "--supplement-wiki", "w", "--supplement-corpus", "c"]):
+                     ["--supplement-wiki", "w"], ["--supplement-corpus", "c"], ["--tails-only", "--jobs", "4"], ["--jobs", "1"], ["--supplement", "--supplement-wiki", "w", "--supplement-corpus", "c"]):
             with mock.patch.object(sys, "argv", ["build_overlay.py", *argv]), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as e:
                 B.main()
             self.assertEqual(e.exception.code, 2, argv)
