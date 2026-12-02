@@ -46,7 +46,6 @@ impl DiagState {
         self.other.push_back(line);
     }
 
-    #[allow(dead_code)] // Wired for Shift tap diagnostics in W3; exercised in unit tests now.
     fn push_shift(&mut self, line: String) {
         if !self.enabled {
             return;
@@ -177,8 +176,7 @@ pub fn record_settings_reload(config_gen: u64, key_scheme: u8, rerank: bool, w1_
     lock().push_other(format!("t={ms} event=settings_reload gen={config_gen} scheme={key_scheme} rerank={} packs={w1_packs} rebuild_ok={}", u8::from(rerank), u8::from(rebuild_ok)));
 }
 
-/// Records a Shift tap diagnostic line (W3; never called in secure input, password fields, disabled or empty contexts).
-#[allow(dead_code)]
+/// Records a host-observed `T_SET_ASCII` toggle event (W3; never records `interrupted` or typed text).
 pub fn record_shift(tag: &str) {
     let clean = sanitize_basename(tag);
     let ms = uptime_ms();

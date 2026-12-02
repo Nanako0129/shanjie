@@ -73,6 +73,7 @@
       <Component Id="CLexProtect" Directory="LexiconDir" Guid="*"><File Id="FLexProtect" Source="$(var.Repo)\data\lexicon\rerank-protect.tsv" KeyPath="yes" /></Component>
       <Component Id="CLexWordBoost" Directory="LexiconDir" Guid="*"><File Id="FLexWordBoost" Source="$(var.Repo)\data\lexicon\word-boost.tsv" KeyPath="yes" /></Component>
       <Component Id="CLexDigits" Directory="LexiconDir" Guid="*"><File Id="FLexDigits" Source="$(var.Repo)\data\lexicon\digits.tsv" KeyPath="yes" /></Component>
+      <Component Id="CLexEnglish" Directory="LexiconDir" Guid="*"><File Id="FLexEnglish" Source="$(var.Repo)\data\lexicon\english.tsv" KeyPath="yes" /></Component>
       <Component Id="CLexMixed" Directory="LexiconDir" Guid="*"><File Id="FLexMixed" Source="$(var.Repo)\data\lexicon\mixed-words.tsv" KeyPath="yes" /></Component>
 
       <Component Id="CPackAcgAdd" Directory="PacksDir" Guid="*"><File Id="FPackAcgAdd" Source="$(var.Repo)\data\packs\acg-add.tsv" KeyPath="yes" /></Component>

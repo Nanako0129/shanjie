@@ -333,6 +333,21 @@ impl Metrics {
     pub fn horiz_height(&self) -> i32 {
         self.inset().saturating_mul(2).saturating_add(self.block_h)
     }
+
+    /// Compact single-line hint bar size (`"空白：英文斷開"`) at this DPI, bounded to half the work area width and `MAX_FRAME_DIM`.
+    pub fn hint_size(&self, text_w: i32, work_w: i32) -> (i32, i32) {
+        let h_pad = self.inset().saturating_mul(2).saturating_add(self.text_pad_right.saturating_mul(2));
+        let half_work = (work_w / 2).max(1);
+        let w = clamp_frame_dim(h_pad.saturating_add(text_w.max(0)).min(half_work), work_w);
+        let h = self.border.saturating_mul(2).saturating_add(self.block_h).clamp(1, MAX_FRAME_DIM);
+        (w, h)
+    }
+
+    /// Compact square size for the `"英"` / `"注"` mode hint popup at this DPI (`28 x 28` at 100%).
+    pub fn mode_hint_size(&self) -> (i32, i32) {
+        let side = self.block_h.clamp(1, MAX_FRAME_DIM);
+        (side, side)
+    }
 }
 
 /// Geometry of a single cell in a horizontal prediction bar (`candidate_vertical == 0`).
@@ -1068,5 +1083,19 @@ mod tests {
         let (cw, _, ccells) = layout_horizontal(&m, &[2000, 32, 2000], true, 1920);
         assert!(cw <= 1920 * 3 / 4);
         assert_eq!(ccells[1].text_w, 32, "short candidate keeps its full width under water-filling");
+    }
+
+    #[test]
+    fn hint_and_mode_hint_sizes_scale_and_saturate() {
+        let m96 = Metrics::new(96);
+        assert_eq!(m96.mode_hint_size(), (28, 28));
+        assert_eq!(m96.hint_size(100, 1920), (134, 30));
+        assert_eq!(m96.hint_size(5000, 1920), (960, 30));
+        assert_eq!(m96.hint_size(-10, 0), (1, 30));
+        let (huge_w, huge_h) = m96.hint_size(100_000, 100_000);
+        assert!(huge_w <= MAX_FRAME_DIM && huge_h <= MAX_FRAME_DIM && huge_w >= 1 && huge_h >= 1);
+
+        let m144 = Metrics::new(144);
+        assert_eq!(m144.mode_hint_size(), (42, 42));
     }
 }

@@ -475,9 +475,19 @@ fn serve(p: &Pipe, conn: u64, sctx: &ServerCtx) {
                 }
                 timing::record(timing::EV_KEY, t0, timing::now_us());
             }
-            Accept::Msg(seq, ClientMsg::SetAscii { .. }) => {
-                // W1 stub (W3 activates this against the core).
-                if !send(p, seq, &ServerMsg::Out(engine::empty_out(false))) {
+            Accept::Msg(seq, ClientMsg::SetAscii { ctx, on }) => {
+                let auth = LearnAuth { write: may_learn_write, read: may_learn_read };
+                let m = match engine::set_ascii_with_auth(Owner { conn, ctx }, on, auth) {
+                    Answer::Out(o) => {
+                        if !o.core_error && !o.took_over {
+                            diag::record_shift(if on { "ascii_on" } else { "ascii_off" });
+                        }
+                        ServerMsg::Out(o)
+                    }
+                    Answer::Busy => ServerMsg::Busy,
+                    Answer::NotReady => ServerMsg::NotReady,
+                };
+                if !send(p, seq, &m) {
                     return;
                 }
             }

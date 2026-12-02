@@ -184,7 +184,7 @@ if ($seenDirs.ContainsKey('InstallDir')) {
 $expectedFiles = @(
     'shanjie_tip.dll', 'shanjie-host.exe', 'shanjie-settings.exe', 'LICENSE', 'data\models.tsv',
     'data\lexicon\mcbpmf-data.txt', 'data\lexicon\overlay-add.tsv', 'data\lexicon\sandhi-add.tsv', 'data\lexicon\names-add.tsv', 'data\lexicon\lexicon-core.sjlx', 'data\lexicon\demote.tsv',
-    'data\lexicon\variant-order.tsv', 'data\lexicon\std-exempt.tsv', 'data\lexicon\rerank-protect.tsv', 'data\lexicon\word-boost.tsv', 'data\lexicon\digits.tsv', 'data\lexicon\mixed-words.tsv',
+    'data\lexicon\variant-order.tsv', 'data\lexicon\std-exempt.tsv', 'data\lexicon\rerank-protect.tsv', 'data\lexicon\word-boost.tsv', 'data\lexicon\digits.tsv', 'data\lexicon\english.tsv', 'data\lexicon\mixed-words.tsv',
     'data\packs\acg-add.tsv', 'data\packs\acg-sources.tsv', 'data\packs\acg.json',
     'data\packs\quotes-add.tsv', 'data\packs\quotes.json',
     'data\packs\it-add.tsv', 'data\packs\it-sources.tsv', 'data\packs\it.json',
@@ -265,10 +265,10 @@ if ($files.ContainsKey('data\lexicon\lexicon-core.sjlx')) {
     if ($got -ne $want) { Fail 'Files' "data\lexicon\lexicon-core.sjlx differs from the one rebuilt from data\lexicon" }
 }
 
-# The attribution file's first paragraph names exactly these files (as scripts/build-app.sh writes them, minus english.tsv).
+# The attribution file's first paragraph names exactly these files (as scripts/build-app.sh writes them).
 $attributed = @('overlay-add.tsv', 'names-add.tsv', 'lexicon-core.sjlx', 'packs/acg-add.tsv', 'packs/acg-sources.tsv', 'packs/acg.json', 'packs/it-add.tsv', 'packs/it-sources.tsv', 'packs/it.json',
     'packs/meme-add.tsv', 'packs/meme-sources.tsv', 'packs/meme.json',
-    'demote.tsv', 'std-exempt.tsv', 'digits.tsv', 'bigram.sjlm', 'classes.sjc', 'kn.sjkn', 'trigram.sjt3', 'trigram-chat.sjt3', 'tinylm.sjtl', 'colloquial.sjlm')
+    'demote.tsv', 'std-exempt.tsv', 'digits.tsv', 'english.tsv', 'bigram.sjlm', 'classes.sjc', 'kn.sjkn', 'trigram.sjt3', 'trigram-chat.sjt3', 'tinylm.sjtl', 'colloquial.sjlm')
 Section 'CC-BY-SA-4.0-attribution.txt'
 if ($files.ContainsKey('LICENSES\CC-BY-SA-4.0-attribution.txt')) {
     $text = [IO.File]::ReadAllText($files['LICENSES\CC-BY-SA-4.0-attribution.txt']) -replace "`r`n", "`n"

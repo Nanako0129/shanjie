@@ -134,20 +134,36 @@ pub enum HwndEditKind {
 /// Outcome of sampling privacy signals on the current TSF context/range.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ScopeVerdict {
-    /// Whether this field allows learning and left-context reads (`false` on all 10 sensitive
-    /// `InputScope` values, `ES_PASSWORD`, or any sampling error / `n > MAX_INPUT_SCOPES`).
+    /// Whether this field allows learning, left-context reads, and `CjkSpacing` (`false` on all 10
+    /// sensitive `InputScope` values, `ES_PASSWORD`, or any sampling error / `n > MAX_INPUT_SCOPES`).
     pub allow_learning: bool,
     /// Whether the candidate window must be suppressed (`true` on the 5 password/PIN codes or
-    /// `ES_PASSWORD`; `false` on `PRIVATE_ONLY`).
+    /// `ES_PASSWORD`; `false` on `PRIVATE_ONLY` and `FAIL_CLOSED`).
     pub suppress_cand: bool,
+    /// Whether sampling failed closed (unexpected COM error, invalid `VARIANT`, missing selection,
+    /// or `n > MAX_INPUT_SCOPES`), distinguishing errors from explicit `PRIVATE_ONLY` scopes.
+    pub fail_closed: bool,
 }
 
 impl ScopeVerdict {
-    pub const NORMAL: Self = Self { allow_learning: true, suppress_cand: false };
-    pub const PRIVATE_ONLY: Self = Self { allow_learning: false, suppress_cand: false };
-    pub const PASSWORD_OR_PIN: Self = Self { allow_learning: false, suppress_cand: true };
-    /// Sampling failure, invalid `VARIANT`, or `n > MAX_INPUT_SCOPES`: fail-closed on learning/left-context.
-    pub const FAIL_CLOSED: Self = Self { allow_learning: false, suppress_cand: false };
+    pub const NORMAL: Self = Self { allow_learning: true, suppress_cand: false, fail_closed: false };
+    pub const PRIVATE_ONLY: Self = Self { allow_learning: false, suppress_cand: false, fail_closed: false };
+    pub const PASSWORD_OR_PIN: Self = Self { allow_learning: false, suppress_cand: true, fail_closed: false };
+    /// Sampling failure, invalid `VARIANT`, or `n > MAX_INPUT_SCOPES`: fail-closed on learning, left-context,
+    /// `CjkSpacing`, and non-essential hint popups (`modehint` / English break hint).
+    pub const FAIL_CLOSED: Self = Self { allow_learning: false, suppress_cand: false, fail_closed: true };
+
+    /// Returns `true` when `CjkSpacing` must be suppressed and `LastCharKind` reset to `Unknown`
+    /// (`PASSWORD_OR_PIN`, `PRIVATE_ONLY`, `ES_PASSWORD`, and `FAIL_CLOSED`).
+    pub const fn blocks_cjk_spacing(self) -> bool {
+        !self.allow_learning
+    }
+
+    /// Returns `true` when hint popups (`modehint`, `"空白：英文斷開"`) must be suppressed
+    /// (`PASSWORD_OR_PIN`, `ES_PASSWORD`, and `FAIL_CLOSED`; allows `NORMAL` and `PRIVATE_ONLY`).
+    pub const fn blocks_hint(self) -> bool {
+        self.suppress_cand || self.fail_closed
+    }
 }
 
 /// Single source of truth for classifying a slice of `InputScope` integer codes (checked against `MAX_INPUT_SCOPES`).
@@ -177,7 +193,7 @@ pub fn classify_scopes(scopes: &[i32]) -> ScopeVerdict {
             _ => {}
         }
     }
-    ScopeVerdict { allow_learning, suppress_cand }
+    ScopeVerdict { allow_learning, suppress_cand, fail_closed: false }
 }
 
 /// Returns `true` if `code` is one of the ten sensitive Win32 `InputScope` values.
@@ -1042,5 +1058,60 @@ mod tests {
                 hr as u32
             );
         }
+    }
+
+    #[test]
+    fn scope_verdict_distinguishes_fail_closed_from_private_only_for_hints_and_cjk_spacing() {
+        // FAIL_CLOSED MUST be distinct from PRIVATE_ONLY and fail closed on both hint popups and CjkSpacing.
+        assert_ne!(ScopeVerdict::FAIL_CLOSED, ScopeVerdict::PRIVATE_ONLY);
+        assert!(ScopeVerdict::FAIL_CLOSED.fail_closed);
+        assert!(!ScopeVerdict::FAIL_CLOSED.allow_learning);
+        assert!(!ScopeVerdict::FAIL_CLOSED.suppress_cand);
+        assert!(ScopeVerdict::FAIL_CLOSED.blocks_hint());
+        assert!(ScopeVerdict::FAIL_CLOSED.blocks_cjk_spacing());
+
+        // PRIVATE_ONLY blocks CjkSpacing (and learning/left-context) while allowing non-password hints/candidates.
+        assert!(!ScopeVerdict::PRIVATE_ONLY.fail_closed);
+        assert!(!ScopeVerdict::PRIVATE_ONLY.allow_learning);
+        assert!(!ScopeVerdict::PRIVATE_ONLY.suppress_cand);
+        assert!(ScopeVerdict::PRIVATE_ONLY.blocks_cjk_spacing());
+        assert!(!ScopeVerdict::PRIVATE_ONLY.blocks_hint());
+
+        // PASSWORD_OR_PIN blocks both CjkSpacing and hints (and candidate window).
+        assert!(!ScopeVerdict::PASSWORD_OR_PIN.fail_closed);
+        assert!(!ScopeVerdict::PASSWORD_OR_PIN.allow_learning);
+        assert!(ScopeVerdict::PASSWORD_OR_PIN.suppress_cand);
+        assert!(ScopeVerdict::PASSWORD_OR_PIN.blocks_cjk_spacing());
+        assert!(ScopeVerdict::PASSWORD_OR_PIN.blocks_hint());
+
+        // NORMAL allows both CjkSpacing and hints.
+        assert!(!ScopeVerdict::NORMAL.fail_closed);
+        assert!(ScopeVerdict::NORMAL.allow_learning);
+        assert!(!ScopeVerdict::NORMAL.suppress_cand);
+        assert!(!ScopeVerdict::NORMAL.blocks_cjk_spacing());
+        assert!(!ScopeVerdict::NORMAL.blocks_hint());
+
+        // Verified RichEditNonPassword (e.g. Win11 MSIX Notepad RichEditD2DPT) initial GetValue E_FAIL -> NORMAL;
+        // any other control (allow_e_fail == false) -> FAIL_CLOSED (blocks both hints and CjkSpacing).
+        let notepad_e_fail = classify_get_value_err(HRESULT_E_FAIL, true);
+        assert_eq!(notepad_e_fail, ScopeVerdict::NORMAL);
+        assert!(!notepad_e_fail.blocks_hint());
+        assert!(!notepad_e_fail.blocks_cjk_spacing());
+
+        let other_e_fail = classify_get_value_err(HRESULT_E_FAIL, false);
+        assert_eq!(other_e_fail, ScopeVerdict::FAIL_CLOSED);
+        assert!(other_e_fail.blocks_hint());
+        assert!(other_e_fail.blocks_cjk_spacing());
+
+        // Over-limit InputScope list and GetAppProperty E_FAIL also fail closed on hints and CjkSpacing.
+        let over_limit = classify_scopes(&vec![0i32; MAX_INPUT_SCOPES + 1]);
+        assert_eq!(over_limit, ScopeVerdict::FAIL_CLOSED);
+        assert!(over_limit.blocks_hint());
+        assert!(over_limit.blocks_cjk_spacing());
+
+        let app_prop_err = classify_get_app_property_err(HRESULT_E_FAIL);
+        assert_eq!(app_prop_err, ScopeVerdict::FAIL_CLOSED);
+        assert!(app_prop_err.blocks_hint());
+        assert!(app_prop_err.blocks_cjk_spacing());
     }
 }

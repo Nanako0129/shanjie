@@ -339,6 +339,16 @@ impl Drop for Link {
 #[cfg(windows)]
 thread_local! {
     static LINK: RefCell<Option<Link>> = const { RefCell::new(None) };
+    static LAST_CONFIG: RefCell<Option<ClientConfig>> = const { RefCell::new(None) };
+}
+
+#[cfg(windows)]
+fn cache_last_config(cfg: ClientConfig) {
+    let _ = LAST_CONFIG.try_with(|c| {
+        if let Ok(mut g) = c.try_borrow_mut() {
+            *g = Some(cfg);
+        }
+    });
 }
 
 #[cfg(windows)]
@@ -407,7 +417,9 @@ fn get_config_on(link: &mut Link) -> bool {
     };
     match link.answer_counted(seq, deadline) {
         Ok(ServerMsg::Config(cfg)) => {
-            link.config = if link.version_mismatch { sanitize_mismatched_config(cfg) } else { cfg };
+            let sanitized = if link.version_mismatch { sanitize_mismatched_config(cfg) } else { cfg };
+            link.config = sanitized;
+            cache_last_config(sanitized);
             link.last = Instant::now();
             true
         }
@@ -579,6 +591,37 @@ pub fn key(ctx: u64, k: Key, composing: bool, allow_learning: bool, left_context
     .unwrap_or(Reply::Pass)
 }
 
+/// Switches engine ASCII mode (`T_SET_ASCII`) for an open composition in `ctx` (WIN-W3 §1.2).
+/// Routes through `call_msg` so `version_mismatch` output sanitization and `EV_WAIT` apply.
+/// Never reconnects/retries on write failure because the host's composition state is gone if the pipe dropped.
+#[cfg(windows)]
+pub fn set_ascii(ctx: u64, on: bool) -> Reply {
+    if blocked() {
+        return Reply::Pass;
+    }
+    LINK.try_with(|cell| {
+        let Ok(mut slot) = cell.try_borrow_mut() else { return Reply::Pass };
+        let Some(link) = slot.as_mut() else { return Reply::Pass };
+        match call_msg(link, ClientMsg::SetAscii { ctx, on }) {
+            Ok((o, keep)) => {
+                if !keep {
+                    *slot = None;
+                }
+                Reply::Out(o)
+            }
+            Err(step) => {
+                *slot = None;
+                match step {
+                    Step::Write(e) | Step::Read(e) => failed(e),
+                    Step::Answer(m) => refused(&m),
+                }
+                Reply::Pass
+            }
+        }
+    })
+    .unwrap_or(Reply::Pass)
+}
+
 /// Refreshes this thread's cached `ClientConfig` from the host if already connected (WIN-W1 §1.2, W1-05).
 /// Called from `OnSetThreadFocus` and `OnSetFocus` when no composition is open. 40 ms timeout; never opens
 /// a new connection, never starts the host, and never trips the key circuit breaker.
@@ -711,6 +754,13 @@ pub fn config() -> Option<ClientConfig> {
     LINK.try_with(|cell| cell.try_borrow().ok().and_then(|slot| slot.as_ref().map(|l| l.config))).ok().flatten()
 }
 
+/// The live connection's `ClientConfig` if connected, else the most recent sanitized `ClientConfig` observed on this thread
+/// (preserves `cjk_spacing` / `shift_toggle` across 60 s idle pipe closes without waking the host).
+#[cfg(windows)]
+pub fn last_config() -> Option<ClientConfig> {
+    config().or_else(|| LAST_CONFIG.try_with(|c| c.try_borrow().ok().and_then(|g| *g)).ok().flatten())
+}
+
 /// A message without an answer (`Release`, `Reset`); a failed write closes the connection.
 #[cfg(windows)]
 fn tell(m: ClientMsg) {
@@ -804,6 +854,7 @@ fn handshake(link: &mut Link, pid: u32, tid: u32) -> bool {
             let (cfg, mismatch) = apply_welcome(build_hash, config);
             link.version_mismatch = mismatch;
             link.config = cfg;
+            cache_last_config(cfg);
             if mismatch {
                 emit_build_mismatch_diag();
             }

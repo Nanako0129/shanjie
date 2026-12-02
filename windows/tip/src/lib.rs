@@ -10,10 +10,12 @@
 
 pub mod appinfo;
 pub mod candlayout;
+pub mod cjk_spacing;
 pub mod keys;
 pub mod leftctx;
 pub mod poll;
 pub mod privacy_gate;
+pub mod shift_tap;
 
 #[cfg_attr(not(windows), allow(dead_code))]
 mod cand;
@@ -29,6 +31,8 @@ mod doc;
 mod guard;
 #[cfg(windows)]
 mod guids;
+#[cfg(windows)]
+mod modehint;
 #[cfg(windows)]
 mod pipeio;
 #[cfg_attr(not(windows), allow(dead_code))]

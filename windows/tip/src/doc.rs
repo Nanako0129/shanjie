@@ -1,15 +1,17 @@
 //! Everything that touches the TSF document (docs/spec/windows-tip.md §3.7): edit sessions, the composition range, the underline
 //! attribute, the selection. The functions take the edit cookie `ec` of a session that is already running.
+use crate::cjk_spacing::{self, LastCharKind};
 use crate::guard;
 use crate::leftctx;
 use crate::privacy_gate;
 use shanjie_win_proto::Out;
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::mem::ManuallyDrop;
 use std::ptr;
 use windows::Win32::UI::TextServices::{
     ITfComposition, ITfCompositionSink, ITfContext, ITfContextComposition, ITfEditSession, ITfEditSession_Impl, ITfInsertAtSelection, ITfRange, GUID_PROP_ATTRIBUTE,
-    INSERT_TEXT_AT_SELECTION_FLAGS, TF_AE_NONE, TF_ANCHOR_END, TF_ANCHOR_START, TF_CONTEXT_EDIT_CONTEXT_FLAGS, TF_DEFAULT_SELECTION, TF_ES_ASYNCDONTCARE, TF_ES_READWRITE, TF_ES_SYNC,
+    INSERT_TEXT_AT_SELECTION_FLAGS, TF_AE_NONE, TF_ANCHOR_END, TF_ANCHOR_START, TF_CONTEXT_EDIT_CONTEXT_FLAGS, TF_DEFAULT_SELECTION, TF_ES_ASYNCDONTCARE, TF_ES_READ, TF_ES_READWRITE, TF_ES_SYNC,
     TF_IAS_QUERYONLY, TF_SELECTION, TF_SELECTIONSTYLE,
 };
 use windows::Win32::System::Variant::VARIANT;
@@ -28,6 +30,8 @@ pub type CompSlot = RefCell<Option<Comp>>;
 pub const ASYNC_WRITE: TF_CONTEXT_EDIT_CONTEXT_FLAGS = TF_CONTEXT_EDIT_CONTEXT_FLAGS(TF_ES_ASYNCDONTCARE.0 | TF_ES_READWRITE.0);
 /// `OnKeyDown`: the host must grant the write lock now or refuse.
 pub const SYNC_WRITE: TF_CONTEXT_EDIT_CONTEXT_FLAGS = TF_CONTEXT_EDIT_CONTEXT_FLAGS(TF_ES_SYNC.0 | TF_ES_READWRITE.0);
+/// Read-only synchronous edit session (e.g. empty-composition cursor rectangle capture for `modehint`).
+pub const SYNC_READ: TF_CONTEXT_EDIT_CONTEXT_FLAGS = TF_CONTEXT_EDIT_CONTEXT_FLAGS(TF_ES_SYNC.0 | TF_ES_READ.0);
 
 type Job = Box<dyn FnOnce(u32) -> Result<()>>;
 
@@ -266,26 +270,92 @@ pub fn apply_snapshot(ec: u32, c: &Comp, atoms: Atoms, out: &Out) -> Result<()> 
     }
 }
 
+/// Checks whether the current selection or composition range blocks `CjkSpacing`
+/// (`PASSWORD_OR_PIN`, `PRIVATE_ONLY`, `ES_PASSWORD`, or `FAIL_CLOSED`) via the unified
+/// `privacy_gate::sample_context` (zero `GetText` calls).
+unsafe fn context_blocks_cjk_spacing(ec: u32, ctx: &ITfContext, comp_range: Option<&ITfRange>) -> bool {
+    // SAFETY: caller contract; `ec` is the running edit session cookie on `ctx`.
+    unsafe { privacy_gate::sample_context(ec, ctx, comp_range).blocks_cjk_spacing() }
+}
+
+/// Pure spacing helper for `insert_spaced_ascii`: when `blocked` (including `FAIL_CLOSED`,
+/// `PRIVATE_ONLY`, `PASSWORD_OR_PIN`, `ES_PASSWORD`), never injects a leading space and resets
+/// `*last_kind = LastCharKind::Unknown`.
+fn spaced_ascii_units(ch: char, blocked: bool, last_kind: &mut LastCharKind) -> ([u16; 2], usize) {
+    if blocked {
+        *last_kind = LastCharKind::Unknown;
+        ([ch as u16, 0], 1)
+    } else {
+        *last_kind = LastCharKind::Ascii;
+        ([u16::from(b' '), ch as u16], 2)
+    }
+}
+
+/// Pure spacing helper for `doc::apply`: when `!spacing_on || blocked` (including `FAIL_CLOSED`,
+/// `PRIVATE_ONLY`, `PASSWORD_OR_PIN`, `ES_PASSWORD`, or `GetRange()` failure), never injects
+/// spaces and always resets `*last_kind = LastCharKind::Unknown`.
+fn spaced_commit_or_reset<'a>(commit: &'a [u16], spacing_on: bool, blocked: bool, last_kind: &mut LastCharKind) -> Cow<'a, [u16]> {
+    if !spacing_on || blocked {
+        *last_kind = LastCharKind::Unknown;
+        Cow::Borrowed(commit)
+    } else {
+        let (spaced, next) = cjk_spacing::apply(*last_kind, commit);
+        *last_kind = next;
+        Cow::Owned(spaced)
+    }
+}
+
+/// Inserts `" " + ch` (or `ch` alone when privacy-blocked) at the selection for `CjkSpacing`
+/// when `ascii_mode && !composing` hits `LastCharKind::Han` with a strict `A-Za-z0-9` key.
+pub fn insert_spaced_ascii(ec: u32, ctx: &ITfContext, ch: char, last_kind: &mut LastCharKind) -> Result<()> {
+    // SAFETY: live interfaces inside synchronous write edit session `ec`.
+    let blocked = unsafe { context_blocks_cjk_spacing(ec, ctx, None) };
+    let (units, len) = spaced_ascii_units(ch, blocked, last_kind);
+    let slice = &units[..len];
+    // SAFETY: live `ctx` inside synchronous write edit session `ec`.
+    unsafe {
+        let ins: ITfInsertAtSelection = ctx.cast()?;
+        let range = ins.InsertTextAtSelection(ec, INSERT_TEXT_AT_SELECTION_FLAGS(0), slice)?;
+        caret_after(ec, ctx, &range)
+    }
+}
+
 /// `OnKeyDown` step 3 (docs/spec/windows-tip.md §3.7), in this order: `commit` replaces the composition range (or goes in at the selection) and ends the
-/// composition; `preedit` starts or continues one, with the underline + active-span highlight and the caret; nothing at all with a composition open empties the
-/// range first and then ends it. A composition that stays in `slot` when this fails is ended by the caller.
-pub fn apply(ec: u32, ctx: &ITfContext, slot: &CompSlot, sink: &ITfCompositionSink, atoms: Atoms, out: &Out) -> Result<()> {
+/// composition (applying `cjk_spacing::apply` when `spacing_on` and not blocked by `privacy_gate::ScopeVerdict::blocks_cjk_spacing`, with zero `GetText` calls); `preedit` starts or continues one,
+/// with the underline + active-span highlight and the caret; nothing at all with a composition open empties the range first and then ends it.
+/// A composition that stays in `slot` when this fails is ended by the caller.
+#[allow(clippy::too_many_arguments)]
+pub fn apply(ec: u32, ctx: &ITfContext, slot: &CompSlot, sink: &ITfCompositionSink, atoms: Atoms, out: &Out, spacing_on: bool, last_kind: &mut LastCharKind) -> Result<()> {
     if !out.commit.is_empty() {
         let open = slot.borrow_mut().take();
-        let text = &out.commit;
+        let text: Cow<'_, [u16]> = if spacing_on {
+            let blocked = match open.as_ref() {
+                // SAFETY: live composition interface inside edit session `ec`.
+                Some(c) => match unsafe { c.composition.GetRange() } {
+                    // SAFETY: live interfaces inside edit session `ec`.
+                    Ok(r) => unsafe { context_blocks_cjk_spacing(ec, &c.ctx, Some(&r)) },
+                    Err(_) => true, // Fail-closed when open composition range cannot be read.
+                },
+                // SAFETY: live interfaces inside edit session `ec`.
+                None => unsafe { context_blocks_cjk_spacing(ec, ctx, None) },
+            };
+            spaced_commit_or_reset(&out.commit, true, blocked, last_kind)
+        } else {
+            spaced_commit_or_reset(&out.commit, false, false, last_kind)
+        };
         match open {
             // SAFETY: live interfaces.
             Some(c) => ending(ec, &c, || unsafe {
                 let range = c.composition.GetRange()?;
                 clear_attr(ec, &c.ctx, &range);
-                range.SetText(ec, 0, text)?;
+                range.SetText(ec, 0, &text)?;
                 caret_after(ec, ctx, &range)?;
                 c.composition.EndComposition(ec)
             })?,
             // SAFETY: live interfaces.
             None => unsafe {
                 let ins: ITfInsertAtSelection = ctx.cast()?;
-                let range = ins.InsertTextAtSelection(ec, INSERT_TEXT_AT_SELECTION_FLAGS(0), text)?;
+                let range = ins.InsertTextAtSelection(ec, INSERT_TEXT_AT_SELECTION_FLAGS(0), &text)?;
                 caret_after(ec, ctx, &range)?;
             },
         }
@@ -372,5 +442,56 @@ mod tests {
         o.english_run_utf16_start = 1;
         o.english_run_utf16_len = 3;
         assert_eq!(highlight_span(&o), Some((1, 3)));
+    }
+
+    #[test]
+    fn cjk_spacing_gate_blocks_fail_closed_private_and_password_and_resets_last_kind() {
+        let commit: Vec<u16> = "GPT中文".encode_utf16().collect();
+
+        // FAIL_CLOSED, PRIVATE_ONLY, and PASSWORD_OR_PIN must NEVER inject spaces and MUST reset LastCharKind::Unknown.
+        for verdict in [
+            privacy_gate::ScopeVerdict::FAIL_CLOSED,
+            privacy_gate::ScopeVerdict::PRIVATE_ONLY,
+            privacy_gate::ScopeVerdict::PASSWORD_OR_PIN,
+        ] {
+            let blocked = verdict.blocks_cjk_spacing();
+            assert!(blocked, "{verdict:?} must block CjkSpacing");
+
+            let mut kind = LastCharKind::Han;
+            let out = spaced_commit_or_reset(&commit, true, blocked, &mut kind);
+            assert_eq!(out.as_ref(), commit.as_slice(), "{verdict:?} must not inject spaces on commit");
+            assert_eq!(kind, LastCharKind::Unknown, "{verdict:?} must reset last_kind on commit");
+
+            let mut ascii_kind = LastCharKind::Han;
+            let (units, len) = spaced_ascii_units('a', blocked, &mut ascii_kind);
+            assert_eq!(&units[..len], &[u16::from(b'a')], "{verdict:?} must not inject leading space on ASCII");
+            assert_eq!(ascii_kind, LastCharKind::Unknown, "{verdict:?} must reset last_kind on ASCII");
+        }
+
+        // Composition GetRange() failure (`blocked = true`) also suppresses spacing and resets to Unknown.
+        let mut err_kind = LastCharKind::Han;
+        let out_err = spaced_commit_or_reset(&commit, true, true, &mut err_kind);
+        assert_eq!(out_err.as_ref(), commit.as_slice());
+        assert_eq!(err_kind, LastCharKind::Unknown);
+
+        // NORMAL verdict allows spacing and updates LastCharKind.
+        let normal_blocked = privacy_gate::ScopeVerdict::NORMAL.blocks_cjk_spacing();
+        assert!(!normal_blocked);
+
+        let mut kind = LastCharKind::Han;
+        let spaced = spaced_commit_or_reset(&commit, true, normal_blocked, &mut kind);
+        assert_eq!(String::from_utf16_lossy(&spaced), " GPT 中文");
+        assert_eq!(kind, LastCharKind::Han);
+
+        let mut ascii_kind = LastCharKind::Han;
+        let (units, len) = spaced_ascii_units('a', normal_blocked, &mut ascii_kind);
+        assert_eq!(&units[..len], &[u16::from(b' '), u16::from(b'a')]);
+        assert_eq!(ascii_kind, LastCharKind::Ascii);
+
+        // spacing_on == false suppresses spacing and resets LastCharKind even on NORMAL.
+        let mut off_kind = LastCharKind::Han;
+        let out_off = spaced_commit_or_reset(&commit, false, normal_blocked, &mut off_kind);
+        assert_eq!(out_off.as_ref(), commit.as_slice());
+        assert_eq!(off_kind, LastCharKind::Unknown);
     }
 }
