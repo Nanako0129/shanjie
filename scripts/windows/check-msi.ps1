@@ -399,6 +399,14 @@ foreach ($rel in 'shanjie_tip.dll', 'shanjie-host.exe', 'shanjie-settings.exe', 
     $imports = Invoke-Dumpbin '/imports' $files[$rel]
     if ($imports -match '(?i)delay load') { Fail 'Binaries' "$rel has delay-loaded imports" }
     Check-NetworkDlls 'Binaries' $rel $deps $imports ($rel -ceq 'shanjie-settings.exe')
+    if ($rel -cin @('shanjie_tip.dll', 'shanjie-host.exe')) {
+        if ($deps -match '(?i)\bcomctl32\.dll\b' -or $imports -match '(?i)\bcomctl32\.dll\b') {
+            Fail 'Binaries' "$rel imports forbidden UI DLL comctl32.dll"
+        }
+        if ($imports -match '(?i)\bShellExecute(?:Ex)?[AW]\b') {
+            Fail 'Binaries' "$rel imports forbidden ShellExecute* symbol"
+        }
+    }
     if ($rel -ceq 'shanjie-maintain.exe') {
         $mDlls = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
         foreach ($line in @($deps) + @($imports)) {

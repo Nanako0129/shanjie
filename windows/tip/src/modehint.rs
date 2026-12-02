@@ -289,6 +289,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             WM_SETTINGCHANGE => {
                 if is_immersive_color_set(lparam) {
                     LIGHT_THEME.store(-1, Ordering::Relaxed);
+                    crate::langbar::notify_theme_changed_on_thread();
                 }
                 // SAFETY: default procedure.
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }

@@ -892,6 +892,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             WM_SETTINGCHANGE => {
                 if is_immersive_color_set(lparam) {
                     LIGHT_THEME.store(-1, Ordering::Relaxed);
+                    crate::langbar::notify_theme_changed_on_thread();
                 }
                 // SAFETY: as above.
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
@@ -2078,6 +2079,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn frame_cap_enforces_8192_px_limit() {
+        let _gdi = crate::GDI_TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         assert!(Frame::new(0, 10).is_none());
         assert!(Frame::new(10, 0).is_none());
         assert!(Frame::new(-1, 10).is_none());
@@ -2092,6 +2094,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn wnd_proc_security_invariants_click_pairing_and_wheel_cap() {
+        let _gdi = crate::GDI_TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         let log: Rc<RefCell<Vec<CandAction>>> = Rc::new(RefCell::new(Vec::new()));
         let log_cb = log.clone();
         let cb: ActionCb = Rc::new(move |act| log_cb.borrow_mut().push(act));

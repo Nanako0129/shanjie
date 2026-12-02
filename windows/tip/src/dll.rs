@@ -135,6 +135,7 @@ pub extern "system" fn DllCanUnloadNow() -> HRESULT {
                 && !crate::client::attempted()
                 && !crate::cand::attempted()
                 && !crate::modehint::attempted()
+                && !crate::langbar::attempted()
             {
                 S_OK
             } else {
