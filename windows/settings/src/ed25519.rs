@@ -736,6 +736,46 @@ pub fn verify(pk: &[u8; 32], msg: &[u8], sig: &[u8; 64]) -> bool {
     check.compress() == r_bytes
 }
 
+/// Test-only RFC 8032 §5.1.5–§5.1.6 key derivation and signing from a fixed 32-byte seed, so manifest tests sign their
+/// own mutated bodies with a throwaway key (W9-ED-06: no signing code outside `#[cfg(test)]`).
+#[cfg(test)]
+pub(crate) fn test_sign(seed: &[u8; 32], msg: &[u8]) -> ([u8; 32], [u8; 64]) {
+    // x * y mod L via schoolbook 32x32-byte product (fits 64 bytes) and the exact 512-bit reduction.
+    let mul_add_mod_l = |x: &[u8; 32], y: &[u8; 32], z: &[u8; 32]| -> [u8; 32] {
+        let mut acc = [0u8; 64];
+        for i in 0..32 {
+            let mut carry = 0u32;
+            for j in 0..32 {
+                let cur = u32::from(acc[i + j]) + u32::from(x[i]) * u32::from(y[j]) + carry;
+                acc[i + j] = (cur & 0xFF) as u8;
+                carry = cur >> 8;
+            }
+            acc[i + 32] = carry as u8;
+        }
+        let mut carry = 0u16;
+        for (i, a) in acc.iter_mut().enumerate() {
+            let s = u16::from(*a) + u16::from(if i < 32 { z[i] } else { 0 }) + carry;
+            *a = (s & 0xFF) as u8;
+            carry = s >> 8;
+        }
+        reduce_512_mod_l(&acc)
+    };
+    let h = sha512_3(seed, &[], &[]);
+    let mut a: [u8; 32] = h[..32].try_into().unwrap();
+    a[0] &= 248;
+    a[31] &= 127;
+    a[31] |= 64;
+    let pk = ExtPoint::BASE.scalar_mul(&a).compress();
+    let r = reduce_512_mod_l(&sha512_3(&h[32..], msg, &[]));
+    let r_bytes = ExtPoint::BASE.scalar_mul(&r).compress();
+    let k = reduce_512_mod_l(&sha512_3(&r_bytes, &pk, msg));
+    let s = mul_add_mod_l(&k, &a, &r);
+    let mut sig = [0u8; 64];
+    sig[..32].copy_from_slice(&r_bytes);
+    sig[32..].copy_from_slice(&s);
+    (pk, sig)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -798,6 +838,30 @@ mod tests {
                 h.update(chunk);
             }
             assert_eq!(h.finalize(), unhex64(want_hex), "streaming sha512 mismatch at len={len}");
+        }
+    }
+
+    #[test]
+    fn test_sign_reproduces_rfc_8032_section_7_1_vectors() {
+        // The test-only signer must match RFC 8032 byte for byte before manifest tests rely on it.
+        let cases = [
+            (
+                "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+                "",
+                "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+                "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b",
+            ),
+            (
+                "c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7",
+                "af82",
+                "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025",
+                "6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a",
+            ),
+        ];
+        for (seed, msg, pk, sig) in cases {
+            let (got_pk, got_sig) = test_sign(&unhex32(seed), &unhex(msg));
+            assert_eq!(got_pk, unhex32(pk));
+            assert_eq!(got_sig, unhex64(sig));
         }
     }
 
