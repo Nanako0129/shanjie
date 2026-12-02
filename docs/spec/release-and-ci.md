@@ -182,7 +182,7 @@
   9. 帶 `timing` 的建置，確認 DLL 與 exe 有 `SjMarkTiming` 標記（所以 A 裡沒有它才有意義），並依架構執行 `update-test`（`SjMarkUpdateTest`）正負向檢查；
   10. 於 `x64` 分片執行 `windows-setup` 步驟：驗證 `shanjie-setup` fail-closed `build.rs`、建置並以 `scripts/windows/check-setup.ps1` 核對 `bopomola-setup-0.0.<run_number>-x64.exe`、跑 `shanjie-setup --features release-ids` 測試、跑 5 項 `check-setup.ps1` 負向變造測試，並寫出 `.exe.sha256`；
   11. 印出 A 的 SHA-256 並寫成檔；依架構上傳 artifact `windows-msi-x64`（三份 MSI、`bopomola-setup-0.0.<run_number>-x64.exe` 與各自 SHA-256，保留 7 天）／`windows-msi-arm64`（三份 MSI 與 A 的 SHA-256，保留 7 天；T、C 的檔名帶 `test`）與 `windows-msi-check-x64`／`windows-msi-check-arm64`。
-- 核對的內容、MSI 的規格與每個步驟的理由見 `docs/spec/windows-tip.md` §6.9。MSI 不放上 GitHub Release；發佈不在 `ci.yml`。
+- 核對的內容、MSI 的規格與每個步驟的理由見 `docs/spec/windows-tip.md` §6.9。`ci.yml` 的 `windows-msi` 產物（`bopomola-0.0.<run>-<arch>.msi`、`bopomola-setup-0.0.<run>-x64.exe`）僅留作 CI artifact，絕不上傳至 GitHub Release；正式發佈不在 `ci.yml`，而是由 `release.yml` 於 `v*` tag 時將 x64 未簽章安裝檔（`bopomola-windows-x64-<版本>.msi`、`bopomola-windows-x64-<版本>-setup.exe` 與各自 `.sha256`）附加至 GitHub Release（ARM64 實機驗證前僅留於 CI artifact）。
 
 ## 4. 取捨與已知限制
 
@@ -205,13 +205,13 @@
 ### 5.1 觸發與 job
 
 - `push` 一個 `v*` tag：關卡、建置、簽章、發佈。
-- `workflow_dispatch`（只能在 `main` 上）：乾跑，做關卡、建置、簽章與驗證，不簽 feed、不發佈；兩個簽好的 zip 留成一天的 artifact `signed`，給虛擬機與實機驗收。
+- `workflow_dispatch`（只能在 `main` 上）：乾跑（版本 `0.0.0`），做關卡、macOS 建置／簽章與驗證、以及 `build-windows`（建置並以 `check-msi.ps1`／`check-setup.ps1` 核對 x64 安裝檔），不簽 feed、不發佈；macOS 兩個簽好的 zip 留成一天的 artifact `signed`，Windows x64 未簽章安裝檔與 `.sha256` 留成一天的 artifact `windows-release`，給虛擬機與實機驗收。
 - 其他事件與 ref 一律拒絕（`gate`、`sign`、`publish` 各自再檢查一次）。
 - 頂層 `permissions: {}`，每個 job 自己寫權限。簽章材料與 tap 金鑰只存在 `release` Environment 的 secret，不放 repo secret；`sign` 與 `publish` 進這個 Environment，且各自只引用自己需要的 secret。
 - `gate`（ubuntu-latest，120 分）：§5.2、§5.3。
 - `build`（xcode-27，30 分，沒有 secret）：用同一個 `rust-toolchain` 1.97.1；自己下載與核對七個模型資產（`release.yml` 內的一份，雜湊檔與 `scripts/fetch-models.sh` 相同）；`scripts/build-app.sh`（`SHANJIE_RELEASE_BUILD=1`、正式 bundle ID）與 `scripts/build-installer.sh build`，產物以 tar 傳給 `sign`（tar 保留模式與符號連結，upload-artifact 不保留）。
 - `sign`、`publish`：見 `docs/spec/install-and-update.md`；本份只涵蓋發版說明與 Release 的建立（§5.4–§5.6）。
-- Windows SignPath Foundation 六階段隔離簽章管線（`build-windows` → `sign-windows-binaries` → `pack-windows-msi` → `sign-windows-msi` → `build-windows-setup` → `sign-windows-setup`）：`sign-windows-*` 進入 `release` Environment、零 `actions/checkout`、零 repo 腳本、不進 `publish.needs`（不阻擋 macOS 發佈）；細節見 `docs/spec/windows-tip.md` §7、§8。
+- Windows 發版建置與停用中的 SignPath Foundation 六階段隔離簽章管線：`build-windows`（windows-2025，60 分，無 secret、不進 `release` Environment）建置並以 `check-msi.ps1`／`check-setup.ps1` 核對未簽章 x64 安裝檔（`bopomola-windows-x64-<版本>.msi`、`bopomola-windows-x64-<版本>-setup.exe` 與純 ASCII LF-only `.sha256`，共 4 檔；`workflow_dispatch` 乾跑以版本 `0.0.0` 執行並僅留存 artifact），上傳為 `windows-release` 交給 `publish`（`needs: [build, sign, build-windows]`）獨立驗證後與 macOS 壓縮檔原子性一併附加至 GitHub Release（ARM64 實機驗證前僅留於 CI artifact），同時保留 5 支 PE（`windows-unsigned-binaries`）與 8 項 outputs。停用中的 SignPath 下游五個 job（`sign-windows-binaries` → `pack-windows-msi` → `sign-windows-msi` → `build-windows-setup` → `sign-windows-setup`）不進 `publish.needs`（不阻擋發佈），其中 `sign-windows-*` 進入 `release` Environment、零 `actions/checkout`、零 repo 腳本；細節見 `docs/spec/windows-tip.md` §7、§8。
 
 ### 5.2 關卡：發版說明必須在 repo 裡
 
@@ -241,9 +241,9 @@
 ### 5.5 `publish`：建立 Release 與 Latest
 
 - `publish` 的 checkout 取 `scripts`、`packaging`、`docs/releases`。
-- 先核對兩個 zip（輸入法與安裝程式）的 `.sha256`。
-- Release 已存在（重跑這個 job）：兩個 zip 都必須已是附件，且兩個 `.sha256` 與本次的逐位元組相同，否則失敗（cask 不能指向不同的 zip）；通過就不重建，並比對 Release 本文與說明檔，不同時印 `::warning::`，不失敗。
-- Release 不存在：`gh release create $GITHUB_REF_NAME <兩個 zip 與兩個 .sha256> --title "善解 $VERSION" --notes-file "$GITHUB_WORKSPACE/docs/releases/$GITHUB_REF_NAME.md" --latest=<true|false>`。
+- 先核對兩個 macOS zip（輸入法與安裝程式）的 `.sha256`，並於獨立目錄（`$RUNNER_TEMP/windows-release`）驗證 `build-windows` 的 `WIN_VERSION == VERSION`、恰好 4 個一般非符號連結檔（`bopomola-windows-x64-<版本>.msi`、`bopomola-windows-x64-<版本>-setup.exe` 與各自純 ASCII LF-only `.sha256`）、`shasum -a 256 -c` 與零檔名衝突後再複製進暫存區。
+- Release 已存在（重跑這個 job）：4 個安裝檔（兩個 macOS zip、兩個 Windows x64 安裝檔）與各自 `.sha256` 都必須已是附件且每個 `.sha256` 與本次的逐位元組相同，否則失敗（cask 與發版雜湊不得分歧）；通過就不重建，並比對 Release 本文與說明檔，不同時印 `::warning::`，不失敗。
+- Release 不存在：`gh release create $GITHUB_REF_NAME <兩個 macOS zip、兩個 Windows x64 安裝檔與各自 .sha256，共 8 檔> --title "善解 $VERSION" --notes-file "$GITHUB_WORKSPACE/docs/releases/$GITHUB_REF_NAME.md" --latest=<true|false>`。
 - **Latest**：只有版本號最大的 `v*` Release 標成 Latest。取 `gh release list --limit 200` 的 tag 加上本次的 tag，只留 `v` 開頭，`sort -V | tail -n 1`，等於本次 tag 才 `--latest=true`，否則 `--latest=false`；替舊版本線補發的修正版不搶 Latest。tag 是單純的 `X.Y.Z`，沒有預發版。清單用單純賦值取得，讓列舉失敗時 `errexit` 讓步驟失敗（放在管線的命令替換裡不會，tag 就會被預設標成 Latest）。
 - 版本字串必須符合 `^[0-9]+\.[0-9]+\.[0-9]+$`，否則 `build` 失敗；乾跑的版本是 `0.0.0`。
 
