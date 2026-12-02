@@ -1,0 +1,17 @@
+[package]
+name = "shanjie-setup"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# WIN-W11 Stage 5 custom Win32 installer (`shanjie-setup.exe`, published as `bopomola-setup-<ver>-x64.exe`).
+# Embeds the signed MSI into RT_RCDATA ID 101 with compile-time EMBEDDED_MSI_SHA256 verification.
+
+[features]
+release-ids = ["shanjie-setup-ui/release-ids"]
+# Opt-in non-shipping Variant-T rollback test feature: appends WIXFAILWHENDEFERRED=1 and exports SjMarkTestFail.
+# Fatally rejected by check-setup.ps1, check-msi.ps1, and release.yml.
+test-fail = []
+
+[dependencies]
+shanjie-setup-ui = { path = "../setup-ui" }

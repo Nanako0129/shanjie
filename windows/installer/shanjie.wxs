@@ -8,13 +8,13 @@
                    scheduled before DeleteSettings.
        Version  MAJOR.MINOR.PATCH, from SHANJIE_VERSION.
        Repo     the repository root (data files and licences).
-       Bin      the folder of shanjie_tip.dll, shanjie-host.exe, shanjie-settings.exe and installer-ca.dll (release identity, signed there when signing exists).
+       Bin      the folder of shanjie_tip.dll, shanjie-host.exe, shanjie-settings.exe, shanjie-maintain.exe and installer-ca.dll (release identity, signed there when signing exists).
        Gen      the folder of the file build-msi.ps1 writes: CC-BY-SA-4.0-attribution.txt. -->
 <?if $(var.Variant) != "A" AND $(var.Variant) != "T" ?>
 <?error Variant must be A or T ?>
 <?endif ?>
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
-  <Product Id="*" Name="善解" Language="1028" Codepage="950" Version="$(var.Version)" Manufacturer="善解" UpgradeCode="FB841E3C-8E3D-4303-8BC3-80CF831BF022">
+  <Product Id="*" Name="善解輸入法" Language="1028" Codepage="950" Version="$(var.Version)" Manufacturer="善解" UpgradeCode="FB841E3C-8E3D-4303-8BC3-80CF831BF022">
     <Package InstallerVersion="500" Compressed="yes" InstallScope="perMachine" Languages="1028" SummaryCodepage="950" />
     <MajorUpgrade Schedule="afterInstallInitialize" AllowSameVersionUpgrades="yes" DowngradeErrorMessage="這台電腦已經裝了較新版本的善解。" />
     <MediaTemplate EmbedCab="yes" />
@@ -33,6 +33,8 @@
     <!-- Files in use: no Restart Manager, no files-in-use dialog, no reboot (the files in use are moved to C:\Config.Msi and deleted at the next restart). -->
     <Property Id="MSIRESTARTMANAGERCONTROL" Value="Disable" />
     <Property Id="REBOOT" Value="ReallySuppress" />
+    <!-- Hide the MSI's own Add/Remove Programs entry; CArp below registers shanjie-maintain.exe transactionally (WIN-W11 S4). -->
+    <Property Id="ARPSYSTEMCOMPONENT" Value="1" />
     <!-- The exit page's sentence. check-msi.ps1 checks that WiX's OptionalText control of ExitDialog shows it only when NOT Installed. -->
     <Property Id="WIXUI_EXITDIALOGOPTIONALTEXT" Value="善解已經裝好。已經開著的 App 切一次輸入法就能用。" />
 
@@ -58,6 +60,7 @@
       <Component Id="CTipDll" Directory="InstallDir" Guid="*"><File Id="FTipDll" Source="$(var.Bin)\shanjie_tip.dll" KeyPath="yes" /></Component>
       <Component Id="CHost" Directory="InstallDir" Guid="*"><File Id="FHost" Source="$(var.Bin)\shanjie-host.exe" KeyPath="yes" /></Component>
       <Component Id="CSettings" Directory="InstallDir" Guid="*"><File Id="FSettings" Source="$(var.Bin)\shanjie-settings.exe" KeyPath="yes"><Shortcut Id="StartMenuSettings" Directory="ProgramMenuFolder" Name="善解輸入法設定" WorkingDirectory="InstallDir" Advertise="no" /></File></Component>
+      <Component Id="CMaintain" Directory="InstallDir" Guid="*"><File Id="FMaintain" Source="$(var.Bin)\shanjie-maintain.exe" KeyPath="yes" /></Component>
       <Component Id="CLicense" Directory="InstallDir" Guid="*"><File Id="FLicense" Source="$(var.Repo)\LICENSE" KeyPath="yes" /></Component>
       <Component Id="CModelsTsv" Directory="DataDir" Guid="*"><File Id="FModelsTsv" Source="$(var.Repo)\data\models.tsv" KeyPath="yes" /></Component>
 
@@ -110,6 +113,20 @@
       <!-- Logon start of the resident host (Explorer starts it as the user, Medium); given the logon argument it ends at once unless 善解 is enabled for that user. -->
       <Component Id="CRun" Directory="InstallDir" Guid="*">
         <RegistryValue Root="HKLM" Key="Software\Microsoft\Windows\CurrentVersion\Run" Name="Shanjie" Type="string" Value="&quot;[InstallDir]shanjie-host.exe&quot; --resident --logon" KeyPath="yes" />
+      </Component>
+
+      <!-- 64-bit Add/Remove Programs registration owned transactionally by MSI (WIN-W11 S4, ARP Way 1). -->
+      <Component Id="CArp" Directory="InstallDir" Guid="*" Win64="yes">
+        <RegistryKey Root="HKLM" Key="SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Shanjie">
+          <RegistryValue Name="DisplayName" Type="string" Value="善解輸入法" KeyPath="yes" />
+          <RegistryValue Name="DisplayVersion" Type="string" Value="$(var.Version)" />
+          <RegistryValue Name="Publisher" Type="string" Value="善解" />
+          <RegistryValue Name="UninstallString" Type="string" Value="&quot;[InstallDir]shanjie-maintain.exe&quot; --uninstall" />
+          <RegistryValue Name="ModifyPath" Type="string" Value="&quot;[InstallDir]shanjie-maintain.exe&quot; --modify" />
+          <RegistryValue Name="QuietUninstallString" Type="string" Value="&quot;[InstallDir]shanjie-maintain.exe&quot; --uninstall --quiet" />
+          <RegistryValue Name="NoRepair" Type="integer" Value="0" />
+          <RegistryValue Name="NoModify" Type="integer" Value="0" />
+        </RegistryKey>
       </Component>
     </Feature>
 
