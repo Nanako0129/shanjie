@@ -5,7 +5,7 @@ Checks a built installer against the installer contract: decompiles it with WiX'
 reads, one line per finding, and exits 1 when anything differs. Every failure line starts with "FAIL [<area>]" so a broken copy can be
 matched to the place it was broken (ci.yml's windows-msi job builds fifteen broken copies and the test package T and expects each to fail).
 
-  check-msi.ps1 -Msi <file.msi> [-Work <dir>]
+  check-msi.ps1 -Msi <file.msi> [-Arch x64|arm64] [-Work <dir>]
 
 The expected tables below are the ones of windows/installer/shanjie.wxs: change both together. Runs in PowerShell 7 on Windows with WiX 3
 under %WIX% and Visual Studio's dumpbin.
@@ -13,6 +13,7 @@ under %WIX% and Visual Studio's dumpbin.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Msi,
+    [ValidateSet('x64', 'arm64')][string]$Arch = 'x64',
     [string]$Work
 )
 Set-StrictMode -Version Latest
@@ -102,7 +103,34 @@ if ($pkgNodes.Count -ne 1) {
     if (-not $plat) { $plat = Attr $pkg 'Platform' }
     $pkgScope = Attr $pkg 'InstallScope'
     $pkgPriv = Attr $pkg 'InstallPrivileges'
-    if ($plat -cne 'x64') { Fail 'Package' "Platforms/Platform is '$plat', expected 'x64'" }
+    # WiX 3.14 dark.exe omits Platforms/Platform on ARM64 MSIs, so read the authoritative Summary Information Stream PID_TEMPLATE (Property 7) via COM.
+    $installer = $null
+    $db = $null
+    $summary = $null
+    $tpl = ''
+    try {
+        $installer = New-Object -ComObject WindowsInstaller.Installer
+        $db = $installer.GetType().InvokeMember('OpenDatabase', [Reflection.BindingFlags]::InvokeMethod, $null, $installer, [object[]]@([string]$Msi, [int]0))
+        $summary = $db.GetType().InvokeMember('SummaryInformation', [Reflection.BindingFlags]::GetProperty, $null, $db, [object[]]@([int]0))
+        $tplRaw = $summary.GetType().InvokeMember('Property', [Reflection.BindingFlags]::GetProperty, $null, $summary, [object[]]@([int]7))
+        if ($null -ne $tplRaw) { $tpl = [string]$tplRaw }
+    } finally {
+        if ($null -ne $summary -and [Runtime.InteropServices.Marshal]::IsComObject($summary)) { $null = [Runtime.InteropServices.Marshal]::FinalReleaseComObject($summary) }
+        if ($null -ne $db -and [Runtime.InteropServices.Marshal]::IsComObject($db)) { $null = [Runtime.InteropServices.Marshal]::FinalReleaseComObject($db) }
+        if ($null -ne $installer -and [Runtime.InteropServices.Marshal]::IsComObject($installer)) { $null = [Runtime.InteropServices.Marshal]::FinalReleaseComObject($installer) }
+    }
+    Write-Host "  PID_TEMPLATE=$tpl"
+    $tplParts = @($tpl -split ';', 2)
+    $tplPlat = $tplParts[0].Trim()
+    $tplLang = if ($tplParts.Count -ge 2) { $tplParts[1].Trim() } else { '' }
+    $expectedTplPlat = if ($Arch -eq 'arm64') { 'Arm64' } else { 'x64' }
+    if ($tplPlat -ine $expectedTplPlat) {
+        Fail 'Arch' "MSI SummaryInformation PID_TEMPLATE platform is '$tplPlat' (raw '$tpl'), expected '$Arch'"
+    }
+    if ($tplLang -cne '1028') {
+        Fail 'Package' "MSI SummaryInformation PID_TEMPLATE language is '$tplLang' (raw '$tpl'), expected '1028'"
+    }
+    if ($plat -and $plat -cne $Arch) { Fail 'Arch' "Package Platforms/Platform is '$plat', expected '$Arch'" }
     if ($null -ne $pkgScope -and $pkgScope -cne 'perMachine') { Fail 'Package' "InstallScope is '$pkgScope', expected absent or 'perMachine'" }
     # WiX 3.14 dark.exe omits InstallPrivileges when WordCount bit 3 is 0 (default elevated) and emits InstallPrivileges="limited" when bit 3 is 1.
     if ($null -ne $pkgPriv -and $pkgPriv -cne 'elevated') { Fail 'Package' "InstallPrivileges is '$pkgPriv', expected absent or 'elevated'" }
@@ -331,9 +359,31 @@ function Check-PeVersionInfo([string]$Area, [string]$Label, [string]$Path, [stri
     if ($numProd -cne $WantVersion) { Fail $Area "$Label numeric ProductVersion is '$numProd', expected '$WantVersion'" }
 }
 
+$expectedMachine = if ($Arch -eq 'arm64') { 'AA64' } else { '8664' }
+function Check-PeMachine([string]$Label, [string[]]$Headers) {
+    $m = @($Headers | Where-Object { $_ -match '^\s*([0-9A-Fa-f]+)\s+machine\b' })
+    if ($m.Count -ne 1) {
+        Fail 'Arch' "$Label`: could not read PE machine header"
+        return
+    }
+    $null = $m[0] -match '^\s*([0-9A-Fa-f]+)\s+machine\b'
+    $machine = $Matches[1].ToUpperInvariant()
+    Write-Host "  $Label`: machine=$machine (expected $expectedMachine)"
+    if ($machine -cne $expectedMachine) {
+        Fail 'Arch' "$Label`: PE machine is '$machine', expected '$expectedMachine'"
+    }
+}
+
 Section 'shanjie_tip.dll, shanjie-host.exe and shanjie-settings.exe'
 foreach ($rel in 'shanjie_tip.dll', 'shanjie-host.exe', 'shanjie-settings.exe') {
     if (-not $files.ContainsKey($rel)) { continue }
+    $headers = Invoke-Dumpbin '/headers' $files[$rel]
+    Check-PeMachine $rel $headers
+    if ($rel -cne 'shanjie_tip.dll') {
+        $sub = @($headers -match 'subsystem \(')
+        Write-Host "  $rel`: $($sub -join '; ')"
+        if (-not ($headers -match 'subsystem \(Windows GUI\)')) { Fail 'Binaries' "$rel is not a windows-subsystem program" }
+    }
     $deps = Invoke-Dumpbin '/dependents' $files[$rel]
     $deps | ForEach-Object { Write-Host "  $_" }
     if (-not ($deps -match '(?i)^\s+kernel32\.dll$')) { Fail 'Binaries' "$rel`: no import list read" }
@@ -347,13 +397,6 @@ foreach ($rel in 'shanjie_tip.dll', 'shanjie-host.exe', 'shanjie-settings.exe') 
     if ($exports -match '\sSjMarkTiming$') { Fail 'Binaries' "$rel exports SjMarkTiming (a timing build)" }
     if ($exports -match '\sSjMarkUpdateTest$') { Fail 'Binaries' "$rel exports SjMarkUpdateTest (an update-test build)" }
     Check-PeVersionInfo 'Binaries' $rel $files[$rel] $msiProductName $msiVersion
-}
-foreach ($rel in 'shanjie-host.exe', 'shanjie-settings.exe') {
-    if (-not $files.ContainsKey($rel)) { continue }
-    $headers = Invoke-Dumpbin '/headers' $files[$rel]
-    $sub = @($headers -match 'subsystem \(')
-    Write-Host "  $rel`: $($sub -join '; ')"
-    if (-not ($headers -match 'subsystem \(Windows GUI\)')) { Fail 'Binaries' "$rel is not a windows-subsystem program" }
 }
 # shanjie-settings.exe embedded RT_MANIFEST ID 1 (W1-06): read via LoadLibraryExW(LOAD_LIBRARY_AS_DATAFILE) + FindResourceW.
 if ($files.ContainsKey('shanjie-settings.exe')) {
@@ -442,6 +485,8 @@ foreach ($b in Nodes '//w:Binary') {
 }
 if (-not $caPath) { Fail 'Binary' 'no InstallerCa' }
 else {
+    $caHeaders = Invoke-Dumpbin '/headers' $caPath
+    Check-PeMachine 'Binary/InstallerCa' $caHeaders
     $deps = Invoke-Dumpbin '/dependents' $caPath
     $deps | ForEach-Object { Write-Host "  $_" }
     $dlls = @($deps | Where-Object { $_ -match '(?i)^\s+\S+\.dll$' } | ForEach-Object { $_.Trim().ToLowerInvariant() })

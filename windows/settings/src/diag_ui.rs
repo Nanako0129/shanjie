@@ -24,7 +24,6 @@ use std::rc::Rc;
 use std::sync::Once;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, GlobalFree, HANDLE, HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontW, DeleteObject, DrawTextW, EndPaint, FillRect, GetDC, GetSysColor, GetSysColorBrush, InvalidateRect, ReleaseDC, SelectObject, SetBkMode, SetTextColor,
     CLIP_DEFAULT_PRECIS, COLOR_3DFACE, COLOR_WINDOW, COLOR_WINDOWTEXT, DEFAULT_CHARSET, DEFAULT_QUALITY, DT_CALCRECT, DT_LEFT, DT_NOPREFIX, DT_WORDBREAK, FIXED_PITCH, HFONT, HGDIOBJ,
@@ -493,8 +492,7 @@ fn create_preview_windows(owner: Option<HWND>, hinst: HINSTANCE, ui_font: HFONT,
             None,
         )
         .ok()?;
-        let dark_val: i32 = i32::from(dark);
-        let _ = DwmSetWindowAttribute(dlg, DWMWA_USE_IMMERSIVE_DARK_MODE, (&dark_val as *const i32).cast::<c_void>(), std::mem::size_of::<i32>() as u32);
+        crate::ui::set_immersive_dark_mode(dlg, dark);
 
         let canvas = CreateWindowExW(
             Default::default(),

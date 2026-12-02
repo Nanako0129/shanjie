@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- The Windows installer of 善解 (WiX 3.14): a per-machine x64 MSI, Traditional Chinese only. Built by scripts/windows/build-msi.ps1,
+<!-- The Windows installer of 善解 (WiX 3.14): a per-machine 64-bit (x64 or arm64) MSI, Traditional Chinese only. Built by scripts/windows/build-msi.ps1,
      checked by scripts/windows/check-msi.ps1 (which holds the expected tables: change both together).
 
      Preprocessor variables (build-msi.ps1 passes all of them):
@@ -15,7 +15,7 @@
 <?endif ?>
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
   <Product Id="*" Name="善解" Language="1028" Codepage="950" Version="$(var.Version)" Manufacturer="善解" UpgradeCode="FB841E3C-8E3D-4303-8BC3-80CF831BF022">
-    <Package InstallerVersion="500" Compressed="yes" InstallScope="perMachine" Platform="x64" Languages="1028" SummaryCodepage="950" />
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perMachine" Languages="1028" SummaryCodepage="950" />
     <MajorUpgrade Schedule="afterInstallInitialize" AllowSameVersionUpgrades="yes" DowngradeErrorMessage="這台電腦已經裝了較新版本的善解。" />
     <MediaTemplate EmbedCab="yes" />
 
