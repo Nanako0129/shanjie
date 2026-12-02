@@ -489,8 +489,9 @@ fn window_keys_match_the_core() {
     }
 }
 
-/// docs/spec/windows-tip.md §3.6, WIN-W7 §1.2 / §3.1: `may_eat(&cfg, composing, window, key)` against the real core across the full matrix
-/// `(scheme ∈ {0, 1}) × (layout ∈ {0, 1}) × (punct_layout ∈ {0, 1}) × (half_punct_mask ∈ {0, 0x006099FF, 0x07FFFFFF}) × all VKs × all modifiers`.
+/// docs/spec/windows-tip.md §3.6, WIN-W3, WIN-W7 §1.2 / §3.1: `may_eat(&cfg, composing, window, key)` against the real core across:
+/// 1) the W7 matrix `(scheme ∈ {0, 1}) × (layout ∈ {0, 1}) × (punct_layout ∈ {0, 1}) × (half_punct_mask ∈ {0, 0x006099FF, 0x07FFFFFF})`, and
+/// 2) the W3 matrix `(scheme ∈ {0, 1}) × (layout ∈ {0, 1}) × (english ∈ {false, true}) × (abbreviation ∈ {false, true})`.
 /// With an empty composition both ways: 0 misses and 0 false eats (explicitly verifying ETen S0 `5`/`6` -> `false`).
 /// With an unfinished syllable, a composition or a window open: 0 misses.
 #[test]
@@ -498,6 +499,7 @@ fn may_eat_matches_the_core_in_both_schemes() {
     use crate::keys::{map_key, may_eat, may_eat_either, Mods};
     use shanjie_win_proto::settings::{Settings, HALF_PUNCT_ALL_MASK, HALF_PUNCT_DEFAULT_MASK};
     let vks = all_vks();
+    let mut configs = Vec::new();
     for scheme in [0u8, 1] {
         for layout in [0u8, 1] {
             for punct_layout in [0u8, 1] {
@@ -508,47 +510,66 @@ fn may_eat_matches_the_core_in_both_schemes() {
                     s.punct_layout = punct_layout;
                     s.half_punct = hp_mask != 0;
                     s.half_punct_mask = hp_mask;
-                    let core = Direct::with_settings(&s);
-                    let cfg = s.to_client_config(1, 0, shanjie_win_proto::LEARNING_STATUS_UNAVAILABLE);
-                    if layout == 1 {
-                        check(!may_eat(&cfg, false, false, chr('5')) && !may_eat(&cfg, false, false, chr('6')), "ETen S0 5 and 6 must return false");
-                    }
-                    let states: [(&str, fn(&Direct), bool, bool); 4] = if layout == 0 {
-                        [("empty", Direct::reset, false, false), ("syllable", open_syllable, true, false), ("composition", open_composition, true, false), ("window", open_window, true, true)]
-                    } else {
-                        [
-                            ("empty", Direct::reset, false, false),
-                            ("syllable", open_syllable_eten, true, false),
-                            ("composition", open_composition_eten, true, false),
-                            ("window", open_window_eten, true, true),
-                        ]
-                    };
-                    let (mut combos, mut eaten, mut taken) = (0u32, 0u32, 0u32);
-                    for (name, prepare, composing, window) in states {
-                        for &vk in &vks {
-                            for bits in 0..8u32 {
-                                let mods = Mods { shift: bits & 1 != 0, ctrl: bits & 2 != 0, caps: bits & 4 != 0, ..Mods::default() };
-                                let Some(k) = map_key(vk, mods, window) else { continue };
-                                prepare(&core);
-                                let snap = core.key(k);
-                                let core_takes = snap.handled || !snap.commit.is_empty();
-                                let eat = may_eat(&cfg, composing, window, k);
-                                combos += 1;
-                                eaten += u32::from(eat);
-                                taken += u32::from(core_takes);
-                                let what = format!("scheme {scheme}, layout {layout}, punct {punct_layout}, hp {hp_mask:#x}, {name}, vk {vk:#x}, mods {bits}");
-                                check(!core_takes || eat, &format!("{what}: the core takes the key, OnTestKeyDown must say TRUE"));
-                                if !composing && !window {
-                                    check(!eat || core_takes, &format!("{what}: OnTestKeyDown says TRUE, the core passes the key on (an IMM32 host would lose it)"));
-                                    check(may_eat_either(k) || !eat, &format!("{what}: may_eat_either is TRUE whenever any config eats"));
-                                }
-                            }
-                        }
-                    }
-                    println!("scheme {scheme} layout {layout} punct {punct_layout} hp {hp_mask:#x}: {combos} combos, {eaten} eaten, {taken} taken, 0 disagreements");
+                    configs.push(s);
+                }
+            }
+            for english in [false, true] {
+                for abbreviation in [false, true] {
+                    let mut s = Settings::default();
+                    s.key_scheme = scheme;
+                    s.layout = layout;
+                    s.english = english;
+                    s.abbreviation = abbreviation;
+                    configs.push(s);
                 }
             }
         }
+    }
+    for s in configs {
+        let core = Direct::with_settings(&s);
+        let cfg = s.to_client_config(1, 0, shanjie_win_proto::LEARNING_STATUS_UNAVAILABLE);
+        if s.layout == 1 {
+            check(!may_eat(&cfg, false, false, chr('5')) && !may_eat(&cfg, false, false, chr('6')), "ETen S0 5 and 6 must return false");
+        }
+        let states: [(&str, fn(&Direct), bool, bool); 4] = if s.layout == 0 {
+            [("empty", Direct::reset, false, false), ("syllable", open_syllable, true, false), ("composition", open_composition, true, false), ("window", open_window, true, true)]
+        } else {
+            [
+                ("empty", Direct::reset, false, false),
+                ("syllable", open_syllable_eten, true, false),
+                ("composition", open_composition_eten, true, false),
+                ("window", open_window_eten, true, true),
+            ]
+        };
+        let (mut combos, mut eaten, mut taken) = (0u32, 0u32, 0u32);
+        for (name, prepare, composing, window) in states {
+            for &vk in &vks {
+                for bits in 0..8u32 {
+                    let mods = Mods { shift: bits & 1 != 0, ctrl: bits & 2 != 0, caps: bits & 4 != 0, ..Mods::default() };
+                    let Some(k) = map_key(vk, mods, window) else { continue };
+                    prepare(&core);
+                    let snap = core.key(k);
+                    let core_takes = snap.handled || !snap.commit.is_empty();
+                    let eat = may_eat(&cfg, composing, window, k);
+                    combos += 1;
+                    eaten += u32::from(eat);
+                    taken += u32::from(core_takes);
+                    let what = format!(
+                        "scheme {}, layout {}, punct {}, hp {:#x}, en={}, abbr={}, {name}, vk {vk:#x}, mods {bits}",
+                        s.key_scheme, s.layout, s.punct_layout, cfg.half_punct_mask, s.english, s.abbreviation
+                    );
+                    check(!core_takes || eat, &format!("{what}: the core takes the key, OnTestKeyDown must say TRUE"));
+                    if !composing && !window {
+                        check(!eat || core_takes, &format!("{what}: OnTestKeyDown says TRUE, the core passes the key on (an IMM32 host would lose it)"));
+                        check(may_eat_either(k) || !eat, &format!("{what}: may_eat_either is TRUE whenever any config eats"));
+                    }
+                }
+            }
+        }
+        println!(
+            "scheme {} layout {} punct {} hp {:#x} en={} abbr={}: {combos} combos, {eaten} eaten, {taken} taken, 0 disagreements",
+            s.key_scheme, s.layout, s.punct_layout, cfg.half_punct_mask, s.english, s.abbreviation
+        );
     }
 }
 
@@ -815,8 +836,8 @@ fn out_of(s: &Snap) -> Out {
         candidate_total: if open { s.total } else { 0 },
         candidate_vertical: if open { s.vertical } else { 0 },
         candidate_columns: if open { s.columns } else { 0 },
-        english_run_utf16_start: 0,
-        english_run_utf16_len: 0,
+        english_run_utf16_start: s.english_run_utf16_start,
+        english_run_utf16_len: s.english_run_utf16_len,
         active_span_utf16_start: s.active_span_start,
         active_span_utf16_len: s.active_span_len,
         candidates: if open { s.candidates.clone() } else { Vec::new() },
@@ -841,7 +862,15 @@ fn run_segment(core: &Direct, keys: &str) -> (Vec<u16>, Snap, Snap) {
 /// docs/spec/keys-and-composition.md §4.1.1 on the host's own engine with key scheme 1: every segment of `REPLAY_KEYS_MS` ends as its expectation says, and every output passes `proto::out_ok`.
 #[test]
 fn replay_keys_ms() {
-    let core = Direct::with_scheme(1);
+    // `REPLAY_KEYS_MS` validates the pre-W2/pre-English Microsoft Zhuyin baseline (matching
+    // `Direct::with_scheme(1)` with `prediction = false`, plus `english = false` so standalone
+    // 3/4/6/7 append tone marks rather than starting an English/digit run).
+    let mut s = shanjie_win_proto::settings::Settings::default();
+    s.key_scheme = 1;
+    s.rerank = false;
+    s.prediction = false;
+    s.english = false;
+    let core = Direct::with_settings(&s);
     for (name, want) in REPLAY_KEYS_MS {
         let (commit, before, last) = run_segment(&core, keys_of(name));
         match want {
@@ -1506,8 +1535,10 @@ fn w7_input_options_behavior_and_combinations() {
     check(Direct::with_settings(&one_eten).typed("x o 3 c e q 3 7 u 4").1 == w("我想去"), "ETen bit 5 decodes 我想去");
 
     // 4. Tone3 sandhi on vs off (ㄨㄛˊ = `j i 6` on Standard).
+    // Disable English-in-Chinese so rejected `j i 6` stays Zhuyin (`ㄨㄛ`) instead of entering an English run.
     let mut t3_on = Settings::default();
     t3_on.key_scheme = 0;
+    t3_on.english = false;
     t3_on.tone3_sandhi = true;
     check(Direct::with_settings(&t3_on).typed("j i 6").1 == w("我"), "tone3 on accepts ㄨㄛˊ as 我");
     let mut t3_off = t3_on;
@@ -2712,4 +2743,69 @@ fn learning_status_flags_reports_cannot_save_live_and_rejects_reserved_bits() {
     engine::release(owner);
     restore_no_learning_test_engine();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// WIN-W3 §1.2 / §3.1: `T_SET_ASCII` over the pipe enforces owner isolation, forwards `english_run_utf16_start/len`,
+/// records `ascii_on`/`ascii_off` in `diag` only when `DiagLog == 1`, never records `interrupted`, and `Shift+letter`
+/// never writes any Shift diagnostic row.
+#[test]
+fn t_set_ascii_pipe_isolation_and_diag_hygiene() {
+    use crate::diag;
+
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    installed();
+    quiet();
+    crate::testkit::restore_test_baseline();
+    let mut st_on = shanjie_win_proto::settings::Settings::default();
+    st_on.key_scheme = 0;
+    st_on.rerank = true;
+    st_on.shift_toggle = true;
+    engine::apply_settings_in_place(&st_on);
+    diag::init(true);
+
+    let mut a = Client::welcomed();
+    let mut b = Client::welcomed();
+
+    // 1. A types Shift+G (English run) -> english_run_utf16_start/len forwarded; ZERO shift diag written!
+    let o_sg = a.keyk(1, Key { kind: 1, ch: b'g' as u32, modifiers: 1 });
+    check(o_sg.preedit == w("G") && o_sg.english_run_utf16_start == 0 && o_sg.english_run_utf16_len == 1, "Shift+G forwards english_run_utf16");
+    let (_, _, diag0_u16) = diag::export();
+    let diag0 = String::from_utf16_lossy(&diag0_u16);
+    check(!diag0.contains("event=shift") && !diag0.contains("interrupted"), "Shift+letter writes zero shift diag rows");
+
+    // 2. Non-owner B sends T_SET_ASCII -> core_error=true, took_over=true, handled=false; A's run stays intact; no shift diag recorded.
+    let ServerMsg::Out(b_denied) = b.call(&ClientMsg::SetAscii { ctx: 2, on: true }) else {
+        fail("expected Out from SetAscii");
+    };
+    check(b_denied.ran && b_denied.core_error && b_denied.took_over && !b_denied.handled, "non-owner SetAscii returns non-destructive error");
+    let (_, _, diag1_u16) = diag::export();
+    let diag1 = String::from_utf16_lossy(&diag1_u16);
+    check(!diag1.contains("event=shift"), "denied non-owner SetAscii writes no shift diag");
+
+    // 3. Owner A sends T_SET_ASCII(true) -> translated '!' enters preedit; T_SET_ASCII(false) closes run.
+    let ServerMsg::Out(a_on) = a.call(&ClientMsg::SetAscii { ctx: 1, on: true }) else {
+        fail("expected Out from owner SetAscii(true)");
+    };
+    check(a_on.handled && !a_on.core_error && !a_on.took_over && a_on.preedit == w("G"), "owner SetAscii(true) succeeds");
+    let o_bang = a.key(1, '!');
+    check(o_bang.preedit == w("G!"), "translated '!' enters preedit in ascii mode");
+    let ServerMsg::Out(a_off) = a.call(&ClientMsg::SetAscii { ctx: 1, on: false }) else {
+        fail("expected Out from owner SetAscii(false)");
+    };
+    check(!a_off.core_error && a_off.english_run_utf16_len == 0, "owner SetAscii(false) settles");
+
+    let (_, empty2, diag2_u16) = diag::export();
+    let diag2 = String::from_utf16_lossy(&diag2_u16);
+    check(!empty2 && diag2.contains("event=shift tag=ascii_on") && diag2.contains("event=shift tag=ascii_off"), "DiagLog=1 records host-observed T_SET_ASCII");
+    check(!diag2.contains("interrupted") && !diag2.contains("G!"), "no interrupted and no typed text in diag");
+
+    // 4. DiagLog=0 suppresses shift diag.
+    diag::set_enabled(false);
+    let _ = a.call(&ClientMsg::SetAscii { ctx: 1, on: true });
+    let (_, empty3, text3) = diag::export();
+    check(empty3 && text3.is_empty(), "DiagLog=0 records nothing");
+
+    a.send(&ClientMsg::Release { ctx: 1 });
+    diag::init(true);
+    crate::testkit::restore_test_baseline();
 }

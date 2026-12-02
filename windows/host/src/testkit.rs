@@ -147,6 +147,8 @@ pub struct Snap {
     pub total: u32,
     pub vertical: u8,
     pub columns: u8,
+    pub english_run_utf16_start: u32,
+    pub english_run_utf16_len: u32,
     pub active_span_start: u32,
     pub active_span_len: u32,
     pub candidates: Vec<Vec<u16>>,
@@ -170,6 +172,8 @@ unsafe fn snap_of(o: *mut ShanjieOutput) -> Snap {
             total: r.candidate_total,
             vertical: r.candidate_vertical.clamp(0, 2) as u8,
             columns: r.candidate_columns.min(9) as u8,
+            english_run_utf16_start: r.english_run_utf16_start,
+            english_run_utf16_len: r.english_run_utf16_len,
             active_span_start: r.active_span_utf16_start,
             active_span_len: r.active_span_utf16_len,
             candidates,
@@ -200,8 +204,8 @@ impl Direct {
     }
 
     #[cfg_attr(not(windows), allow(dead_code))]
-    pub fn with_settings(s: &shanjie_win_proto::settings::Settings) -> Direct {
-        Direct(engine::load_with_settings(repo_root(), s).need("the engine loads from data/ (scripts/fetch-models.sh)"))
+    pub fn with_settings(settings: &shanjie_win_proto::settings::Settings) -> Direct {
+        Direct(engine::load_with_settings(repo_root(), settings).need("the engine loads from data/ (scripts/fetch-models.sh)"))
     }
 
     #[allow(dead_code)]

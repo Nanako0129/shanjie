@@ -1546,3 +1546,398 @@ fn mouse_pick_private_only_never_learns_while_authorized_pick_does() {
     check(probe::owner().is_none(), "nobody owns the engine at the end");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn w3_english_settings_cold_start_rebuild_and_hot_reload() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    installed();
+    quiet();
+
+    // 1. Cold start with Settings::default() explicitly sets English=1, ReversalGuard=1, KeyOrder=1, Overwrite=0
+    // (overriding core's build default Overwrite=1).
+    let def = Settings::default();
+    let e_cold = engine::load_with_settings(repo_root(), &def).need("cold load");
+    // SAFETY: exclusive test handle before free.
+    let shared = unsafe { engine::share(e_cold) }.need("share");
+    let eng_box = unsafe { engine::EngineBox::from_raw(e_cold) };
+    engine::install_rebuilt(eng_box, &def);
+
+    let a = owner(301);
+    // 'o' + 'k' with Overwrite=0 replaces final column (no English run).
+    let _ = key(a, parse_keys("o")[0]);
+    let o_k = key(a, parse_keys("k")[0]);
+    check(o_k.english_run_utf16_len == 0 && o_k.preedit != w("ok"), "cold start Overwrite=0 replaces column");
+    engine::release(a);
+
+    // 2. Hot reload: Overwrite 0 -> 1 (even though ClientConfig does not carry EnglishOverwrite!).
+    let mut next = def.clone();
+    next.english_overwrite = true;
+    check(engine::affects_anything(&def, &next), "host detects EnglishOverwrite change");
+    let g1 = engine::apply_settings_in_place(&next);
+    check(g1 > 0, "hot reload applies EnglishOverwrite=1");
+    let _ = key(a, parse_keys("o")[0]);
+    let o_k2 = key(a, parse_keys("k")[0]);
+    check(o_k2.preedit == w("ok") && o_k2.english_run_utf16_len == 2, "hot reload Overwrite=1 reverts o+k to English run");
+    engine::release(a);
+
+    // 3. Hot reload: ReversalGuard 1 -> 0 makes 'l' + 's' revert to "ls".
+    let mut rev_off = next.clone();
+    rev_off.english_reversal_guard = false;
+    check(engine::affects_anything(&next, &rev_off), "host detects EnglishReversalGuard change");
+    engine::apply_settings_in_place(&rev_off);
+    let _ = key(a, parse_keys("l")[0]);
+    let o_ls = key(a, parse_keys("s")[0]);
+    check(o_ls.preedit == w("ls") && o_ls.english_run_utf16_len == 2, "hot reload ReversalGuard=0 reverts l+s to English run");
+    engine::release(a);
+
+    // 4. Hot reload: KeyOrder 1 -> 0 disables tone-key revert on 'q' + '6'.
+    let mut ko_on = def.clone();
+    ko_on.english_key_order = true;
+    engine::apply_settings_in_place(&ko_on);
+    let _ = key(a, parse_keys("q")[0]);
+    let o_q6_on = key(a, parse_keys("6")[0]);
+    check(o_q6_on.preedit == w("q6") && o_q6_on.english_run_utf16_len == 2, "KeyOrder=1 reverts q+6");
+    engine::release(a);
+
+    let mut ko_off = ko_on.clone();
+    ko_off.english_key_order = false;
+    check(engine::affects_anything(&ko_on, &ko_off), "host detects EnglishKeyOrder change");
+    engine::apply_settings_in_place(&ko_off);
+    let _ = key(a, parse_keys("q")[0]);
+    let o_q6_off = key(a, parse_keys("6")[0]);
+    check(o_q6_off.english_run_utf16_len == 0, "KeyOrder=0 does not revert q+6");
+    engine::release(a);
+
+    // 5. ShanjieShared rebuild preserves English=1 and Overwrite=0 (explicitly overriding core default 1).
+    let rebuilt = engine::rebuild_from_shared(&shared, repo_root(), &def).need("rebuild_from_shared");
+    engine::install_rebuilt(rebuilt, &def);
+    let _ = key(a, parse_keys("o")[0]);
+    let o_rebuilt = key(a, parse_keys("k")[0]);
+    check(o_rebuilt.english_run_utf16_len == 0, "ShanjieShared rebuild keeps Overwrite=0");
+    engine::release(a);
+
+    // 6. English=0 disables Shift+A..Z English run.
+    let mut en_off = def.clone();
+    en_off.english = false;
+    engine::apply_settings_in_place(&en_off);
+    let o_sg = key(a, parse_keys("S+g")[0]);
+    check(!o_sg.handled && o_sg.preedit.is_empty(), "English=0 passes Shift+G through");
+    engine::release(a);
+
+    restore_test_baseline();
+}
+
+#[test]
+fn w3_mixed_english_digits_and_run_utf16_forwarding() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    installed();
+    quiet();
+    restore_test_baseline();
+
+    let a = owner(302);
+    // Shift+C -> 'C', 'P' -> 'CP' (english_run_utf16_start=0, len=2), space + zhuyin '5'+'6' -> CP值.
+    let o1 = key(a, parse_keys("S+c")[0]);
+    check(o1.preedit == w("C") && o1.english_run_utf16_start == 0 && o1.english_run_utf16_len == 1, "Shift+C opens English run");
+    let o2 = key(a, parse_keys("S+p")[0]);
+    check(o2.preedit == w("CP") && o2.english_run_utf16_start == 0 && o2.english_run_utf16_len == 2, "english_run_utf16_len grows");
+    let _ = key(a, parse_keys("space")[0]);
+    let _ = key(a, parse_keys("5")[0]);
+    let o_mixed = key(a, parse_keys("6")[0]);
+    check(o_mixed.preedit == w("CP值") && o_mixed.english_run_utf16_len == 0, "mixed-words.tsv produces CP值");
+    engine::release(a);
+
+    // Digit layer produces half-width digits.
+    let o_dig = type_keys(a, "5 0 6 enter");
+    check(o_dig.commit == w("506") && o_dig.preedit.is_empty(), "digit layer commits 506");
+    engine::release(a);
+}
+
+#[test]
+fn w3_set_ascii_isolation_and_lifecycle() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    installed();
+    quiet();
+    restore_test_baseline();
+    let mut st_on = shanjie_win_proto::settings::Settings::default();
+    st_on.key_scheme = 0;
+    st_on.rerank = true;
+    st_on.shift_toggle = true;
+    engine::apply_settings_in_place(&st_on);
+
+    let (a, b) = (owner(303), owner(304));
+
+    // 1. A opens composition; non-owner B calling set_ascii gets core_error=true, took_over=true, handled=false,
+    //    and A's composition is untouched.
+    let _ = type_keys(a, "s u 3");
+    let b_denied = match engine::set_ascii(b, true) {
+        Answer::Out(o) => o,
+        _ => fail("expected Out for non-owner set_ascii"),
+    };
+    check(b_denied.ran && b_denied.core_error && b_denied.took_over && !b_denied.handled, "non-owner set_ascii denied safely");
+    let a_cont = key(a, parse_keys("s")[0]);
+    check(a_cont.preedit == w("你ㄋ") && !a_cont.took_over, "A's composition remained intact");
+
+    // 2. A toggles ASCII on: unfinished 'ㄋ' enters English run ('s'); translated A, !, @, _ enter preedit.
+    let a_on = match engine::set_ascii(a, true) {
+        Answer::Out(o) => o,
+        _ => fail("expected Out for owner set_ascii(true)"),
+    };
+    check(a_on.handled && !a_on.core_error && a_on.preedit == w("你s") && a_on.english_run_utf16_len == 1, "set_ascii(true) opens run on unfinished key record");
+    for ch in ['A', '!', '@', '_'] {
+        let o = key(a, Key { kind: 1, ch: u32::from(ch), modifiers: 0 });
+        check(o.handled && !o.core_error, "translated ASCII key handled");
+    }
+    let o_after = key(a, Key { kind: 1, ch: u32::from('x'), modifiers: 0 });
+    check(o_after.preedit == w("你sA!@_x") && o_after.english_run_utf16_len == 1, "translated A, !, @, _ and x in preedit");
+
+    // 3. B takes over with Key: self.ascii MUST reset to 0 so B types Zhuyin, not ASCII.
+    let b_take = key(b, parse_keys("s")[0]);
+    check(b_take.took_over && b_take.preedit == w("ㄋ"), "B takeover resets self.ascii to 0");
+    engine::release(b);
+
+    // 4. A calls set_ascii(true) -> types 'a' -> set_ascii(false) settles run and clears english_run_utf16_len.
+    let _ = type_keys(a, "s u 3");
+    let _ = engine::set_ascii(a, true);
+    let o_run = key(a, Key { kind: 1, ch: u32::from('a'), modifiers: 0 });
+    check(o_run.english_run_utf16_len == 1, "run open in ascii mode");
+    let a_off = match engine::set_ascii(a, false) {
+        Answer::Out(o) => o,
+        _ => fail("expected Out for set_ascii(false)"),
+    };
+    check(!a_off.core_error && a_off.english_run_utf16_len == 0 && a_off.preedit == w("你a"), "set_ascii(false) closes English run");
+    engine::release(a);
+
+    // 5. 128-unit boundary on set_ascii(false): auto-commits and clears english_run_utf16_len.
+    for _ in 0..127 {
+        let _ = type_keys(a, "s u 3");
+    }
+    let _ = engine::set_ascii(a, true);
+    let _ = key(a, Key { kind: 1, ch: u32::from('z'), modifiers: 0 });
+    let o_128 = match engine::set_ascii(a, false) {
+        Answer::Out(o) => o,
+        _ => fail("expected Out at 128-unit close"),
+    };
+    check(!o_128.commit.is_empty() && o_128.preedit.is_empty() && o_128.english_run_utf16_len == 0, "128th unit commits on set_ascii(false)");
+    engine::release(a);
+
+    // 6. Non-standard / abbreviation mode: set_ascii(true) calls reset(2) (drops unfinished, commits completed, empty preedit).
+    let _ = type_keys(a, "s u 3 s");
+    probe::set_test_layout_abbr(0, true);
+    let o_reset2 = match engine::set_ascii(a, true) {
+        Answer::Out(o) => o,
+        _ => fail("expected Out for reset(2)"),
+    };
+    check(!o_reset2.core_error && o_reset2.commit == w("你") && o_reset2.preedit.is_empty(), "abbreviation/non-standard set_ascii(true) calls reset(2)");
+    probe::set_test_layout_abbr(0, false);
+    engine::release(a);
+
+    // 7. ShiftToggle=0 hot reload resets self.ascii to 0.
+    let mut s_on = Settings::default();
+    s_on.key_scheme = 0;
+    s_on.shift_toggle = true;
+    engine::apply_settings_in_place(&s_on);
+    let _ = type_keys(a, "s u 3");
+    let _ = engine::set_ascii(a, true);
+    let mut s_off = s_on.clone();
+    s_off.shift_toggle = false;
+    engine::apply_settings_in_place(&s_off);
+    let o_zh = key(a, parse_keys("s")[0]);
+    check(o_zh.preedit == w("你ㄋ"), "ShiftToggle=0 hot reload resets core self.ascii to 0");
+    engine::release(a);
+
+    restore_test_baseline();
+}
+
+#[test]
+fn w3_set_ascii_composition_end_promotes_pending_eng_and_bumps_config_gen() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    installed();
+    quiet();
+    restore_test_baseline();
+
+    let root = repo_root();
+    let mut cfg0 = Settings::default();
+    cfg0.key_scheme = 0;
+    cfg0.layout = 0;
+    cfg0.rerank = true;
+    cfg0.shift_toggle = true;
+    engine::apply_settings_in_place(&cfg0);
+
+    let src = Direct::with(0, true);
+    // SAFETY: `src.0` is a valid live `ShanjieEngine` pointer.
+    let shared = unsafe { engine::share(src.0) }.need("shanjie_engine_share succeeds");
+    drop(src);
+
+    let a = owner(305);
+
+    // 1. Start composition on layout=0 and park a layout=1 rebuild in `pending_eng`.
+    let _ = type_keys(a, "s u 3 s");
+    let mut cfg1 = cfg0.clone();
+    cfg1.layout = 1;
+    let rebuilt_1 = engine::rebuild_from_shared(&shared, root, &cfg1).need("rebuild Layout=1");
+    let gen_parked = engine::install_rebuilt(rebuilt_1, &cfg1);
+    check(probe::has_pending_eng(), "Layout=1 engine parked in pending_eng while composing");
+    check(engine::client_config().layout == 0, "Invariant (b): ClientConfig.layout stays 0 while parked");
+
+    // 2. Apply abbreviation=true while parked; `set_ascii(true)` takes the `reset(2)` path, ending
+    //    composition cleanly and promoting `pending_eng`. `Out.config_gen` must reflect the swap.
+    let mut cfg_abbr = cfg1.clone();
+    cfg_abbr.abbreviation = true;
+    let gen_abbr = engine::apply_settings_in_place(&cfg_abbr);
+    check(gen_abbr > gen_parked, "abbreviation=true bumped config_gen");
+    check(engine::client_config().layout == 0 && engine::client_config().abbreviation, "layout stays 0 with abbreviation=true while parked");
+
+    let out = match engine::set_ascii(a, true) {
+        Answer::Out(o) => o,
+        _ => fail("expected Out from set_ascii(true)"),
+    };
+    check(!out.core_error && out.commit == w("你") && out.preedit.is_empty(), "set_ascii(true) with abbreviation=true ends composition via reset(2)");
+    check(!probe::has_pending_eng(), "pending_eng promoted when set_ascii ends composition");
+    check(out.config_gen > gen_abbr && out.config_gen == engine::config_gen(), "Out.config_gen matches post-promotion engine::config_gen()");
+    check(engine::client_config().layout == 1, "ClientConfig.layout updated to 1 on swap");
+
+    engine::release(a);
+    let rebuilt_0 = engine::rebuild_from_shared(&shared, root, &cfg0).need("restore Layout=0");
+    engine::install_rebuilt(rebuilt_0, &cfg0);
+    restore_test_baseline();
+}
+
+/// WIN-W3 + WIN-W4 + WIN-W5 security regression:
+/// `engine::set_ascii_with_auth` enforces `auth.write && g.ctx_allow_learning` before calling core
+/// (`set_ascii(false)` 128-unit auto-commit -> `learn_commit`, and `reset(2)`), clears `ctx_allow_learning`
+/// and `set_left_context(NULL)` when composition ends, and never lets an unauthorized (`auth.write = false`)
+/// or private (`ctx_allow_learning = false`) composition persist to `learning.tsv` or leak left context.
+#[test]
+fn w3_set_ascii_with_auth_enforces_learning_gate_and_clears_left_context() {
+    use crate::engine::LearnAuth;
+    use crate::testkit::DOWN;
+
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    installed();
+    quiet();
+    idle();
+    pred_idle();
+    let _restore = RestoreBaseline;
+
+    let dir = std::env::temp_dir().join(format!("shanjie-w3-set-ascii-auth-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp learning dir");
+
+    let mut cfg = Settings::default();
+    cfg.key_scheme = 0;
+    cfg.rerank = false;
+    cfg.prediction = false;
+    cfg.shift_toggle = true;
+    let e = engine::load_with_settings(repo_root(), &cfg).need("load engine");
+    // SAFETY: `e` is unexposed.
+    let cdir = unsafe { engine::open_learning_raw(e, &dir) }.need("open learning dir");
+    engine::install_with_learning(e, &cfg, Some(cdir));
+    check(!probe::learning_unavailable(), "learning store is open");
+
+    let policy = ClientPolicy::chat_desktop();
+    let a = owner(406);
+    let auth_no_write = LearnAuth { write: false, read: true };
+    let auth_write = LearnAuth { write: true, read: true };
+    let tsv_path = dir.join("learning.tsv");
+    let left_w = w(ROW108_LEFT);
+
+    let send_k = |k: Key, left: &[u16], auth: LearnAuth| -> Out {
+        match engine::key_with_context_and_auth(a, k, policy, left, auth) {
+            Answer::Out(o) => {
+                check(o.ran && !o.core_error && proto::out_ok(&o), "key usable Out");
+                o
+            }
+            _ => fail("expected Out from key_with_context_and_auth"),
+        }
+    };
+
+    // Helper: fill 127 units (3 taught units + 124 filler syllables) + open ASCII run `'z'` so
+    // `set_ascii_with_auth(a, false, commit_auth)` triggers the 128-unit auto-commit (`commit_all` -> `learn_commit`).
+    let fill_127_and_open_run = |key_auth: LearnAuth, with_left: bool| {
+        for (idx, k) in parse_keys("q / 6 c j i 3 u 4").into_iter().enumerate() {
+            send_k(k, if with_left && idx == 0 { &left_w } else { &[] }, key_auth);
+        }
+        let w_open = send_k(kind(DOWN), &[], key_auth);
+        check(w_open.candidate_selected >= 0 && w_open.candidates.len() >= 2, "opens candidate window");
+        let _ = match engine::pick_with_auth(a, 1, auth_write) {
+            Answer::Out(o) => o,
+            _ => fail("expected Out from pick_with_auth"),
+        };
+        let syl_keys = parse_keys("s u 3");
+        for _ in 0..124 {
+            for &k in &syl_keys {
+                send_k(k, &[], key_auth);
+            }
+        }
+        let on_out = match engine::set_ascii_with_auth(a, true, auth_write) {
+            Answer::Out(o) => o,
+            _ => fail("expected Out from set_ascii_with_auth(true)"),
+        };
+        check(!on_out.core_error, "set_ascii_with_auth(true) succeeds");
+        send_k(Key { kind: 1, ch: u32::from('z'), modifiers: 0 }, &[], key_auth);
+    };
+
+    // 1. Authorized keys (`ctx_allow_learning = true`) + `set_ascii_with_auth(false, auth.write = false)`:
+    //    128-unit auto-commit MUST NOT write learning.tsv, and MUST clear left context & `ctx_allow_learning`.
+    fill_127_and_open_run(auth_write, true);
+    check(probe::ctx_allow_learning(), "ctx_allow_learning is true before set_ascii_with_auth(false)");
+    let out_denied_write = match engine::set_ascii_with_auth(a, false, auth_no_write) {
+        Answer::Out(o) => o,
+        _ => fail("expected Out from set_ascii_with_auth(false)"),
+    };
+    check(!out_denied_write.core_error && !out_denied_write.commit.is_empty() && out_denied_write.preedit.is_empty(), "128-unit set_ascii_with_auth(false) auto-commits");
+    check(!probe::ctx_allow_learning(), "set_ascii_with_auth composition end resets ctx_allow_learning");
+    check(!tsv_path.exists(), "set_ascii_with_auth with auth.write=false MUST NOT write learning.tsv");
+
+    // Verify left context was cleared on composition end (next composition on same owner without left context yields ROW108_NO_CTX).
+    let mut cfg_rr = cfg.clone();
+    cfg_rr.rerank = true;
+    engine::apply_settings_in_place(&cfg_rr);
+    check(type_composition_and_commit(a, policy, ROW108_KEYS, &[]) == w(ROW108_NO_CTX), "set_ascii_with_auth composition end clears left context");
+    engine::apply_settings_in_place(&cfg);
+
+    // 2. Private field (`ctx_allow_learning = false`) + `set_ascii_with_auth(false, auth.write = true)` -> MUST NOT learn.
+    fill_127_and_open_run(auth_no_write, false);
+    check(!probe::ctx_allow_learning(), "ctx_allow_learning stays false on private composition");
+    let out_priv = match engine::set_ascii_with_auth(a, false, auth_write) {
+        Answer::Out(o) => o,
+        _ => fail("expected Out from set_ascii_with_auth on private composition"),
+    };
+    check(!out_priv.core_error && !out_priv.commit.is_empty() && out_priv.preedit.is_empty(), "private 128-unit set_ascii_with_auth commits cleanly");
+    check(!tsv_path.exists(), "set_ascii_with_auth MUST respect ctx_allow_learning=false");
+
+    // 3. Authorized normal field (`ctx_allow_learning = true` && `auth.write = true`) -> 128-unit commit DOES persist to learning.tsv.
+    fill_127_and_open_run(auth_write, false);
+    check(probe::ctx_allow_learning(), "ctx_allow_learning is true for authorized composition");
+    let out_auth = match engine::set_ascii_with_auth(a, false, auth_write) {
+        Answer::Out(o) => o,
+        _ => fail("expected Out from authorized set_ascii_with_auth"),
+    };
+    check(!out_auth.core_error && !out_auth.commit.is_empty() && out_auth.preedit.is_empty(), "authorized 128-unit set_ascii_with_auth commits");
+    check(!probe::ctx_allow_learning(), "authorized set_ascii_with_auth resets ctx_allow_learning");
+    let raw = std::fs::read_to_string(&tsv_path).need("learning.tsv exists after authorized set_ascii_with_auth commit");
+    check(raw.contains("\n#\t") || raw.contains('\t'), "authorized set_ascii_with_auth persisted learning record");
+
+    // 4. `abbreviation = true` (`reset(2)` path) also clears left context and `ctx_allow_learning`.
+    let mut cfg_abbr = cfg.clone();
+    cfg_abbr.abbreviation = true;
+    engine::apply_settings_in_place(&cfg_abbr);
+    for (idx, k) in parse_keys("s u 3 s").into_iter().enumerate() {
+        send_k(k, if idx == 0 { &left_w } else { &[] }, auth_write);
+    }
+    let out_r2 = match engine::set_ascii_with_auth(a, true, auth_write) {
+        Answer::Out(o) => o,
+        _ => fail("expected Out from abbreviation set_ascii_with_auth(true)"),
+    };
+    check(!out_r2.core_error && out_r2.commit == w("你") && out_r2.preedit.is_empty(), "reset(2) path commits finished syllables");
+    check(!probe::ctx_allow_learning(), "reset(2) path clears ctx_allow_learning");
+    engine::apply_settings_in_place(&cfg_rr);
+    check(type_composition_and_commit(a, policy, ROW108_KEYS, &[]) == w(ROW108_NO_CTX), "reset(2) path clears left context");
+
+    engine::release(a);
+    restore_test_baseline();
+    idle();
+    pred_idle();
+    check(probe::owner().is_none(), "nobody owns the engine at the end");
+    let _ = std::fs::remove_dir_all(&dir);
+}
