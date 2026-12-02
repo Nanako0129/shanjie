@@ -8,9 +8,12 @@
 //! composition, commit, candidate or key reaches any log, file, `OutputDebugString`, window title or error text; the only file is the numbers-only
 //! `timing` file.
 
+pub mod appinfo;
 pub mod candlayout;
 pub mod keys;
+pub mod leftctx;
 pub mod poll;
+pub mod privacy_gate;
 
 #[cfg_attr(not(windows), allow(dead_code))]
 mod cand;

@@ -18,25 +18,30 @@ use crate::guard;
 use crate::models::{self, ModelRow};
 use crate::pipe;
 use crate::reg;
-use crate::token::Facts;
+use crate::token::{self, Facts};
 use crate::updater::{self, UpdateState, UpdateStatus};
-use shanjie_win_proto::settings::{self, Settings, HALF_PUNCT_DEFAULT_MASK, HALF_PUNCT_ITEMS};
+use shanjie_win_proto::settings::{self, Settings, APP_PROFILES_MAX, APP_PROFILE_NAME_MAX, HALF_PUNCT_DEFAULT_MASK, HALF_PUNCT_ITEMS};
 use shanjie_win_proto::{ClientConfig, LEARNING_STATUS_CANNOT_SAVE, LEARNING_STATUS_UNAVAILABLE};
 use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
 use std::io::Read;
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Mutex, Once};
-use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::core::{w, BOOL, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, COLORREF, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, RECT, TRUE, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows::Win32::Graphics::Gdi::{
     CreateFontIndirectW, DeleteObject, GetSysColor, GetSysColorBrush, InvalidateRect, SetBkMode, SetTextColor, COLOR_3DFACE, COLOR_GRAYTEXT, COLOR_WINDOW, COLOR_WINDOWTEXT, HDC, HFONT,
     HGDIOBJ, TRANSPARENT,
 };
+use windows::Win32::Security::TOKEN_QUERY;
 use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
+use windows::Win32::System::Threading::{
+    GetCurrentProcessId, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows::Win32::UI::Controls::{
     InitCommonControlsEx, SetScrollInfo, TaskDialog, BST_CHECKED, EM_SETCUEBANNER, ICC_LINK_CLASS, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX, TDCBF_NO_BUTTON, TDCBF_YES_BUTTON,
 };
@@ -44,14 +49,14 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetDlgCtrlID, GetMessageW, GetScrollInfo, IsWindow, LoadCursorW, MoveWindow, PostMessageW,
-    PostQuitMessage, RegisterClassExW, ScrollWindowEx, SendMessageW, SetWindowTextW, ShowWindow, SystemParametersInfoW, TranslateMessage, BM_GETCHECK, BM_SETCHECK, BN_CLICKED,
-    BS_AUTOCHECKBOX, BS_PUSHBUTTON, CBN_SELCHANGE, CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CS_HREDRAW, CS_VREDRAW, ES_AUTOHSCROLL, HMENU, IDC_ARROW, IDYES,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows, GetClientRect, GetDlgCtrlID, GetMessageW, GetScrollInfo, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, IsWindow, IsWindowVisible, LoadCursorW, MoveWindow, PostMessageW, PostQuitMessage, RegisterClassExW, ScrollWindowEx, SendMessageW, SetWindowTextW,
+    ShowWindow, SystemParametersInfoW, TranslateMessage, BM_GETCHECK, BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX, BS_PUSHBUTTON, CBN_SELCHANGE, CBS_AUTOHSCROLL, CBS_DROPDOWN,
+    CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL, CB_LIMITTEXT, CB_RESETCONTENT, CB_SETCURSEL, CS_HREDRAW, CS_VREDRAW, ES_AUTOHSCROLL, HMENU, IDC_ARROW, IDYES, LBN_DBLCLK,
     LBN_SELCHANGE, LBS_NOTIFY, LB_ADDSTRING, LB_GETCURSEL, LB_GETTEXT, LB_GETTEXTLEN, LB_RESETCONTENT, LB_SETCURSEL, MSG, NONCLIENTMETRICSW, SB_LINEDOWN, SB_LINEUP, SB_PAGEDOWN,
     SB_PAGEUP, SB_THUMBTRACK, SB_VERT, SCROLLBAR_COMMAND, SCROLLINFO, SIF_ALL, SIF_POS, SPI_GETNONCLIENTMETRICS, SW_HIDE, SW_INVALIDATE, SW_SCROLLCHILDREN, SW_SHOW, SW_SHOWNORMAL,
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WINDOW_STYLE, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC, WM_DESTROY, WM_MOUSEWHEEL, WM_NCDESTROY, WM_SETFONT, WM_SIZE,
-    WM_VSCROLL, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
-    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    WM_VSCROLL, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 pub fn window_class_name() -> PCWSTR {
@@ -91,6 +96,12 @@ const ID_PROFILE_MODE: usize = 206;
 const ID_APP_PROFILES_LIST: usize = 207;
 const ID_APP_PROFILES_REMOVE: usize = 208;
 const ID_HALF_PUNCT_ETEN_NOTE: usize = 209;
+const ID_APP_PROFILES_INPUT: usize = 210;
+const ID_APP_PROFILES_ADD_MODE: usize = 211;
+const ID_APP_PROFILES_ADD: usize = 212;
+const ID_APP_PROFILES_TOGGLE: usize = 213;
+const ID_APP_PROFILES_REFRESH: usize = 214;
+const ID_APP_PROFILES_HINT: usize = 215;
 const ID_HALF_PUNCT_BIT_BASE: usize = 220; // 220..=246 (27 bits)
 
 const ID_PREDICTION: usize = 301;
@@ -614,6 +625,96 @@ fn download_button_text(st: &UpdateState) -> Option<String> {
     }
 }
 
+/// Whether the 3-level semantic rerank strength control is enabled (WIN-W5 §1.4):
+/// requires `DemoteSensitive`, `Rerank`, and a loaded small model reporting both conservative (bit0)
+/// and aggressive (bit2) levels in `ClientConfig.rerank_levels_mask` (`(mask & 0b101) == 0b101`).
+fn rerank_level_control_enabled(demote_sensitive: bool, rerank: bool, host_cfg: Option<ClientConfig>) -> bool {
+    demote_sensitive && rerank && host_cfg.is_some_and(|c| (c.rerank_levels_mask & 0b101) == 0b101)
+}
+
+/// Validates and inserts/updates an `AppProfiles` entry while enforcing the 256-entry cap and
+/// ASCII `[A-Za-z0-9._-]` basename constraint (WIN-W5 §1.4, F9).
+fn validate_and_upsert_app_profile(map: &mut BTreeMap<String, u8>, raw: &str, mode: u8) -> Result<String, &'static str> {
+    let Some(clean) = settings::sanitize_app_profile_name(raw.trim()) else {
+        return Err("請輸入合法檔名（例如 notepad.exe，僅限英數與 . _ -）。");
+    };
+    if !map.contains_key(&clean) && map.len() >= APP_PROFILES_MAX {
+        return Err("已達上限（256 筆），請先移除既有項目。");
+    }
+    map.insert(clean.clone(), mode.min(1));
+    Ok(clean)
+}
+
+struct EnumRunningCtx<'a> {
+    me: &'a Facts,
+    own_pid: u32,
+    names: BTreeSet<String>,
+    path_buf: Vec<u16>,
+}
+
+unsafe extern "system" fn enum_running_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    guard::run(TRUE, || {
+        if lparam.0 == 0 {
+            return TRUE;
+        }
+        // SAFETY: pointer to stack-local `EnumRunningCtx` alive for the entire synchronous `EnumWindows` call.
+        let ctx = unsafe { &mut *(lparam.0 as *mut EnumRunningCtx<'_>) };
+        if ctx.names.len() >= APP_PROFILES_MAX {
+            return TRUE;
+        }
+        // SAFETY: plain read-only window visibility / PID query; never sends messages to other windows.
+        unsafe {
+            if !IsWindowVisible(hwnd).as_bool() {
+                return TRUE;
+            }
+            let mut pid = 0u32;
+            let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid == 0 || pid == ctx.own_pid {
+                return TRUE;
+            }
+            let Ok(proc_h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+                return TRUE;
+            };
+            let mut tok = HANDLE::default();
+            let same_user = if OpenProcessToken(proc_h, TOKEN_QUERY, &mut tok).is_ok() {
+                let ok = token::facts(tok).is_some_and(|f| f.user == ctx.me.user && f.session == ctx.me.session);
+                let _ = CloseHandle(tok);
+                ok
+            } else {
+                false
+            };
+            if same_user {
+                let mut len = ctx.path_buf.len() as u32;
+                if QueryFullProcessImageNameW(proc_h, PROCESS_NAME_WIN32, PWSTR(ctx.path_buf.as_mut_ptr()), &mut len).is_ok() && len > 0 {
+                    let slice = &ctx.path_buf[..(len as usize).min(ctx.path_buf.len())];
+                    let start = slice.iter().rposition(|&u| u == u16::from(b'\\') || u == u16::from(b'/')).map_or(0, |i| i + 1);
+                    if let Ok(base) = String::from_utf16(&slice[start..]) {
+                        if let Some(clean) = settings::sanitize_app_profile_name(&base) {
+                            if clean != "shanjie-settings.exe" && clean != "shanjie-host.exe" {
+                                ctx.names.insert(clean);
+                            }
+                        }
+                    }
+                }
+            }
+            let _ = CloseHandle(proc_h);
+        }
+        TRUE
+    })
+}
+
+/// Enumerates sorted lowercase exe basenames of visible top-level windows belonging to the same user & session
+/// without using `IFileOpenDialog` or sending messages to other windows (WIN-W5 §1.4).
+fn enumerate_same_user_running_apps(me: &Facts) -> Vec<String> {
+    // SAFETY: plain query.
+    let own_pid = unsafe { GetCurrentProcessId() };
+    let mut ctx = EnumRunningCtx { me, own_pid, names: BTreeSet::new(), path_buf: vec![0u16; 32_768] };
+    // SAFETY: synchronous `EnumWindows` with stack-local `ctx`; zero `APP` borrow held.
+    unsafe {
+        let _ = EnumWindows(Some(enum_running_proc), LPARAM((&mut ctx as *mut EnumRunningCtx<'_>) as isize));
+    }
+    ctx.names.into_iter().collect()
+}
 // ---- Pure child-control builders (called with ZERO `APP` borrow held) ----
 
 struct PaneBuilder {
@@ -777,6 +878,39 @@ impl PaneBuilder {
             self.children.push((id, h));
         }
     }
+
+    fn add_editable_combo(&mut self, items: &[String], x: i32, y: i32, w_px: i32, h_px: i32, id: usize) {
+        // SAFETY: child editable COMBOBOX control; zero `APP` borrow held.
+        let h = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                w!("COMBOBOX"),
+                PCWSTR::null(),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE((CBS_DROPDOWN | CBS_AUTOHSCROLL) as u32),
+                x,
+                y,
+                w_px,
+                h_px,
+                Some(self.pane),
+                Some(HMENU(id as *mut c_void)),
+                Some(self.hinst),
+                None,
+            )
+            .unwrap_or_default()
+        };
+        if !h.0.is_null() {
+            // SAFETY: live combobox; strings are NUL-terminated for each SendMessageW call.
+            unsafe {
+                let _ = SendMessageW(h, WM_SETFONT, Some(WPARAM(self.font.0 as usize)), Some(LPARAM(1)));
+                let _ = SendMessageW(h, CB_LIMITTEXT, Some(WPARAM(APP_PROFILE_NAME_MAX)), Some(LPARAM(0)));
+                for item in items {
+                    let w = wide_nul(item);
+                    let _ = SendMessageW(h, CB_ADDSTRING, Some(WPARAM(0)), Some(LPARAM(w.as_ptr() as isize)));
+                }
+            }
+            self.children.push((id, h));
+        }
+    }
 }
 
 // ---- Borrow-safe UI operations (every Win32 call executes AFTER dropping `APP` borrow) ----
@@ -817,6 +951,8 @@ fn update_dynamic_controls() {
             push(ID_HALF_PUNCT_BIT_BASE + idx, s.half_punct && !eten_blocked);
         }
         let eten_note = st.pane_children.iter().find(|(cid, _)| *cid == ID_HALF_PUNCT_ETEN_NOTE).map(|(_, h)| (*h, s.layout == 1));
+        push(ID_APP_PROFILES_TOGGLE, !s.app_profiles.is_empty());
+        push(ID_APP_PROFILES_REMOVE, !s.app_profiles.is_empty());
         // Page 1: Candidates
         push(ID_BROWSER_FIRST, s.prediction);
         push(ID_ABBREVIATION, s.prediction);
@@ -827,8 +963,7 @@ fn update_dynamic_controls() {
         push(ID_ENGLISH_OVERWRITE, std_layout && s.english);
         push(ID_SHIFT_SIDE, s.shift_toggle);
         push(ID_RERANK, s.demote_sensitive);
-        let levels_ok = st.host_cfg.map_or(true, |c| c.rerank_levels_mask == 0 || (c.rerank_levels_mask & 0b101) == 0b101);
-        push(ID_RERANK_LEVEL, s.demote_sensitive && s.rerank && levels_ok);
+        push(ID_RERANK_LEVEL, rerank_level_control_enabled(s.demote_sensitive, s.rerank, st.host_cfg));
         push(ID_FUZZY_BASE + 4, std_layout);
         // Page 3: Memory
         let mem_label = st.pane_children.iter().find(|(cid, _)| *cid == ID_MEMORY_STATUS).map(|(_, h)| (*h, memory_status_text(st.host_cfg)));
@@ -980,7 +1115,7 @@ fn scroll_pane_to(new_pos: i32) {
 }
 
 fn rebuild_pane() {
-    let Some((hwnd, pane, hinst, font, page, s, update_state, checking_update, models_list, host_cfg, acg_data_date, old_children)) = APP.with(|cell| {
+    let Some((me, hwnd, pane, hinst, font, page, s, update_state, checking_update, models_list, host_cfg, acg_data_date, old_children)) = APP.with(|cell| {
         let mut g = cell.borrow_mut();
         let st = g.as_mut()?;
         if st.hwnd.0.is_null() || st.pane.0.is_null() {
@@ -989,6 +1124,7 @@ fn rebuild_pane() {
         st.scroll_y = 0;
         let old = std::mem::take(&mut st.pane_children);
         Some((
+            Rc::clone(&st.me),
             st.hwnd,
             st.pane,
             st.hinst,
@@ -1079,8 +1215,23 @@ fn rebuild_pane() {
             b.add_combo(&["依 App 自動", "一律聊天", "一律書面"], usize::from(s.profile_mode.min(2)), ctl_x, y, ctl_w, scale(120, dpi), ID_PROFILE_MODE);
             y += row + scale(8, dpi);
 
-            b.add_label("個別設定的 App：", pad, y, full_w, chk_h, 0);
+            b.add_label("個別設定的 App（於「依 App 自動」時生效，最多 256 筆）：", pad, y, full_w, chk_h, 0);
             y += scale(24, dpi);
+            let running = enumerate_same_user_running_apps(&me);
+            let in_w = scale(185, dpi);
+            let mode_x = pad + in_w + scale(6, dpi);
+            let mode_w = scale(75, dpi);
+            let add_x = mode_x + mode_w + scale(6, dpi);
+            let add_w = scale(68, dpi);
+            let ref_x = add_x + add_w + scale(6, dpi);
+            let ref_w = scale(68, dpi);
+            b.add_editable_combo(&running, pad, y, in_w, scale(160, dpi), ID_APP_PROFILES_INPUT);
+            b.add_combo(&["聊天", "書面"], 0, mode_x, y, mode_w, scale(100, dpi), ID_APP_PROFILES_ADD_MODE);
+            b.add_button("加入", add_x, y, add_w, scale(26, dpi), ID_APP_PROFILES_ADD);
+            b.add_button("重整", ref_x, y, ref_w, scale(26, dpi), ID_APP_PROFILES_REFRESH);
+            y += scale(30, dpi);
+            b.add_label("", pad, y, full_w, scale(20, dpi), ID_APP_PROFILES_HINT);
+            y += scale(22, dpi);
             // SAFETY: child listbox for per-app profiles; zero `APP` borrow held.
             let lb = unsafe {
                 CreateWindowExW(
@@ -1091,7 +1242,7 @@ fn rebuild_pane() {
                     pad,
                     y,
                     full_w,
-                    scale(90, dpi),
+                    scale(96, dpi),
                     Some(pane),
                     Some(HMENU(ID_APP_PROFILES_LIST as *mut c_void)),
                     Some(hinst),
@@ -1111,8 +1262,9 @@ fn rebuild_pane() {
                 }
                 b.children.push((ID_APP_PROFILES_LIST, lb));
             }
-            y += scale(96, dpi);
-            b.add_button("移除選取的 App", pad, y, scale(140, dpi), scale(28, dpi), ID_APP_PROFILES_REMOVE);
+            y += scale(102, dpi);
+            b.add_button("切換聊天／書面", pad, y, scale(140, dpi), scale(28, dpi), ID_APP_PROFILES_TOGGLE);
+            b.add_button("移除選取的 App", pad + scale(150, dpi), y, scale(140, dpi), scale(28, dpi), ID_APP_PROFILES_REMOVE);
             y += scale(36, dpi);
         }
         1 => {
@@ -1292,7 +1444,82 @@ fn rebuild_pane() {
     update_dynamic_controls();
 }
 
+fn set_app_profile_hint(text: &str) {
+    if let Some(h) = find_ctrl(ID_APP_PROFILES_HINT) {
+        let w = wide_nul(text);
+        // SAFETY: live static label; zero `APP` borrow held.
+        unsafe {
+            let _ = SetWindowTextW(h, PCWSTR(w.as_ptr()));
+        }
+    }
+}
+
+fn read_selected_app_profile(lb: HWND) -> Option<String> {
+    // SAFETY: live listbox queries with zero `APP` borrow held.
+    unsafe {
+        let sel = SendMessageW(lb, LB_GETCURSEL, Some(WPARAM(0)), Some(LPARAM(0))).0;
+        if sel < 0 {
+            return None;
+        }
+        let len = SendMessageW(lb, LB_GETTEXTLEN, Some(WPARAM(sel as usize)), Some(LPARAM(0))).0;
+        if len <= 0 || len >= 512 {
+            return None;
+        }
+        let mut buf = vec![0u16; len as usize + 1];
+        let _ = SendMessageW(lb, LB_GETTEXT, Some(WPARAM(sel as usize)), Some(LPARAM(buf.as_mut_ptr() as isize)));
+        let s = String::from_utf16_lossy(&buf[..len as usize]);
+        s.split('\t').next().map(str::to_owned)
+    }
+}
+
+fn repopulate_app_profiles_listbox(lb: HWND, entries: &[(String, u8)], select_app: Option<&str>) {
+    // SAFETY: live listbox; zero `APP` borrow held.
+    unsafe {
+        let _ = SendMessageW(lb, LB_RESETCONTENT, Some(WPARAM(0)), Some(LPARAM(0)));
+        let mut select_idx: Option<usize> = None;
+        for (idx, (a, mode)) in entries.iter().enumerate() {
+            let tag = if *mode == 0 { "聊天" } else { "書面" };
+            let line = wide_nul(&format!("{a}\t({tag})"));
+            let _ = SendMessageW(lb, LB_ADDSTRING, Some(WPARAM(0)), Some(LPARAM(line.as_ptr() as isize)));
+            if select_app == Some(a.as_str()) {
+                select_idx = Some(idx);
+            }
+        }
+        if let Some(idx) = select_idx {
+            let _ = SendMessageW(lb, LB_SETCURSEL, Some(WPARAM(idx)), Some(LPARAM(0)));
+        }
+    }
+}
+
+fn toggle_selected_app_profile() {
+    let Some(lb) = find_ctrl(ID_APP_PROFILES_LIST) else { return };
+    let Some(app) = read_selected_app_profile(lb) else { return };
+    let next_mode = APP.with(|cell| {
+        let g = cell.borrow();
+        let cur = g.as_ref()?.settings.app_profiles.get(&app).copied()?;
+        Some(if cur == 0 { 1u8 } else { 0u8 })
+    });
+    let Some(mode) = next_mode else { return };
+    if reg::write_app_profile(&app, mode).is_err() {
+        set_app_profile_hint("寫入設定失敗。");
+        return;
+    }
+    let updated: Vec<(String, u8)> = APP.with(|cell| {
+        let mut g = cell.borrow_mut();
+        let Some(st) = g.as_mut() else { return Vec::new() };
+        st.settings.app_profiles.insert(app.clone(), mode);
+        st.settings.app_profiles.iter().map(|(a, m)| (a.clone(), *m)).collect()
+    });
+    repopulate_app_profiles_listbox(lb, &updated, Some(&app));
+    set_app_profile_hint("");
+}
+
 fn handle_pane_command(id: usize, code: u32) {
+    if id == ID_APP_PROFILES_LIST && code == LBN_DBLCLK {
+        toggle_selected_app_profile();
+        update_dynamic_controls();
+        return;
+    }
     if code == CBN_SELCHANGE {
         let Some(sel) = combo_sel(id) else { return };
         let write_pair = APP.with(|cell| {
@@ -1390,26 +1617,81 @@ fn handle_pane_command(id: usize, code: u32) {
                 let _ = reg::write_dword(settings::VAL_HALF_PUNCT_MASK, m);
             }
         }
+        ID_APP_PROFILES_ADD => {
+            let Some(input_h) = find_ctrl(ID_APP_PROFILES_INPUT) else { return };
+            // SAFETY: live combobox text query; zero `APP` borrow held.
+            let raw = unsafe {
+                let len = GetWindowTextLengthW(input_h);
+                if len <= 0 || len > 512 {
+                    String::new()
+                } else {
+                    let mut buf = vec![0u16; len as usize + 1];
+                    let got = GetWindowTextW(input_h, &mut buf);
+                    if got > 0 {
+                        String::from_utf16_lossy(&buf[..got as usize])
+                    } else {
+                        String::new()
+                    }
+                }
+            };
+            let mode = combo_sel(ID_APP_PROFILES_ADD_MODE).map_or(0u8, |v| (v as u8).min(1));
+            let checked = APP.with(|cell| {
+                let g = cell.borrow();
+                let st = g.as_ref()?;
+                let mut probe = st.settings.app_profiles.clone();
+                Some(validate_and_upsert_app_profile(&mut probe, &raw, mode))
+            });
+            match checked {
+                Some(Ok(clean)) => {
+                    if reg::write_app_profile(&clean, mode).is_err() {
+                        set_app_profile_hint("寫入設定失敗。");
+                        return;
+                    }
+                    let updated: Vec<(String, u8)> = APP.with(|cell| {
+                        let mut g = cell.borrow_mut();
+                        let Some(st) = g.as_mut() else { return Vec::new() };
+                        let _ = validate_and_upsert_app_profile(&mut st.settings.app_profiles, &clean, mode);
+                        st.settings.app_profiles.iter().map(|(a, m)| (a.clone(), *m)).collect()
+                    });
+                    if let Some(lb) = find_ctrl(ID_APP_PROFILES_LIST) {
+                        repopulate_app_profiles_listbox(lb, &updated, Some(&clean));
+                    }
+                    let empty = wide_nul("");
+                    // SAFETY: live combobox; zero `APP` borrow held.
+                    unsafe {
+                        let _ = SetWindowTextW(input_h, PCWSTR(empty.as_ptr()));
+                    }
+                    set_app_profile_hint("");
+                }
+                Some(Err(msg)) => set_app_profile_hint(msg),
+                None => {}
+            }
+        }
+        ID_APP_PROFILES_TOGGLE => {
+            toggle_selected_app_profile();
+        }
+        ID_APP_PROFILES_REFRESH => {
+            let Some((me, input_h)) = APP.with(|cell| {
+                let g = cell.borrow();
+                let st = g.as_ref()?;
+                let h = st.pane_children.iter().find(|(cid, _)| *cid == ID_APP_PROFILES_INPUT)?.1;
+                Some((Rc::clone(&st.me), h))
+            }) else {
+                return;
+            };
+            let running = enumerate_same_user_running_apps(&me);
+            // SAFETY: live combobox; zero `APP` borrow held.
+            unsafe {
+                let _ = SendMessageW(input_h, CB_RESETCONTENT, Some(WPARAM(0)), Some(LPARAM(0)));
+                for item in running {
+                    let w = wide_nul(&item);
+                    let _ = SendMessageW(input_h, CB_ADDSTRING, Some(WPARAM(0)), Some(LPARAM(w.as_ptr() as isize)));
+                }
+            }
+        }
         ID_APP_PROFILES_REMOVE => {
             if let Some(lb) = find_ctrl(ID_APP_PROFILES_LIST) {
-                // SAFETY: live listbox queries with zero `APP` borrow held.
-                let selected_app = unsafe {
-                    let sel = SendMessageW(lb, LB_GETCURSEL, Some(WPARAM(0)), Some(LPARAM(0))).0;
-                    if sel >= 0 {
-                        let len = SendMessageW(lb, LB_GETTEXTLEN, Some(WPARAM(sel as usize)), Some(LPARAM(0))).0;
-                        if len > 0 && len < 512 {
-                            let mut buf = vec![0u16; len as usize + 1];
-                            let _ = SendMessageW(lb, LB_GETTEXT, Some(WPARAM(sel as usize)), Some(LPARAM(buf.as_mut_ptr() as isize)));
-                            let s = String::from_utf16_lossy(&buf[..len as usize]);
-                            s.split('\t').next().map(str::to_owned)
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                };
-                if let Some(app) = selected_app {
+                if let Some(app) = read_selected_app_profile(lb) {
                     let _ = reg::delete_app_profile(&app);
                     let remaining: Vec<(String, u8)> = APP.with(|cell| {
                         let mut g = cell.borrow_mut();
@@ -1417,15 +1699,8 @@ fn handle_pane_command(id: usize, code: u32) {
                         st.settings.app_profiles.remove(&app);
                         st.settings.app_profiles.iter().map(|(a, m)| (a.clone(), *m)).collect()
                     });
-                    // SAFETY: live listbox; zero `APP` borrow held.
-                    unsafe {
-                        let _ = SendMessageW(lb, LB_RESETCONTENT, Some(WPARAM(0)), Some(LPARAM(0)));
-                        for (a, mode) in remaining {
-                            let tag = if mode == 0 { "聊天" } else { "書面" };
-                            let line = wide_nul(&format!("{a}\t({tag})"));
-                            let _ = SendMessageW(lb, LB_ADDSTRING, Some(WPARAM(0)), Some(LPARAM(line.as_ptr() as isize)));
-                        }
-                    }
+                    repopulate_app_profiles_listbox(lb, &remaining, None);
+                    set_app_profile_hint("");
                 }
             }
         }
@@ -2295,5 +2570,40 @@ mod tests {
                 let _ = DeleteObject(HGDIOBJ(font.0));
             }
         }
+    }
+
+    #[test]
+    fn rerank_level_control_respects_rerank_levels_mask() {
+        let cfg_with = |mask: u8| Some(ClientConfig { rerank_levels_mask: mask, ..ClientConfig::default() });
+        // Disabled when host not connected, mask == 0 (no small model), or mask == 2 (v1/v2 standard only).
+        assert!(!rerank_level_control_enabled(true, true, None));
+        assert!(!rerank_level_control_enabled(true, true, cfg_with(0)));
+        assert!(!rerank_level_control_enabled(true, true, cfg_with(2)));
+        // Enabled when mask == 7 (all 3 levels) and both DemoteSensitive and Rerank are on.
+        assert!(rerank_level_control_enabled(true, true, cfg_with(7)));
+        assert!(!rerank_level_control_enabled(false, true, cfg_with(7)));
+        assert!(!rerank_level_control_enabled(true, false, cfg_with(7)));
+    }
+
+    #[test]
+    fn app_profiles_upsert_validates_ascii_and_enforces_256_cap() {
+        let mut map = BTreeMap::new();
+        assert_eq!(validate_and_upsert_app_profile(&mut map, "  Notepad.EXE  ", 0).as_deref(), Ok("notepad.exe"));
+        assert_eq!(map.get("notepad.exe"), Some(&0));
+        // Updating existing entry works.
+        assert_eq!(validate_and_upsert_app_profile(&mut map, "notepad.exe", 1).as_deref(), Ok("notepad.exe"));
+        assert_eq!(map.get("notepad.exe"), Some(&1));
+        // Invalid names rejected.
+        for bad in ["", " ", "..", ".", "a b.exe", r"C:\notepad.exe", "中文.exe", &"a".repeat(129)] {
+            assert!(validate_and_upsert_app_profile(&mut map, bad, 0).is_err(), "{bad:?} must be rejected");
+        }
+        // Fill up to 256 cap.
+        for i in 0..255 {
+            assert!(validate_and_upsert_app_profile(&mut map, &format!("app{i:03}.exe"), 0).is_ok());
+        }
+        assert_eq!(map.len(), APP_PROFILES_MAX);
+        // 257th distinct entry rejected; updating an existing entry at 256 still succeeds.
+        assert!(validate_and_upsert_app_profile(&mut map, "overflow.exe", 0).is_err());
+        assert_eq!(validate_and_upsert_app_profile(&mut map, "notepad.exe", 0).as_deref(), Ok("notepad.exe"));
     }
 }

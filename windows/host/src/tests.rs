@@ -35,8 +35,8 @@ struct Client {
 }
 
 impl Client {
-    /// Connects and says `Hello`; returns the host's answer.
-    fn hello() -> (Client, ServerMsg) {
+    /// Connects and says `Hello` with an explicit `app_id`; returns the host's answer.
+    fn hello_with_app(app_id: &str) -> (Client, ServerMsg) {
         let name = server_name();
         // FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE | READ_CONTROL, identification only: the text service's flags (client.rs).
         let access = 0x0000_0001 | 0x0000_0002 | 0x0010_0000 | 0x0002_0000;
@@ -44,21 +44,31 @@ impl Client {
         // SAFETY: NUL-terminated name.
         let h = unsafe { CreateFileW(PCWSTR(name.as_ptr()), access, FILE_SHARE_MODE(0), None, OPEN_EXISTING, flags, None) }.need("the test pipe opens");
         let mut c = Client { pipe: Pipe::new(h).need("event"), seq: 0 };
-        let m = c.call(&ClientMsg::Hello { build_hash: proto::BUILD_HASH, pid: std::process::id(), tid: 0, app_id: vec![] });
+        let m = c.call(&ClientMsg::Hello { build_hash: proto::BUILD_HASH, pid: std::process::id(), tid: 0, app_id: w(app_id) });
         (c, m)
     }
 
-    /// A connection that got `Welcome`. Slots of connections just closed are given back when the host sees the close, so a
-    /// `Refuse { 2 }` is retried for a moment.
-    fn welcomed() -> Client {
+    /// Connects and says `Hello` as a built-in chat app (`discord.exe`) so pre-W5 chat-baseline tests match `Direct::new()`.
+    fn hello() -> (Client, ServerMsg) {
+        Client::hello_with_app("discord.exe")
+    }
+
+    /// A connection that got `Welcome` with explicit `app_id`.
+    fn welcomed_as(app_id: &str) -> Client {
         let until = Instant::now() + Duration::from_secs(10);
         loop {
-            match Client::hello() {
+            match Client::hello_with_app(app_id) {
                 (c, ServerMsg::Welcome { .. }) => return c,
                 (_, ServerMsg::Refuse { reason: proto::REFUSE_LIMIT }) if Instant::now() < until => std::thread::sleep(Duration::from_millis(20)),
                 _ => fail("the host did not welcome the client"),
             }
         }
+    }
+
+    /// A connection that got `Welcome`. Slots of connections just closed are given back when the host sees the close, so a
+    /// `Refuse { 2 }` is retried for a moment.
+    fn welcomed() -> Client {
+        Client::welcomed_as("discord.exe")
     }
 
     fn send(&mut self, m: &ClientMsg) -> u64 {
@@ -2236,4 +2246,90 @@ fn t_page_four_geometries_isolation_and_no_reset_over_pipe() {
     }
     check(probe::FREES.load(Ordering::SeqCst) - rr_frees0 == probe::TAKES.load(Ordering::SeqCst) - rr_takes0, "rerank free == take");
     check(probe::PRED_FREES.load(Ordering::SeqCst) - pred_frees0 == probe::PRED_TAKES.load(Ordering::SeqCst) - pred_takes0, "pred free == take");
+}
+
+/// WIN-W5 §3.1: real named-pipe end-to-end verification of `Hello.app_id` profile routing,
+/// live `AppProfiles` hot-reload on an open connection, and OS-token-gated `Key.left_context`.
+#[test]
+fn pipe_hello_app_id_live_profile_reload_and_token_gated_left_context() {
+    use crate::profile;
+    use crate::testkit::restore_test_baseline;
+    use shanjie_win_proto::settings::Settings;
+
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    installed();
+    quiet();
+
+    let mut cfg = Settings::default();
+    cfg.key_scheme = 0;
+    cfg.rerank = false; // ROW131 chat (本市) vs formal (本是) is an n-gram profile contrast.
+    cfg.prediction = false;
+    cfg.profile_mode = 0;
+    engine::apply_settings_in_place(&cfg);
+
+    let mut c_notepad = Client::welcomed_as("notepad.exe");
+    let mut c_discord = Client::welcomed_as("discord.exe");
+
+    let send_seq = |c: &mut Client, ctx: u64, keys: &str, first_left: &[u16]| -> Vec<u16> {
+        let ks = parse_keys(keys);
+        let mut pending = false;
+        for (idx, k) in ks.into_iter().enumerate() {
+            let left_context = if idx == 0 { first_left.to_vec() } else { Vec::new() };
+            let m = c.call(&ClientMsg::Key { ctx, key: k, allow_learning: false, left_context });
+            match m {
+                ServerMsg::Out(o) => {
+                    check(o.ran && !o.core_error && proto::out_ok(&o), "pipe key Out valid");
+                    pending = o.pending;
+                }
+                _ => fail("pipe key did not return Out"),
+            }
+        }
+        if pending {
+            let until = Instant::now() + Duration::from_secs(10);
+            loop {
+                let (_, p) = c.poll(ctx, 0);
+                match p.what {
+                    PollResult::Running if Instant::now() < until => std::thread::sleep(Duration::from_millis(5)),
+                    _ => break,
+                }
+            }
+        }
+        match c.call(&ClientMsg::Key { ctx, key: kind(ENTER), allow_learning: false, left_context: Vec::new() }) {
+            ServerMsg::Out(o) => o.commit,
+            _ => fail("pipe Enter did not return Out"),
+        }
+    };
+
+    const ROW131: &str = "1 p 3 g 4 v u 8 4 5 . space n 0 space c j o 4 u . 3 2 8 4 m 3";
+    check(send_seq(&mut c_notepad, 1, ROW131, &[]) == w("本是下週三會有大雨"), "pipe notepad.exe defaults to formal");
+    check(send_seq(&mut c_discord, 2, ROW131, &[]) == w("本市下週三會有大雨"), "pipe discord.exe defaults to chat");
+
+    // Hot-reload AppProfiles on the ALREADY-OPEN `c_notepad` pipe connection -> immediately flips to chat!
+    cfg.app_profiles.insert("notepad.exe".to_owned(), 0);
+    engine::apply_settings_in_place(&cfg);
+    check(send_seq(&mut c_notepad, 1, ROW131, &[]) == w("本市下週三會有大雨"), "open pipe notepad.exe flips to chat after AppProfiles reload");
+
+    // Key 1 carries left_context over real pipe; Keys 2..N carry empty left_context.
+    // Result follows the real process token's F1/F2 gate (plain Medium -> 嚐嚐看; elevated/non-Medium runner -> 常常看).
+    cfg.rerank = true;
+    engine::apply_settings_in_place(&cfg);
+    const ROW108: &str = "s u 3 u l 4 1 j 6 u l 4 t ; 6 t ; 6 d 0 4";
+    let me = token::process_facts().need("own token");
+    let expected = if profile::token_allows_left_context(me.elevated, me.integrity, me.app_container.is_some(), me.restricted) {
+        w("你要不要嚐嚐看")
+    } else {
+        w("你要不要常常看")
+    };
+    let got = send_seq(&mut c_discord, 2, ROW108, &w("這間店的蛋糕很好吃"));
+    check(got == expected, "pipe left_context follows real OS token policy");
+
+    drop(c_notepad);
+    drop(c_discord);
+    quiet();
+    let drain_until = Instant::now() + Duration::from_secs(10);
+    while !engine::probe::idle() || !engine::probe::pred_idle() {
+        check(Instant::now() < drain_until, "background rerank/pred threads drain after W5 pipe test");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    restore_test_baseline();
 }

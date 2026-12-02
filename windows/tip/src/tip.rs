@@ -6,6 +6,8 @@
 //! (`poll_timer`, every 30 ms, on this UI thread's message loop) asks for an asynchronous edit session on the composition's context; inside it the host is
 //! asked and the snapshot written (`poll::Poller` holds the rules, `PollSession` is its view of TSF and the pipe).
 #[cfg(windows)]
+use crate::appinfo;
+#[cfg(windows)]
 use crate::cand;
 #[cfg(windows)]
 use crate::client::{self, Reply};
@@ -19,6 +21,8 @@ use crate::guard;
 use crate::guids::{CLSID_SHANJIE, DISPLAY_ATTR_ACTIVE, DISPLAY_ATTR_COMPOSING, LANGID_ZH_TW, PROFILE_SHANJIE};
 #[cfg(windows)]
 use crate::keys::{self, map_key, may_eat, may_eat_either, Key, Mods};
+#[cfg(windows)]
+use crate::leftctx;
 #[cfg(windows)]
 use crate::poll::{self, ApplyEffect, Asked, Poller, Presentation, RowAction, WriteOutcome};
 #[cfg(windows)]
@@ -915,7 +919,22 @@ impl TextService_Impl {
         let granted = doc::request(&ctx, tid, doc::SYNC_WRITE, move |ec| {
             let svc = svc.get();
             let composing = svc.comp.borrow().is_some();
-            let reply = client::key(me, k, composing);
+            // WIN-W5 §1.1, §1.2: read left context ONLY at composition start on a character key (no mod or Shift),
+            // when active (not TF_TMAE_SECUREMODE), token-allowed, and not a privacy-blocked / unknown app.
+            let left_context = if svc.active.get()
+                && !composing
+                && !svc.sel_open.get()
+                && leftctx::should_read_for_key(k)
+                && client::allows_left_context()
+            {
+                match appinfo::process_info() {
+                    Some(info) if !info.privacy_blocked => doc::read_left_context(ec, &ctx2, info.is_terminal),
+                    _ => Vec::new(),
+                }
+            } else {
+                Vec::new()
+            };
+            let reply = client::key(me, k, composing, left_context);
             // Event 66 starts when the answer is in hand.
             let t_out = timing::now_us();
             let out = match reply {
@@ -1052,7 +1071,7 @@ impl TextService_Impl {
                         cand::CandAction::Page(delta) => client::page(me, delta),
                         cand::CandAction::Expand { vertical } => {
                             let kind = if vertical { 13 /* TAB */ } else { 10 /* DOWN */ };
-                            client::key(me, Key { kind, ch: 0, modifiers: 0 }, true)
+                            client::key(me, Key { kind, ch: 0, modifiers: 0 }, true, Vec::new())
                         }
                         cand::CandAction::Settings => return Ok(()),
                     };

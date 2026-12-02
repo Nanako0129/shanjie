@@ -16,7 +16,11 @@
 //! The host is the only holder of composition state: nothing typed is kept or replayed here. R2: no key or text reaches a log, a file
 //! or an error; the timing file gets numbers only.
 #[cfg(windows)]
+use crate::appinfo;
+#[cfg(windows)]
 use crate::guard;
+#[cfg(windows)]
+use crate::leftctx;
 #[cfg(windows)]
 use crate::pipeio::{self, Pipe, ERR_BAD_DATA, ERR_TIMEOUT};
 #[cfg(windows)]
@@ -183,6 +187,7 @@ struct Me {
     host: PathBuf,
     may_connect: bool,
     may_launch: bool,
+    allows_left_context: bool,
 }
 
 #[cfg(windows)]
@@ -202,9 +207,21 @@ fn me() -> Option<&'static Me> {
             && !facts.restricted
             && facts.session != 0
             && !token::has_package();
-        Some(Me { host: dir.join(HOST_EXE), dir, pipe, facts, may_connect, may_launch })
+        let allows_left_context = leftctx::token_allows_left_context(
+            facts.elevated,
+            facts.integrity,
+            facts.app_container.is_some(),
+            facts.restricted,
+        );
+        Some(Me { host: dir.join(HOST_EXE), dir, pipe, facts, may_connect, may_launch, allows_left_context })
     })
     .as_ref()
+}
+
+/// Whether this process's token permits reading and sending left context (WIN-W5 §1.1, F1, F2).
+#[cfg(windows)]
+pub fn allows_left_context() -> bool {
+    me().is_some_and(|m| m.allows_left_context)
 }
 
 /// Milliseconds since this process first asked (for the process-wide deadlines below, kept in atomics, and for the poll timer of `tip.rs`).
@@ -325,8 +342,11 @@ thread_local! {
 impl Link {
     fn send(&mut self, m: &ClientMsg, deadline: Instant) -> Result<u64, u32> {
         self.seq += 1;
-        let f = proto::encode_client(self.seq, m).ok_or(ERR_BAD_DATA)?;
-        self.pipe.write_all(&f, Some(deadline))?;
+        let mut f = proto::encode_client(self.seq, m).ok_or(ERR_BAD_DATA)?;
+        let res = self.pipe.write_all(&f, Some(deadline));
+        f.fill(0);
+        std::hint::black_box(&f);
+        res?;
         Ok(self.seq)
     }
 
@@ -399,10 +419,28 @@ fn get_config_on(link: &mut Link) -> bool {
     }
 }
 
+/// Zeroes a temporary UTF-16 left-context buffer on every exit path (R2 / F5 defense-in-depth).
 #[cfg(windows)]
-fn call_msg(link: &mut Link, m: &ClientMsg) -> Result<(Out, bool), Step> {
+struct ZeroU16(Vec<u16>);
+
+#[cfg(windows)]
+impl Drop for ZeroU16 {
+    fn drop(&mut self) {
+        self.0.fill(0);
+        std::hint::black_box(&self.0);
+    }
+}
+
+#[cfg(windows)]
+fn call_msg(link: &mut Link, mut m: ClientMsg) -> Result<(Out, bool), Step> {
     let deadline = Instant::now() + REPLY;
-    let seq = link.send(m, deadline).map_err(Step::Write)?;
+    let sent = link.send(&m, deadline);
+    if let ClientMsg::Key { ref mut left_context, .. } = m {
+        left_context.fill(0);
+        std::hint::black_box(left_context);
+    }
+    drop(m);
+    let seq = sent.map_err(Step::Write)?;
     let t0 = timing::now_us();
     match link.answer(seq, deadline) {
         Ok(ServerMsg::Out(mut o)) => {
@@ -422,8 +460,8 @@ fn call_msg(link: &mut Link, m: &ClientMsg) -> Result<(Out, bool), Step> {
 }
 
 #[cfg(windows)]
-fn call(link: &mut Link, ctx: u64, k: Key) -> Result<(Out, bool), Step> {
-    call_msg(link, &ClientMsg::Key { ctx, key: k, allow_learning: false, left_context: Vec::new() })
+fn call(link: &mut Link, ctx: u64, k: Key, left_context: &[u16]) -> Result<(Out, bool), Step> {
+    call_msg(link, ClientMsg::Key { ctx, key: k, allow_learning: false, left_context: left_context.to_vec() })
 }
 
 /// Mouse pick of candidate/prediction index `index` for `ctx` (WIN-W2 §1.3, WIN-W8 §1.3).
@@ -436,7 +474,7 @@ pub fn pick(ctx: u64, index: u32) -> Reply {
     LINK.try_with(|cell| {
         let Ok(mut slot) = cell.try_borrow_mut() else { return Reply::Pass };
         let Some(link) = slot.as_mut() else { return Reply::Pass };
-        match call_msg(link, &ClientMsg::Pick { ctx, index }) {
+        match call_msg(link, ClientMsg::Pick { ctx, index }) {
             Ok((o, keep)) => {
                 if !keep {
                     *slot = None;
@@ -466,7 +504,7 @@ pub fn page(ctx: u64, delta: i8) -> Reply {
     LINK.try_with(|cell| {
         let Ok(mut slot) = cell.try_borrow_mut() else { return Reply::Pass };
         let Some(link) = slot.as_mut() else { return Reply::Pass };
-        match call_msg(link, &ClientMsg::Page { ctx, delta }) {
+        match call_msg(link, ClientMsg::Page { ctx, delta }) {
             Ok((o, keep)) => {
                 if !keep {
                     *slot = None;
@@ -488,8 +526,10 @@ pub fn page(ctx: u64, delta: i8) -> Reply {
 
 /// One key for `ctx` (this thread's context; its meaning stays inside this connection). `composing`: this instance has a composition
 /// open; then a failed write is not sent again, because the host's state for that composition is gone (§5.6, first row).
+/// `left_context` is never cached and is zeroed on return.
 #[cfg(windows)]
-pub fn key(ctx: u64, k: Key, composing: bool) -> Reply {
+pub fn key(ctx: u64, k: Key, composing: bool, left_context: Vec<u16>) -> Reply {
+    let left_context = ZeroU16(left_context);
     if blocked() {
         return Reply::Pass;
     }
@@ -501,7 +541,7 @@ pub fn key(ctx: u64, k: Key, composing: bool) -> Reply {
                 *slot = connect(me);
             }
             let Some(link) = slot.as_mut() else { return Reply::Pass };
-            match call(link, ctx, k) {
+            match call(link, ctx, k, &left_context.0) {
                 Ok((o, keep)) => {
                     if !keep {
                         *slot = None;
@@ -753,7 +793,7 @@ pub fn open(name: &[u16]) -> Result<Pipe, u32> {
 #[cfg(windows)]
 fn handshake(link: &mut Link, pid: u32, tid: u32) -> bool {
     let deadline = Instant::now() + REPLY;
-    let hello = ClientMsg::Hello { build_hash: proto::BUILD_HASH, pid, tid, app_id: Vec::new() };
+    let hello = ClientMsg::Hello { build_hash: proto::BUILD_HASH, pid, tid, app_id: appinfo::hello_app_id() };
     match link.send(&hello, deadline).and_then(|seq| link.answer(seq, deadline)) {
         Ok(ServerMsg::Welcome { build_hash, config }) => {
             let (cfg, mismatch) = apply_welcome(build_hash, config);
@@ -1153,7 +1193,7 @@ mod tests {
         let late = proto::encode_server(1, &ServerMsg::Polled(proto::Polled { config_gen: 0, pending: true, pred_pending: false, what: PollResult::Snapshot { snap: 1, out: composition("我再", true) } })).unwrap();
         server.write_all(&late, soon()).expect("late answer written");
         server.write_all(&proto::encode_server(2, &ServerMsg::Out(composition("我再ㄋ", true))).unwrap(), soon()).expect("key answer written");
-        match super::call(&mut l, 7, Key { kind: 1, ch: 's' as u32, modifiers: 0 }) {
+        match super::call(&mut l, 7, Key { kind: 1, ch: 's' as u32, modifiers: 0 }, &[]) {
             Ok((o, true)) => assert!(o.preedit == "我再ㄋ".encode_utf16().collect::<Vec<u16>>(), "the key's own answer is taken, the late one dropped"),
             _ => panic!("the key after a timed-out poll failed"),
         }
@@ -1212,7 +1252,7 @@ mod tests {
         let cfg_v2 = ClientConfig { config_gen: 2, key_scheme: 0, ..ClientConfig::default() };
         server.write_all(&proto::encode_server(1, &ServerMsg::Out(out_v2)).unwrap(), soon()).expect("out written");
         server.write_all(&proto::encode_server(2, &ServerMsg::Config(cfg_v2)).unwrap(), soon()).expect("cfg written");
-        let Ok((o, keep)) = super::call(&mut l, 7, Key { kind: 1, ch: 's' as u32, modifiers: 0 }) else { panic!("key call") };
+        let Ok((o, keep)) = super::call(&mut l, 7, Key { kind: 1, ch: 's' as u32, modifiers: 0 }, &[]) else { panic!("key call") };
         assert!(keep && o.config_gen == 2);
         assert!(l.config == cfg_v2 && l.config.key_scheme == 0, "ClientConfig updated on config_gen mismatch");
 
@@ -1254,7 +1294,7 @@ mod tests {
         expanded.english_run_utf16_len = 1;
         expanded.active_span_utf16_len = 1;
         server.write_all(&proto::encode_server(2, &ServerMsg::Out(expanded)).unwrap(), soon()).expect("out written");
-        let Ok((o, keep)) = super::call(&mut l, 7, Key { kind: 1, ch: 's' as u32, modifiers: 0 }) else { panic!("key call") };
+        let Ok((o, keep)) = super::call(&mut l, 7, Key { kind: 1, ch: 's' as u32, modifiers: 0 }, &[]) else { panic!("key call") };
         assert!(keep);
         assert!(proto::out_ok(&o));
         assert!(o.candidate_vertical == 1 && o.candidate_columns == 0);

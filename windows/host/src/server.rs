@@ -14,6 +14,7 @@ use crate::diag;
 use crate::engine::{self, Answer, Owner};
 use crate::guard;
 use crate::pipeio::{self, Pipe};
+use crate::profile::{self, AppIdentity, ClientPolicy};
 use crate::settings_reg;
 use crate::startup::{self, Launch};
 pub use crate::startup::exit;
@@ -375,11 +376,14 @@ fn check_client(p: &Pipe, me: &Facts) -> Option<Client> {
 fn serve(p: &Pipe, conn: u64, sctx: &ServerCtx) {
     let Ok(first) = p.read_frame(soon(HELLO)) else { return };
     let mut session = HostSession::default();
-    let seq = match session.accept(&first) {
-        Accept::Msg(seq, ClientMsg::Hello { .. }) => seq,
+    let (seq, app_id) = match session.accept(&first) {
+        Accept::Msg(seq, ClientMsg::Hello { app_id, .. }) => (seq, app_id),
         Accept::VersionMismatch(seq) => return last_word(p, seq, &ServerMsg::Refuse { reason: proto::REFUSE_PROTO }),
         _ => return,
     };
+    // F8: hash `Hello.app_id` immediately using per-boot random key and discard plaintext before storing connection state.
+    let identity = AppIdentity::from_hello_app_id(&app_id);
+    drop(app_id);
     let Some(client) = check_client(p, &sctx.me) else { return last_word(p, seq, &ServerMsg::Refuse { reason: proto::REFUSE_CLIENT }) };
     if !engine::ready() {
         return last_word(p, seq, &ServerMsg::NotReady);
@@ -388,6 +392,11 @@ fn serve(p: &Pipe, conn: u64, sctx: &ServerCtx) {
     if client.app_container {
         timing::record(timing::EV_HOST_APPCONTAINER, 1, 1);
     }
+    let policy = ClientPolicy {
+        allow_left_context: profile::token_allows_left_context(client.elevated, client.integrity, client.app_container, client.restricted),
+        is_app_container: client.app_container,
+        identity,
+    };
     // W1-02: host derives sanitized process basename strictly from verified `client.pid`, never `Hello.app_id`.
     // Skip recording `shanjie-settings.exe` itself so opening/focusing/polling settings never fabricates diag entries.
     if !pid_image_matches(client.pid, &sctx.settings_exe) {
@@ -400,12 +409,15 @@ fn serve(p: &Pipe, conn: u64, sctx: &ServerCtx) {
         let Ok(f) = p.read_frame(None) else { return };
         let t0 = timing::now_us();
         match session.accept(&f) {
-            Accept::Msg(seq, ClientMsg::Key { ctx, key, .. }) => {
-                let m = match engine::key(Owner { conn, ctx }, key) {
+            Accept::Msg(seq, ClientMsg::Key { ctx, key, mut left_context, .. }) => {
+                let m = match engine::key_with_context(Owner { conn, ctx }, key, policy, &left_context) {
                     Answer::Out(o) => ServerMsg::Out(o),
                     Answer::Busy => ServerMsg::Busy,
                     Answer::NotReady => ServerMsg::NotReady,
                 };
+                left_context.fill(0);
+                std::hint::black_box(&left_context);
+                drop(left_context);
                 if !send(p, seq, &m) {
                     return;
                 }

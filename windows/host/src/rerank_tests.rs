@@ -6,6 +6,7 @@
 //! The sentence is row 65 of dev302 (`shanjie --selftest` types the same one, docs/spec/semantic-rerank.md §8.4): with the rerank the composition changes one
 //! character. What it must say on and off is asked from the core itself (`Direct`), and the two must differ.
 use crate::engine::{self, probe, Answer, Owner};
+use crate::profile::{self, AppIdentity, ClientPolicy};
 use crate::testkit::{check, fail, installed, kind, parse_keys, quiet, repo_root, restore_test_baseline, w, Direct, Need, ENTER, ONE_AT_A_TIME};
 use shanjie_win_proto::settings::Settings;
 use shanjie_win_proto::{self as proto, Key, Out, PollResult, Polled, ServerMsg};
@@ -1129,4 +1130,276 @@ fn pick_semantics_no_catch_up_and_error_handling() {
     check(pred_takes_d > 0 && pred_frees_d == pred_takes_d, "every PredJob freed cleanly in pick tests");
     drop(_restore);
     s.end(&[]);
+}
+
+// ---- WIN-W5 tests: left context, token gate (F1/F2), profile hot-reload & swap reset (F7/F10), isolation (F4/F11), rerank levels ----
+
+/// Dev302 row 108 (`ㄋㄧˇ ㄧㄠˋ ㄅㄨˊ ㄧㄠˋ ㄔㄤˊ ㄔㄤˊ ㄎㄢˋ`), standard layout (scheme 0):
+/// with left context `"這間店的蛋糕很好吃"` -> `"你要不要嚐嚐看"`, without left context -> `"你要不要常常看"`.
+const ROW108_KEYS: &str = "s u 3 u l 4 1 j 6 u l 4 t ; 6 t ; 6 d 0 4";
+const ROW108_LEFT: &str = "這間店的蛋糕很好吃";
+const ROW108_NO_CTX: &str = "你要不要常常看";
+const ROW108_WITH_CTX: &str = "你要不要嚐嚐看";
+
+/// Dev302 row 131 (`ㄅㄣˇ ㄕˋ ㄒㄧㄚˋ ㄓㄡ ㄙㄢ ㄏㄨㄟˋ ㄧㄡˇ ㄉㄚˋ ㄩˇ`), standard layout (scheme 0):
+/// chat profile -> `"本市下週三會有大雨"`, formal profile -> `"本是下週三會有大雨"`.
+const ROW131_KEYS: &str = "1 p 3 g 4 v u 8 4 5 . space n 0 space c j o 4 u . 3 2 8 4 m 3";
+const ROW131_CHAT: &str = "本市下週三會有大雨";
+const ROW131_FORMAL: &str = "本是下週三會有大雨";
+
+fn key_ctx(me: Owner, k: Key, policy: ClientPolicy, left_context: &[u16]) -> Out {
+    match engine::key_with_context(me, k, policy, left_context) {
+        Answer::Out(o) => {
+            check(o.ran && !o.core_error && proto::out_ok(&o), "usable Out");
+            o
+        }
+        Answer::Busy => fail("engine was busy"),
+        Answer::NotReady => fail("engine was not ready"),
+    }
+}
+
+/// Types `keys` sending `first_left_context` ONLY on Key 1 and empty `&[]` on Keys 2..N (mirroring TSF DLL),
+/// then waits for any pending rerank and returns the final committed text from Enter.
+fn type_composition_and_commit(me: Owner, policy: ClientPolicy, keys: &str, first_left_context: &[u16]) -> Vec<u16> {
+    let parsed = parse_keys(keys);
+    check(!parsed.is_empty(), "non-empty key sequence");
+    let mut last = None;
+    for (idx, k) in parsed.into_iter().enumerate() {
+        let ctx = if idx == 0 { first_left_context } else { &[] };
+        last = Some(key_ctx(me, k, policy, ctx));
+    }
+    if last.is_some_and(|o| o.pending) {
+        finished(me);
+    }
+    let committed = key_ctx(me, kind(ENTER), policy, &[]);
+    check(committed.preedit.is_empty() && !committed.pending, "Enter commits and clears composition");
+    committed.commit
+}
+
+/// WIN-W5 §3.1: multi-key composition preserves Key 1's left context across Keys 2..N (empty left_context on Key 2+
+/// MUST NOT call `set_left_context(NULL)`), and F1/F2 token-blocked clients always get the no-context result.
+#[test]
+fn left_context_survives_multi_key_composition_and_token_gate_blocks_privileged_or_ac() {
+    let s = session();
+    // Cross-check baseline against Direct core engine first.
+    let direct = Direct::with(0, true);
+    let (_, direct_no_ctx, _) = direct.typed(ROW108_KEYS);
+    direct.reset();
+    direct.set_left_context(Some(ROW108_LEFT));
+    let mut shown = Vec::new();
+    for k in parse_keys(ROW108_KEYS) {
+        let sn = direct.key(k);
+        shown = sn.preedit;
+        if let Some(Some(a)) = direct.settle() {
+            shown = a.preedit;
+        }
+    }
+    let direct_with_ctx = direct.key(kind(ENTER)).commit;
+    check(direct_no_ctx == w(ROW108_NO_CTX), "Direct without context gives 常常看");
+    check(direct_with_ctx == w(ROW108_WITH_CTX) && shown == w(ROW108_WITH_CTX), "Direct with context gives 嚐嚐看");
+
+    let left_w = w(ROW108_LEFT);
+    let chat_allowed = ClientPolicy::chat_desktop();
+    let a = owner(101);
+
+    // 1. Key 1 carries left_context, Keys 2..N carry empty `&[]`: result MUST flip to 嚐嚐看.
+    let got_with_ctx = type_composition_and_commit(a, chat_allowed, ROW108_KEYS, &left_w);
+    check(got_with_ctx == w(ROW108_WITH_CTX), "Key 1 left_context preserved across Keys 2..N flips selection to 嚐嚐看");
+
+    // 2. Next composition with empty left_context on Key 1..N MUST NOT inherit the previous composition's context.
+    let got_no_ctx = type_composition_and_commit(a, chat_allowed, ROW108_KEYS, &[]);
+    check(got_no_ctx == w(ROW108_NO_CTX), "next composition without left_context gives 常常看");
+
+    // 3. F1 / F2 Host enforcement: elevated, UIAccess (0x2100), High (0x3000), Low (0x1000), restricted, and AppContainer
+    //    sending non-empty left_context MUST all produce the exact no-context result.
+    let blocked_cases: [(bool, u32, bool, bool, &str); 6] = [
+        (true, profile::MEDIUM_RID, false, false, "elevated Medium"),
+        (false, 0x2100, false, false, "UIAccess 0x2100"),
+        (false, 0x3000, false, false, "High 0x3000"),
+        (false, 0x1000, false, false, "Low 0x1000"),
+        (false, profile::MEDIUM_RID, false, true, "restricted"),
+        (false, profile::MEDIUM_RID, true, false, "AppContainer"),
+    ];
+    for (elevated, integrity, is_ac, restricted, label) in blocked_cases {
+        let allowed = profile::token_allows_left_context(elevated, integrity, is_ac, restricted);
+        check(!allowed, &format!("token gate must deny {label}"));
+        let pol = ClientPolicy {
+            allow_left_context: allowed,
+            is_app_container: is_ac,
+            identity: AppIdentity::from_name("whatsapp.exe"),
+        };
+        let b = owner(102);
+        let got = type_composition_and_commit(b, pol, ROW108_KEYS, &left_w);
+        check(got == direct_no_ctx, &format!("Host F1/F2 blocked left_context for {label}"));
+        engine::release(b);
+    }
+
+    restore_test_baseline();
+    s.end(&[a]);
+}
+
+/// WIN-W5 §3.1: live open-connection hot-reload of `ProfileMode` & `AppProfiles`, Store chat PFN canonical names,
+/// F10 AppContainer `AppProfiles` isolation, and `ShanjieShared` swap resetting `g.profile = 0` + refreshing `rerank_levels_mask`.
+#[test]
+fn live_profile_hot_reload_appcontainer_isolation_and_engine_swap_profile_reset() {
+    let s = session();
+    let root = repo_root();
+    let src = Direct::with(0, true);
+    // SAFETY: live engine exclusive to this thread.
+    let shared = unsafe { engine::share(src.0) }.need("shanjie_engine_share succeeds");
+    drop(src);
+
+    let mut cfg = Settings::default();
+    cfg.key_scheme = 0;
+    cfg.rerank = false; // ROW131 chat (本市) vs formal (本是) is an n-gram profile contrast (core/tests/engine_lm.rs:368).
+    cfg.prediction = false;
+    cfg.profile_mode = 0; // auto
+    engine::apply_settings_in_place(&cfg);
+
+    let notepad_conn = owner(201);
+    let notepad = ClientPolicy::desktop_app("notepad.exe");
+    let store_whatsapp = ClientPolicy::desktop_app("whatsapp.exe");
+    let store_telegram = ClientPolicy::desktop_app("telegram.exe");
+    let store_teams = ClientPolicy::desktop_app("ms-teams.exe");
+
+    // 1. Auto mode: notepad.exe -> formal (本是), Store chat canonical names -> chat (本市).
+    check(type_composition_and_commit(notepad_conn, notepad, ROW131_KEYS, &[]) == w(ROW131_FORMAL), "auto notepad -> formal");
+    for (pol, label) in [(store_whatsapp, "whatsapp"), (store_telegram, "telegram"), (store_teams, "ms-teams")] {
+        let c = owner(202);
+        check(type_composition_and_commit(c, pol, ROW131_KEYS, &[]) == w(ROW131_CHAT), &format!("auto {label} -> chat"));
+        engine::release(c);
+    }
+
+    // 2. Same open `notepad_conn`: hot-reload ProfileMode chat (1) <-> formal (2) -> flips immediately on next composition!
+    cfg.profile_mode = 1;
+    engine::apply_settings_in_place(&cfg);
+    check(type_composition_and_commit(notepad_conn, notepad, ROW131_KEYS, &[]) == w(ROW131_CHAT), "hot-reload ProfileMode=1 -> chat");
+
+    cfg.profile_mode = 2;
+    engine::apply_settings_in_place(&cfg);
+    check(type_composition_and_commit(notepad_conn, notepad, ROW131_KEYS, &[]) == w(ROW131_FORMAL), "hot-reload ProfileMode=2 -> formal");
+
+    // 3. Back to Auto (0) + hot-reload AppProfiles["notepad.exe"] = 0 (chat): same open connection flips to chat!
+    cfg.profile_mode = 0;
+    cfg.app_profiles.insert("notepad.exe".to_owned(), 0);
+    engine::apply_settings_in_place(&cfg);
+    check(type_composition_and_commit(notepad_conn, notepad, ROW131_KEYS, &[]) == w(ROW131_CHAT), "hot-reload AppProfiles notepad=chat flips open conn");
+
+    // 4. F10: AppContainer client spoofing `notepad.exe` MUST NOT see user's `AppProfiles["notepad.exe"] = 0` -> stays formal!
+    let ac_spoof = ClientPolicy {
+        allow_left_context: false,
+        is_app_container: true,
+        identity: AppIdentity::from_name("notepad.exe"),
+    };
+    let ac_conn = owner(203);
+    check(type_composition_and_commit(ac_conn, ac_spoof, ROW131_KEYS, &[]) == w(ROW131_FORMAL), "F10: AppContainer cannot probe AppProfiles");
+    engine::release(ac_conn);
+
+    // 5. Remove AppProfiles override -> notepad_conn returns to formal (g.profile == 1).
+    cfg.app_profiles.clear();
+    engine::apply_settings_in_place(&cfg);
+    check(type_composition_and_commit(notepad_conn, notepad, ROW131_KEYS, &[]) == w(ROW131_FORMAL), "removing AppProfiles restores formal");
+    check(probe::current_profile() == 1, "engine currently in formal profile");
+
+    // 6. Trigger W1 ShanjieShared engine swap (immediate swap while idle): g.profile MUST reset to 0 and rerank_levels_mask == 7,
+    //    and next key on formal `notepad_conn` MUST re-apply set_profile(1) and still produce formal (本是)!
+    let mut swap_cfg = cfg.clone();
+    swap_cfg.pack_acg = false;
+    let rebuilt_a = engine::rebuild_from_shared(&shared, root, &swap_cfg).need("rebuild engine A");
+    engine::install_rebuilt(rebuilt_a, &swap_cfg);
+    check(probe::current_profile() == 0, "immediate install_rebuilt resets g.profile to 0");
+    check(probe::rerank_levels_mask() == 7, "install_rebuilt refreshes rerank_levels_mask == 7");
+    check(type_composition_and_commit(notepad_conn, notepad, ROW131_KEYS, &[]) == w(ROW131_FORMAL), "formal persists after immediate engine swap");
+    check(probe::current_profile() == 1, "formal re-applied on new engine");
+
+    // 7. Trigger deferred swap (`pending_eng` promoted when active composition commits): g.profile resets to 0 on promotion
+    //    and next formal composition STILL produces formal (本是)!
+    let _ = key_ctx(notepad_conn, parse_keys("s u 3")[0], notepad, &[]);
+    let rebuilt_b = engine::rebuild_from_shared(&shared, root, &cfg).need("rebuild engine B");
+    engine::install_rebuilt(rebuilt_b, &cfg);
+    check(probe::has_pending_eng() && probe::current_profile() == 1, "parked engine preserves active engine profile");
+    let _ = key_ctx(notepad_conn, kind(ENTER), notepad, &[]);
+    check(!probe::has_pending_eng() && probe::current_profile() == 0 && probe::rerank_levels_mask() == 7, "promote_pending resets g.profile to 0 and refreshes rerank_levels_mask");
+    check(type_composition_and_commit(notepad_conn, notepad, ROW131_KEYS, &[]) == w(ROW131_FORMAL), "formal persists after deferred pending_eng promotion");
+
+    // 8. Re-enable rerank and verify semantic rerank still runs cleanly after the swaps (also exercises Session::end job accounting).
+    cfg.rerank = true;
+    engine::apply_settings_in_place(&cfg);
+    check(!type_composition_and_commit(notepad_conn, notepad, SENTENCE, &[]).is_empty(), "rerank runs cleanly after engine swaps");
+
+    restore_test_baseline();
+    s.end(&[notepad_conn]);
+}
+
+/// WIN-W5 §3.1: cross-connection isolation (normal takeover, code 2 bad key / F11, Release, drop_connection),
+/// interleaved chat/formal (F7), and RerankLevel 0/1/2 hot-switching.
+#[test]
+fn cross_connection_isolation_bad_key_f11_interleaved_profiles_and_rerank_levels() {
+    let s = session();
+    let mut cfg = Settings::default();
+    cfg.key_scheme = 0;
+    cfg.rerank = true;
+    cfg.prediction = false;
+    cfg.profile_mode = 0;
+    engine::apply_settings_in_place(&cfg);
+
+    let left_w = w(ROW108_LEFT);
+    let chat = ClientPolicy::desktop_app("discord.exe");
+    let formal = ClientPolicy::desktop_app("notepad.exe");
+    let (a, b) = (owner(301), owner(302));
+
+    // 1. Cross-connection isolation on direct takeover: A starts with context, B takes over with empty context -> B gets 常常看.
+    let first_key = parse_keys(ROW108_KEYS)[0];
+    let _ = key_ctx(a, first_key, chat, &left_w);
+    check(type_composition_and_commit(b, chat, ROW108_KEYS, &[]) == w(ROW108_NO_CTX), "B takeover does not inherit A's left context");
+
+    // 2. F4 & F11: A starts with context (and creates a rerank job), then sends an invalid key (code 2 -> out.is_none()):
+    //    must immediately clear left context, clear owner, discard residual rerank work, and return `core_error: true, pending: false`.
+    let keys_108 = parse_keys(ROW108_KEYS);
+    for (idx, k) in keys_108.iter().enumerate() {
+        let _ = key_ctx(a, *k, chat, if idx == 0 { &left_w } else { &[] });
+    }
+    let bad_key = Key { kind: 99, ch: 0, modifiers: 0 };
+    match engine::key_with_context(a, bad_key, chat, &[]) {
+        Answer::Out(o) => {
+            check(o.core_error && !o.handled && !o.pending, "F11: out.is_none returns core_error=true and pending=false");
+        }
+        _ => fail("bad key did not return Out"),
+    }
+    check(probe::owner().is_none(), "F11: out.is_none clears owner");
+    idle();
+    check(type_composition_and_commit(b, chat, ROW108_KEYS, &[]) == w(ROW108_NO_CTX), "F4: B sees no residue after A's code 2 bad key");
+
+    // 3. Release and drop_connection clear A's left context so B is unaffected.
+    let _ = key_ctx(a, first_key, chat, &left_w);
+    engine::release(a);
+    check(type_composition_and_commit(b, chat, ROW108_KEYS, &[]) == w(ROW108_NO_CTX), "Release clears A's left context");
+
+    let _ = key_ctx(a, first_key, chat, &left_w);
+    engine::drop_connection(a.conn);
+    check(type_composition_and_commit(b, chat, ROW108_KEYS, &[]) == w(ROW108_NO_CTX), "drop_connection clears A's left context");
+
+    // 4. F7: interleaved chat (A) and formal (B) never pollute each other's profile (n-gram contrast, rerank=false).
+    cfg.rerank = false;
+    engine::apply_settings_in_place(&cfg);
+    check(type_composition_and_commit(a, chat, ROW131_KEYS, &[]) == w(ROW131_CHAT), "interleaved A chat -> 本市");
+    check(type_composition_and_commit(b, formal, ROW131_KEYS, &[]) == w(ROW131_FORMAL), "interleaved B formal -> 本是");
+    check(type_composition_and_commit(a, chat, ROW131_KEYS, &[]) == w(ROW131_CHAT), "interleaved A chat again -> 本市");
+    check(type_composition_and_commit(b, formal, ROW131_KEYS, &[]) == w(ROW131_FORMAL), "interleaved B formal again -> 本是");
+
+    // 5. RerankLevel 0 / 1 / 2 hot-switching works cleanly and reports rerank_levels_mask == 7.
+    cfg.rerank = true;
+    engine::apply_settings_in_place(&cfg);
+    check(engine::client_config().rerank_levels_mask == 7, "loaded tinylm reports rerank_levels_mask == 7");
+    for level in [0u8, 2, 1] {
+        cfg.rerank_level = level;
+        let g0 = engine::config_gen();
+        let g1 = engine::apply_settings_in_place(&cfg);
+        check(g1 > g0, &format!("RerankLevel={level} bumps config_gen"));
+        let committed = type_composition_and_commit(a, chat, SENTENCE, &[]);
+        check(!committed.is_empty(), &format!("RerankLevel={level} completes rerank cleanly"));
+    }
+
+    restore_test_baseline();
+    s.end(&[a, b]);
 }
