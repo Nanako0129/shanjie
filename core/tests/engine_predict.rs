@@ -1887,8 +1887,9 @@ const G: (&str, &[Tok], &str) = ("", &[Syl("ㄅㄚ"), Syl("ㄐㄧ"), Syl("ㄙ")]
 const H: (&str, &[Tok], &str) = ("", &[Syl("ㄅㄚ"), Syl("ㄍㄢ"), Syl("ㄗ˙"), Syl("ㄉㄚˇ"), Syl("ㄅㄨˋ")], "ㄓ");
 /// typing76 「週末本來想在家耍廢」 up to 在: 在 sits inside the last decoded word.
 const I: (&str, &[Tok], &str) = ("", &[Syl("ㄓㄡ"), Syl("ㄇㄛˋ"), Syl("ㄅㄣˇ"), Syl("ㄌㄞˊ"), Syl("ㄒㄧㄤˇ"), Syl("ㄗㄞˋ")], "");
-/// typing76 「明天早上我要先去銀行辦事」 up to 明天: a position inside 明天 has items, the cursor start has 再來 (「我們中午可以…」 and 可以 until 通語 SJ-LM-7-9.7M).
-const J: (&str, &[Tok], &str) = ("", &[Syl("ㄇㄧㄥˊ"), Syl("ㄊㄧㄢ")], "ㄗ");
+/// 「我們」 then ㄒ: a position inside 我們 has items, the cursor start has 學校 (「明天」 then ㄗ with 再來 until the `補詞` rows brought 明天再說, which takes the
+/// row's first place and pushes 再來 out; found by searching the 400 most frequent two-syllable base words, where merging far to near loses 學校).
+const J: (&str, &[Tok], &str) = ("", &[Syl("ㄨㄛˇ"), Syl("ㄇㄣˊ")], "ㄒ");
 
 fn has(o: &Oracle, w: &str) -> bool {
     words(o).iter().any(|x| x == w)
@@ -1926,9 +1927,9 @@ fn a_position_inside_a_word_adds_its_items_after_the_others() {
 #[test]
 fn positions_inside_words_come_last_so_the_cursor_start_keeps_its_items() {
     let j = check_state("j", J);
-    assert!(has(&j, "再來"), "{:?}", words(&j));
+    assert!(has(&j, "學校"), "{:?}", words(&j));
     let merged = oracle_with(J.0, J.1, J.2, PREDICT_BACK, 1);
-    assert!(words(&merged) != words(&j) && !has(&merged, "再來"), "merged far to near: {:?}", words(&merged));
+    assert!(words(&merged) != words(&j) && !has(&merged, "學校"), "merged far to near: {:?}", words(&merged));
 }
 
 #[test]

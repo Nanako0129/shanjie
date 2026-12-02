@@ -55,7 +55,7 @@
 <tr><td>程式碼</td><td>善解</td><td>Apache-2.0</td></tr>
 <tr><td>基礎詞庫</td><td>小麥注音（片語源自 libtabe）</td><td>MIT（libtabe：BSD）</td></tr>
 <tr><td>自動更新元件 Sparkle</td><td>Sparkle</td><td>MIT（全文與它附帶的第三方授權在 <code>LICENSES/Sparkle-MIT.txt</code>）</td></tr>
-<tr><td>補充詞表</td><td>維基百科與維基詞典的條目標題；網路用語詞（v0.6.0 起，註 1）</td><td>CC BY-SA 4.0</td></tr>
+<tr><td>補充詞表</td><td>維基百科與維基詞典的條目標題；CC-CEDICT 的繁體詞頭（只取詞頭，不取拼音與釋義，註 1）；網路用語詞（v0.6.0 起，註 1）</td><td>CC BY-SA 4.0</td></tr>
 <tr><td>動漫與遊戲詞包（44,552 詞，設定裡可關）</td><td>中文維基百科（註 2）</td><td>CC BY-SA 4.0</td></tr>
 <tr><td>資訊與 AI 詞包（1,017 詞，預設開，設定裡可關）</td><td>國家教育研究院的學術名詞、中文維基百科、手寫清單（註 3）</td><td>CC BY-SA 4.0；含政府資料開放授權的資料</td></tr>
 <tr><td>經典台詞詞包（v0.6.1 起，預設關）</td><td>208 句電影台詞，切成 278 個分句、311 列讀音，每句對照過文字出處</td><td>清單檔 CC0；台詞原文的權利屬原作者</td></tr>
@@ -76,7 +76,7 @@
 
 <h3>註</h3>
 <ol class="notes muted">
-<li>補充詞表署名維基百科與維基詞典貢獻者。網路用語詞取自中文維基的網路用語與流行語列表、中英文維基詞典的分類、Fandom 上 PTT 鄉民百科的分類標題、台灣公開論壇的用量（只取詞，不含原文）、Muse（Meta 平台的流行語建議，收錄前都用論壇用量確認，只取詞）與 Discord 提供的詞（CC0）；署名另加 PTT 鄉民百科 contributors（Fandom）與 Fandom 迷因 Wiki 貢獻者，這兩處的文字是 CC BY-SA 3.0，依 3.0 的「後續版本」條款以 CC BY-SA 4.0 散布。</li>
+<li>補充詞表署名維基百科與維基詞典貢獻者。另有一部分詞（標為補詞）取自 CC-CEDICT（MDBG 發佈，CC BY-SA 4.0，2026-11-30 版，<a href="https://www.mdbg.net/chinese/dictionary?page=cc-cedict">https://www.mdbg.net/chinese/dictionary?page=cc-cedict</a> ），只取繁體詞頭，不取拼音與釋義，署名 CC-CEDICT 貢獻者。網路用語詞取自中文維基的網路用語與流行語列表、中英文維基詞典的分類、Fandom 上 PTT 鄉民百科的分類標題、台灣公開論壇的用量（只取詞，不含原文）、Muse（Meta 平台的流行語建議，收錄前都用論壇用量確認，只取詞）與 Discord 提供的詞（CC0）；署名另加 PTT 鄉民百科 contributors（Fandom）與 Fandom 迷因 Wiki 貢獻者，這兩處的文字是 CC BY-SA 3.0，依 3.0 的「後續版本」條款以 CC BY-SA 4.0 散布。</li>
 <li>約 4.5 萬個作品名與角色名。來源是中文維基百科的公共轉換組、動畫作品條目的標題、條目與角色列表頁裡的登場人物，另有手動加的詞（這些條目是 CC0，34 個 BanG Dream! 成員名字取自維基百科）；作品清單取自 Wikidata（CC0）。整份詞包署名維基百科貢獻者。</li>
 <li>只收詞與讀音。來源是國家教育研究院「電子計算機學術名詞」（政府資料開放平臺資料集 15416）與「兩岸對照名詞—計算機學術名詞」（資料集 15275）的中文名稱，依政府資料開放授權條款（Open Government Data License，<a href="https://data.gov.tw/license">https://data.gov.tw/license</a> ），提供機關：國家教育研究院；另有中文維基百科的 CGroup 轉換表與 AI 相關分類的條目標題，另有手寫清單（CC0）。整份詞包署名維基百科貢獻者。</li>
 <li>台灣品牌名取自 name-suggestion-index（BSD-3-Clause），另有中文維基百科的條目標題與醫院／學校簡稱重定向、教育部統計處的學校名錄與 47 份政府開放資料集（橫跨 30 個提供機關，涵蓋軌道運輸車站、醫院、上市櫃與金融保險、商場影城夜市文化場館、地名重劃區與山岳步道，均依政府資料開放授權條款第 1 版，完整資料集與機關清單見 repo 內 <code>LICENSES/data.md</code>）；v0.6.0 起另補實況主、YouTuber、節目與頻道名，店家、餐廳、飯店與企業名，以及台灣以外的中文圈人名，名稱取自 Muse（Meta 平台的建議，只取名稱）以及手動加入與 Discord 上提的名字，收錄依台灣公開論壇的用量（只取詞，不含原文），學校名稱與縮寫候選另參考 VanguardLexicon 的學校名稱清單（僅取名稱字串，木蘭寬鬆許可證第 2 版），這幾份名稱清單本身是 CC0。三方署名與候選來源致謝隨 App 內附。</li>

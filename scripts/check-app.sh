@@ -122,6 +122,10 @@ grep -q 'packs/acg-add.tsv' "$R/LICENSES/CC-BY-SA-4.0-attribution.txt" || fail "
 grep -q 'packs/it-add.tsv' "$R/LICENSES/CC-BY-SA-4.0-attribution.txt" || fail "the attribution file does not list packs/it-add.tsv"
 grep -q '^packs/meme-add.tsv:' "$R/LICENSES/CC-BY-SA-4.0-attribution.txt" || fail "the attribution file has no packs/meme-add.tsv paragraph"
 grep -q '政府資料開放授權條款' "$R/LICENSES/CC-BY-SA-4.0-attribution.txt" || fail "the attribution file does not carry the Open Government Data License notice for the IT+AI pack"
+# docs/spec/lexicon-and-packs.md §2.14: the `補詞` rows take CC-CEDICT's Traditional headwords, which needs the publisher, the license, the version date, the URL and the scope.
+for k in 'CC-CEDICT' 'MDBG' 'CC BY-SA 4.0' '2026-11-30' 'https://www.mdbg.net/chinese/dictionary?page=cc-cedict' 'only the Traditional headwords'; do
+  grep -qF "$k" "$R/LICENSES/CC-BY-SA-4.0-attribution.txt" || fail "the attribution file does not carry '$k' for CC-CEDICT"
+done
 # The names layer (docs/spec/models.md §3.5, §8.1): the bundled file is the committed one, and the attribution file names it with its three
 # sources, the name-suggestion-index notice in full among them.
 cmp -s "$R/names-add.tsv" "$ROOT/data/lexicon/names-add.tsv" || fail "Resources/names-add.tsv differs from data/lexicon/names-add.tsv"

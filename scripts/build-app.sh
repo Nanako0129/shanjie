@@ -285,6 +285,9 @@ overlay-add.tsv: built from Wikipedia and Wiktionary page titles; its `slang` ro
   PTT 鄉民百科 (Fandom) category titles and Fandom 迷因 Wiki page titles, whose CC BY-SA 3.0 text is used under
   CC BY-SA 4.0 by the 3.0 later-version clause.
   Attribution: Wikipedia contributors, Wiktionary contributors, PTT 鄉民百科 contributors, 迷因 Wiki contributors (Fandom).
+  Its `補詞` rows also use the Traditional headwords of CC-CEDICT (published by MDBG, CC BY-SA 4.0, version of 2026-11-30,
+  https://www.mdbg.net/chinese/dictionary?page=cc-cedict ); only the Traditional headwords are taken, not the pinyin or the definitions.
+  Attribution: CC-CEDICT contributors (MDBG).
 packs/acg-add.tsv: the optional anime and game word pack, built from Chinese Wikipedia (common
   conversion groups, anime article titles, character names in those articles). The page and revision
   every word comes from are listed in packs/acg-sources.tsv.
