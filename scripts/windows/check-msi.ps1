@@ -666,7 +666,7 @@ foreach ($c in Nodes '//w:Control') {
     }
 }
 # The exit page's sentence: shown by WiX's OptionalText control only when NOT Installed (the whole condition, as shanjie.wxs gets it from WiX).
-$finishText = '善解已經裝好。已經開著的 App 切一次輸入法就能用。'
+$finishText = '善解輸入法已經裝好。已經開著的 App 切一次輸入法就能用。'
 $optional = @(Nodes "//w:Dialog[@Id='ExitDialog']/w:Control[@Id='OptionalText']")
 if ($optional.Count -ne 1) { Fail 'Dialogs' 'ExitDialog has no OptionalText control' }
 elseif (-not (@(Nodes "w:Condition[@Action='show']" $optional[0]) | Where-Object { $_.InnerText.Trim() -ceq 'WIXUI_EXITDIALOGOPTIONALTEXT AND NOT Installed' })) { Fail 'Dialogs' 'ExitDialog/OptionalText is not shown only when NOT Installed' }
@@ -771,7 +771,7 @@ $expectedReg = [ordered]@{
     "HKLM|Software\Microsoft\Windows\CurrentVersion\Run|Shanjie" = @{ Type = 'string'; Value = "`"[$installId]shanjie-host.exe`" --resident --logon" }
     "HKLM|$arpKey|DisplayName"                                   = @{ Type = 'string'; Value = '善解輸入法' }
     "HKLM|$arpKey|DisplayVersion"                                = @{ Type = 'string'; Value = $msiVersion }
-    "HKLM|$arpKey|Publisher"                                     = @{ Type = 'string'; Value = '善解' }
+    "HKLM|$arpKey|Publisher"                                     = @{ Type = 'string'; Value = '善解輸入法' }
     "HKLM|$arpKey|UninstallString"                               = @{ Type = 'string'; Value = "`"[$installId]shanjie-maintain.exe`" --uninstall" }
     "HKLM|$arpKey|ModifyPath"                                    = @{ Type = 'string'; Value = "`"[$installId]shanjie-maintain.exe`" --modify" }
     "HKLM|$arpKey|QuietUninstallString"                          = @{ Type = 'string'; Value = "`"[$installId]shanjie-maintain.exe`" --uninstall --quiet" }

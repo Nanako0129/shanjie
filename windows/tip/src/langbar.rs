@@ -333,9 +333,9 @@ pub const fn tooltip_text(ascii: bool) -> &'static str {
             "善解輸入法（中文）"
         }
     } else if ascii {
-        "善解（開發版）（英文）"
+        "善解輸入法（開發版）（英文）"
     } else {
-        "善解（開發版）（中文）"
+        "善解輸入法（開發版）（中文）"
     }
 }
 

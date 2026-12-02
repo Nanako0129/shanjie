@@ -1490,7 +1490,7 @@ fn rebuild_pane() {
 
             b.add_label("程式以 Apache-2.0 授權釋出；詞庫與模型的授權與出處位於安裝資料夾的 LICENSES。", pad, y, full_w, scale(48, dpi), 0);
             y += scale(56, dpi);
-            b.add_button("開啟網站（bopomola.nyanako.com）", pad, y, scale(240, dpi), scale(30, dpi), ID_ABOUT_WEBSITE);
+            b.add_button("開啟網站（bopomola.dev）", pad, y, scale(240, dpi), scale(30, dpi), ID_ABOUT_WEBSITE);
             y += scale(40, dpi);
         }
     }
@@ -1984,7 +1984,7 @@ fn handle_pane_command(id: usize, code: u32) {
             };
             // SAFETY: hardcoded constant HTTPS URL, no user-controlled path or argument; zero `APP` borrow held.
             unsafe {
-                let _ = ShellExecuteW(Some(hwnd), w!("open"), w!("https://bopomola.nyanako.com/"), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+                let _ = ShellExecuteW(Some(hwnd), w!("open"), w!("https://bopomola.dev/"), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
             }
         }
         _ => {}

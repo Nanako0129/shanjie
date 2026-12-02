@@ -510,7 +510,7 @@ fn page_texts(page: &Page, bundled_ver: &str) -> (String, String) {
         Page::Finish { op } => {
             let body = match op {
                 OperationKind::Install | OperationKind::Upgrade => {
-                    "已經開著的程式切一次輸入法（Win + 空白鍵）就能開始用。\r\n\r\n如果輸入法清單裡沒有看到善解輸入法：到「設定 → 時間與語言 → 語言與地區 → 中文（繁體，台灣）→ 語言選項 → 新增鍵盤」加入「善解」。"
+                    "已經開著的程式切一次輸入法（Win + 空白鍵）就能開始用。\r\n\r\n如果輸入法清單裡沒有看到善解輸入法：到「設定 → 時間與語言 → 語言與地區 → 中文（繁體，台灣）→ 語言選項 → 新增鍵盤」加入「善解輸入法」。"
                 }
                 OperationKind::Repair => {
                     "善解輸入法的檔案與登錄項目已修復完成。已經開著的程式切一次輸入法（Win + 空白鍵）即可繼續使用。"
