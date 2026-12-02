@@ -4,9 +4,9 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>安裝：macOS 安裝程式、Homebrew、更新與移除｜善解輸入法</title>
-<meta name="description" content="在 macOS 26（Apple 晶片）安裝善解輸入法：下載安裝程式照四步完成，或用 Homebrew；加入輸入方式、自動更新、換安裝方式、解除安裝與資料位置。">
+<meta name="description" content="在 macOS 26（Apple 晶片）安裝善解輸入法：下載安裝程式照四步完成，或用 Homebrew；加入輸入方式、自動更新、換安裝方式、解除安裝與資料位置；Windows 11（x64）用 setup.exe 安裝。">
 <meta property="og:title" content="安裝：macOS 安裝程式、Homebrew、更新與移除｜善解輸入法">
-<meta property="og:description" content="在 macOS 26（Apple 晶片）安裝善解輸入法：下載安裝程式照四步完成，或用 Homebrew；加入輸入方式、自動更新、換安裝方式、解除安裝與資料位置。">
+<meta property="og:description" content="在 macOS 26（Apple 晶片）安裝善解輸入法：下載安裝程式照四步完成，或用 Homebrew；加入輸入方式、自動更新、換安裝方式、解除安裝與資料位置；Windows 11（x64）用 setup.exe 安裝。">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://bopomola.dev/install">
 <meta property="og:site_name" content="善解輸入法">
@@ -17,7 +17,7 @@
 <meta property="og:image:alt" content="善解輸入法（BopoMola）：朱紅「解」字印章與海藍曼波魚副識別，標語「善解，所以選對。」">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="安裝：macOS 安裝程式、Homebrew、更新與移除｜善解輸入法">
-<meta name="twitter:description" content="在 macOS 26（Apple 晶片）安裝善解輸入法：下載安裝程式照四步完成，或用 Homebrew；加入輸入方式、自動更新、換安裝方式、解除安裝與資料位置。">
+<meta name="twitter:description" content="在 macOS 26（Apple 晶片）安裝善解輸入法：下載安裝程式照四步完成，或用 Homebrew；加入輸入方式、自動更新、換安裝方式、解除安裝與資料位置；Windows 11（x64）用 setup.exe 安裝。">
 <meta name="twitter:image" content="https://bopomola.dev/og.png?v=3">
 <link rel="canonical" href="https://bopomola.dev/install">
 <meta name="theme-color" content="#F6F1E7" media="(prefers-color-scheme: light)">
@@ -45,11 +45,12 @@
 <main>
 
 <h1>安裝善解輸入法</h1>
-<p class="sub">需要 macOS 26（Tahoe）以上、Apple 晶片。善解是開源軟體（Apache-2.0），除了檢查更新不連網。</p>
+<p class="sub">Mac 版需要 macOS 26（Tahoe）以上、Apple 晶片；Windows 版見<a href="#windows">下面</a>。善解是開源軟體（Apache-2.0），除了檢查更新不連網。</p>
 
 <ul class="toc" aria-label="本頁目錄">
   <li><a href="#download">安裝程式</a></li><li><a href="#homebrew">Homebrew</a></li><li><a href="#first-use">第一次使用</a></li>
   <li><a href="#update">更新</a></li><li><a href="#switch">換安裝方式</a></li><li><a href="#uninstall">解除安裝</a></li>
+  <li><a href="#windows">Windows 版</a></li>
 </ul>
 
 <h2 id="download">安裝程式（推薦）</h2>
@@ -113,6 +114,22 @@
 <p>學習資料與設定在每個帳號自己的沙盒資料夾，用過善解的每個帳號各自刪：</p>
 <pre><code>rm -rf "$HOME/Library/Containers/com.nyanako.inputmethod.shanjie"</code></pre>
 <p>最後到「系統設定 → 鍵盤 → 輸入方式」把善解移除，登出再登入一次。</p>
+
+<h2 id="windows">Windows 版</h2>
+<p>需要 Windows 11 的 64 位元（x64）版本。安裝要系統管理員授權，裝好後這台電腦的所有使用者都能用；UAC（使用者帳戶控制）不能關掉。</p>
+<ol>
+<li>到 GitHub Releases 下載 <code>bopomola-windows-x64-&lt;版本&gt;-setup.exe</code>。可以用旁邊的 <code>.sha256</code> 核對：在 PowerShell 執行 <code>Get-FileHash .\bopomola-windows-x64-&lt;版本&gt;-setup.exe -Algorithm SHA256</code>，結果要和 <code>.sha256</code> 裡的那一串相同，對不上就不要裝。</li>
+<li>按兩下執行。這一版的安裝檔沒有數位簽章，會看到 SmartScreen 攔下：按「其他資訊」，再按「仍要執行」。</li>
+<li>歡迎頁顯示「善解輸入法 &lt;版本&gt;」，按「安裝」。UAC 視窗寫著「發行者: 未知」，確認是你剛開的安裝檔後按「是」。</li>
+<li>完成頁顯示「已經裝好了」。按 <kbd>Win</kbd>＋<kbd>空白鍵</kbd> 選「善解輸入法」；清單裡沒有時，到「設定 → 時間與語言 → 語言與地區 → 中文（繁體，台灣）→ 語言選項 → 新增鍵盤」加入「善解輸入法」。</li>
+</ol>
+<div class="actions"><a class="btn primary" href="https://github.com/Nanako0129/BopoMola/releases/latest">到 GitHub Releases 下載最新版</a></div>
+<ul>
+<li>工作列的「解／英」圖示：按左鍵切換中英，按右鍵開常用開關與設定；開始功能表的「善解輸入法設定」也能打開設定。</li>
+<li>更新：要新版時下載新的 <code>setup.exe</code> 執行，按「更新」，設定與選字記憶會保留。</li>
+<li>大量部署：以系統管理員開命令列，執行 <code>msiexec /i bopomola-windows-x64-&lt;版本&gt;.msi /qn</code>。</li>
+<li>解除安裝：設定 → 應用程式 → 已安裝的應用程式 → 善解輸入法 → 解除安裝，可以選要不要保留設定與選字記憶（預設都保留）。</li>
+</ul>
 
 <p class="next"><a href="/guide">打字怎麼操作 →</a><a href="/faq">遇到狀況 →</a></p>
 
