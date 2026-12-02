@@ -538,3 +538,4 @@
 空白頁	-	wrong_reading：ㄎㄨㄥˋ ㄅㄞˊ ㄧㄝˋ 改由手動詞照 ㄎㄨㄥˋ ㄅㄞˊ ㄧㄝˋ 與 ㄎㄨㄥ ㄅㄞˊ ㄧㄝˋ 補回（issue #194）
 鑭系	-	wrong_reading：ㄌㄢˋ ㄒㄧˋ 改由手動詞照 ㄌㄢˊ ㄒㄧˋ 補回（issue #194）
 錒系	-	wrong_reading：ㄜ ㄒㄧˋ 改由手動詞照 ㄚ ㄒㄧˋ 補回（issue #194）
+濕濕	-	由手動詞取代：萌典補詞的這一列被拿掉，overlay-manual.tsv 的濕濕（ㄕ ㄕ）留著，分數帶手動詞的加分（docs/spec/lexicon-and-packs.md §2.7）

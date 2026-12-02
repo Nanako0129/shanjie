@@ -1317,7 +1317,7 @@ fn capped_score(lm: &Lm, score: f64, w: &str, ceil: Option<f64>) -> f64 {
 /// Column 4 of the overlay rows built from title lists and dictionary headwords without any usage count (tools/build_overlay.py:
 /// wiki titles and the dictionary supplement). Only their words take the unseen ceiling; hand-kept rows (manual, slang), the names layer
 /// and the packs carry a deliberate bonus and keep today's rule.
-pub const GENERATED_OVERLAY_TAGS: [&str; 2] = ["wikt", "zhwiki"];
+pub const GENERATED_OVERLAY_TAGS: [&str; 3] = ["wikt", "zhwiki", "萌典補詞"];
 
 /// Best first, the one order both the decoder's entries and `readings` sort by (stable, NaN as equal).
 fn desc(a: f64, b: f64) -> std::cmp::Ordering {

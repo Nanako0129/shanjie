@@ -126,6 +126,14 @@ grep -q '政府資料開放授權條款' "$R/LICENSES/CC-BY-SA-4.0-attribution.t
 for k in 'CC-CEDICT' 'MDBG' 'CC BY-SA 4.0' '2026-11-30' 'https://www.mdbg.net/chinese/dictionary?page=cc-cedict' 'only the Traditional headwords'; do
   grep -qF "$k" "$R/LICENSES/CC-BY-SA-4.0-attribution.txt" || fail "the attribution file does not carry '$k' for CC-CEDICT"
 done
+# docs/spec/lexicon-and-packs.md §2.7: the `萌典補詞` rows carry the headwords of the Ministry of Education's 《重編國語辭典修訂本》 (CC BY-ND 3.0 Taiwan). The four strings
+# are checked inside the overlay-add.tsv paragraph only (from its `overlay-add.tsv:` line up to the next paragraph head, packs/acg-add.tsv:); other paragraphs already
+# carry some of them, so a grep over the whole file would pass without this paragraph saying it.
+OVL="$(awk '/^overlay-add\.tsv:/{p=1; print; next} /^packs\/acg-add\.tsv:/{p=0} p' "$R/LICENSES/CC-BY-SA-4.0-attribution.txt")"
+[ -n "$OVL" ] || fail "the attribution file has no overlay-add.tsv paragraph"
+for k in '教育部' '重編國語辭典修訂本' 'CC BY-ND 3.0' '萌典補詞'; do
+  printf '%s\n' "$OVL" | grep -qF "$k" || fail "the overlay-add.tsv paragraph of the attribution file does not carry '$k' for the 萌典補詞 rows"
+done
 # The names layer (docs/spec/models.md §3.5, §8.1): the bundled file is the committed one, and the attribution file names it with its three
 # sources, the name-suggestion-index notice in full among them.
 cmp -s "$R/names-add.tsv" "$ROOT/data/lexicon/names-add.tsv" || fail "Resources/names-add.tsv differs from data/lexicon/names-add.tsv"
