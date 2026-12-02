@@ -67,8 +67,6 @@ use windows::Win32::Graphics::Gdi::{
     DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 #[cfg(windows)]
-use windows::Win32::System::Com::CoTaskMemFree;
-#[cfg(windows)]
 use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
 #[cfg(windows)]
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
@@ -81,9 +79,7 @@ use windows::Win32::UI::HiDpi::{GetDpiForWindow, SetThreadDpiAwarenessContext, D
 #[cfg(windows)]
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 #[cfg(windows)]
-use windows::Win32::UI::TextServices::{
-    ITfContext, ITfDocumentMgr, ITfInputScope, ITfUIElementMgr, GUID_PROP_INPUTSCOPE, IS_ALPHANUMERIC_PIN, IS_ALPHANUMERIC_PIN_SET, IS_NUMERIC_PASSWORD, IS_NUMERIC_PIN, IS_PASSWORD, InputScope,
-};
+use windows::Win32::UI::TextServices::{ITfContext, ITfDocumentMgr, ITfUIElementMgr};
 #[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetAncestor, GetWindowThreadProcessId, IsWindow, RegisterClassExW, SetWindowPos, ShowWindow, UpdateLayeredWindow,
@@ -91,8 +87,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_SHOWWINDOW, SW_HIDE, ULW_ALPHA, WM_CANCELMODE, WM_CAPTURECHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_SETTINGCHANGE, WNDCLASSEXW,
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
-#[cfg(windows)]
-use windows_core::Interface;
 
 /// Maximum rows shown in the single-column candidate window (digits 1–9).
 pub(crate) const MAX_VISIBLE_ROWS: usize = 9;
@@ -294,7 +288,8 @@ impl Drop for Show {
     }
 }
 
-/// Read inside an edit session: applies the shared `BrowserFirstSyllable` and 5-scope password/PIN gates (W8-04),
+/// Read inside an edit session: applies the shared `BrowserFirstSyllable`, 5-scope password/PIN, and Win32
+/// Edit/RichEdit `ES_PASSWORD` gates (WIN-W4 F8 / W8-04; `PRIVATE_ONLY` codes `4/5/6/60/61` still show the window),
 /// captures `doc_mgr` and `GetTextExt`. Returns `None` when neither D2D nor UILess may show.
 #[cfg(windows)]
 pub fn capture(
@@ -304,16 +299,23 @@ pub fn capture(
     out: &Out,
     cfg: &ClientConfig,
     t_out: u64,
+    suppress_cand: bool,
 ) -> Option<Show> {
+    if suppress_cand {
+        return None;
+    }
     let (mode, selected) = candlayout::mode_of(out)?;
     if poll::hides_first_syllable_row(cfg, out, host_is_browser()) {
         return None;
     }
     // SAFETY: live interfaces; out parameters are locals.
     unsafe {
+        // Shared password/PIN & Edit/RichEdit ES_PASSWORD gate for BOTH D2D popup and ITfUIElementMgr (WIN-W4 F8 / W8-04).
+        if crate::privacy_gate::classify_context_edit(ctx) == crate::privacy_gate::HwndEditKind::Password {
+            return None;
+        }
         let range = composition.GetRange().ok()?;
-        // Shared password/PIN gate for BOTH D2D popup and ITfUIElementMgr (W8-04).
-        if is_password(ec, ctx, &range) {
+        if crate::privacy_gate::sample_range(ec, ctx, &range, false).suppress_cand {
             return None;
         }
         let doc_mgr = ctx.GetDocumentMgr().ok();
@@ -350,41 +352,9 @@ pub fn capture(
     }
 }
 
-/// Pure predicate for password and PIN `InputScope` numeric values (matches SDK `IS_*` constants).
+/// Pure predicate for password and PIN `InputScope` numeric values (derived from `privacy_gate::classify_scopes`).
 pub(crate) fn is_password_scope_id(scope: i32) -> bool {
-    matches!(scope, 31 | 63 | 64 | 65 | 66)
-}
-
-#[cfg(windows)]
-const _: () = {
-    assert!(IS_PASSWORD.0 == 31);
-    assert!(IS_NUMERIC_PASSWORD.0 == 63);
-    assert!(IS_NUMERIC_PIN.0 == 64);
-    assert!(IS_ALPHANUMERIC_PIN.0 == 65);
-    assert!(IS_ALPHANUMERIC_PIN_SET.0 == 66);
-};
-
-/// Password and PIN input scopes: neither candidate window, prediction row, nor UIElement is shown in these fields.
-///
-/// # Safety
-/// `ec` is the cookie of the running edit session and `range` belongs to `ctx`.
-#[cfg(windows)]
-unsafe fn is_password(ec: u32, ctx: &ITfContext, range: &windows::Win32::UI::TextServices::ITfRange) -> bool {
-    // SAFETY: caller contract; `scopes` is CoTaskMem memory freed once after reading.
-    unsafe {
-        let Ok(prop) = ctx.GetProperty(&GUID_PROP_INPUTSCOPE) else { return false };
-        let Ok(value) = prop.GetValue(ec, range) else { return false };
-        let Ok(unknown) = windows_core::IUnknown::try_from(&value) else { return false };
-        let Ok(scope) = unknown.cast::<ITfInputScope>() else { return false };
-        let mut scopes: *mut InputScope = std::ptr::null_mut();
-        let mut n = 0u32;
-        if scope.GetInputScopes(&mut scopes, &mut n).is_err() || scopes.is_null() {
-            return false;
-        }
-        let found = std::slice::from_raw_parts(scopes, (n as usize).min(64)).iter().any(|s| is_password_scope_id(s.0));
-        CoTaskMemFree(Some(scopes.cast()));
-        found
-    }
+    crate::privacy_gate::classify_scopes(&[scope]).suppress_cand
 }
 
 // ---- mouse & wheel actions dispatched from wnd_proc to TextService ----

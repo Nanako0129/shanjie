@@ -14,7 +14,7 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use windows::core::{PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, LocalFree, ERROR_SUCCESS, HANDLE, HLOCAL};
+use windows::Win32::Foundation::{CloseHandle, LocalFree, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HANDLE, HLOCAL};
 use windows::Win32::Globalization::{CompareStringOrdinal, CSTR_EQUAL};
 use windows::Win32::Security::Authorization::{GetSecurityInfo, SE_KERNEL_OBJECT};
 use windows::Win32::Security::{OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, TOKEN_QUERY};
@@ -127,38 +127,77 @@ pub fn server_ok(me: &Facts, h: HANDLE, expected_host: &Path) -> bool {
     ok
 }
 
-fn open_verified(me: &Facts, pipe_name: &[u16], expected_host: &Path) -> Option<Pipe> {
-    // SAFETY: NUL-terminated pipe name; `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`.
-    let h = unsafe { CreateFileW(PCWSTR(pipe_name.as_ptr()), PIPE_ACCESS, FILE_SHARE_MODE(0), None, OPEN_EXISTING, PIPE_FLAGS, None) }.ok()?;
-    let pipe = Pipe::new(h)?;
-    if !server_ok(me, pipe.handle(), expected_host) {
-        return None;
-    }
-    Some(pipe)
+/// Outcome of requesting `T_CLEAR_LEARNING` over the named pipe (WIN-W4 §1.2, F3, F9).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClearPipeResult {
+    /// Verified host answered `T_CLEARED { ok }`.
+    HostAnswered(bool),
+    /// Pipe returned `ERROR_FILE_NOT_FOUND` (no resident host running in this session); caller may run locked offline clear.
+    HostNotRunning,
+    /// Pipe existed but verification, I/O, or protocol failed; caller MUST fail closed (never run offline clear).
+    Failed,
 }
 
-fn connect_and_hello(me: &Facts) -> Option<(Pipe, u64, ClientConfig)> {
-    let sid = token::sid_string(&me.user)?;
+enum OpenPipeErr {
+    NotFound,
+    Other,
+}
+
+fn open_verified_detailed(me: &Facts, pipe_name: &[u16], expected_host: &Path) -> Result<Pipe, OpenPipeErr> {
+    // SAFETY: NUL-terminated pipe name; `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`.
+    let h = unsafe { CreateFileW(PCWSTR(pipe_name.as_ptr()), PIPE_ACCESS, FILE_SHARE_MODE(0), None, OPEN_EXISTING, PIPE_FLAGS, None) }.map_err(|e| {
+        if crate::pipeio::win32(&e) == ERROR_FILE_NOT_FOUND.0 {
+            OpenPipeErr::NotFound
+        } else {
+            OpenPipeErr::Other
+        }
+    })?;
+    let pipe = Pipe::new(h).ok_or(OpenPipeErr::Other)?;
+    if !server_ok(me, pipe.handle(), expected_host) {
+        return Err(OpenPipeErr::Other);
+    }
+    Ok(pipe)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn open_verified(me: &Facts, pipe_name: &[u16], expected_host: &Path) -> Option<Pipe> {
+    open_verified_detailed(me, pipe_name, expected_host).ok()
+}
+
+fn connect_and_hello_detailed(me: &Facts) -> Result<(Pipe, u64, ClientConfig), OpenPipeErr> {
+    let sid = token::sid_string(&me.user).ok_or(OpenPipeErr::Other)?;
     let pipe_name: Vec<u16> = proto::pipe_name(&sid, me.session).encode_utf16().chain([0]).collect();
-    let host_exe = expected_host_exe()?;
-    let pipe = open_verified(me, &pipe_name, &host_exe)?;
+    let host_exe = expected_host_exe().ok_or(OpenPipeErr::Other)?;
+    let pipe = open_verified_detailed(me, &pipe_name, &host_exe)?;
     let deadline = Some(Instant::now() + TIMEOUT);
     // SAFETY: plain queries.
     let (pid, tid) = unsafe { (GetCurrentProcessId(), GetCurrentThreadId()) };
     let seq = 1u64;
-    let hello = proto::encode_client(seq, &ClientMsg::Hello { build_hash: proto::BUILD_HASH, pid, tid, app_id: Vec::new() })?;
-    pipe.write_all(&hello, deadline).ok()?;
-    let frame = pipe.read_frame(deadline).ok()?;
-    match proto::decode_server(&frame)? {
-        (s, ServerMsg::Welcome { config, .. }) if s == seq => Some((pipe, seq, config)),
-        _ => None,
+    let hello = proto::encode_client(seq, &ClientMsg::Hello { build_hash: proto::BUILD_HASH, pid, tid, app_id: Vec::new() }).ok_or(OpenPipeErr::Other)?;
+    pipe.write_all(&hello, deadline).map_err(|_| OpenPipeErr::Other)?;
+    let frame = pipe.read_frame(deadline).map_err(|_| OpenPipeErr::Other)?;
+    match proto::decode_server(&frame).ok_or(OpenPipeErr::Other)? {
+        (s, ServerMsg::Welcome { config, .. }) if s == seq => Ok((pipe, seq, config)),
+        _ => Err(OpenPipeErr::Other),
     }
 }
 
-/// Fetches the host's current `ClientConfig` (or `None` if host is not running / verification fails).
+fn connect_and_hello(me: &Facts) -> Option<(Pipe, u64, ClientConfig)> {
+    connect_and_hello_detailed(me).ok()
+}
+
+/// Fetches the host's latest `ClientConfig` (including live `learning_status_flags`) via `T_GET_CONFIG`.
 pub fn get_config(me: &Facts) -> Option<ClientConfig> {
-    let (_, _, cfg) = connect_and_hello(me)?;
-    Some(cfg)
+    let (pipe, mut seq, _) = connect_and_hello(me)?;
+    let deadline = Some(Instant::now() + TIMEOUT);
+    seq += 1;
+    let req = proto::encode_client(seq, &ClientMsg::GetConfig)?;
+    pipe.write_all(&req, deadline).ok()?;
+    let frame = pipe.read_frame(deadline).ok()?;
+    match proto::decode_server(&frame)? {
+        (s, ServerMsg::Config(cfg)) if s == seq => Some(cfg),
+        _ => None,
+    }
 }
 
 /// Fetches the host's current diagnostic snapshot via `T_GET_DIAG`.
@@ -175,17 +214,28 @@ pub fn get_diag(me: &Facts) -> Option<DiagSnapshot> {
     }
 }
 
-/// Sends `T_CLEAR_LEARNING` to the host and returns `Some(ok)` on `T_CLEARED`.
-pub fn clear_learning(me: &Facts) -> Option<bool> {
-    let (pipe, mut seq, _) = connect_and_hello(me)?;
+/// Sends `T_CLEAR_LEARNING` to the host, distinguishing `ERROR_FILE_NOT_FOUND` (host not running)
+/// from verification/protocol failures so offline clear runs ONLY when no resident host exists.
+pub fn clear_learning_status(me: &Facts) -> ClearPipeResult {
+    let (pipe, mut seq, _) = match connect_and_hello_detailed(me) {
+        Ok(v) => v,
+        Err(OpenPipeErr::NotFound) => return ClearPipeResult::HostNotRunning,
+        Err(OpenPipeErr::Other) => return ClearPipeResult::Failed,
+    };
     let deadline = Some(Instant::now() + TIMEOUT);
     seq += 1;
-    let req = proto::encode_client(seq, &ClientMsg::ClearLearning)?;
-    pipe.write_all(&req, deadline).ok()?;
-    let frame = pipe.read_frame(deadline).ok()?;
-    match proto::decode_server(&frame)? {
-        (s, ServerMsg::Cleared { ok }) if s == seq => Some(ok),
-        _ => None,
+    let Some(req) = proto::encode_client(seq, &ClientMsg::ClearLearning) else {
+        return ClearPipeResult::Failed;
+    };
+    if pipe.write_all(&req, deadline).is_err() {
+        return ClearPipeResult::Failed;
+    }
+    let Ok(frame) = pipe.read_frame(deadline) else {
+        return ClearPipeResult::Failed;
+    };
+    match proto::decode_server(&frame) {
+        Some((s, ServerMsg::Cleared { ok })) if s == seq => ClearPipeResult::HostAnswered(ok),
+        _ => ClearPipeResult::Failed,
     }
 }
 

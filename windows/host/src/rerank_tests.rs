@@ -1403,3 +1403,146 @@ fn cross_connection_isolation_bad_key_f11_interleaved_profiles_and_rerank_levels
     restore_test_baseline();
     s.end(&[a, b]);
 }
+
+/// WIN-W4 + WIN-W2/W8 security regression:
+/// - In a `PRIVATE_ONLY` field (where `cand::capture` still displays candidates, `allow_learning = false`),
+///   mouse `pick_with_auth` (even from a Medium non-elevated connection whose token has `may_learn_write = true`)
+///   and `page_with_auth` MUST NEVER record learning — proven in isolation by committing with `key_auth_normal`
+///   (`write: true`), where `self.paused` already blocks new-word `#` learning while any S4 `f.pre` recorded
+///   by `pick_with_auth` would flush to `learning.tsv` if `&& g.ctx_allow_learning` were omitted.
+/// - On a Medium non-elevated client in a normal field (`allow_learning = true`), an authorized `Expand` key
+///   (`TAB` in `key_scheme = 1` vertical mode) + `page_with_auth` + mouse `pick_with_auth` + commit DOES persist
+///   learning to `learning.tsv`, and `ctx_allow_learning` resets to `false` on composition end, `release`,
+///   and owner takeover.
+#[test]
+fn mouse_pick_private_only_never_learns_while_authorized_pick_does() {
+    use crate::engine::LearnAuth;
+    use crate::testkit::DOWN;
+    const TAB: u32 = 13;
+
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    installed();
+    quiet();
+    idle();
+    pred_idle();
+    let dir = std::env::temp_dir().join(format!("shanjie-w4-pick-auth-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp learning dir");
+
+    let mut cfg = Settings::default();
+    cfg.key_scheme = 1;
+    cfg.candidate_vertical = true;
+    cfg.rerank = false;
+    cfg.prediction = false;
+    let e = engine::load_with_settings(repo_root(), &cfg).need("load engine");
+    // SAFETY: `e` is unexposed.
+    let cdir = unsafe { engine::open_learning_raw(e, &dir) }.need("open learning dir");
+    engine::install_with_learning(e, &cfg, Some(cdir));
+    check(!probe::learning_unavailable(), "learning store is open");
+
+    let policy = ClientPolicy::chat_desktop();
+    let priv_owner = owner(401);
+    let norm_owner = owner(402);
+    // Medium non-elevated connection token allows write (`true`), narrowed by `allow_learning` per key:
+    let key_auth_private = LearnAuth { write: false, read: true };
+    let key_auth_normal = LearnAuth { write: true, read: true };
+    // `ClientMsg::Pick` / `Page` carry no `allow_learning` flag: host passes base token auth (`write: true`).
+    let token_auth_med = LearnAuth { write: true, read: true };
+
+    let send_k = |me: Owner, k: Key, auth: LearnAuth| -> Out {
+        match engine::key_with_context_and_auth(me, k, policy, &[], auth) {
+            Answer::Out(o) => {
+                check(o.ran && !o.core_error && proto::out_ok(&o), "key usable Out");
+                o
+            }
+            Answer::Busy => fail("engine busy"),
+            Answer::NotReady => fail("engine not ready"),
+        }
+    };
+    let send_pick = |me: Owner, idx: u32, auth: LearnAuth| -> Out {
+        match engine::pick_with_auth(me, idx, auth) {
+            Answer::Out(o) => {
+                check(o.ran && !o.core_error && proto::out_ok(&o), "pick usable Out");
+                o
+            }
+            Answer::Busy => fail("engine busy"),
+            Answer::NotReady => fail("engine not ready"),
+        }
+    };
+
+    // 1. PRIVATE_ONLY field (`allow_learning = false`): type `ㄆㄥˊ ㄏㄨㄛˇ ㄧˋ` (gives a 2-char S4 context
+    //    `朋火` before `ㄧˋ`), open candidates, page & mouse-pick index 1, then commit with `key_auth_normal` (`write: true`).
+    //    Because `PRIVATE_ONLY` keys already latched `self.paused = true` in core, new-word `#` learning cannot fire on Enter;
+    //    however, S4 choice learning (`f.pre`) does NOT check `self.paused`, so if `pick_with_auth` failed to enforce
+    //    `&& g.ctx_allow_learning`, `f.pre` would be recorded at pick time and flushed to `learning.tsv` by this `write: true`
+    //    Enter — directly killing any mutation that drops `&& g.ctx_allow_learning`.
+    for k in parse_keys("q / 6 c j i 3 u 4") {
+        send_k(priv_owner, k, key_auth_private);
+    }
+    let w_priv = send_k(priv_owner, kind(DOWN), key_auth_private);
+    check(w_priv.candidate_selected >= 0 && w_priv.candidates.len() >= 2, "PRIVATE_ONLY opens candidate window");
+    check(!probe::ctx_allow_learning(), "ctx_allow_learning is false after PRIVATE_ONLY keys");
+    // Paging with base Medium token auth must keep ctx_allow_learning == false.
+    let _ = engine::page_with_auth(priv_owner, 1, token_auth_med);
+    let _ = engine::page_with_auth(priv_owner, -1, token_auth_med);
+    check(!probe::ctx_allow_learning(), "page_with_auth never elevates ctx_allow_learning");
+    // Mouse pick index 1 with base Medium token auth (`write: true`), then commit via `write: true` Enter.
+    let picked_priv = send_pick(priv_owner, 1, token_auth_med);
+    check(picked_priv.candidate_selected == -1 && !picked_priv.preedit.is_empty(), "mouse pick updates preedit");
+    check(!probe::ctx_allow_learning(), "pick_with_auth never elevates ctx_allow_learning");
+    let committed_priv = send_k(priv_owner, kind(ENTER), key_auth_normal);
+    check(!committed_priv.commit.is_empty(), "Enter commits text after PRIVATE_ONLY mouse pick");
+    check(!probe::ctx_allow_learning(), "ctx_allow_learning is false after commit");
+
+    let tsv_path = dir.join("learning.tsv");
+    check(!tsv_path.exists(), "mouse pick in PRIVATE_ONLY field must NEVER record S4/new-word learning even on write:true Enter");
+
+    // 2. Owner takeover resets ctx_allow_learning: start normal composition (sets true), then another owner takes over with PRIVATE_ONLY.
+    for k in parse_keys("q / 6") {
+        send_k(norm_owner, k, key_auth_normal);
+    }
+    check(probe::ctx_allow_learning(), "normal Medium key sets ctx_allow_learning = true");
+    send_k(priv_owner, kind(DOWN), key_auth_private);
+    check(!probe::ctx_allow_learning(), "PRIVATE_ONLY takeover clears ctx_allow_learning");
+    engine::release(priv_owner);
+    check(!probe::ctx_allow_learning(), "release keeps ctx_allow_learning false");
+
+    // 3. Positive control: Medium non-elevated client in normal field (`allow_learning = true`) uses authorized
+    //    `Expand` (`TAB` in vertical `key_scheme = 1`) + `page_with_auth` + mouse `pick_with_auth` + Enter.
+    for k in parse_keys("q / 6 c j i 3 u 4") {
+        send_k(norm_owner, k, key_auth_normal);
+    }
+    let w_norm = send_k(norm_owner, kind(DOWN), key_auth_normal);
+    check(w_norm.candidate_selected >= 0 && w_norm.candidate_total > 45, "normal field opens vertical 1x9 window with >45 candidates");
+    check(probe::ctx_allow_learning(), "ctx_allow_learning is true for normal Medium composition");
+    let w_exp = send_k(norm_owner, kind(TAB), key_auth_normal);
+    check(w_exp.candidate_selected >= 0 && w_exp.candidate_columns == 3 && w_exp.candidates.len() == 27, "authorized TAB expands vertical 3x9 candidate grid");
+    check(probe::ctx_allow_learning(), "authorized Expand keeps ctx_allow_learning = true");
+    let p_next = match engine::page_with_auth(norm_owner, 1, token_auth_med) {
+        Answer::Out(o) => o,
+        _ => fail("page +1 did not return Out"),
+    };
+    check(!p_next.core_error && p_next.handled && p_next.candidate_columns == 3 && p_next.candidate_first == 27, "page_with_auth +1 advances 3x9 grid");
+    let p_prev = match engine::page_with_auth(norm_owner, -1, token_auth_med) {
+        Answer::Out(o) => o,
+        _ => fail("page -1 did not return Out"),
+    };
+    check(!p_prev.core_error && p_prev.handled && p_prev.candidate_columns == 3 && p_prev.candidate_first == 0, "page_with_auth -1 returns to page 0");
+    check(probe::ctx_allow_learning(), "page_with_auth preserves ctx_allow_learning = true");
+    let picked_norm = send_pick(norm_owner, 1, token_auth_med);
+    check(picked_norm.candidate_selected == -1 && !picked_norm.preedit.is_empty(), "normal mouse pick updates preedit");
+    let committed_norm = send_k(norm_owner, kind(ENTER), key_auth_normal);
+    check(!committed_norm.commit.is_empty(), "normal Enter commits taught word");
+    check(!probe::ctx_allow_learning(), "composition end resets ctx_allow_learning back to false");
+
+    let raw = std::fs::read_to_string(&tsv_path).need("learning.tsv exists after normal Medium Expand + page + mouse pick + commit");
+    check(raw.contains("\n#\t"), "normal Medium mouse pick persisted `#` new-word record to learning.tsv");
+
+    engine::release(norm_owner);
+    // Replace engine first so LearnStore directory handle is released before removing temp dir.
+    restore_test_baseline();
+    idle();
+    pred_idle();
+    check(probe::owner().is_none(), "nobody owns the engine at the end");
+    let _ = std::fs::remove_dir_all(&dir);
+}

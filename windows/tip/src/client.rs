@@ -188,6 +188,8 @@ struct Me {
     may_connect: bool,
     may_launch: bool,
     allows_left_context: bool,
+    /// Cached once at `Me` init (WIN-W4 §1.3, F8): `false` for the 10 password managers or unavailable image path.
+    allow_learning_process: bool,
 }
 
 #[cfg(windows)]
@@ -213,7 +215,8 @@ fn me() -> Option<&'static Me> {
             facts.app_container.is_some(),
             facts.restricted,
         );
-        Some(Me { host: dir.join(HOST_EXE), dir, pipe, facts, may_connect, may_launch, allows_left_context })
+        let allow_learning_process = crate::privacy_gate::query_current_process_allows_learning();
+        Some(Me { host: dir.join(HOST_EXE), dir, pipe, facts, may_connect, may_launch, allows_left_context, allow_learning_process })
     })
     .as_ref()
 }
@@ -460,8 +463,8 @@ fn call_msg(link: &mut Link, mut m: ClientMsg) -> Result<(Out, bool), Step> {
 }
 
 #[cfg(windows)]
-fn call(link: &mut Link, ctx: u64, k: Key, left_context: &[u16]) -> Result<(Out, bool), Step> {
-    call_msg(link, ClientMsg::Key { ctx, key: k, allow_learning: false, left_context: left_context.to_vec() })
+fn call(link: &mut Link, ctx: u64, k: Key, allow_learning: bool, left_context: &[u16]) -> Result<(Out, bool), Step> {
+    call_msg(link, ClientMsg::Key { ctx, key: k, allow_learning, left_context: left_context.to_vec() })
 }
 
 /// Mouse pick of candidate/prediction index `index` for `ctx` (WIN-W2 §1.3, WIN-W8 §1.3).
@@ -526,14 +529,16 @@ pub fn page(ctx: u64, delta: i8) -> Reply {
 
 /// One key for `ctx` (this thread's context; its meaning stays inside this connection). `composing`: this instance has a composition
 /// open; then a failed write is not sent again, because the host's state for that composition is gone (§5.6, first row).
+/// `allow_learning`: per-key InputScope verdict, further narrowed by the cached password-manager process gate (`me.allow_learning_process`).
 /// `left_context` is never cached and is zeroed on return.
 #[cfg(windows)]
-pub fn key(ctx: u64, k: Key, composing: bool, left_context: Vec<u16>) -> Reply {
+pub fn key(ctx: u64, k: Key, composing: bool, allow_learning: bool, left_context: Vec<u16>) -> Reply {
     let left_context = ZeroU16(left_context);
     if blocked() {
         return Reply::Pass;
     }
     let Some(me) = me() else { return Reply::Pass };
+    let effective_allow = me.allow_learning_process && allow_learning;
     LINK.try_with(|cell| {
         let Ok(mut slot) = cell.try_borrow_mut() else { return Reply::Pass };
         for again in [false, true] {
@@ -541,7 +546,7 @@ pub fn key(ctx: u64, k: Key, composing: bool, left_context: Vec<u16>) -> Reply {
                 *slot = connect(me);
             }
             let Some(link) = slot.as_mut() else { return Reply::Pass };
-            match call(link, ctx, k, &left_context.0) {
+            match call(link, ctx, k, effective_allow, &left_context.0) {
                 Ok((o, keep)) => {
                     if !keep {
                         *slot = None;
@@ -1193,7 +1198,7 @@ mod tests {
         let late = proto::encode_server(1, &ServerMsg::Polled(proto::Polled { config_gen: 0, pending: true, pred_pending: false, what: PollResult::Snapshot { snap: 1, out: composition("我再", true) } })).unwrap();
         server.write_all(&late, soon()).expect("late answer written");
         server.write_all(&proto::encode_server(2, &ServerMsg::Out(composition("我再ㄋ", true))).unwrap(), soon()).expect("key answer written");
-        match super::call(&mut l, 7, Key { kind: 1, ch: 's' as u32, modifiers: 0 }, &[]) {
+        match super::call(&mut l, 7, Key { kind: 1, ch: 's' as u32, modifiers: 0 }, true, &[]) {
             Ok((o, true)) => assert!(o.preedit == "我再ㄋ".encode_utf16().collect::<Vec<u16>>(), "the key's own answer is taken, the late one dropped"),
             _ => panic!("the key after a timed-out poll failed"),
         }
@@ -1252,7 +1257,7 @@ mod tests {
         let cfg_v2 = ClientConfig { config_gen: 2, key_scheme: 0, ..ClientConfig::default() };
         server.write_all(&proto::encode_server(1, &ServerMsg::Out(out_v2)).unwrap(), soon()).expect("out written");
         server.write_all(&proto::encode_server(2, &ServerMsg::Config(cfg_v2)).unwrap(), soon()).expect("cfg written");
-        let Ok((o, keep)) = super::call(&mut l, 7, Key { kind: 1, ch: 's' as u32, modifiers: 0 }, &[]) else { panic!("key call") };
+        let Ok((o, keep)) = super::call(&mut l, 7, Key { kind: 1, ch: 's' as u32, modifiers: 0 }, true, &[]) else { panic!("key call") };
         assert!(keep && o.config_gen == 2);
         assert!(l.config == cfg_v2 && l.config.key_scheme == 0, "ClientConfig updated on config_gen mismatch");
 
@@ -1294,7 +1299,7 @@ mod tests {
         expanded.english_run_utf16_len = 1;
         expanded.active_span_utf16_len = 1;
         server.write_all(&proto::encode_server(2, &ServerMsg::Out(expanded)).unwrap(), soon()).expect("out written");
-        let Ok((o, keep)) = super::call(&mut l, 7, Key { kind: 1, ch: 's' as u32, modifiers: 0 }, &[]) else { panic!("key call") };
+        let Ok((o, keep)) = super::call(&mut l, 7, Key { kind: 1, ch: 's' as u32, modifiers: 0 }, true, &[]) else { panic!("key call") };
         assert!(keep);
         assert!(proto::out_ok(&o));
         assert!(o.candidate_vertical == 1 && o.candidate_columns == 0);
