@@ -107,6 +107,10 @@ jobs:
     # (2026-11-21) and 40-50 min with the larger re-ranker (會意 SJ-SR-10-31M, 2026-11-22); a shard is about a third of that plus
     # the build (the measured times: docs/spec/release-and-ci.md §4), so 45 min leaves room above the slowest shard.
     timeout-minutes: 45
+    # The per-key p95 assertions of the replay tests use 25 ms on this shared runner instead of 16 ms (core/tests/common/key_budget.rs:
+    # after #218 the replay measured 16.05 and 16.22 ms here, 3.83 ms on the MacBook Air M1). Only this job sets it; the latency gate keeps 16 ms.
+    env:
+      SHANJIE_KEY_BUDGET_MS: "25"
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:

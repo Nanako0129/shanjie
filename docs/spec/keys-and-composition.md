@@ -282,7 +282,7 @@
   - `the_freeze_has_a_buffer_and_needs_neither_the_rerank_nor_the_model`：四種設定各連打 128 個音節，每個自由段都 ≤ W，解碼兩次的鍵數 ≤ ⌈(字數 − W) ÷ H⌉ + 1（拿掉緩衝或把條件寫成「語意校正開」時失敗）。
   - `a_word_the_user_picked_is_never_frozen_over`：手動改選的詞不被固定動到。
   - `a_forgotten_head_word_is_not_frozen_back_in_the_same_key`、`a_composition_typed_before_a_model_has_no_path_to_freeze_from`、`rows_rebuilt_by_a_forget_come_from_the_decode_after_the_freeze`。
-- 延遲：`core/tests/engine_predict.rs` 的 `timing_composition_cap_128_syllables`（`cargo test --release -p core --test engine_predict timing_composition_cap -- --ignored --nocapture`，低負載下跑）。重播 128 個音節的長句（語意校正開、會意與常談載入），5 輪取中位數，斷言語意校正開的按鍵路徑 p95 < 16 ms、`RerankJob::run` 的 p95 < 300 ms、語意校正關的按鍵路徑 p95 < 16 ms。驗收時量到按鍵路徑 p95 約 13 ms、`RerankJob::run` 約 40 ms，單鍵最大值低於 50 ms。GitHub Actions 的 macOS runner 太慢，這個測試在那裡不過（語意校正關的每鍵 p95 量到 25～31 ms），所以只在閒置的 Mac 上判；`latency-gate.yml` 照報它的數字（`docs/spec/release-and-ci.md` §8.4）。
+- 延遲：`core/tests/engine_predict.rs` 的 `timing_composition_cap_128_syllables`（`cargo test --release -p core --test engine_predict timing_composition_cap -- --ignored --nocapture`，低負載下跑）。重播 128 個音節的長句（語意校正開、會意與常談載入），5 輪取中位數，斷言語意校正開的按鍵路徑 p95 < 16 ms、`RerankJob::run` 的 p95 < 300 ms、語意校正關的按鍵路徑 p95 < 16 ms（兩個 16 ms 由 `core/tests/common/key_budget.rs` 提供；只有 CI 的 `core` job 改用 25 ms，延遲關卡照舊 16 ms）。驗收時量到按鍵路徑 p95 約 13 ms、`RerankJob::run` 約 40 ms，單鍵最大值低於 50 ms。GitHub Actions 的 macOS runner 太慢，這個測試在那裡不過（語意校正關的每鍵 p95 量到 25～31 ms），所以只在閒置的 Mac 上判；`latency-gate.yml` 照報它的數字（`docs/spec/release-and-ci.md` §8.4）。
 - 重播評測：`shanjie-replay --rerank each`（與 `core/tests/engine_replay.rs`）在 dev302、打字測驗、錯字回報，聊天與書面兩種設定，`top1_sha256` 和固定規則加入前相同（評測集沒有超過 32 個音節的列，不會碰到這條規則）。
 
 ## 6. 候選與固定詞
@@ -552,7 +552,7 @@ Option 表（規則 1o；修飾鍵恰為 Option，或 Option 加 Shift）：
 
 - 核心與評測：`make test-rust`（`cargo test --release --locked`，含 `core/tests/*.rs`、`cli/tests/*.rs`）；只跑一個檔：`cargo test --release -p core --test engine_repick`。`core/tests/engine_cap.rs` 只在 release 編譯。
 - 按鍵重播：`core/tests/engine_replay.rs` 的 `replay_standard_302_of_302`、`replay_eten_302_of_302`：把 `--set dev --limit 302` 的 302 列讀音依排列轉成按鍵（每個音節依聲母、介音、韻母按符號鍵，再按聲調鍵，一聲用空白鍵，最後按 Enter），送出的字串必須等於 `decode_beam(lex, 讀音, NoLearning, BEAM_S1)` 的第一名，302／302。這個測試只證明「按鍵 → 音節 → 解碼」這條路正確；選字、游標、刪除由引擎行為測試負責。
-- 每鍵時間：`core/tests/engine_predict.rs` 的 `timing_typing76_keys`（`cargo test --release -p core --test engine_predict timing_typing76_keys -- --ignored --nocapture --exact`），斷言每鍵 p95 < 16 ms。
+- 每鍵時間：`core/tests/engine_predict.rs` 的 `timing_typing76_keys`（`cargo test --release -p core --test engine_predict timing_typing76_keys -- --ignored --nocapture --exact`），斷言每鍵 p95 < 16 ms（CI 的 `core` job 改用 25 ms，見 `docs/spec/release-and-ci.md` §3.1）。
 - 殼：`make test-swift`（`ShiftTapTests`、`ShiftToggleSessionTests`、`RerankTests`、`PunctuationTableTests`、`ShellTests`）。
 - 回歸：`make test-golden` 與 dev302、打字測驗、錯字回報的重播在按鍵規則不變的改動上必須逐列相同。
 
