@@ -51,7 +51,7 @@ reset_deploy_env() {
   rm -rf "$FAKE_REPO/.deploy.env"
 }
 
-# Stub stage-site-wasm.sh: validates invocation contract (--out <dir> <bundle>)
+# Stub stage-site-wasm.sh: validates invocation contract (--out <dir> -- <bundle>)
 # and copies fake repo site/ into <dir>. Supports injecting hygiene hazards via
 # marker files inside <bundle> without adding any backdoor env var to deploy-site.sh.
 cat > "$FAKE_REPO/scripts/stage-site-wasm.sh" <<'EOF'
@@ -62,8 +62,9 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd -P)"
 
 [ "${1:-}" = "--out" ] || { echo "stub stage error: expected --out" >&2; exit 1; }
 OUT_DIR="${2:-}"
-BUNDLE_DIR="${3:-}"
-[ -n "$OUT_DIR" ] && [ -n "$BUNDLE_DIR" ] && [ "$#" -eq 3 ] || { echo "stub stage error: bad args" >&2; exit 1; }
+[ "${3:-}" = "--" ] || { echo "stub stage error: expected -- before bundle dir" >&2; exit 1; }
+BUNDLE_DIR="${4:-}"
+[ -n "$OUT_DIR" ] && [ -n "$BUNDLE_DIR" ] && [ "$#" -eq 4 ] || { echo "stub stage error: bad args" >&2; exit 1; }
 [ -d "$BUNDLE_DIR" ] || { echo "stub stage error: missing bundle dir" >&2; exit 1; }
 
 if [ -n "${TEST_LOG_DIR:-}" ]; then
@@ -147,11 +148,17 @@ EOF
 }
 
 STUB_WRANGLER_GOOD="$T/stub-wrangler-good"
+STUB_WRANGLER_GOOD_MULTILINE="$T/stub-wrangler-good-multiline"
 STUB_WRANGLER_BAD="$T/stub-wrangler-bad"
 STUB_WRANGLER_SPOOF="$T/stub-wrangler-spoof"
+STUB_WRANGLER_SPOOF_ML1="$T/stub-wrangler-spoof-ml1"
+STUB_WRANGLER_SPOOF_ML2="$T/stub-wrangler-spoof-ml2"
 make_wrangler_stub "$STUB_WRANGLER_GOOD" " ⛅️ wrangler 4.170.0"
+make_wrangler_stub "$STUB_WRANGLER_GOOD_MULTILINE" "$(printf '\n ⛅️ wrangler 4.170.0\n────────────────────')"
 make_wrangler_stub "$STUB_WRANGLER_BAD" " ⛅️ wrangler 4.169.0"
 make_wrangler_stub "$STUB_WRANGLER_SPOOF" " ⛅️ wrangler 4.169.0 (update available 4.170.0)"
+make_wrangler_stub "$STUB_WRANGLER_SPOOF_ML1" "$(printf ' ⛅️ wrangler 4.169.0\nplease upgrade to wrangler 4.170.0')"
+make_wrangler_stub "$STUB_WRANGLER_SPOOF_ML2" "$(printf ' ⛅️ wrangler 4.169.0\n4.170.0')"
 make_wrangler_stub "$FAKE_HOME/bin/home-wrangler" "4.170.0"
 
 # Stub npm binary on PATH (never touches network; creates stub wrangler under --prefix).
@@ -297,6 +304,19 @@ assert_grep "env account wins" "from-env-account" "$LOGS/security-args.log"
 assert_grep "env keychain wins" "$FAKE_HOME/keys/from-env.kc" "$LOGS/security-args.log"
 assert_grep "env bundle wins" "bundle=$FAKE_BUNDLE" "$LOGS/stage.log"
 
+# Positional CLI bundle argument overrides both env SHANJIE_WASM_BUNDLE_DIR and .deploy.env
+CLI_BUNDLE="$T/cli-wasm-bundle"
+mkdir -p "$CLI_BUNDLE"
+reset_logs
+expect_ok "CLI positional arg overrides env and .deploy.env" run_deploy \
+  CF_KEYCHAIN_ITEM=from-env-item \
+  CF_KEYCHAIN_ACCOUNT=from-env-account \
+  CF_KEYCHAIN="$FAKE_HOME/keys/from-env.kc" \
+  SHANJIE_WASM_BUNDLE_DIR="$FAKE_BUNDLE" \
+  WRANGLER_BIN="$STUB_WRANGLER_GOOD" \
+  "$FAKE_REPO/scripts/deploy-site.sh" --dry-run "$CLI_BUNDLE"
+assert_grep "CLI bundle overrides env and .deploy.env" "bundle=$CLI_BUNDLE" "$LOGS/stage.log"
+
 # External empty env var also overrides .deploy.env and fails closed on required check
 expect_fail "empty external CF_KEYCHAIN_ACCOUNT overrides .deploy.env" run_deploy \
   CF_KEYCHAIN_ACCOUNT="" \
@@ -380,8 +400,28 @@ PY
   expect_fail "reject control char [$ctrl_case]" run_deploy "$FAKE_REPO/scripts/deploy-site.sh" --dry-run
 done
 
+# CR on a comment-only line (CRLF comment + LF assignments) must also be rejected
+reset_logs
+reset_deploy_env
+python3 - "$FAKE_REPO/.deploy.env" "$FAKE_BUNDLE" <<'PY'
+import sys
+path, bundle = sys.argv[1], sys.argv[2]
+data = (
+    b"# comment with CRLF\r\n"
+    b"CF_KEYCHAIN_ITEM=item\n"
+    b"CF_KEYCHAIN_ACCOUNT=acct\n"
+    b"CF_KEYCHAIN=/dev/null\n"
+    b"SHANJIE_WASM_BUNDLE_DIR=" + bundle.encode() + b"\n"
+)
+with open(path, "wb") as fh:
+    fh.write(data)
+PY
+expect_fail "reject CR on comment line" run_deploy "$FAKE_REPO/scripts/deploy-site.sh" --dry-run
+grep -qi "carriage return" "$T/case.err" \
+  || fail "CR comment test failed for wrong reason: $(cat "$T/case.err")"
+
 # ---------------------------------------------------------------------------
-# 6. Unknown key rejection
+# 6. Unknown key and duplicate key rejection
 # ---------------------------------------------------------------------------
 for bad_key_line in \
   "UNKNOWN_KEY=value" \
@@ -400,6 +440,20 @@ EOF
   expect_fail "reject unknown key [$bad_key_line]" run_deploy "$FAKE_REPO/scripts/deploy-site.sh" --dry-run
 done
 
+# Duplicate allowed keys must fail closed (never silent last-wins)
+reset_logs
+reset_deploy_env
+cat > "$FAKE_REPO/.deploy.env" <<EOF
+CF_KEYCHAIN_ITEM=first-item
+CF_KEYCHAIN_ITEM=second-item
+CF_KEYCHAIN_ACCOUNT=acct
+CF_KEYCHAIN=/dev/null
+SHANJIE_WASM_BUNDLE_DIR=$FAKE_BUNDLE
+EOF
+expect_fail "reject duplicate allowed key" run_deploy "$FAKE_REPO/scripts/deploy-site.sh" --dry-run
+grep -qF "duplicate key 'CF_KEYCHAIN_ITEM'" "$T/case.err" \
+  || fail "duplicate key test missing expected message: $(cat "$T/case.err")"
+
 # ---------------------------------------------------------------------------
 # 7. Symlink and non-regular .deploy.env rejection
 # ---------------------------------------------------------------------------
@@ -413,21 +467,55 @@ EOF
 
 reset_deploy_env
 ln -s "$VALID_TARGET" "$FAKE_REPO/.deploy.env"
-expect_fail "reject symlink .deploy.env" run_deploy "$FAKE_REPO/scripts/deploy-site.sh" --dry-run
+expect_fail "reject symlink .deploy.env" run_deploy \
+  CF_KEYCHAIN_ITEM=item \
+  CF_KEYCHAIN_ACCOUNT=acct \
+  CF_KEYCHAIN=/dev/null \
+  SHANJIE_WASM_BUNDLE_DIR="$FAKE_BUNDLE" \
+  "$FAKE_REPO/scripts/deploy-site.sh" --dry-run
+grep -qi "symlink" "$T/case.err" \
+  || fail "symlink .deploy.env failed for wrong reason: $(cat "$T/case.err")"
 
 reset_deploy_env
 ln -s "$T/does-not-exist" "$FAKE_REPO/.deploy.env"
-expect_fail "reject dangling symlink .deploy.env" run_deploy "$FAKE_REPO/scripts/deploy-site.sh" --dry-run
+expect_fail "reject dangling symlink .deploy.env" run_deploy \
+  CF_KEYCHAIN_ITEM=item \
+  CF_KEYCHAIN_ACCOUNT=acct \
+  CF_KEYCHAIN=/dev/null \
+  SHANJIE_WASM_BUNDLE_DIR="$FAKE_BUNDLE" \
+  "$FAKE_REPO/scripts/deploy-site.sh" --dry-run
+grep -qi "symlink" "$T/case.err" \
+  || fail "dangling symlink .deploy.env failed for wrong reason: $(cat "$T/case.err")"
 
 reset_deploy_env
 mkdir -p "$FAKE_REPO/.deploy.env"
-expect_fail "reject directory .deploy.env" run_deploy "$FAKE_REPO/scripts/deploy-site.sh" --dry-run
+expect_fail "reject directory .deploy.env" run_deploy \
+  CF_KEYCHAIN_ITEM=item \
+  CF_KEYCHAIN_ACCOUNT=acct \
+  CF_KEYCHAIN=/dev/null \
+  SHANJIE_WASM_BUNDLE_DIR="$FAKE_BUNDLE" \
+  "$FAKE_REPO/scripts/deploy-site.sh" --dry-run
+grep -qi "regular file" "$T/case.err" \
+  || fail "directory .deploy.env failed for wrong reason: $(cat "$T/case.err")"
 reset_deploy_env
 
 # ---------------------------------------------------------------------------
-# 8. Missing CF_KEYCHAIN_ACCOUNT and missing/non-dir SHANJIE_WASM_BUNDLE_DIR
+# 8. Missing CF_KEYCHAIN_ACCOUNT, leading '-' CF_KEYCHAIN, and missing/non-dir SHANJIE_WASM_BUNDLE_DIR
 # ---------------------------------------------------------------------------
 reset_site
+reset_logs
+expect_fail "reject CF_KEYCHAIN starting with '-'" run_deploy \
+  CF_KEYCHAIN_ITEM=item \
+  CF_KEYCHAIN_ACCOUNT=acct \
+  CF_KEYCHAIN=-g \
+  WRANGLER_BIN="$STUB_WRANGLER_GOOD" \
+  "$FAKE_REPO/scripts/deploy-site.sh" "$FAKE_BUNDLE"
+grep -qF "must not start with '-'" "$T/case.err" \
+  || fail "leading '-' CF_KEYCHAIN failed for wrong reason: $(cat "$T/case.err")"
+if [ -f "$LOGS/calls.log" ] && grep -qxF "security" "$LOGS/calls.log"; then
+  fail "security was invoked despite CF_KEYCHAIN starting with '-'"
+fi
+
 expect_fail "missing CF_KEYCHAIN_ACCOUNT" run_deploy \
   CF_KEYCHAIN_ITEM=item \
   CF_KEYCHAIN=/dev/null \
@@ -496,7 +584,11 @@ done
 # 11. Explicit WRANGLER_BIN wrong-version & spoof-version rejection (before Keychain)
 # ---------------------------------------------------------------------------
 reset_site
-for bad_w in "$STUB_WRANGLER_BAD" "$STUB_WRANGLER_SPOOF"; do
+for bad_w in \
+  "$STUB_WRANGLER_BAD" \
+  "$STUB_WRANGLER_SPOOF" \
+  "$STUB_WRANGLER_SPOOF_ML1" \
+  "$STUB_WRANGLER_SPOOF_ML2"; do
   reset_logs
   expect_fail "reject wrong wrangler version ($bad_w)" run_deploy \
     CF_KEYCHAIN_ITEM=item \
@@ -508,6 +600,15 @@ for bad_w in "$STUB_WRANGLER_BAD" "$STUB_WRANGLER_SPOOF"; do
     fail "security was invoked despite wrangler version mismatch ($bad_w)"
   fi
 done
+
+# Realistic multi-line wrangler@4.170.0 banner (leading blank line + rule line) is accepted
+reset_logs
+expect_ok "accept realistic multi-line wrangler@4.170.0 banner" run_deploy \
+  CF_KEYCHAIN_ITEM=item \
+  CF_KEYCHAIN_ACCOUNT=acct \
+  CF_KEYCHAIN="$FAKE_HOME/keys/e2e.kc" \
+  WRANGLER_BIN="$STUB_WRANGLER_GOOD_MULTILINE" \
+  "$FAKE_REPO/scripts/deploy-site.sh" "$FAKE_BUNDLE"
 
 # Non-executable WRANGLER_BIN rejected before Keychain
 NON_EXEC="$T/non-exec-wrangler"

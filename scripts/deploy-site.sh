@@ -151,6 +151,8 @@ finally:
 
 if b"\x00" in raw:
     die("contains NUL byte")
+if b"\r" in raw:
+    die("carriage return (CR) is not allowed")
 
 try:
     text = raw.decode("utf-8")
@@ -198,6 +200,8 @@ for lineno, line in enumerate(text.split("\n"), 1):
             die(f"line {lineno}: HOME contains control character")
         val = home.rstrip("/") + "/" + val[2:]
 
+    if key in values:
+        die(f"line {lineno}: duplicate key '{key}'")
     values[key] = val
 
 for key, val in values.items():
@@ -252,6 +256,12 @@ if [ -z "${CF_KEYCHAIN:-}" ]; then
   echo "error: CF_KEYCHAIN is required (set in environment or .deploy.env)" >&2
   exit 1
 fi
+case "$CF_KEYCHAIN" in
+  -*)
+    echo "error: CF_KEYCHAIN must not start with '-': $CF_KEYCHAIN" >&2
+    exit 1
+    ;;
+esac
 if [ -z "${SHANJIE_WASM_BUNDLE_DIR:-}" ]; then
   echo "error: SHANJIE_WASM_BUNDLE_DIR is required (pass <wasm_bundle_dir>, set in environment, or put in .deploy.env)" >&2
   exit 1
@@ -287,7 +297,7 @@ WRANGLER_PREFIX="$(umask 077 && mktemp -d)"
 chmod 0700 "$WRANGLER_PREFIX"
 
 DIST_DIR="$STAGE_PARENT/dist"
-"$STAGE_SCRIPT" --out "$DIST_DIR" "$SHANJIE_WASM_BUNDLE_DIR"
+"$STAGE_SCRIPT" --out "$DIST_DIR" -- "$SHANJIE_WASM_BUNDLE_DIR"
 
 if [ -L "$DIST_DIR" ] || [ ! -d "$DIST_DIR" ]; then
   echo "error: staged dist directory is missing or is a symlink: $DIST_DIR" >&2
@@ -345,8 +355,17 @@ wrangler_ver="$(
   cd "$WRANGLER_CWD"
   env -u CLOUDFLARE_API_TOKEN -u CLOUDFLARE_ACCOUNT_ID "$WRANGLER_BIN" --version
 )"
+wrangler_first_line=""
+while IFS= read -r ver_line; do
+  case "$ver_line" in
+    *[![:space:]]*)
+      wrangler_first_line="$ver_line"
+      break
+      ;;
+  esac
+done <<< "$wrangler_ver"
 ver_escaped="${WRANGLER_VERSION//./\\.}"
-if ! printf '%s\n' "$wrangler_ver" | grep -Eq -- "(^[[:space:]]*|wrangler[[:space:]]+)${ver_escaped}([^0-9A-Za-z._-]|$)"; then
+if ! printf '%s\n' "$wrangler_first_line" | grep -Eq -- "^([^0-9]*wrangler[[:space:]]+|[[:space:]]*)${ver_escaped}([^0-9A-Za-z._-]|$)"; then
   echo "error: expected wrangler ${WRANGLER_VERSION}, got: ${wrangler_ver}" >&2
   exit 1
 fi
