@@ -29,6 +29,8 @@ brew install --cask nanako0129/tap/bopomola
 
 裝好後在選單列的輸入法選單選「善解輸入法」；選單裡的「善解設定…」打開設定視窗。v0.4.7 起可以在設定的「關於」頁直接更新。
 
+**官方版本只從這裡發佈**：這個 repo 的 Releases、Homebrew 的 `nanako0129/tap/bopomola` 與 https://bopomola.dev 。其他以「善解」為名發佈的版本不是官方版本，與本專案無關，例如 [tavricccc/shanjie-multiplatform](https://github.com/tavricccc/shanjie-multiplatform)（「善解注音」Windows 版）；那些版本的問題請向各自的專案回報。
+
 ## 給唯音輸入法使用者
 
 唯音輸入法（vChewing）可以用一份從善解的詞庫與模型轉出來的辭典：[`vchewing-dict-2`](https://github.com/Nanako0129/BopoMola/releases/tag/vchewing-dict-2)，依唯音 5.1.0 的第三方建置規範建出（繁體欄照善解詞庫本身的用字，沒有依唯音的 `ChtOrthographySpec.md` 再整理，見 Release 說明），繁體、簡體模式都能用，需要唯音 5.1.0 以上、建議 5.1.1 以上（唯音作者說明 5.1.0 開著狂打模式時會遲鈍，見 Release 說明；第一版 `vchewing-dict-1` 只有繁體欄，已撤下）。兩個專案合作的經過與唯音那邊的載入方式見 [issue #143](https://github.com/Nanako0129/BopoMola/issues/143)。
