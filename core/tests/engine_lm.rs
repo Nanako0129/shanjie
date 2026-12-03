@@ -1,5 +1,8 @@
 //! S2c engine tests (docs/spec/c-abi.md): replay with the bigram model, fixed words.
 //! Everything here needs data/lm/bigram.sjlm and fails loudly without it (never skips).
+#[path = "common/key_budget.rs"]
+mod key_budget;
+
 use core::engine::*;
 use core::eval::{parse_rows, usable};
 use core::lm::{decode, decode_segment, CappedLexicon, End, Lm, Profile};
@@ -135,7 +138,7 @@ fn replay_standard_chat_production_path() {
     let (got, times) = replay(&mut e, Layout::Standard);
     check_replay(&got, &golden_top1(0));
     #[cfg(not(debug_assertions))]
-    assert!(p95(times) < Duration::from_millis(16), "p95 over 16 ms");
+    assert!(p95(times) < key_budget::key_budget(), "p95 over the key budget (common/key_budget.rs)");
     #[cfg(debug_assertions)]
     let _ = p95(times);
 }

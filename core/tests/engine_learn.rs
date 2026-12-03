@@ -1,5 +1,8 @@
 //! S4 core tests (docs/spec/learning.md §13.1). Needs data/lm/bigram.sjlm like
 //! engine_lm.rs. The `store_` tests write the learning file into a temporary directory.
+#[path = "common/key_budget.rs"]
+mod key_budget;
+
 use core::engine::*;
 use core::eval::{parse_rows, usable};
 use core::learn::{context_key, record_key, Learner, Level, Record, CAPACITY, GLOBAL, PRUNE_FLOOR, SENTINEL};
@@ -1597,7 +1600,7 @@ fn perf_full_store_per_key_and_enter_with_write() {
     );
     let _ = std::fs::remove_dir_all(&dir);
     #[cfg(not(debug_assertions))]
-    assert!(pk < std::time::Duration::from_millis(16) && pe < std::time::Duration::from_millis(16), "p95 over 16 ms");
+    assert!(pk < key_budget::key_budget() && pe < key_budget::key_budget(), "p95 over the key budget (common/key_budget.rs)");
 }
 
 // ---------- docs/spec/learning.md §5.4: single characters do not globalize; a smaller global boost ----------
