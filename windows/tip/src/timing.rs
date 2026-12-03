@@ -81,6 +81,17 @@ pub const EV_LEFT_CTX: u32 = 77;
 /// 78: the DLL connected to a host whose `Welcome.build_hash` differs from `proto::BUILD_HASH` (written once per mismatched connection,
 /// start = end = now_us(), numbers only, R2-safe; docs/spec/windows-tip.md §5.3, §5.8).
 pub const EV_BUILD_MISMATCH: u32 = 78;
+/// 79: a TSF document edit failed (`doc::apply` or `doc::apply_snapshot` returned `Err(e)`). Both columns are numbers, not times:
+/// column 1 = caller site tag (`doc_apply_site`), column 2 = `HRESULT` (`e.code().0 as u32 as u64`), R2-safe (docs/spec/windows-tip.md §3.11, §5.8).
+pub const EV_DOC_APPLY_FAILED: u32 = 79;
+
+/// The first column of event 79 (`EV_DOC_APPLY_FAILED`).
+pub mod doc_apply_site {
+    pub const KEY_DOWN: u64 = 1;
+    pub const SET_ASCII: u64 = 2;
+    pub const CAND_ACTION: u64 = 3;
+    pub const POLL_REPLACE: u64 = 4;
+}
 
 /// The second column of event 72.
 pub mod poll_result {
@@ -257,9 +268,31 @@ mod tests {
         assert!(l == "3\t12\t4000000000000\n");
         assert!(l.bytes().all(|b| b.is_ascii_digit() || b == b'\t' || b == b'\n'));
         assert!(l.matches('\t').count() == 2 && l.matches('\n').count() == 1 && l.ends_with('\n'));
-        for ev in [EV_ACTIVATE, EV_LOAD, EV_KEY, EV_WAIT, EV_LAUNCHED, EV_IO_FAILED, EV_PASS, EV_HOST_APPCONTAINER, EV_HOST_PEAK, EV_CAND_UPDATE, EV_CAND_FIRST, EV_CAND_POS, EV_WARM, EV_WARM_FAILED, EV_KEY_SCHEME, EV_POLL, EV_RERANK_SHOWN, EV_KEY_PENDING, EV_RERANK_RUN, EV_RERANK_SETTING, EV_LEFT_CTX, EV_BUILD_MISMATCH] {
+        for ev in [EV_ACTIVATE, EV_LOAD, EV_KEY, EV_WAIT, EV_LAUNCHED, EV_IO_FAILED, EV_PASS, EV_HOST_APPCONTAINER, EV_HOST_PEAK, EV_CAND_UPDATE, EV_CAND_FIRST, EV_CAND_POS, EV_WARM, EV_WARM_FAILED, EV_KEY_SCHEME, EV_POLL, EV_RERANK_SHOWN, EV_KEY_PENDING, EV_RERANK_RUN, EV_RERANK_SETTING, EV_LEFT_CTX, EV_BUILD_MISMATCH, EV_DOC_APPLY_FAILED] {
             let l = format_line(ev, 0, u64::MAX);
             assert!(l.bytes().all(|b| b.is_ascii_digit() || b == b'\t' || b == b'\n'));
+        }
+    }
+
+    #[test]
+    fn doc_apply_failed_event_and_sites_are_r2_numeric() {
+        assert_eq!(EV_DOC_APPLY_FAILED, 79);
+        let sites = [
+            doc_apply_site::KEY_DOWN,
+            doc_apply_site::SET_ASCII,
+            doc_apply_site::CAND_ACTION,
+            doc_apply_site::POLL_REPLACE,
+        ];
+        assert_eq!(sites, [1, 2, 3, 4]);
+        for site in sites {
+            for hr in [0u64, 0x8000_4005u64, u32::MAX as u64] {
+                let l = format_line(EV_DOC_APPLY_FAILED, site, hr);
+                assert!(l.bytes().all(|b| b.is_ascii_digit() || b == b'\t' || b == b'\n'));
+                assert_eq!(l.matches('\t').count(), 2);
+                assert_eq!(l.matches('\n').count(), 1);
+                assert!(l.ends_with('\n'));
+                assert_eq!(l, format!("79\t{site}\t{hr}\n"));
+            }
         }
     }
 }
