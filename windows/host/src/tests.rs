@@ -1431,9 +1431,20 @@ fn layout_hot_swap_invariants_and_pending_setter_retention() {
     }
     let after_sp = c.keyk(ctx, kind(ENTER));
     check(after_sp.commit == w("你 "), "ETen layout + KeyScheme=1 retained across pending_eng swap");
+    // Under KeyScheme=1 (MS), Rule 2m bypasses HalfPunct/PunctLayout so S+1 (`!`) and S+' (`"`) pass through in S0.
+    let s1_ms = c.keyk(ctx, parse_keys("S+1")[0]);
+    check(!s1_ms.handled && s1_ms.commit.is_empty(), "KeyScheme=1 Rule 2m passes S+1 through in S0");
+    let sq_ms = c.keyk(ctx, parse_keys("S+'")[0]);
+    check(!sq_ms.handled && sq_ms.commit.is_empty(), "KeyScheme=1 Rule 2m passes S+' through in S0");
+    // Switch ONLY KeyScheme -> 0 (leaving PunctLayout=1 and HalfPunct=1 untouched) to prove both were retained across the swap.
+    let mut cfg_mac = cfg_mid.clone();
+    cfg_mac.key_scheme = 0;
+    let gen_mac = engine::apply_settings_in_place(&cfg_mac);
+    check(gen_mac > committed.config_gen && engine::client_config().key_scheme == 0, "in-place KeyScheme=0 update");
     c.keyk(ctx, parse_keys("S+1")[0]);
     c.keyk(ctx, parse_keys("S+'")[0]);
     check(c.keyk(ctx, kind(ENTER)).commit == w("!；"), "HalfPunct=1 + PunctLayout=1 retained across swap");
+    engine::apply_settings_in_place(&cfg_mid);
     for k in parse_keys("p 9 2 e y 3") {
         c.keyk(ctx, k);
     }
