@@ -531,31 +531,72 @@ impl Drop for ZeroU16 {
     }
 }
 
-#[cfg(windows)]
-fn call_msg(link: &mut Link, mut m: ClientMsg) -> Result<(Out, bool), Step> {
-    let deadline = Instant::now() + REPLY;
-    let sent = link.send(&m, deadline);
-    if let ClientMsg::Key { ref mut left_context, .. } = m {
-        left_context.fill(0);
-        std::hint::black_box(left_context);
+/// Short bounded backoff steps (ms) when the host replies `ServerMsg::Busy` due to a transient `SHARED.try_lock()` hold
+/// (e.g. concurrent `Poll`, `GetConfig`, or settings hot-reload). Retries stay on the SAME live pipe and strictly inside
+/// the single 200 ms `REPLY` deadline so transient contention never aborts an open composition or drops a keystroke.
+const BUSY_BACKOFF_MS: [u64; 5] = [5, 10, 15, 20, 25];
+/// Minimum remaining budget inside `REPLY` required before sleeping and sending another retry after `ServerMsg::Busy`.
+const BUSY_MIN_REMAIN_MS: u64 = 15;
+
+/// Computes how long to wait before retrying a request on the same live pipe after `ServerMsg::Busy`,
+/// given zero-based `attempt` and the time remaining until the overall `REPLY` deadline.
+/// Returns `None` when not enough budget remains to wait and perform another round-trip.
+fn busy_retry_delay(attempt: u32, remaining: std::time::Duration) -> Option<std::time::Duration> {
+    let min_remain = std::time::Duration::from_millis(BUSY_MIN_REMAIN_MS);
+    if remaining <= min_remain {
+        return None;
     }
-    drop(m);
-    let seq = sent.map_err(Step::Write)?;
-    let t0 = timing::now_us();
-    match link.answer(seq, deadline) {
-        Ok(ServerMsg::Out(mut o)) => {
-            timing::record(timing::EV_WAIT, t0, timing::now_us());
-            TIMEOUTS.store(0, Ordering::Release);
-            link.last = Instant::now();
-            if link.version_mismatch {
-                sanitize_mismatched_out(&mut o);
-            }
-            link.composing = !o.preedit.is_empty();
-            let keep = if o.config_gen != link.config.config_gen { get_config_on(link) } else { true };
-            Ok((o, keep))
+    let idx = (attempt as usize).min(BUSY_BACKOFF_MS.len() - 1);
+    let step = std::time::Duration::from_millis(BUSY_BACKOFF_MS[idx]);
+    Some(step.min(remaining - min_remain))
+}
+
+/// Zeroes a temporary UTF-16 left-context buffer inside `ClientMsg::Key` on every exit path (R2 / F5 defense-in-depth).
+#[cfg(windows)]
+struct ZeroClientMsg(ClientMsg);
+
+#[cfg(windows)]
+impl Drop for ZeroClientMsg {
+    fn drop(&mut self) {
+        if let ClientMsg::Key { ref mut left_context, .. } = self.0 {
+            left_context.fill(0);
+            std::hint::black_box(left_context);
         }
-        Ok(m) => Err(Step::Answer(m)),
-        Err(e) => Err(Step::Read(e)),
+    }
+}
+
+#[cfg(windows)]
+fn call_msg(link: &mut Link, m: ClientMsg) -> Result<(Out, bool), Step> {
+    let m = ZeroClientMsg(m);
+    let deadline = Instant::now() + REPLY;
+    let t0 = timing::now_us();
+    let mut attempt: u32 = 0;
+    loop {
+        let seq = link.send(&m.0, deadline).map_err(Step::Write)?;
+        match link.answer(seq, deadline) {
+            Ok(ServerMsg::Out(mut o)) => {
+                timing::record(timing::EV_WAIT, t0, timing::now_us());
+                TIMEOUTS.store(0, Ordering::Release);
+                link.last = Instant::now();
+                if link.version_mismatch {
+                    sanitize_mismatched_out(&mut o);
+                }
+                link.composing = !o.preedit.is_empty();
+                let keep = if o.config_gen != link.config.config_gen { get_config_on(link) } else { true };
+                return Ok((o, keep));
+            }
+            Ok(ServerMsg::Busy) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if let Some(wait) = busy_retry_delay(attempt, remaining) {
+                    std::thread::sleep(wait);
+                    attempt = attempt.saturating_add(1);
+                    continue;
+                }
+                return Err(Step::Answer(ServerMsg::Busy));
+            }
+            Ok(other) => return Err(Step::Answer(other)),
+            Err(e) => return Err(Step::Read(e)),
+        }
     }
 }
 
@@ -1603,6 +1644,49 @@ mod tests {
             "menu_action timeout must never increment key-path TIMEOUTS breaker"
         );
     }
+
+    #[test]
+    fn busy_retries_on_same_live_pipe_and_preserves_composition() {
+        use super::{proto, Key, ServerMsg};
+        let (server, client) = pair("busyok");
+        let mut l = link(client);
+        // Simulate two transient `ServerMsg::Busy` replies (e.g. concurrent Poll/GetConfig holding SHARED),
+        // followed by the real `Out` on seq 3 over the exact same live pipe.
+        server.write_all(&proto::encode_server(1, &ServerMsg::Busy).unwrap(), soon()).expect("busy1");
+        server.write_all(&proto::encode_server(2, &ServerMsg::Busy).unwrap(), soon()).expect("busy2");
+        server.write_all(&proto::encode_server(3, &ServerMsg::Out(composition("ㄊㄚ", true))).unwrap(), soon()).expect("out3");
+        match super::call(&mut l, 7, Key { kind: 1, ch: '8' as u32, modifiers: 0 }, true, &[]) {
+            Ok((o, true)) => {
+                assert_eq!(o.preedit, "ㄊㄚ".encode_utf16().collect::<Vec<u16>>());
+                assert_eq!(l.seq, 3, "retried on the same live pipe without tearing it down");
+            }
+            _ => panic!("expected retry after transient Busy to succeed"),
+        }
+    }
+
+    #[test]
+    fn persistent_busy_exhausts_within_reply_deadline() {
+        use super::{proto, Key, ServerMsg, Step};
+        let (server, client) = pair("busyfail");
+        let mut l = link(client);
+        let responder = std::thread::spawn(move || {
+            for seq in 1..=64u64 {
+                if server.read_frame(soon()).is_err() {
+                    break;
+                }
+                if server.write_all(&proto::encode_server(seq, &ServerMsg::Busy).unwrap(), soon()).is_err() {
+                    break;
+                }
+            }
+        });
+        let t0 = Instant::now();
+        let res = super::call(&mut l, 7, Key { kind: 1, ch: '8' as u32, modifiers: 0 }, true, &[]);
+        let took = t0.elapsed();
+        drop(l);
+        let _ = responder.join();
+        assert!(matches!(res, Err(Step::Answer(ServerMsg::Busy))), "persistent Busy must return Step::Answer(Busy)");
+        assert!(took < Duration::from_millis(1000), "persistent Busy must stay bounded by REPLY deadline, took {took:?}");
+    }
 }
 
 #[cfg(test)]
@@ -1819,5 +1903,21 @@ mod guard_tests {
         assert_eq!(mismatched_cfg.key_scheme, 0);
         assert_eq!(mismatched_cfg.layout, 1);
         assert_eq!(mismatched_cfg.config_gen, 9);
+    }
+
+    #[test]
+    fn busy_retry_delay_backs_off_and_stops_within_budget() {
+        use std::time::Duration;
+        assert_eq!(busy_retry_delay(0, Duration::from_millis(200)), Some(Duration::from_millis(5)));
+        assert_eq!(busy_retry_delay(1, Duration::from_millis(190)), Some(Duration::from_millis(10)));
+        assert_eq!(busy_retry_delay(2, Duration::from_millis(175)), Some(Duration::from_millis(15)));
+        assert_eq!(busy_retry_delay(3, Duration::from_millis(155)), Some(Duration::from_millis(20)));
+        assert_eq!(busy_retry_delay(4, Duration::from_millis(130)), Some(Duration::from_millis(25)));
+        assert_eq!(busy_retry_delay(99, Duration::from_millis(100)), Some(Duration::from_millis(25)));
+        // Clamped so at least BUSY_MIN_REMAIN_MS stays for the retry round-trip.
+        assert_eq!(busy_retry_delay(4, Duration::from_millis(20)), Some(Duration::from_millis(5)));
+        // Stops cleanly when remaining <= BUSY_MIN_REMAIN_MS.
+        assert_eq!(busy_retry_delay(0, Duration::from_millis(15)), None);
+        assert_eq!(busy_retry_delay(0, Duration::from_millis(0)), None);
     }
 }
