@@ -30,9 +30,9 @@ const PADDING: i32 = 4;
 const ROW: i32 = 32;
 /// §4.3 "選取列的底色塊": 28 px high at 100%, 42 px at 150% (2 above and 2 below inside its row).
 const BLOCK_H: i32 = 28;
-/// §4.3 "選取條": 3 px wide and 14 px high at 100%, centred in the block.
+/// §4.3 "選取條": 3 px wide and 16 px high at 100% (1:1 measured on Win11 25H2 Microsoft Bopomofo: rel_y=27..42 = 16 px), centred in the block.
 const BAR_W: i32 = 3;
-const BAR_H: i32 = 14;
+const BAR_H: i32 = 16;
 /// Selection block corner radius at 100% (unmeasured in §4.3; matches Fluent control corners).
 const BLOCK_RADIUS: i32 = 4;
 /// §4.3 "外框圓角": about 8 px at 100%.
@@ -51,17 +51,18 @@ const FOOTER_MARGIN_X: i32 = 6;
 const SCROLL_RAIL_W: i32 = 8;
 const SCROLL_DOT_R: i32 = 2;
 const SCROLL_DOT_STEP: i32 = 8;
-/// Number and text X offsets inside a vertical cell block at 100%.
+/// Number and text X offsets inside a vertical cell block at 100%
+/// (1:1 measured on Win11 25H2 Microsoft Bopomofo: digit rel_x=17..22, Han rel_x=34..45 with 5 px inset -> NUMBER_X=12, TEXT_X=28).
 const NUMBER_X: i32 = 12;
-const TEXT_X: i32 = 36;
+const TEXT_X: i32 = 28;
 const TEXT_PAD_RIGHT: i32 = 12;
 /// Compact horizontal-inside-column offsets for 3×9 expanded vertical columns (3 cols in 306 px => ~98 px per col).
 const EXPAND_COL_GAP: i32 = 4;
 const EXPAND_NUMBER_X: i32 = 8;
 const EXPAND_TEXT_X: i32 = 24;
 const EXPAND_TEXT_PAD_RIGHT: i32 = 8;
-/// Font sizes at 100%.
-const FONT_PX: i32 = 16;
+/// Font sizes at 100% (1:1 measured on Win11 25H2 Microsoft Bopomofo: Han glyph height 12-13 px = 14 px Microsoft JhengHei UI, matching digit height).
+const FONT_PX: i32 = 14;
 const NUMBER_FONT_PX: i32 = 14;
 /// Horizontal bar cell metrics at 100% (scaled with DPI).
 const HORIZ_CELL_PAD_X: i32 = 8;
@@ -815,7 +816,8 @@ mod tests {
     #[test]
     fn the_sizes_at_100_and_150_percent_are_the_measured_ones() {
         let m = Metrics::new(96);
-        assert!((m.border, m.padding, m.row, m.block_h, m.bar_w, m.window_radius) == (1, 4, 32, 28, 3, 8));
+        assert!((m.border, m.padding, m.row, m.block_h, m.bar_w, m.bar_h, m.window_radius) == (1, 4, 32, 28, 3, 16, 8));
+        assert!((m.number_x, m.text_x, m.font_px, m.number_font_px) == (12, 28, 14, 14));
         assert!(m.height(9) == 294 && m.min_width == 142, "142 x 294 without the bottom row");
         assert!(m.height_with_footer(9) == 323 && m.expand_min_width == 306, "§4.3 100%: 142x323 collapsed, 306x323 expanded");
         let m150 = Metrics::new(144);
@@ -845,7 +847,7 @@ mod tests {
     fn the_width_follows_the_text_between_the_measured_width_and_half_the_work_area() {
         let m = Metrics::new(96);
         assert!(m.width(0, 1920) == 142 && m.width(40, 1920) == 142, "short text keeps the measured width");
-        assert!(m.width(200, 1920) == 10 + 36 + 200 + 12);
+        assert!(m.width(200, 1920) == 10 + 28 + 200 + 12);
         assert!(m.width(5000, 1920) == 960, "half of the work area");
         assert!(m.width(i32::MAX, 1920) == 960 && m.width(-5, 1920) == 142);
         assert!(m.width(40, 0) == 1 && m.width(40, i32::MIN) == 1, "a broken work area never gives zero or less");
