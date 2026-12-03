@@ -105,6 +105,11 @@ fn token_reading(k: char) -> String {
 }
 
 impl Engine {
+    /// True when the open digit run is visually in S1 (unfinished Zhuyin tail only, no emitted or buffered digits shown).
+    pub(super) fn drun_is_s1(&self) -> bool {
+        self.drun.as_ref().is_some_and(|r| r.emitted.is_empty() && r.m == 0 && self.pend.iter().any(Option::is_some))
+    }
+
     /// docs/spec/english-mixed.md §1.2: the shared English-mixing switch, no abbreviation composer, the standard layout, and the two things the
     /// scores need (the table and a model). Without them every key is the key of the slice before.
     pub(super) fn digits_active(&self) -> bool {
@@ -447,7 +452,7 @@ impl Engine {
         let tail_keys: String = run.buf[m..].iter().collect();
         let mut o = self.finish_syllable(tone_no, Vec::new(), false)?;
         // docs/spec/english-mixed.md §7.7: the keys stay available as the other reading of this syllable, unless the syllable went out with a `MAX_SYLLABLES`-unit commit.
-        if o.commit.is_empty() {
+        if o.commit.is_empty() || self.cursor > 0 {
             self.last_digits = Some(tail_keys);
         }
         o.commit.insert_str(0, &commit);
@@ -603,7 +608,13 @@ impl Engine {
     /// recomputed for them (a window opened by this key lists it), and the key is handled as it would be. Down, Enter and Shift+Enter
     /// (docs/spec/english-mixed.md §7.5) end it as the screen shows it instead: the tail that shows as Zhuyin stays an unfinished syllable.
     fn drun_boundary(&mut self, k: Key) -> Result<Output, EngineError> {
-        let (commit, _) = self.digit_end(matches!(k.kind, KeyKind::Down | KeyKind::Enter))?;
+        let by_screen = matches!(k.kind, KeyKind::Down | KeyKind::Enter)
+            || (self.key_scheme == 1
+                && self.drun_is_s1()
+                && k.kind == KeyKind::Char
+                && ((k.modifiers == MOD_SHIFT && (k.ch.is_ascii_alphabetic() || k.ch == ',' || k.ch == '.'))
+                    || (k.modifiers == MOD_CONTROL && (k.ch == ',' || k.ch == '.'))));
+        let (commit, _) = self.digit_end(by_screen)?;
         let tail = self.pend.iter().any(Option::is_some);
         if k.kind == KeyKind::Enter && !commit.is_empty() && self.syls.is_empty() && !tail {
             return Ok(self.view(true, commit)); // Enter that sent everything stops there (a unit that reaches `MAX_SYLLABLES` can leave tokens in a new composition)

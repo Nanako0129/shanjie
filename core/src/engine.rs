@@ -452,6 +452,9 @@ pub const MOD_CAPSLOCK: u32 = 16;
 /// everything (docs/spec/keys-and-composition.md §8.2). 128 since docs/spec/keys-and-composition.md §5: past the small model's window (`TinyLm::ctx`), the head of a
 /// long free stretch is frozen (`cap_refreeze`) so the rerank still sees a stretch that fits.
 pub const MAX_SYLLABLES: usize = 128;
+/// Most units kept in the composition under `key_scheme == 1` (Microsoft Bopomofo, docs/spec/keys-and-composition.md §4.1.1, §5.2);
+/// inserting a 32nd unit commits the leading decoded segment from the front until `<= MS_MAX_SYLLABLES` units remain.
+pub const MS_MAX_SYLLABLES: usize = 31;
 pub const PAGE_SIZE: usize = 9;
 /// Rows visible in the expanded grid (a-4: five, with a scroll bar).
 pub const GRID_ROWS: usize = 5;
@@ -791,6 +794,7 @@ struct EnWords {
 }
 
 /// One word of the displayed best path.
+#[derive(Clone)]
 struct PathWord {
     word: String,
     lp: f64,
@@ -1096,6 +1100,8 @@ pub struct Engine {
     syls: Vec<String>,
     cursor: usize,
     pend: [Option<char>; 3],
+    /// Key scheme 1 (S1 tone key on an incomplete/lexicon-missing syllable): unconverted tone mark (1..=4) shown on `pend` while highlighting the segment.
+    pend_tone: Option<usize>,
     /// docs/spec/prediction.md §6: with the abbreviation composer on, the unfinished units before `pend` (the last one),
     /// in typing order. Never empty units; non-empty only while `pend` is.
     pend_prev: Vec<[Option<char>; 3]>,
@@ -1861,6 +1867,7 @@ impl Engine {
             syls: Vec::new(),
             cursor: 0,
             pend: [None; 3],
+            pend_tone: None,
             pend_prev: Vec::new(),
             fixed: Vec::new(),
             display: String::new(),
@@ -3561,10 +3568,11 @@ impl Engine {
         self.split = true;
         let writing = english_writing(&u);
         let mut commit = self.put_english(format!("{PUNCT_PREFIX}{u}"), writing, None)?;
-        let at = self.cursor;
         commit.push_str(&self.insert_token(syl.clone(), None, None)?.commit);
-        if let Some(f) = self.fixed.iter_mut().find(|f| word && commit.is_empty() && f.end == at && f.start + 1 == at) {
-            f.whole = Some((keys, syl));
+        if word && self.cursor >= 2 {
+            if let Some(f) = self.fixed.iter_mut().find(|f| f.end == self.cursor - 1 && f.start + 1 == self.cursor - 1) {
+                f.whole = Some((keys, syl));
+            }
         }
         Ok(self.view(true, commit))
     }
@@ -3780,7 +3788,7 @@ impl Engine {
             commit.push_str(&self.insert_token(syl, None, None)?.commit);
         }
         let token = self.cursor.checked_sub(k + 1);
-        if let Some(f) = self.fixed.iter_mut().find(|f| commit.is_empty() && self.learning && Some(f.start) == token && f.end == f.start + 1) {
+        if let Some(f) = self.fixed.iter_mut().find(|f| self.learning && Some(f.start) == token && f.end == f.start + 1) {
             f.mixed.picked = k;
         }
         self.pred_dirty = false; // as after any row pick: no row until the next key
@@ -3945,7 +3953,7 @@ impl Engine {
     /// sent everything stops there.
     fn end_run_then(&mut self, k: Key) -> Result<Output, EngineError> {
         let commit = self.end_run()?;
-        if k.kind == KeyKind::Enter && !commit.is_empty() {
+        if k.kind == KeyKind::Enter && !commit.is_empty() && self.syls.is_empty() {
             return Ok(self.view(true, commit));
         }
         // The row is recomputed now, before the key: `pred_dirty` would overwrite the candidates this key may open (Down).
@@ -3984,8 +3992,13 @@ impl Engine {
         self.abbr && self.predict_on && self.lm.is_some() && self.cursor == self.syls.len()
     }
 
+    fn unit_cap(&self) -> usize {
+        if self.key_scheme == 1 { MS_MAX_SYLLABLES + 1 } else { MAX_SYLLABLES }
+    }
+
     fn clear_pend(&mut self) {
         self.pend = [None; 3];
+        self.pend_tone = None;
         self.pend_prev.clear();
         self.clear_shadow();
     }
@@ -4441,7 +4454,7 @@ impl Engine {
             return None;
         }
         let n = self.syls.len();
-        let (Some(st), true) = (self.lm.clone(), self.predict_on && self.cursor == n && self.cands.is_none() && self.run.is_empty()) else { return None };
+        let (Some(st), true) = (self.lm.clone(), self.predict_on && self.cursor == n && self.cands.is_none() && self.run.is_empty() && self.pend_tone.is_none()) else { return None };
         // Built here, on the key path, as before: the job's thread never builds it.
         let idx = st.capped.predict_index(&st.lm);
         let cfg = st.lm.scoring(self.profile);
@@ -4535,7 +4548,7 @@ impl Engine {
                 qs.extend(query(n, PGroup::Cursor));
             } else {
                 let symbols: Vec<char> = pending.iter().flatten().copied().collect();
-                let (cuts, _) = abbr_cuts(&symbols, n, ABBR_MAX_UNITS, MAX_SYLLABLES, |s| idx.has_toneless_syllable(s));
+                let (cuts, _) = abbr_cuts(&symbols, n, ABBR_MAX_UNITS, self.unit_cap(), |s| idx.has_toneless_syllable(s));
                 if cuts.len() <= 1 {
                     qs.extend(query(n, PGroup::Cursor));
                 } else {
@@ -4692,7 +4705,12 @@ impl Engine {
         self.fixed.sort_by_key(|f| f.start);
         self.cursor = start + m;
         self.refresh()?;
-        if self.syls.len() >= MAX_SYLLABLES {
+        if self.key_scheme == 1 {
+            if self.syls.len() > MS_MAX_SYLLABLES {
+                let commit = self.commit_leading()?;
+                return Ok(self.view(true, commit));
+            }
+        } else if self.syls.len() >= MAX_SYLLABLES {
             let commit = self.take_commit();
             return Ok(self.view(true, commit));
         }
@@ -4727,7 +4745,11 @@ impl Engine {
     }
 
     fn pending(&self) -> String {
-        self.pend_prev.iter().chain([&self.pend]).flatten().flatten().collect()
+        let mut s: String = self.pend_prev.iter().chain([&self.pend]).flatten().flatten().collect();
+        if let Some(t) = self.pend_tone {
+            s.push_str(TONE_MARKS[t]);
+        }
+        s
     }
 
     /// Measurement hook (not in the C ABI): the unfinished units in typing order, each one's symbols in initial, medial, final order;
@@ -4846,6 +4868,9 @@ impl Engine {
         } else if english_run.1 > 0 {
             // 3. Open English run
             english_run
+        } else if self.pend_tone.is_some() {
+            // Key scheme 1 (S1 tone key on an incomplete/lexicon-missing syllable): highlight the entire segment.
+            (0, total_utf16)
         } else {
             let pend_str = self.pending();
             if !pend_str.is_empty() {
@@ -5253,6 +5278,102 @@ impl Engine {
         shown
     }
 
+    fn leading_segment_len(&self) -> usize {
+        let seg = if self.lm.is_some() {
+            self.path.first().map(|pw| pw.syllables)
+        } else {
+            self.unigram_spans.first().map(|&(s, e)| e - s)
+        };
+        seg.unwrap_or(1).clamp(1, self.syls.len().saturating_sub(1).max(1))
+    }
+
+    fn learn_leading(&mut self, k: usize, prefix_display: &str) {
+        if !self.learning {
+            return;
+        }
+        self.mixed_sweep();
+        let saved_fixed = std::mem::take(&mut self.fixed);
+        let (prefix_fixed, rest_fixed): (Vec<Fixed>, Vec<Fixed>) =
+            saved_fixed.into_iter().partition(|f| f.end <= k);
+        self.fixed = prefix_fixed;
+        let saved_path = std::mem::take(&mut self.path);
+        let mut taken = 0usize;
+        self.path = saved_path
+            .iter()
+            .take_while(|pw| {
+                let keep = taken + pw.syllables <= k;
+                taken += pw.syllables;
+                keep
+            })
+            .cloned()
+            .collect();
+        self.learn_commit(prefix_display);
+        self.fixed = rest_fixed;
+        self.path = saved_path;
+    }
+
+    /// Key scheme 1 (Microsoft Bopomofo, docs/spec/keys-and-composition.md §4.1.1, §5.2): commit leading decoded segments
+    /// from the front until `self.syls.len() <= MS_MAX_SYLLABLES`, leaving the remaining composition intact.
+    fn commit_leading(&mut self) -> Result<String, EngineError> {
+        let mut committed = String::new();
+        while self.syls.len() > MS_MAX_SYLLABLES {
+            let k = self.leading_segment_len();
+            let prefix = self.span_text(0, k);
+            committed.push_str(&prefix);
+            self.learn_leading(k, &prefix);
+            let combined_left = format!("{}{}", self.left, prefix);
+            let ck = context_key(&combined_left);
+            self.left = if ck == SENTINEL { String::new() } else { ck };
+            if let Some(l) = self.tinylm.as_ref().and_then(|m| m.left_len()) {
+                let base = if self.left_full.is_empty() {
+                    combined_left
+                } else {
+                    format!("{}{prefix}", self.left_full)
+                };
+                self.left_cut |= base.chars().nth(l).is_some();
+                self.left_full = last_chars(&base, l);
+            } else {
+                let base = format!("{}{prefix}", self.left_full);
+                self.left_full = english_tail(&base).map_or_else(String::new, |(_, kept)| kept);
+                self.left_cut = false;
+            }
+            self.syls.drain(..k);
+            self.cursor = self.cursor.saturating_sub(k);
+            self.fixed.retain_mut(|f| {
+                if f.end <= k || f.start < k {
+                    false
+                } else {
+                    f.start -= k;
+                    f.end -= k;
+                    true
+                }
+            });
+            self.last_short = self.last_short.take().and_then(|(p, w)| (p >= k).then(|| (p - k, w)));
+            self.ls_now = self.ls_now.take().and_then(|(p, w)| (p >= k).then(|| (p - k, w)));
+            self.last_auto = self.last_auto.take().and_then(|(p, e, s)| (p >= k).then(|| (p - k, e, s)));
+            self.la_now = self.la_now.take().and_then(|(p, e, s)| (p >= k).then(|| (p - k, e, s)));
+            if self.cursor == 0 {
+                self.last_digits = None;
+                self.ld_now = None;
+                self.late = None;
+                self.late_in = None;
+            }
+            self.up_run = None;
+            self.forgot.retain_mut(|(s, e)| {
+                if *e <= k {
+                    false
+                } else {
+                    *s = s.saturating_sub(k);
+                    *e -= k;
+                    true
+                }
+            });
+            self.cap = None;
+            self.refresh()?;
+        }
+        Ok(committed)
+    }
+
     /// Rules 12a, 12b, 19, 19a: Enter commits what is shown; Shift+Enter then passes the key on (Apple Zhuyin, measured 2026-10-09:
     /// it commits and the app gets the line break).
     fn commit_enter(&mut self, m: u32) -> Result<Output, EngineError> {
@@ -5533,7 +5654,8 @@ impl Engine {
                 // two or more units, such a key is eaten without changing the composition or row.
                 if self.abbr_composer() && self.pend[col..].iter().any(Option::is_some) {
                     let units = self.pend_prev.len() + 1;
-                    if units < ABBR_MAX_UNITS && self.syls.len() + units < MAX_SYLLABLES {
+                    if units < ABBR_MAX_UNITS && self.syls.len() + units < self.unit_cap() {
+                        self.pend_tone = None;
                         self.pend_prev.push(std::mem::take(&mut self.pend));
                     } else if !self.pend_prev.is_empty() {
                         self.nothing(old);
@@ -5541,6 +5663,7 @@ impl Engine {
                     }
                 }
                 self.late_keep(col);
+                self.pend_tone = None;
                 if self.shadow_on() {
                     // docs/spec/english-mixed.md §16.1: what the closing key's comparison counts.
                     let later = self.pend[col + 1..].iter().any(Option::is_some);
@@ -5556,6 +5679,10 @@ impl Engine {
                 }
                 self.nothing(old); // two or more units: tone and space do nothing (docs/spec/prediction.md §6)
             } else if k.kind == KeyKind::Backspace {
+                if self.pend_tone.take().is_some() {
+                    self.pred_dirty = true;
+                    return self.handled();
+                }
                 // Row 11: the last symbol in display order (final, then medial, then initial), as Apple Zhuyin and
                 // McBopomofo do (measured 2026-10-06: ㄉㄨㄟ, ㄅ replaces ㄉ, then Backspace gives ㄅㄨ, then ㄅ).
                 if let Some(col) = (0..3).rev().find(|&c| self.pend[c].is_some()) {
@@ -5577,7 +5704,7 @@ impl Engine {
                 self.nothing(old); // K1, K2: Enter and Shift+Enter do nothing
             } else if k.kind == KeyKind::Enter {
                 return self.commit_enter(m); // 12a, 12b
-            } else if k.kind == KeyKind::Down && self.pend_prev.is_empty() {
+            } else if k.kind == KeyKind::Down && self.pend_prev.is_empty() && self.pend_tone.is_none() {
                 // docs/spec/prediction.md §5: one unfinished syllable has no lexicon candidates; the window lists the row
                 // (an empty row opens nothing, so the key is ignored as before).
                 self.open_with_rows(old);
@@ -6023,7 +6150,7 @@ impl Engine {
         if let Some(l) = self.late_in.take() {
             auto &= !self.late_merge(l, tone)?; // docs/spec/english-mixed.md §7.4; a syllable that took late keys back is the digit layer's
         }
-        let mut syl = self.pending();
+        let mut syl: String = self.pend.iter().flatten().collect();
         // tone index 1..=4 -> marks[1..=4]; space (0) -> unmarked tone 1
         syl.push_str(TONE_MARKS[tone]);
         let missing = self.lex.entries(std::slice::from_ref(&syl)).is_empty();
@@ -6035,6 +6162,11 @@ impl Engine {
             // docs/spec/english-mixed.md §3.4: the adjacent-key rule above had its turn; what it did not take reverts (c).
             if let Some(o) = self.revert_missing(tone)? {
                 return Ok(o);
+            }
+            if self.key_scheme == 1 && tone > 0 && self.pend_prev.is_empty() {
+                self.clear_pred();
+                self.pend_tone = Some(tone);
+                return self.handled();
             }
             self.nothing(old); // A syllable the lexicon lacks changes nothing
             return self.handled();
@@ -6059,7 +6191,7 @@ impl Engine {
         self.clear_pend();
         self.pred_dirty = true;
         let o = self.insert_token(syl, None, None)?;
-        if let Some((_, word)) = short.filter(|(over, w)| *over || ENGLISH_SHORT.contains(&w.as_str())).filter(|_| o.commit.is_empty()) {
+        if let Some((_, word)) = short.filter(|(over, w)| *over || ENGLISH_SHORT.contains(&w.as_str())).filter(|_| self.cursor > 0) {
             self.last_short = Some((self.cursor - 1, word));
         }
         Ok(o)
@@ -6143,7 +6275,12 @@ impl Engine {
         }
         self.cursor += 1;
         self.release_frozen(c, &excluded)?;
-        if self.syls.len() >= MAX_SYLLABLES {
+        if self.key_scheme == 1 {
+            if self.syls.len() > MS_MAX_SYLLABLES {
+                let commit = self.commit_leading()?;
+                return Ok(self.view(true, commit));
+            }
+        } else if self.syls.len() >= MAX_SYLLABLES {
             let commit = self.take_commit();
             return Ok(self.view(true, commit));
         }
@@ -6836,8 +6973,10 @@ impl Engine {
             }
             self.cursor = start;
             let commit = self.put_english(format!("{PUNCT_PREFIX}{keys}"), word, None)?;
-            if let Some(f) = self.fixed.iter_mut().find(|f| f.start == start && commit.is_empty()) {
-                f.mixed.dead = true;
+            if self.cursor > 0 {
+                if let Some(f) = self.fixed.iter_mut().find(|f| f.end == self.cursor && f.start + 1 == self.cursor) {
+                    f.mixed.dead = true;
+                }
             }
             if !commit.is_empty() {
                 self.commit_out = Some(commit);

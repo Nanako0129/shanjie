@@ -1348,29 +1348,380 @@ fn scheme_1_windows_always_start_on_a_page_boundary() {
     }
 }
 
-// ---------- 128 units ----------
+// ---------- 31 units (scheme 1) and 128 units (scheme 0) ----------
 
-/// `su3` then `key` until the 128th unit, which sends everything (`unit` is the character each press adds).
-fn fills_128(key: Key, unit: char) {
+/// `su3` then `key` until the 32nd unit under scheme 1: up to 31 units stay in composition, and from the 32nd the leading unit commits (`unit` is the character each press adds).
+fn fills_31_ms(key: Key, unit: char) {
     let mut e = eng(30, Some(1));
     let base = base_of(&mut e);
-    for i in 0..126 {
+    for i in 0..30 {
         let o = k(&mut e, key);
-        assert!(o.handled && o.commit.is_empty(), "press {i}");
+        assert!(o.handled && o.commit.is_empty() && o.preedit.chars().count() == i + 2, "press {i}");
     }
+    // 32nd unit commits leading `base` (1 unit), leaving 31 units in composition.
     let o = k(&mut e, key);
-    assert!(o.handled && o.preedit.is_empty(), "the 128th unit sends everything");
-    assert!(o.commit.starts_with(&base) && o.commit.chars().count() == 128 && o.commit.ends_with(unit), "{} units sent", o.commit.chars().count());
-    assert!(o.commit.chars().skip(1).all(|c| c == unit));
+    assert!(o.handled && o.commit == base && o.preedit.chars().count() == MS_MAX_SYLLABLES, "32nd unit commits base");
+    assert!(o.preedit.chars().all(|c| c == unit));
+    // 33rd and 34th units commit one leading `unit` each, keeping 31 units in composition.
+    for _ in 0..2 {
+        let o = k(&mut e, key);
+        assert!(o.handled && o.commit == unit.to_string() && o.preedit.chars().count() == MS_MAX_SYLLABLES);
+    }
 }
 
 #[test]
-fn the_rows_that_insert_units_stop_at_128() {
-    fills_128(kn(KeyKind::Space), ' '); // K5
-    fills_128(sh('a'), 'A'); // K7
-    fills_128(sh(','), '<'); // K10
-    fills_128(Key::ch('3', 0), 'ˇ'); // K25
-    fills_128(ctl(','), '，'); // K11
+fn the_rows_that_insert_units_commit_leading_at_32_in_scheme_1_and_128_in_scheme_0() {
+    fills_31_ms(kn(KeyKind::Space), ' '); // K5
+    fills_31_ms(sh('a'), 'A'); // K7
+    fills_31_ms(sh(','), '<'); // K10
+    fills_31_ms(Key::ch('3', 0), 'ˇ'); // K25
+    fills_31_ms(ctl(','), '，'); // K11
+
+    // Scheme 0 keeps MAX_SYLLABLES = 128 and commits everything at the 128th unit.
+    let mut e = eng(30, Some(0));
+    let base = base_of(&mut e);
+    for i in 0..126 {
+        let o = k(&mut e, sh(','));
+        assert!(o.handled && o.commit.is_empty(), "scheme 0 press {i}");
+    }
+    let o = k(&mut e, sh(','));
+    assert!(o.handled && o.preedit.is_empty() && o.cursor_utf16 == 0, "scheme 0 commits all 128");
+    assert!(o.commit.starts_with(&base) && o.commit.chars().count() == MAX_SYLLABLES && o.commit.ends_with('，'));
+}
+
+/// Build a self-contained bigram `Lm` in memory (words[2..] in UTF-8 byte order).
+fn tiny_lm(words: &[&str], uni: &[u64], ctxs: &[(u32, u64, &[(u32, u32)])]) -> Arc<core::lm::Lm> {
+    let mut b = b"SJLM0001".to_vec();
+    b.extend((words.len() as u32).to_le_bytes());
+    b.extend(uni.iter().sum::<u64>().max(1).to_le_bytes());
+    b.extend(4u64.to_le_bytes());
+    b.extend(0.75f64.to_le_bytes());
+    for w in words {
+        b.extend((w.len() as u16).to_le_bytes());
+        b.extend(w.as_bytes());
+    }
+    uni.iter().for_each(|u| b.extend(u.to_le_bytes()));
+    b.extend((ctxs.len() as u32).to_le_bytes());
+    ctxs.iter().for_each(|c| b.extend(c.0.to_le_bytes()));
+    ctxs.iter().for_each(|c| b.extend(c.1.to_le_bytes()));
+    let mut at = 0u32;
+    b.extend(0u32.to_le_bytes());
+    for c in ctxs {
+        at += c.2.len() as u32;
+        b.extend(at.to_le_bytes());
+    }
+    b.extend(at.to_le_bytes());
+    ctxs.iter().flat_map(|c| c.2).for_each(|e| b.extend(e.0.to_le_bytes()));
+    ctxs.iter().flat_map(|c| c.2).for_each(|e| b.extend(e.1.to_le_bytes()));
+    Arc::new(core::lm::Lm::parse(&b).unwrap())
+}
+
+#[test]
+fn rule1_ms_31_cap_leading_segment_with_and_without_lm_cursor_and_learning() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let lex_dir = root.join("data/lexicon");
+    let real_lex = load_lexicon(&lex_dir).unwrap();
+    // Self-contained LM: ids <s>(0) </s>(1) 你(2) 你好(3) 好(4) 妳(5) 我(6)
+    let words = ["<s>", "</s>", "你", "你好", "好", "妳", "我"];
+    let lm = tiny_lm(
+        &words,
+        &[0, 0, 1, 1000, 1, 1, 100],
+        &[(0, 1001, &[(2, 1), (3, 1000)]), (3, 100, &[(6, 100)]), (6, 100, &[(6, 100)])],
+    );
+    let capped = Arc::new(core::lm::CappedLexicon::new(real_lex.clone(), "", &lm, None).unwrap());
+
+    // 1. LM: leading multi-syllable word ("你好") commits whole segment on 32nd unit, keeps <= 31 in composition.
+    let lm_lex = Arc::new(
+        Lexicon::parse("ㄋㄧˇ-ㄏㄠˇ 你好 -1.0\nㄋㄧˇ 你 -5.0\nㄏㄠˇ 好 -5.0\nㄨㄛˇ 我 -1.0\n").unwrap(),
+    );
+    let lm_capped = Arc::new(core::lm::CappedLexicon::new(lm_lex.clone(), "", &lm, None).unwrap());
+    let mut e = Engine::with_lexicon(lm_lex, Layout::Standard);
+    e.set_lm(lm.clone(), lm_capped);
+    e.set_key_scheme(1).unwrap();
+    e.set_learning(true);
+    let pre2 = typ(&mut e, "su3cl3"); // 你好 (2-syllable word)
+    assert_eq!(pre2.preedit, "你好");
+    assert_eq!(e.path_starts(), vec![0]);
+    let mut tail_o = None;
+    for i in 2..MS_MAX_SYLLABLES {
+        let o = typ(&mut e, "ji3"); // 我 (1 unit each)
+        assert!(o.commit.is_empty(), "unit {} stays in composition", i + 1);
+        tail_o = Some(o);
+    }
+    assert_eq!(tail_o.unwrap().preedit.chars().count(), MS_MAX_SYLLABLES);
+    // 32nd unit commits leading segment "你好" (2 chars), leaving 30 units in composition.
+    let o32 = typ(&mut e, "ji3");
+    assert_eq!(o32.commit, "你好");
+    assert_eq!(o32.preedit.chars().count(), 30);
+    // 33rd unit stays in composition (31 units <= 31).
+    let o33 = typ(&mut e, "ji3");
+    assert!(o33.commit.is_empty());
+    assert_eq!(o33.preedit.chars().count(), 31);
+    // 34th unit triggers next leading segment commit, keeping <= 31 units.
+    let o34 = typ(&mut e, "ji3");
+    assert!(!o34.commit.is_empty());
+    assert!(o34.preedit.chars().count() <= MS_MAX_SYLLABLES);
+
+    // 2. Unigram (no LM) multi-syllable leading segment + mid-composition cursor + fixed spans + mixed tokens.
+    let uni_lex = "ㄋㄧˇ-ㄏㄠˇ 你好 -1.0\nㄋㄧˇ 你 -5.0\nㄏㄠˇ 好 -5.0\nㄨㄛˇ 我 -1.0\n";
+    let lx = Arc::new(Lexicon::parse(uni_lex).unwrap());
+    let mut e = Engine::with_lexicon(lx, Layout::Standard);
+    e.set_key_scheme(1).unwrap();
+    typ(&mut e, "su3cl3"); // 你好 (unigram_spans[0] = (0, 2))
+    for _ in 2..MS_MAX_SYLLABLES {
+        typ(&mut e, "ji3");
+    }
+    // Move cursor into middle (Left 5 times, cursor = 26) and insert a fixed half-width space at cursor.
+    presses(&mut e, 5, KeyKind::Left);
+    let mid = k(&mut e, kn(KeyKind::Space)); // 32nd unit inserted mid-composition!
+    assert_eq!(mid.commit, "你好");
+    assert_eq!(mid.preedit.chars().count(), 30);
+    assert!(mid.preedit.contains(' '));
+    // Cursor shifted cleanly (26 + 1 - 2 = 25): typing another syllable inserts at shifted cursor.
+    let next = typ(&mut e, "ji3");
+    assert!(next.commit.is_empty());
+    assert_eq!(next.preedit.chars().count(), 31);
+    let end = kk(&mut e, KeyKind::Enter);
+    assert_eq!(end.commit.chars().count(), 31);
+
+    // 3. Prediction row pick (`apply_pred_at`) pushing past 31 units loops leading-segment commits until <= 31 remain.
+    let mut e = Engine::with_lexicon(real_lex.clone(), Layout::Standard);
+    e.set_lm(lm.clone(), capped.clone());
+    e.set_key_scheme(1).unwrap();
+    e.set_prediction(true).unwrap();
+    for _ in 0..MS_MAX_SYLLABLES {
+        typ(&mut e, "ji3");
+    }
+    let pend = typ(&mut e, "s");
+    assert!(!pend.candidates.is_empty(), "prediction row available at 31 units + pending");
+    kk(&mut e, KeyKind::Tab);
+    let picked = kk(&mut e, KeyKind::Enter);
+    assert!(!picked.commit.is_empty(), "prediction pick past 31 commits leading segment");
+    assert!(picked.preedit.chars().count() <= MS_MAX_SYLLABLES);
+
+    // 4. Learning on leading-segment commit: only the committed prefix is taught (not remaining composition picks), and left context updates.
+    let mut e = Engine::with_lexicon(real_lex.clone(), Layout::Standard);
+    e.set_lm(lm.clone(), capped.clone());
+    e.set_key_scheme(1).unwrap();
+    e.set_prediction(false).unwrap();
+    e.set_learning(true);
+    e.set_left_context("我們");
+    typ(&mut e, "su3"); // 你
+    kk(&mut e, KeyKind::Down);
+    let pick0 = k(&mut e, Key::ch('2', 0)); // 妳
+    let picked_word = pick0.preedit.clone();
+    assert_eq!(picked_word.chars().count(), 1);
+    assert_ne!(picked_word, "你");
+    // Type 30 more units (re-picking index 10 to a non-default candidate), then 32nd commits leading `picked_word` and teaches it under "我們".
+    for i in 1..MS_MAX_SYLLABLES {
+        typ(&mut e, "ji3");
+        if i == 10 {
+            kk(&mut e, KeyKind::Down);
+            k(&mut e, Key::ch('2', 0));
+        }
+    }
+    let o32 = typ(&mut e, "ji3");
+    assert_eq!(o32.commit, picked_word);
+    assert_eq!(o32.preedit.chars().count(), MS_MAX_SYLLABLES);
+    // Drop remaining 31 units with Esc: index 10's re-pick must NOT have been learned.
+    kk(&mut e, KeyKind::Esc);
+    e.set_left_context("我們");
+    assert_eq!(typ(&mut e, "su3").preedit, picked_word, "committed leading prefix was learned");
+}
+
+#[test]
+fn rule1_ms_leading_commit_learning_and_scheme0_128() {
+    // Re-pick at position 0 and at position 10; commit leading segment on 32nd unit.
+    let mut e = eng(30, Some(1));
+    e.set_learning(true);
+    let cands = list_of(&lex(30));
+    // At index 0: pick 2nd homophone.
+    typ(&mut e, "su3");
+    kk(&mut e, KeyKind::Down);
+    let o0 = k(&mut e, Key::ch('2', 0));
+    assert_eq!(o0.preedit, cands[1]);
+    // Fill to index 30 (31 units total), re-picking index 10 to 3rd homophone.
+    for i in 1..MS_MAX_SYLLABLES {
+        typ(&mut e, "su3");
+        if i == 10 {
+            kk(&mut e, KeyKind::Down);
+            k(&mut e, Key::ch('3', 0));
+        }
+    }
+    // 32nd unit commits index 0 (the re-picked 2nd homophone), keeping 31 units with index 9 (was 10) still re-picked!
+    let o32 = typ(&mut e, "su3");
+    assert_eq!(o32.commit, cands[1]);
+    assert_eq!(o32.preedit.chars().count(), MS_MAX_SYLLABLES);
+    assert_eq!(o32.preedit.chars().nth(9).unwrap().to_string(), cands[2]);
+    // Esc drops remaining 31 units without committing them.
+    let esc = kk(&mut e, KeyKind::Esc);
+    assert!(esc.preedit.is_empty() && esc.commit.is_empty());
+
+    // Scheme 0 holds 127 units and commits all 128 on the 128th unit.
+    let mut m = eng(30, Some(0));
+    for i in 0..127 {
+        let o = typ(&mut m, "su3");
+        assert!(o.commit.is_empty(), "scheme 0 holds unit {}", i + 1);
+    }
+    let m128 = typ(&mut m, "su3");
+    assert_eq!(m128.commit.chars().count(), MAX_SYLLABLES);
+    assert!(m128.preedit.is_empty());
+}
+
+// ---------- Rule 2: S1 tone key on incomplete/missing syllable ----------
+
+#[test]
+fn rule2_ms_s1_tone_key_highlights_whole_segment_without_converting() {
+    for (tone_key, mark) in [('3', 'ˇ'), ('4', 'ˋ'), ('6', 'ˊ'), ('7', '˙')] {
+        // Scheme 1: bare ㄋ + tone > 0 displays ㄋ + tone mark, whole-segment active_span.
+        let mut e = eng(30, Some(1));
+        typ(&mut e, "s");
+        let o = k(&mut e, Key::ch(tone_key, 0));
+        assert!(o.handled && o.commit.is_empty());
+        assert_eq!(o.preedit, format!("ㄋ{mark}"));
+        assert_eq!(o.cursor_utf16, 2);
+        assert_eq!((o.active_span_utf16_start, o.active_span_utf16_len), (0, 2));
+
+        // Scheme 0: unchanged (ignores tone on bare ㄋ).
+        let mut mac = eng(30, Some(0));
+        let before = typ(&mut mac, "s");
+        let mo = k(&mut mac, Key::ch(tone_key, 0));
+        assert!(mo == before);
+        assert_eq!(mo.preedit, "ㄋ");
+    }
+
+    // Preceded by completed syllable ("你ㄋˇ"): active_span covers the entire preedit segment (0, 3).
+    let mut e = eng(30, Some(1));
+    let base = base_of(&mut e);
+    typ(&mut e, "s");
+    let o = k(&mut e, Key::ch('3', 0));
+    assert_eq!(o.preedit, format!("{base}ㄋˇ"));
+    assert_eq!(o.cursor_utf16, 3);
+    assert_eq!((o.active_span_utf16_start, o.active_span_utf16_len), (0, 3));
+
+    // Space on ㄋˇ does nothing; Enter & Shift+Enter do nothing.
+    let sp = kk(&mut e, KeyKind::Space);
+    assert_eq!(sp.preedit, format!("{base}ㄋˇ"));
+    let ent = kk(&mut e, KeyKind::Enter);
+    assert!(ent.handled && ent.commit.is_empty() && ent.preedit == format!("{base}ㄋˇ"));
+    let sent = k(&mut e, with_mod(KeyKind::Enter, MOD_SHIFT));
+    assert!(sent.handled && sent.commit.is_empty() && sent.preedit == format!("{base}ㄋˇ"));
+
+    // Tone key replaces pending tone (ㄋˇ -> ㄋˋ).
+    let o4 = k(&mut e, Key::ch('4', 0));
+    assert_eq!(o4.preedit, format!("{base}ㄋˋ"));
+    assert_eq!((o4.active_span_utf16_start, o4.active_span_utf16_len), (0, 3));
+
+    // Backspace strips tone first (leaving ㄋ), then removes ㄋ.
+    let b1 = kk(&mut e, KeyKind::Backspace);
+    assert_eq!(b1.preedit, format!("{base}ㄋ"));
+    assert_eq!((b1.active_span_utf16_start, b1.active_span_utf16_len), (1, 1));
+    let b2 = kk(&mut e, KeyKind::Backspace);
+    assert_eq!(b2.preedit, base);
+
+    // Zhuyin key clears pend_tone and continues syllable (ㄋˇ + ㄧ -> ㄋㄧ, then 3 -> 你).
+    typ(&mut e, "s3");
+    let zy = k(&mut e, Key::ch('u', 0));
+    assert_eq!(zy.preedit, format!("{base}ㄋㄧ"));
+    assert_eq!((zy.active_span_utf16_start, zy.active_span_utf16_len), (1, 2));
+    let done = k(&mut e, Key::ch('3', 0));
+    assert_eq!(done.preedit, format!("{base}{base}"));
+
+    // Esc clears both pend and pend_tone.
+    let mut e = eng(30, Some(1));
+    typ(&mut e, "s3");
+    let esc = kk(&mut e, KeyKind::Esc);
+    assert!(esc.preedit.is_empty() && esc.commit.is_empty());
+
+    // Valid syllable (ㄋㄧ + 3 -> 你) still completes normally; Space on bare ㄋ still does nothing.
+    let mut e = eng(30, Some(1));
+    let bare = typ(&mut e, "s");
+    assert!(kk(&mut e, KeyKind::Space) == bare);
+    assert_eq!(typ(&mut e, "u3").preedit, base);
+
+    // Shift+letter drops pend + pend_tone.
+    let mut e = eng(30, Some(1));
+    typ(&mut e, "s3");
+    let sa = k(&mut e, sh('a'));
+    assert!(sa.handled && sa.commit == "A" && sa.preedit.is_empty());
+}
+
+// ---------- Rule 3: S1 Shift+letter with mixed-English ON ----------
+
+#[test]
+fn rule3_ms_s1_shift_letter_with_english_on_drops_s1_including_digit_layer() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let lex_dir = root.join("data/lexicon");
+    let real_lex = load_lexicon(&lex_dir).unwrap();
+    // Self-contained LM: ids <s>(0) </s>(1) 不(2) 你(3) 我(4) 的(5)
+    // "不" (ㄅㄨˋ) and "的" (ㄉㄜ˙) have high probability so `1` (ㄅ) and `2` (ㄉ) start with m=0 (Zhuyin S1, not digits).
+    let words = ["<s>", "</s>", "不", "你", "我", "的"];
+    let lm = tiny_lm(
+        &words,
+        &[0, 0, 1000, 10, 10, 1000],
+        &[(0, 2020, &[(2, 1000), (3, 10), (4, 10), (5, 1000)]), (3, 2000, &[(2, 1000), (5, 1000)])],
+    );
+    let capped = Arc::new(core::lm::CappedLexicon::new(real_lex.clone(), "", &lm, None).unwrap());
+    let dtable = Arc::new(
+        core::digits::DigitTable::parse(&std::fs::read_to_string(lex_dir.join("digits.tsv")).unwrap()).unwrap(),
+    );
+
+    let make = |scheme: u32| {
+        let mut e = Engine::with_lexicon(real_lex.clone(), Layout::Standard);
+        e.set_lm(lm.clone(), capped.clone());
+        e.set_digit_table(Some(dtable.clone()));
+        e.set_english(true).unwrap();
+        e.set_key_scheme(scheme).unwrap();
+        e
+    };
+
+    // 1. Standard S1 (ㄋ) + Shift+A with english=true:
+    // Scheme 1 drops ㄋ and commits "A", never opening an English run.
+    let mut e = make(1);
+    assert_eq!(typ(&mut e, "s").preedit, "ㄋ");
+    let o = k(&mut e, sh('a'));
+    assert!(o.handled && o.commit == "A" && o.preedit.is_empty() && o.english_run_utf16_len == 0);
+    // Scheme 0 opens an English run "sA".
+    let mut mac = make(0);
+    typ(&mut mac, "s");
+    let mo = k(&mut mac, sh('a'));
+    assert!(mo.handled && mo.commit.is_empty() && mo.preedit == "sA" && mo.english_run_utf16_len == 2);
+
+    // 2. Standard S1 after a unit (你ㄋ) + Shift+A with english=true:
+    // Scheme 1 drops ㄋ and inserts 'A' -> "你A".
+    let mut e = make(1);
+    let base = typ(&mut e, "su3").preedit;
+    typ(&mut e, "s");
+    let o = k(&mut e, sh('a'));
+    assert!(o.handled && o.commit.is_empty() && o.preedit == format!("{base}A") && o.english_run_utf16_len == 0);
+
+    // 3. Digit-key S1 (`1` = ㄅ, `2` = ㄉ with drun.emitted.is_empty() && drun.m == 0) + Shift+A:
+    // Scheme 1 drops pending drun/Zhuyin and commits "A" (when syls empty) or gives "你A" (when syls non-empty).
+    for (digit_key, zh_char) in [('1', "ㄅ"), ('2', "ㄉ")] {
+        let mut e = make(1);
+        let s1 = k(&mut e, Key::ch(digit_key, 0));
+        assert_eq!(s1.preedit, zh_char);
+        let o = k(&mut e, sh('a'));
+        assert!(o.handled && o.commit == "A" && o.preedit.is_empty() && o.english_run_utf16_len == 0, "digit {digit_key} empty syls");
+
+        let mut e = make(1);
+        let base = typ(&mut e, "su3").preedit;
+        let s1 = k(&mut e, Key::ch(digit_key, 0));
+        assert_eq!(s1.preedit, format!("{base}{zh_char}"));
+        let o = k(&mut e, sh('a'));
+        assert!(o.handled && o.commit.is_empty() && o.preedit == format!("{base}A") && o.english_run_utf16_len == 0, "digit {digit_key} non-empty syls");
+    }
+
+    // 4. Multi-char buffered digits (`123`) + Shift+A keeps digit-run boundary normal ("123A").
+    let mut e = make(1);
+    assert_eq!(typ(&mut e, "123").preedit, "123");
+    let o = k(&mut e, sh('a'));
+    assert!(o.handled && o.commit.is_empty() && o.preedit == "123A" && o.english_run_utf16_len == 0);
+
+    // 5. S0 + Shift+A with english=true STILL opens an English run under scheme 1.
+    let mut e = make(1);
+    let o = k(&mut e, sh('a'));
+    assert!(o.handled && o.commit.is_empty() && o.preedit == "A" && o.english_run_utf16_len == 1);
 }
 
 // ---------- scheme 0 is what it was ----------

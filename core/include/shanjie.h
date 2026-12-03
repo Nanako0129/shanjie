@@ -219,7 +219,14 @@ int32_t shanjie_engine_set_candidate_vertical(ShanjieEngine *engine, uint32_t en
 //   (candidate_first is always a multiple of 9): Up/Down wrap around the whole list, Space and Page Down turn to the next page (selecting its first
 //   row; after the last page, the first), Page Up the previous (before the first page, the last), End goes to the last row, Shift+Enter closes the window
 //   and keeps the composition, and Backspace, Tab, Left, Right, Home, Delete, Zhuyin keys, Shift+letter and all rule 2m symbol keys are
-//   eaten with the window left open. The scheme in force for a key is read once when the key arrives: the one the open window opened with, else the
+//   eaten with the window left open. Under scheme 1:
+//   (a) the composition cap is 31 units (MS_MAX_SYLLABLES): up to 31 units stay in composition, and inserting the 32nd+ commits leading decoded
+//   segments from the front (learning only the committed prefix and updating left context) until <= 31 units remain; (b) a tone key (3 4 6 7) on
+//   a single pending syllable that is missing from the lexicon (and not accepted by fuzzy/sandhi/revert) keeps the unconverted tone mark on the
+//   pending syllable and highlights the entire preedit segment (active_span_utf16_start = 0, active_span_utf16_len = preedit UTF-16 length), where
+//   Backspace removes the tone first, a Zhuyin key clears it and continues, Esc clears pending, and Enter/Shift+Enter do nothing; and (c) S1
+//   Shift+letter drops the unfinished syllable (including a digit-layer run showing only unfinished Zhuyin with no digits) and commits/inserts the
+//   upper-case letter even when set_english is 1 (S0 Shift+letter with set_english 1 still opens an English run). The scheme in force for a key is read once when the key arrives: the one the open window opened with, else the
 //   current setting. So a window that is already open keeps its scheme for every key, also for the keys it closes under and lets go on (Ctrl+, Ctrl+.
 //   Shift+letter, Tab, Space ...); a setting changed with a window open reaches the next key after the window closed. Call it after every engine
 //   creation, like set_candidate_vertical.
@@ -259,14 +266,14 @@ int32_t shanjie_engine_set_half_punct(ShanjieEngine *engine, uint32_t mask, Shan
 //   set_prediction in its codes and its snapshot (handled 1, commit "" unless turning it on ends an English run, below); 1 when engine or out is NULL. With 1 (and the
 //   prediction row on and the cursor at the end of the composition) a zhuyin key whose column already holds a symbol or
 //   comes before the last filled column of the unit opens a new unfinished unit instead of replacing or filling back (so
-//   ㄋㄔ and ㄧㄍ are each two units in typing order); at the unit cap (10 units, or completed syllables plus units == 128)
+//   ㄋㄔ and ㄧㄍ are each two units in typing order); at the unit cap (10 units, or completed syllables plus units == 128 under scheme 0 / 32 under scheme 1)
 //   with two or more units, a key that would open a new unit is eaten with no change. The prediction row mixes the
 //   candidates of all kept cuts in typing order (up to 64; a 3-symbol toneless syllable between forced splits keeps only
 //   unsplit and all-split cuts). With two or more units a tone key and space do nothing, Enter sends the
 //   shown symbols, Esc drops all units (the composition, fixed words and cursor stay) and Backspace takes the last symbol.
 //   Turning it off, or the prediction row off, while there are two or more units drops them all (as Esc) and returns
 //   that state; with one unit nothing changes. Turning it on closes an open English window and ends an open English run
-//   (see set_english) as a token; if that is the 128th unit the snapshot carries the composition in `commit`.
+//   (see set_english) as a token; if that reaches the composition cap (128 under scheme 0, > 31 under scheme 1) the snapshot carries the committed text in `commit`.
 //   No effect without a loaded model.
 int32_t shanjie_engine_set_abbreviation(ShanjieEngine *engine, uint32_t enabled, ShanjieOutput **out); // 0 or 1; returns a snapshot
 // set_candidate_length_cap 0 or 1 (2 otherwise, state unchanged), default 0 at engine creation (docs/spec/prediction.md §3.3, §7);
@@ -296,7 +303,7 @@ int32_t shanjie_engine_set_candidate_length_cap(ShanjieEngine *engine, uint32_t 
 //   the run ends in two or more symbols, in column order, that the tone makes a syllable the lexicon has (`o k j i 3` is the English
 //   `ok` and the syllable ㄨㄛˇ), else goes on it; Space ends it (the space is eaten) as one English token; Backspace takes one key; Esc
 //   on a run a revert opened, typed on or not, puts the Zhuyin replay of its characters in its place (the keys typed again as Zhuyin with
-//   English mixing off: completed syllables go in at the cursor, the rest is the unfinished syllable; `commit` holds what a 128th unit
+//   English mixing off: completed syllables go in at the cursor, the rest is the unfinished syllable; `commit` holds what reaching the cap (128 under scheme 0, > 31 under scheme 1)
 //   sent), and takes the whole run when it was opened another way or holds a character that is no Zhuyin or tone key; every other key
 //   ends it first. A token
 //   that Space made at once (trigger (c) at Space: `c u p` Space) is a finished token: Esc then does what it
@@ -339,10 +346,9 @@ int32_t shanjie_engine_set_candidate_length_cap(ShanjieEngine *engine, uint32_t 
 //   - With the cursor right after an English token or a space unit, no unfinished syllable and no window open, Space inserts
 //     a half-width space as one unit (like a punctuation mark): the first Space after a run ends it, the second types a space.
 //     With the cursor at 0 in front of one of them Space opens nothing; a space unit has no list at all (Down opens nothing).
-//   - An English token or space unit that makes the 128th unit sends the whole composition in `commit` of that call's output (the key
-//     that did it, the pick, or the settings call), never in a later one.
-//   Turning it off, like turning the abbreviation composer on, ends an open English run as a token (a run that makes the 128th unit sends
-//   the composition in the snapshot's `commit`).
+//   - An English token or space unit that reaches the composition cap sends the whole composition (at 128 under scheme 0) or the leading
+//     segment (past 31 under scheme 1) in `commit` of that call's output (the key that did it, the pick, or the settings call), never in a later one.
+//   Turning it off, like turning the abbreviation composer on, ends an open English run as a token (if it reaches the cap, `commit` holds the committed text).
 //   Digits (docs/spec/english-mixed.md §7): with it on (standard layout, abbreviation composer off, a model and `digits.tsv` in the data
 //   directory; the table is optional, without it nothing below happens) the keys 0-9 . / - type half-width digit-string tokens
 //   into the composition: each key is scored as digit or Zhuyin from the text before it, a run keeps its last four keys unsettled,
@@ -350,7 +356,7 @@ int32_t shanjie_engine_set_candidate_length_cap(ShanjieEngine *engine, uint32_t 
 //   the run as the screen shows it (docs/spec/english-mixed.md §7.5: the keys shown as digits become tokens, the keys shown as Zhuyin stay an
 //   unfinished syllable); every other key first turns the unsettled keys into digits. While an English run is open the digit layer does
 //   not step in (the digit keys go on the run). Turning it off (or the abbreviation composer on) does that too; the snapshot's `commit` may carry
-//   the 128-unit composition.
+//   what reaching the composition cap (128 under scheme 0, > 31 under scheme 1) sent.
 int32_t shanjie_engine_set_english(ShanjieEngine *engine, uint32_t enabled, ShanjieOutput **out); // 0 or 1; returns a snapshot
 // set_english_overwrite 0 or 1 (2 otherwise, state unchanged), default 1 at engine creation, like set_english in its codes and its
 //   snapshot (handled 1, commit ""); 1 when engine or out is NULL (docs/spec/english-mixed.md §3). With 1 (and set_english(1)) a Zhuyin key
@@ -421,8 +427,8 @@ int32_t shanjie_engine_set_english_reversal_guard(ShanjieEngine *engine, uint32_
 //   comparison. A quality switch for measurements; the shell keeps the default.
 int32_t shanjie_engine_set_english_auto(ShanjieEngine *engine, uint32_t enabled, ShanjieOutput **out); // 0 or 1; returns a snapshot
 // set_ascii 0 or 1 (2 otherwise, state unchanged), default 0 at engine creation; the ASCII state of the shell's per-app Shift toggle
-//   (docs/spec/keys-and-composition.md §9). Returns a snapshot like set_english (handled 1; `commit` may be non-empty, the composition when
-//   a unit reaches the 128th); 1 when engine or out is NULL. With 1, in order: an open candidate window or prediction row closes
+//   (docs/spec/keys-and-composition.md §9). Returns a snapshot like set_english (handled 1; `commit` may be non-empty when reaching the
+//   composition cap: 128 under scheme 0 or > 31 under scheme 1); 1 when engine or out is NULL. With 1, in order: an open candidate window or prediction row closes
 //   without choosing; the digit run ends as the digit layer's boundary rule does; with set_english 1 the unfinished syllable's key record (every key in the order typed)
 //   opens the English run, as Shift+letter does (`c` stays `c`), and with set_english 0 the unfinished syllable is dropped, as ESC drops it (there is
 //   no key record); with no syllable the run opens with the first character. The state is available with the standard layout and the abbreviation
@@ -534,8 +540,8 @@ int32_t shanjie_engine_learning_clear(ShanjieEngine *engine);
 //   re-pick halves the displaced word under the keys it was shown under when it was picked (for a sentence-start
 //   single character: the coarse, mid and fine keys of that moment) as well as under the keys at the commit.
 //   The shell computes none of this; it only passes the left-context text (docs/spec/semantic-rerank.md §5).
-// Learning happens only at a commit (Enter, a key the engine passes through after committing, or the
-//   128-syllable auto-commit), never on shanjie_engine_reset or Esc, and never for punctuation picks.
+// Learning happens only at a commit (Enter, a key the engine passes through after committing, the 128-syllable auto-commit under scheme 0,
+//   or the leading segment committed past 31 units under scheme 1), never on shanjie_engine_reset or Esc, and never for punctuation picks.
 // New-word B (docs/spec/learning.md §8), no new function: at a learning commit, a run of 2-4 single Han
 //   characters on the decoded path that holds a character re-picked in the candidate window (runs split at
 //   punctuation, non-Han characters and a fixed table of function characters; not all numerals; not a word the
@@ -568,7 +574,7 @@ int32_t shanjie_engine_learning_status(ShanjieEngine *engine, uint32_t *flags);
 //   level, a new model, learning open / clear, toggling set_learning_read; set_learning never makes the job stale: it does not change decoding, S7c-2b). Keys that do not re-decode (cursor moves, unfinished zhuyin symbols, entering the
 //   prediction row, pass-through keys) keep the job valid. A key or pick that decodes a free stretch longer than the window W (the small
 //   model's context minus 3 characters, 61 without a model; rerank on or off) first freezes its head down to W - 16 characters as
-//   frozen words (docs/spec/keys-and-composition.md §5.3), then decodes again: its output and its job are those after the freeze. Commits (ENTER, the auto-commit at 128 tokens, reset) send what is
+//   frozen words (docs/spec/keys-and-composition.md §5.3), then decodes again: its output and its job are those after the freeze. Commits (ENTER, the cap auto-commit at 128 under scheme 0 or leading-segment commit past 31 under scheme 1, reset) send what is
 //   shown; a job not yet applied is dropped. When the n-gram's first choice of a stretch holds a word added by hand (a `manual`
 //   row of overlay-add.tsv) the rerank only changes it to a candidate that still holds that word on the same syllables
 //   (docs/spec/decoder.md §7).

@@ -125,7 +125,7 @@ impl Engine {
         self.run_rev = true;
         self.reverted = Some(Revert::Auto);
         let commit = self.end_run()?;
-        if commit.is_empty() {
+        if self.cursor > 0 {
             self.last_auto = Some((self.cursor - 1, e, syl.to_string()));
         }
         Ok(Some(self.view(true, commit)))
@@ -138,7 +138,7 @@ impl Engine {
         self.remove_syllable(i)?;
         self.pred_dirty = true;
         let o = self.insert_token(syl, None, None)?;
-        if o.commit.is_empty() {
+        if self.cursor > 0 {
             self.last_short = Some((self.cursor - 1, e));
         }
         Ok(o)
