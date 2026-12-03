@@ -701,11 +701,21 @@ jobs:
           $env:SHANJIE_VERSION = $ver
           $repoDir = (Get-Location).Path
           $aLines = @($a.Lines)
+          # Broken copies and wrong-arch negative MSIs are never shipped; switch their throwaway .wxs copies from LZX21
+          # CompressionLevel="high" to "none" (still EmbedCab="yes", all files packed and extracted by dark -x) so 20
+          # negative builds do not burn ~38m compressing the ~180 MB model + WinUI 3 payload and hit the 60m job timeout.
+          # Shipping A/T/C and Check A above still use shanjie.wxs verbatim with CompressionLevel="high".
+          $compFind = '<MediaTemplate EmbedCab="yes" CompressionLevel="high" />'
+          $compCount = [regex]::Matches($wxs, [regex]::Escape($compFind)).Count
+          if ($compCount -ne 1) { throw "broken copies: expected 1 '$compFind' in shanjie.wxs, found $compCount" }
+          $wxsFast = $wxs.Replace($compFind, '<MediaTemplate EmbedCab="yes" CompressionLevel="none" />')
+          $baseNoComp = 'build/msi/broken/_base-nocomp.wxs'
+          [IO.File]::WriteAllText($baseNoComp, $wxsFast, [Text.UTF8Encoding]::new($false))
           foreach ($b in $broken) {
-            $count = [regex]::Matches($wxs, [regex]::Escape($b.Find)).Count
+            $count = [regex]::Matches($wxsFast, [regex]::Escape($b.Find)).Count
             if ($count -ne 1) { throw "$($b.Name): the text to change occurs $count times" }
             $src = "build/msi/broken/$($b.Name).wxs"
-            [IO.File]::WriteAllText($src, $wxs.Replace($b.Find, $b.With), [Text.UTF8Encoding]::new($false))
+            [IO.File]::WriteAllText($src, $wxsFast.Replace($b.Find, $b.With), [Text.UTF8Encoding]::new($false))
           }
           $runnerScript = @'
           param(
@@ -879,7 +889,7 @@ jobs:
           }
           # Wrong-arch negative tests: (1) Package Platform mismatch; (2) on arm64, mixing an x64 binary into an arm64 MSI.
           $otherArch = if ($env:ARCH -eq 'arm64') { 'x64' } else { 'arm64' }
-          ./scripts/windows/build-msi.ps1 msi -Arch $otherArch -Bin build/msi/a/bin -SkipValidation -Out "build/msi/broken/wrong-arch-platform.msi"
+          ./scripts/windows/build-msi.ps1 msi -Arch $otherArch -Bin build/msi/a/bin -Source $baseNoComp -SkipValidation -Out "build/msi/broken/wrong-arch-platform.msi"
           $wp = Fails "build/msi/broken/wrong-arch-platform.msi"
           $wpNew = @($wp.Lines | Where-Object { $a.Lines -notcontains $_ })
           Write-Host "---- wrong-arch-platform: exit $($wp.Rc)"; $wpNew | ForEach-Object { Write-Host "  $_" }
@@ -894,7 +904,7 @@ jobs:
             cargo build --release --locked --target-dir build/msi/broken/x64-tip -p shanjie-tip --features release-ids
             if ($LASTEXITCODE -ne 0) { throw 'cargo build of x64 shanjie-tip for wrong-arch-binary failed' }
             Copy-Item -Force build/msi/broken/x64-tip/release/shanjie_tip.dll "$mixBin/shanjie_tip.dll"
-            ./scripts/windows/build-msi.ps1 msi -Arch arm64 -Bin $mixBin -WinuiPayload build/msi/a/winui -SkipValidation -Out 'build/msi/broken/wrong-arch-binary.msi'
+            ./scripts/windows/build-msi.ps1 msi -Arch arm64 -Bin $mixBin -WinuiPayload build/msi/a/winui -Source $baseNoComp -SkipValidation -Out 'build/msi/broken/wrong-arch-binary.msi'
             $wb = Fails 'build/msi/broken/wrong-arch-binary.msi'
             $wbNew = @($wb.Lines | Where-Object { $a.Lines -notcontains $_ })
             Write-Host "---- wrong-arch-binary: exit $($wb.Rc)"; $wbNew | ForEach-Object { Write-Host "  $_" }
