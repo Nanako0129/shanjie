@@ -1745,17 +1745,17 @@ fn rule3_ms_s1_shift_letter_with_english_on_drops_s1_including_digit_layer() {
             let o = k(&mut e, ctl(punct_ch));
             assert!(o.handled && o.commit.is_empty() && o.preedit == format!("{base}{full}"), "digit {digit_key} non-empty + Ctrl+{punct_ch}");
         }
-        for (punct_ch, half) in [(',', '<'), ('.', '>')] {
+        for (key, half) in [(sh(','), '<'), (sh('.'), '>'), (Key::ch('[', 0), '['), (sh('/'), '?')] {
             let mut e = make(1);
             assert_eq!(k(&mut e, Key::ch(digit_key, 0)).preedit, zh_char);
-            let o = k(&mut e, sh(punct_ch));
-            assert!(o.handled && o.commit == half.to_string() && o.preedit.is_empty(), "digit {digit_key} empty + Shift+{punct_ch}");
+            let o = k(&mut e, key);
+            assert!(o.handled && o.commit == half.to_string() && o.preedit.is_empty(), "digit {digit_key} empty + rule 2m {half}");
 
             let mut e = make(1);
             let base = typ(&mut e, "su3").preedit;
             assert_eq!(k(&mut e, Key::ch(digit_key, 0)).preedit, format!("{base}{zh_char}"));
-            let o = k(&mut e, sh(punct_ch));
-            assert!(o.handled && o.commit.is_empty() && o.preedit == format!("{base}{half}"), "digit {digit_key} non-empty + Shift+{punct_ch}");
+            let o = k(&mut e, key);
+            assert!(o.handled && o.commit.is_empty() && o.preedit == format!("{base}{half}"), "digit {digit_key} non-empty + rule 2m {half}");
         }
     }
     for punct_ch in [',', '.'] {
@@ -1763,6 +1763,117 @@ fn rule3_ms_s1_shift_letter_with_english_on_drops_s1_including_digit_layer() {
         assert_eq!(typ(&mut e, "123").preedit, "123");
         let o = k(&mut e, ctl(punct_ch));
         assert!(!o.handled && o.commit.is_empty() && o.preedit == "123", "123 + Ctrl+{punct_ch} passes through");
+    }
+}
+
+#[test]
+fn mac_scheme0_item_h_invariance_unchanged() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let lex_dir = root.join("data/lexicon");
+    let real_lex = load_lexicon(&lex_dir).unwrap();
+    let words = ["<s>", "</s>", "不", "你", "你好", "好", "我", "的"];
+    let lm = tiny_lm(
+        &words,
+        &[0, 0, 1000, 10, 1000, 1, 100, 1000],
+        &[(0, 2020, &[(2, 1000), (3, 10), (4, 1000), (6, 100), (7, 1000)]), (4, 100, &[(6, 100)]), (6, 100, &[(6, 100)])],
+    );
+    let capped = Arc::new(core::lm::CappedLexicon::new(real_lex.clone(), "", &lm, None).unwrap());
+    let dtable = Arc::new(
+        core::digits::DigitTable::parse(&std::fs::read_to_string(lex_dir.join("digits.tsv")).unwrap()).unwrap(),
+    );
+
+    let send_both = |s0: &mut Engine, def: &mut Engine, key: Key, label: &str| -> Output {
+        let o0 = k(s0, key);
+        let od = k(def, key);
+        assert!(o0 == od, "{label}: scheme 0 output differs from default for ch={:?} mod={}", key.ch, key.modifiers);
+        o0
+    };
+    let run_both = |s0: &mut Engine, def: &mut Engine, keys: &[Key], label: &str| -> Output {
+        let mut last = None;
+        for &key in keys {
+            last = Some(send_both(s0, def, key, label));
+        }
+        last.unwrap()
+    };
+
+    // 1. 31-unit vs 128-unit composition cap: KeyScheme=0 does NOT auto-commit at 32nd unit and commits all 128 at 128th.
+    let pair_cap = || -> (Engine, Engine) {
+        let mut s0 = Engine::with_lexicon(real_lex.clone(), Layout::Standard);
+        s0.set_lm(lm.clone(), capped.clone());
+        s0.set_key_scheme(0).unwrap();
+        let mut def = Engine::with_lexicon(real_lex.clone(), Layout::Standard);
+        def.set_lm(lm.clone(), capped.clone());
+        (s0, def)
+    };
+    let (mut s0, mut def) = pair_cap();
+    run_both(&mut s0, &mut def, &t("su3cl3"), "cap128 lead");
+    for i in 2..MAX_SYLLABLES - 1 {
+        let o = run_both(&mut s0, &mut def, &t("ji3"), "cap128 mid");
+        assert!(o.commit.is_empty(), "KeyScheme=0 must not auto-commit at unit {}", i + 1);
+        if i == 31 {
+            assert_eq!(o.preedit.chars().count(), 32, "32nd syllable stays in composition under KeyScheme=0");
+        }
+    }
+    let o128 = run_both(&mut s0, &mut def, &t("ji3"), "cap128 final");
+    assert_eq!(o128.commit.chars().count(), MAX_SYLLABLES);
+    assert!(o128.preedit.is_empty());
+
+    // 2. S1 missing-syllable tone 3/4/6/7: KeyScheme=0 matches default engine field-by-field (no unconverted highlight).
+    for tone_key in ['3', '4', '6', '7'] {
+        for prefix in ["", "su3"] {
+            let mut s0 = eng(30, Some(0));
+            let mut def = eng(30, None);
+            if !prefix.is_empty() {
+                run_both(&mut s0, &mut def, &t(prefix), "s1 tone prefix");
+            }
+            let before = run_both(&mut s0, &mut def, &t("s"), "s1 tone bare");
+            let after = send_both(&mut s0, &mut def, Key::ch(tone_key, 0), "s1 tone ignored");
+            assert!(after == before, "KeyScheme=0 ignores tone {tone_key} on missing S1");
+            assert!(after.preedit.ends_with('ㄋ'));
+            let enter = send_both(&mut s0, &mut def, kn(KeyKind::Enter), "s1 tone enter");
+            assert!(!enter.commit.is_empty() && enter.preedit.is_empty());
+        }
+    }
+    // Also with Tone3Sandhi=0 (`ji6` = ㄨㄛˊ) and with mixed-English ON (`s` + `3/4/6/7`).
+    for (tone3, seq) in [(false, "ji6"), (true, "s3")] {
+        let mut s0 = Engine::with_lexicon(real_lex.clone(), Layout::Standard);
+        s0.set_lm(lm.clone(), capped.clone());
+        s0.set_tone3(tone3).unwrap();
+        s0.set_english(true).unwrap();
+        s0.set_key_scheme(0).unwrap();
+        let mut def = Engine::with_lexicon(real_lex.clone(), Layout::Standard);
+        def.set_lm(lm.clone(), capped.clone());
+        def.set_tone3(tone3).unwrap();
+        def.set_english(true).unwrap();
+        run_both(&mut s0, &mut def, &t(seq), "s1 tone sandhi/english");
+        send_both(&mut s0, &mut def, kn(KeyKind::Backspace), "s1 tone bs");
+        send_both(&mut s0, &mut def, kn(KeyKind::Esc), "s1 tone esc");
+    }
+
+    // 3. S1 Shift+letter with mixed-English ON (standard S1 and digit-layer S1): opens English run identically to default.
+    let pair_en = || -> (Engine, Engine) {
+        let mut s0 = Engine::with_lexicon(real_lex.clone(), Layout::Standard);
+        s0.set_lm(lm.clone(), capped.clone());
+        s0.set_digit_table(Some(dtable.clone()));
+        s0.set_english(true).unwrap();
+        s0.set_key_scheme(0).unwrap();
+        let mut def = Engine::with_lexicon(real_lex.clone(), Layout::Standard);
+        def.set_lm(lm.clone(), capped.clone());
+        def.set_digit_table(Some(dtable.clone()));
+        def.set_english(true).unwrap();
+        (s0, def)
+    };
+    for prefix in ["", "su3"] {
+        for s1_key in ["s", "1", "2"] {
+            let (mut s0, mut def) = pair_en();
+            if !prefix.is_empty() {
+                run_both(&mut s0, &mut def, &t(prefix), "s1 shift+letter prefix");
+            }
+            run_both(&mut s0, &mut def, &t(s1_key), "s1 shift+letter s1");
+            let opened = send_both(&mut s0, &mut def, sh('a'), "s1 shift+letter open run");
+            assert!(opened.commit.is_empty() && opened.english_run_utf16_len > 0, "KeyScheme=0 opens English run");
+            send_both(&mut s0, &mut def, kn(KeyKind::Enter), "s1 shift+letter enter");
+        }
     }
 }
 

@@ -6039,7 +6039,7 @@ impl Engine {
     }
 
     /// Key scheme 1 rule 2m: all 21 Shift+<symbol> keys and 6 plain non-Zhuyin/non-tone symbol keys produce half-width ASCII.
-    fn ms_punct_of(&self, ch: char, m: u32, is_char: bool) -> Option<char> {
+    pub(super) fn ms_punct_of(&self, ch: char, m: u32, is_char: bool) -> Option<char> {
         if !is_char {
             return None;
         }

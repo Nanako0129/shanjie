@@ -611,9 +611,8 @@ impl Engine {
         let by_screen = matches!(k.kind, KeyKind::Down | KeyKind::Enter)
             || (self.key_scheme == 1
                 && self.drun_is_s1()
-                && k.kind == KeyKind::Char
-                && k.modifiers == MOD_SHIFT
-                && (k.ch.is_ascii_alphabetic() || k.ch == ',' || k.ch == '.'));
+                && ((k.kind == KeyKind::Char && k.modifiers == MOD_SHIFT && k.ch.is_ascii_alphabetic())
+                    || self.ms_punct_of(k.ch, k.modifiers, k.kind == KeyKind::Char).is_some()));
         let (commit, _) = self.digit_end(by_screen)?;
         let tail = self.pend.iter().any(Option::is_some);
         if k.kind == KeyKind::Enter && !commit.is_empty() && self.syls.is_empty() && !tail {
