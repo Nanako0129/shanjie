@@ -2,7 +2,8 @@
 //! engine; each key goes to the resident host over a named pipe and back, synchronously, inside the key's edit session.
 //!
 //! - One connection per UI thread (one TIP instance per thread), opened by the first key, never in `ActivateEx`. A thread timer closes
-//!   it after 60 s idle with no composition; it is also closed on `Deactivate`, after any failure and after any answer but `Out`.
+//!   it after 60 s idle with no composition; it is also closed on `Deactivate`, after any failure, and after any answer other than `Out`
+//!   (except transient `Busy`, which retries on the same live pipe within the single 200 ms `REPLY` deadline).
 //! - Before anything is sent the host is checked (§5.5 item 1): the pipe's owner SID and session (handle only), then, outside an
 //!   AppContainer, the server process's token and image path. A failure passes the key through.
 //! - Every exchange has a 200 ms deadline; a wait that runs out is cancelled and its cancellation awaited (`pipeio`). Two timeouts in
@@ -535,20 +536,29 @@ impl Drop for ZeroU16 {
 /// (e.g. concurrent `Poll`, `GetConfig`, or settings hot-reload). Retries stay on the SAME live pipe and strictly inside
 /// the single 200 ms `REPLY` deadline so transient contention never aborts an open composition or drops a keystroke.
 const BUSY_BACKOFF_MS: [u64; 5] = [5, 10, 15, 20, 25];
-/// Minimum remaining budget inside `REPLY` required before sleeping and sending another retry after `ServerMsg::Busy`.
-const BUSY_MIN_REMAIN_MS: u64 = 15;
+/// Minimum remaining budget (ms) inside `REPLY` required AFTER waking from backoff sleep to safely send and read one
+/// retry round-trip without turning `Busy` into `ERR_TIMEOUT` (well above the 5.5 ms p95 key decode time).
+const BUSY_MIN_REMAIN_MS: u64 = 25;
+/// Extra pre-sleep margin (ms) accounting for Windows' default 15.625 ms system timer quantization on `thread::sleep`.
+const BUSY_TIMER_SLACK_MS: u64 = 16;
 
-/// Computes how long to wait before retrying a request on the same live pipe after `ServerMsg::Busy`,
+/// Computes how long to sleep before retrying on the same live pipe after `ServerMsg::Busy`,
 /// given zero-based `attempt` and the time remaining until the overall `REPLY` deadline.
-/// Returns `None` when not enough budget remains to wait and perform another round-trip.
+/// Returns `None` unless `remaining` covers the backoff step plus Windows timer slack and a full retry round-trip.
 fn busy_retry_delay(attempt: u32, remaining: std::time::Duration) -> Option<std::time::Duration> {
-    let min_remain = std::time::Duration::from_millis(BUSY_MIN_REMAIN_MS);
-    if remaining <= min_remain {
-        return None;
-    }
     let idx = (attempt as usize).min(BUSY_BACKOFF_MS.len() - 1);
     let step = std::time::Duration::from_millis(BUSY_BACKOFF_MS[idx]);
-    Some(step.min(remaining - min_remain))
+    let required = step + std::time::Duration::from_millis(BUSY_MIN_REMAIN_MS + BUSY_TIMER_SLACK_MS);
+    if remaining < required {
+        return None;
+    }
+    Some(step)
+}
+
+/// Post-sleep guard: returns `true` iff enough time remains before `deadline` to send and read another retry
+/// without risking `wait_ms == 0` -> `ERR_TIMEOUT` -> `TIMEOUTS` circuit-breaker corruption.
+fn has_retry_roundtrip_budget(remaining: std::time::Duration) -> bool {
+    remaining >= std::time::Duration::from_millis(BUSY_MIN_REMAIN_MS)
 }
 
 /// Zeroes a temporary UTF-16 left-context buffer inside `ClientMsg::Key` on every exit path (R2 / F5 defense-in-depth).
@@ -589,8 +599,11 @@ fn call_msg(link: &mut Link, m: ClientMsg) -> Result<(Out, bool), Step> {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if let Some(wait) = busy_retry_delay(attempt, remaining) {
                     std::thread::sleep(wait);
-                    attempt = attempt.saturating_add(1);
-                    continue;
+                    let after_sleep = deadline.saturating_duration_since(Instant::now());
+                    if has_retry_roundtrip_budget(after_sleep) {
+                        attempt = attempt.saturating_add(1);
+                        continue;
+                    }
                 }
                 return Err(Step::Answer(ServerMsg::Busy));
             }
@@ -606,7 +619,8 @@ fn call(link: &mut Link, ctx: u64, k: Key, allow_learning: bool, left_context: &
 }
 
 /// Mouse pick of candidate/prediction index `index` for `ctx` (WIN-W2 §1.3, WIN-W8 §1.3).
-/// Never reconnects or retries on failure: an open composition's host state cannot survive a dropped pipe.
+/// Never reconnects on pipe failure (an open composition's host state cannot survive a dropped pipe);
+/// transient `ServerMsg::Busy` retries on the same live pipe inside the 200 ms `REPLY` deadline.
 #[cfg(windows)]
 pub fn pick(ctx: u64, index: u32) -> Reply {
     if blocked() {
@@ -636,7 +650,8 @@ pub fn pick(ctx: u64, index: u32) -> Reply {
 }
 
 /// Candidate page turn (`delta` ∈ {-1, +1}) for `ctx` (WIN-W8 §1.2, §1.3, W8-05).
-/// Never reconnects or retries on failure; rejects any `delta` outside `{-1, 1}` locally before encoding.
+/// Never reconnects on pipe failure; transient `ServerMsg::Busy` retries on the same live pipe within `REPLY`;
+/// rejects any `delta` outside `{-1, 1}` locally before encoding.
 #[cfg(windows)]
 pub fn page(ctx: u64, delta: i8) -> Reply {
     if blocked() || (delta != -1 && delta != 1) {
@@ -1647,20 +1662,36 @@ mod tests {
 
     #[test]
     fn busy_retries_on_same_live_pipe_and_preserves_composition() {
-        use super::{proto, Key, ServerMsg};
+        use super::{proto, ClientMsg, Key, ServerMsg};
         let (server, client) = pair("busyok");
         let mut l = link(client);
+        let left_ctx: Vec<u16> = "前文".encode_utf16().collect();
         // Simulate two transient `ServerMsg::Busy` replies (e.g. concurrent Poll/GetConfig holding SHARED),
         // followed by the real `Out` on seq 3 over the exact same live pipe.
         server.write_all(&proto::encode_server(1, &ServerMsg::Busy).unwrap(), soon()).expect("busy1");
         server.write_all(&proto::encode_server(2, &ServerMsg::Busy).unwrap(), soon()).expect("busy2");
         server.write_all(&proto::encode_server(3, &ServerMsg::Out(composition("ㄊㄚ", true))).unwrap(), soon()).expect("out3");
-        match super::call(&mut l, 7, Key { kind: 1, ch: '8' as u32, modifiers: 0 }, true, &[]) {
+        match super::call(&mut l, 7, Key { kind: 1, ch: '8' as u32, modifiers: 0 }, true, &left_ctx) {
             Ok((o, true)) => {
                 assert_eq!(o.preedit, "ㄊㄚ".encode_utf16().collect::<Vec<u16>>());
                 assert_eq!(l.seq, 3, "retried on the same live pipe without tearing it down");
             }
             _ => panic!("expected retry after transient Busy to succeed"),
+        }
+        // Verify all three client attempts carried identical Key + left_context payloads.
+        for expected_seq in 1..=3u64 {
+            let frame = server.read_frame(soon()).expect("server reads retried Key frame");
+            match proto::decode_client(&frame) {
+                Some((seq, ClientMsg::Key { ctx, key, allow_learning, left_context })) => {
+                    assert_eq!(seq, expected_seq);
+                    assert_eq!(ctx, 7);
+                    assert_eq!(key.kind, 1);
+                    assert_eq!(key.ch, '8' as u32);
+                    assert!(allow_learning);
+                    assert_eq!(left_context, left_ctx);
+                }
+                _ => panic!("unexpected decoded client frame on retry seq {expected_seq}"),
+            }
         }
     }
 
@@ -1669,6 +1700,7 @@ mod tests {
         use super::{proto, Key, ServerMsg, Step};
         let (server, client) = pair("busyfail");
         let mut l = link(client);
+        let before_timeouts = super::TIMEOUTS.load(std::sync::atomic::Ordering::Acquire);
         let responder = std::thread::spawn(move || {
             for seq in 1..=64u64 {
                 if server.read_frame(soon()).is_err() {
@@ -1686,6 +1718,11 @@ mod tests {
         let _ = responder.join();
         assert!(matches!(res, Err(Step::Answer(ServerMsg::Busy))), "persistent Busy must return Step::Answer(Busy)");
         assert!(took < Duration::from_millis(1000), "persistent Busy must stay bounded by REPLY deadline, took {took:?}");
+        assert_eq!(
+            super::TIMEOUTS.load(std::sync::atomic::Ordering::Acquire),
+            before_timeouts,
+            "persistent Busy must never increment TIMEOUTS circuit breaker"
+        );
     }
 }
 
@@ -1914,10 +1951,15 @@ mod guard_tests {
         assert_eq!(busy_retry_delay(3, Duration::from_millis(155)), Some(Duration::from_millis(20)));
         assert_eq!(busy_retry_delay(4, Duration::from_millis(130)), Some(Duration::from_millis(25)));
         assert_eq!(busy_retry_delay(99, Duration::from_millis(100)), Some(Duration::from_millis(25)));
-        // Clamped so at least BUSY_MIN_REMAIN_MS stays for the retry round-trip.
-        assert_eq!(busy_retry_delay(4, Duration::from_millis(20)), Some(Duration::from_millis(5)));
-        // Stops cleanly when remaining <= BUSY_MIN_REMAIN_MS.
-        assert_eq!(busy_retry_delay(0, Duration::from_millis(15)), None);
+        // Exact threshold: step + BUSY_MIN_REMAIN_MS (25) + BUSY_TIMER_SLACK_MS (16) = step + 41 ms.
+        assert_eq!(busy_retry_delay(0, Duration::from_millis(46)), Some(Duration::from_millis(5)));
+        assert_eq!(busy_retry_delay(0, Duration::from_millis(45)), None);
+        assert_eq!(busy_retry_delay(4, Duration::from_millis(66)), Some(Duration::from_millis(25)));
+        assert_eq!(busy_retry_delay(4, Duration::from_millis(65)), None);
         assert_eq!(busy_retry_delay(0, Duration::from_millis(0)), None);
+        // Post-sleep round-trip budget guard rejects overslept wakes below BUSY_MIN_REMAIN_MS (25 ms).
+        assert!(has_retry_roundtrip_budget(Duration::from_millis(25)));
+        assert!(!has_retry_roundtrip_budget(Duration::from_millis(24)));
+        assert!(!has_retry_roundtrip_budget(Duration::from_millis(0)));
     }
 }
