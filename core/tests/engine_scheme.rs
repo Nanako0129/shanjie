@@ -829,6 +829,39 @@ fn scheme_1_has_no_punctuation_candidate_table() {
     assert_eq!(k(&mut m_tbl, Key::ch('3', 0)).preedit, "……");
 }
 
+#[test]
+fn rule_1m_passes_through_during_run_drun_and_ascii() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let mut app = Engine::new(&root.join("data/lexicon"), Layout::Standard).unwrap();
+    app.load_lm(&root.join("data/lm/bigram.sjlm")).unwrap();
+    app.set_key_scheme(1).unwrap();
+    app.set_english(true).unwrap();
+
+    for key in [',', '.', ';', '\'', '[', ']'] {
+        // 1. Open English run (`Shift+a` -> `run` non-empty).
+        app.reset(ResetMode::Discard);
+        let run_out = k(&mut app, sh('a'));
+        assert_eq!(run_out.preedit, "A");
+        let o = k(&mut app, ctl(key));
+        assert!(!o.handled && o.commit.is_empty() && o.preedit == "A", "run active: Ctrl+{key} passes through");
+
+        // 2. Open digit run (`1` + `0` -> `drun` active with `"10"`).
+        app.reset(ResetMode::Discard);
+        k(&mut app, Key::ch('1', 0));
+        let drun_out = k(&mut app, Key::ch('0', 0));
+        assert_eq!(drun_out.preedit, "10");
+        let o = k(&mut app, ctl(key));
+        assert!(!o.handled && o.commit.is_empty() && o.preedit == "10", "drun active: Ctrl+{key} passes through");
+
+        // 3. ASCII state (`set_ascii(true)`).
+        app.reset(ResetMode::Discard);
+        app.set_ascii(true).unwrap();
+        let o = k(&mut app, ctl(key));
+        assert!(!o.handled && o.commit.is_empty() && o.preedit.is_empty(), "ascii active: Ctrl+{key} passes through");
+        app.set_ascii(false).unwrap();
+    }
+}
+
 // ---------- S3 ----------
 
 #[test]

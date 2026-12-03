@@ -1633,19 +1633,16 @@ fn windows_punctuation_table_works_in_loaded_and_rebuilt_engines() {
         committed.commit
     };
 
-    let check_punct_on_direct = |core: &Direct, scheme: u32| {
-        let period_seq = if scheme == 1 { "C+." } else { "S+." };
-        let comma_seq = if scheme == 1 { "C+," } else { "S+," };
-
+    let check_punct_on_direct = |core: &Direct| {
         // `。` -> includes both `……` (U+2026 U+2026) and `⋯⋯` (U+22EF U+22EF); picking `……` commits exact `……`.
         core.reset();
-        for k in parse_keys(period_seq) {
+        for k in parse_keys("S+.") {
             let _ = core.key(k);
         }
         let open = core.key(kind(DOWN));
         check(open.selected == 0, "period down opens candidates");
         check(open.candidates.contains(&w("\u{2026}\u{2026}")) && open.candidates.contains(&w("\u{22EF}\u{22EF}")), "period candidates include …… and ⋯⋯");
-        check(pick_direct(core, period_seq, "\u{2026}\u{2026}") == w("\u{2026}\u{2026}"), "picking …… commits exact ……");
+        check(pick_direct(core, "S+.", "\u{2026}\u{2026}") == w("\u{2026}\u{2026}"), "picking …… commits exact ……");
 
         // `、` (`\` and `C+\`) and `～` (`S+``) -> include `——` (U+2014 U+2014) and commit exact `——`.
         for seq in ["\\", "C+\\", "S+`"] {
@@ -1660,7 +1657,7 @@ fn windows_punctuation_table_works_in_loaded_and_rebuilt_engines() {
 
         // All existing DEFAULT_PUNCT marks keep their original alternatives intact.
         for (seq, want) in [
-            (comma_seq, &["，", "〈", "《", "︿", "︽"][..]),
+            ("S+,", &["，", "〈", "《", "︿", "︽"][..]),
             ("S+;", &["：", "；"][..]),
             ("[", &["「", "『", "《", "〔", "｛", "〈", "【", "〖"][..]),
             ("]", &["」", "』", "》", "〕", "｝", "〉", "】", "〗"][..]),
@@ -1683,7 +1680,7 @@ fn windows_punctuation_table_works_in_loaded_and_rebuilt_engines() {
     //    Direct engine in KeyScheme 1 (MS default): no punctuation candidate table (`C+.` + `Down` lists only `。`;
     //    `\` / `S+`` pass through in S0 and list only `\` / `~` in S2). Also assert C ABI rc == 0 (idempotent re-apply).
     let s0 = Direct::with_scheme(0);
-    check_punct_on_direct(&s0, 0);
+    check_punct_on_direct(&s0);
 
     let s1 = Direct::with_scheme(1);
     // SAFETY: live engine handle on this thread; `apply_windows_punctuation_raw` checks rc == 0.
@@ -1729,7 +1726,7 @@ fn windows_punctuation_table_works_in_loaded_and_rebuilt_engines() {
     let rebuilt0 = engine::rebuild_from_shared(&shared, crate::testkit::repo_root(), &cfg0).need("rebuild_from_shared scheme 0 succeeds");
     let rebuilt0 = std::mem::ManuallyDrop::new(rebuilt0);
     let rebuilt0_direct = Direct(rebuilt0.as_ptr()); // `Direct::drop` frees the handle via `shanjie_engine_free`.
-    check_punct_on_direct(&rebuilt0_direct, 0);
+    check_punct_on_direct(&rebuilt0_direct);
 
     let mut cfg1 = Settings::default();
     cfg1.key_scheme = 1;

@@ -168,7 +168,7 @@ fn mask_zero_matches_baseline_across_punct_layouts_and_guards_ascii_and_rule2m()
 }
 
 #[test]
-fn all_mask_inserts_all_27_keys_respects_eten_and_overrides_rule2m() {
+fn all_mask_inserts_all_27_keys_respects_eten_and_yields_to_rule2m() {
     // Standard: all 21 Shift+ keys and 6 plain keys insert half-width without premature commit.
     for s in &SPECS {
         let mut e = eng(Layout::Standard);
