@@ -1462,7 +1462,7 @@ pub mod win_paint {
                 self.rt = unsafe { self.d2d.CreateDCRenderTarget(&props).ok() };
             }
             let rt = self.rt.as_ref()?.clone();
-            let need_frame = self.frame.as_ref().is_none_or(|f| f.w < w || f.h < h || f.w > w.saturating_mul(2) || f.h > h.saturating_mul(2));
+            let need_frame = self.frame.as_ref().is_none_or(|f| f.w < w || f.h < h);
             if need_frame {
                 self.frame = DibFrame::new(w, h);
             }

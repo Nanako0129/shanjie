@@ -47,8 +47,8 @@ use std::sync::{Mutex, Once};
 use windows::core::{w, BOOL, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, TRUE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateFontIndirectW, DeleteObject, EndPaint, FillRect, GetStockObject, GetWindowDC, InvalidateRect, PtInRect, RedrawWindow, ReleaseDC, SetBkColor, SetTextColor,
-    BLACK_BRUSH, HBRUSH, HDC, HFONT, HGDIOBJ, PAINTSTRUCT, RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME, RDW_INVALIDATE,
+    BeginPaint, CreateFontIndirectW, DeleteObject, EndPaint, ExcludeClipRect, FillRect, GetStockObject, GetWindowDC, InvalidateRect, MapWindowPoints, PtInRect, RedrawWindow,
+    ReleaseDC, SetBkColor, SetTextColor, BLACK_BRUSH, HBRUSH, HDC, HFONT, HGDIOBJ, PAINTSTRUCT, RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME, RDW_INVALIDATE,
 };
 use windows::Win32::Security::TOKEN_QUERY;
 use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
@@ -64,7 +64,7 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, IsWindowEnabled, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass, ShellExecuteW};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows, GetClientRect, GetMessageW, GetScrollInfo, GetWindowLongPtrW, GetWindowRect,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows, GetClientRect, GetCursorPos, GetMessageW, GetScrollInfo, GetWindowLongPtrW, GetWindowRect,
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindow, IsWindowVisible, LoadCursorW, MoveWindow, PostMessageW, PostQuitMessage, RegisterClassExW,
     ScrollWindowEx, SendMessageW, SetWindowPos, SetWindowTextW, ShowWindow, SystemParametersInfoW, TranslateMessage, BM_GETCHECK, BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX,
     BS_PUSHBUTTON, CBN_SELCHANGE, CBS_AUTOHSCROLL, CBS_DROPDOWN, CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL, CB_LIMITTEXT, CB_RESETCONTENT, CB_SETCURSEL, CS_HREDRAW,
@@ -160,6 +160,8 @@ const WM_APP_UPDATE_DONE: u32 = WM_APP + 10;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const BM_SETSTATE: u32 = 0x00F3;
 const BM_CLICK: u32 = 0x00F5;
+const EM_REPLACESEL: u32 = 0x00C2;
+const WM_IME_ENDCOMPOSITION: u32 = 0x010E;
 const PRF_NONCLIENT: u32 = 0x0002;
 const PRF_CLIENT: u32 = 0x0004;
 const PRF_ERASEBKGND: u32 = 0x0008;
@@ -801,10 +803,12 @@ fn button_def_suppressed(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             let _ = DefSubclassProc(hwnd, WM_SETREDRAW, WPARAM(0), LPARAM(0));
         }
         let res = DefSubclassProc(hwnd, msg, wparam, lparam);
-        if was_visible {
-            let _ = DefSubclassProc(hwnd, WM_SETREDRAW, WPARAM(1), LPARAM(0));
+        if IsWindow(Some(hwnd)).as_bool() {
+            if was_visible {
+                let _ = DefSubclassProc(hwnd, WM_SETREDRAW, WPARAM(1), LPARAM(0));
+            }
+            let _ = InvalidateRect(Some(hwnd), None, false);
         }
-        let _ = InvalidateRect(Some(hwnd), None, false);
         res
     }
 }
@@ -933,9 +937,57 @@ unsafe extern "system" fn ctrl_subclass_proc(hwnd: HWND, msg: u32, wparam: WPARA
                         c.set(u);
                     }
                 });
-                return button_def_suppressed(hwnd, msg, wparam, lparam);
+                // Do NOT wrap in WM_SETREDRAW(0): `Button_WndProc` may synchronously dispatch `BN_CLICKED`
+                // into modal dialogs (`TaskDialogIndirect`, `show_diag_preview`) or close the window.
+                // Internal `BM_SETSTATE`/`BM_SETCHECK` calls are already suppressed by `button_def_suppressed`.
+                // SAFETY: live child button window.
+                unsafe {
+                    let res = DefSubclassProc(hwnd, msg, wparam, lparam);
+                    if IsWindow(Some(hwnd)).as_bool() {
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                    return res;
+                }
             }
-            BM_SETCHECK | BM_SETSTATE | BM_CLICK | WM_ENABLE | WM_SETFOCUS | WM_KILLFOCUS | WM_KEYDOWN | WM_KEYUP | WM_SETTEXT => {
+            WM_KEYUP => {
+                // Do NOT wrap in WM_SETREDRAW(0): Spacebar release dispatches `BN_CLICKED` synchronously.
+                // SAFETY: live child button window.
+                unsafe {
+                    let res = DefSubclassProc(hwnd, msg, wparam, lparam);
+                    if IsWindow(Some(hwnd)).as_bool() {
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                    return res;
+                }
+            }
+            BM_CLICK => {
+                // Do NOT wrap in WM_SETREDRAW(0): synthetic `BM_CLICK` dispatches `BN_CLICKED` synchronously.
+                // SAFETY: live child button window.
+                unsafe {
+                    let res = DefSubclassProc(hwnd, msg, wparam, lparam);
+                    if IsWindow(Some(hwnd)).as_bool() {
+                        let h = hwnd.0 as isize;
+                        let mut pt = POINT::default();
+                        let mut rc = RECT::default();
+                        let cursor_inside = GetCursorPos(&mut pt).is_ok()
+                            && MapWindowPoints(None, Some(hwnd), std::slice::from_mut(&mut pt)) != 0
+                            && GetClientRect(hwnd, &mut rc).is_ok()
+                            && PtInRect(&rc, pt).as_bool();
+                        if !cursor_inside {
+                            SUBCLASS_UI.with(|c| {
+                                let mut u = c.get();
+                                if u.hover_hwnd == h {
+                                    u.hover_hwnd = 0;
+                                    c.set(u);
+                                }
+                            });
+                        }
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                    return res;
+                }
+            }
+            BM_SETCHECK | BM_SETSTATE | WM_ENABLE | WM_SETFOCUS | WM_KILLFOCUS | WM_KEYDOWN | WM_SETTEXT => {
                 return button_def_suppressed(hwnd, msg, wparam, lparam);
             }
             WM_NCDESTROY => {
@@ -1016,17 +1068,18 @@ unsafe extern "system" fn opaque_gdi_subclass_proc(hwnd: HWND, msg: u32, wparam:
                             let hdc_win = GetWindowDC(Some(hwnd));
                             if !hdc_win.is_invalid() {
                                 let mut pt = POINT { x: 0, y: 0 };
-                                let _ = windows::Win32::Graphics::Gdi::MapWindowPoints(Some(hwnd), None, std::slice::from_mut(&mut pt));
+                                let _ = MapWindowPoints(Some(hwnd), None, std::slice::from_mut(&mut pt));
                                 let cl_l = pt.x - wrc.left;
                                 let cl_t = pt.y - wrc.top;
                                 let cl_r = cl_l + (crc.right - crc.left);
                                 let cl_b = cl_t + (crc.bottom - crc.top);
-                                let _ = windows::Win32::Graphics::Gdi::ExcludeClipRect(hdc_win, cl_l, cl_t, cl_r, cl_b);
+                                let _ = ExcludeClipRect(hdc_win, cl_l, cl_t, cl_r, cl_b);
                                 let full_rc = RECT { left: 0, top: 0, right: w, bottom: h };
                                 let mut buf_dc = HDC::default();
                                 let bp = BP_PAINTPARAMS { cbSize: std::mem::size_of::<BP_PAINTPARAMS>() as u32, ..Default::default() };
                                 let hbp = BeginBufferedPaint(hdc_win, &full_rc, BPBF_TOPDOWNDIB, Some(&bp), &mut buf_dc);
-                                if hbp != 0 && !buf_dc.is_invalid() {
+                                let painted = hbp != 0 && !buf_dc.is_invalid();
+                                if painted {
                                     let border = win_paint::solid_brush(pal.card_border);
                                     if !border.0.is_null() {
                                         FillRect(buf_dc, &full_rc, border);
@@ -1037,7 +1090,9 @@ unsafe extern "system" fn opaque_gdi_subclass_proc(hwnd: HWND, msg: u32, wparam:
                                     let _ = EndBufferedPaint(hbp, true);
                                 }
                                 let _ = ReleaseDC(Some(hwnd), hdc_win);
-                                return LRESULT(0);
+                                if painted {
+                                    return LRESULT(0);
+                                }
                             }
                         }
                     }
@@ -1051,6 +1106,8 @@ unsafe extern "system" fn opaque_gdi_subclass_proc(hwnd: HWND, msg: u32, wparam:
             | WM_CLEAR
             | WM_UNDO
             | WM_SETTEXT
+            | EM_REPLACESEL
+            | WM_IME_ENDCOMPOSITION
             | WM_ENABLE
             | WM_SETFOCUS
             | WM_KILLFOCUS
@@ -2496,8 +2553,13 @@ fn apply_theme_change(hwnd: HWND) {
 
 fn apply_dpi_change(hwnd: HWND, new_dpi: u32, suggested: Option<RECT>) {
     let new_dpi = new_dpi.max(96);
+    APP.with(|cell| {
+        if let Some(st) = cell.borrow_mut().as_mut().filter(|s| s.hwnd == hwnd) {
+            st.dpi = new_dpi;
+        }
+    });
     if let Some(rc) = suggested {
-        // SAFETY: apply suggested PerMonitorV2 window rect before measuring children.
+        // SAFETY: apply suggested PerMonitorV2 window rect with `st.dpi` already updated so synchronous WM_SIZE lays out at `new_dpi`.
         unsafe {
             let _ = SetWindowPos(hwnd, None, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top, SWP_NOZORDER | SWP_NOACTIVATE);
         }
@@ -2506,7 +2568,6 @@ fn apply_dpi_change(hwnd: HWND, new_dpi: u32, suggested: Option<RECT>) {
     let plan = APP.with(|cell| {
         let mut g = cell.borrow_mut();
         let st = g.as_mut().filter(|s| s.hwnd == hwnd)?;
-        st.dpi = new_dpi;
         let old_font = st.font;
         if !new_font.0.is_null() {
             st.font = new_font;
