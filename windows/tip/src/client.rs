@@ -3,10 +3,10 @@
 //!
 //! - One connection per UI thread (one TIP instance per thread), opened by the first key, never in `ActivateEx`. A thread timer closes
 //!   it after 60 s idle with no composition; it is also closed on `Deactivate`, after any failure, and after any answer other than `Out`
-//!   (except transient `Busy`, which retries on the same live pipe within the single 200 ms `REPLY` deadline).
+//!   (except transient `Busy`, which retries on the same live pipe within the single 500 ms `REPLY` deadline).
 //! - Before anything is sent the host is checked (§5.5 item 1): the pipe's owner SID and session (handle only), then, outside an
 //!   AppContainer, the server process's token and image path. A failure passes the key through.
-//! - Every exchange has a 200 ms deadline; a wait that runs out is cancelled and its cancellation awaited (`pipeio`). Two timeouts in
+//! - Every exchange has a 500 ms deadline; a wait that runs out is cancelled and its cancellation awaited (`pipeio`). Two timeouts in
 //!   a row open the circuit breaker for 10 s. `Refuse { 1 }` passes every key through for the life of the process, `Refuse { 3 }`
 //!   for 60 s.
 //! - `ERROR_FILE_NOT_FOUND` starts the host without waiting for it, only from a process that meets every condition of §5.2.
@@ -149,9 +149,9 @@ fn emit_build_mismatch_diag() {
     }
 }
 
-/// §5.4's 200 ms deadline. The in-DLL engine measured a per-key p95 of 5.5 ms and a maximum of 12.5 ms (§3.13); 200 ms is far above both.
+/// §5.4's 500 ms deadline. The in-DLL engine measured a per-key p95 of 5.5 ms and a maximum of 12.5 ms (§3.13); 500 ms is far above both.
 #[cfg(windows)]
-const REPLY: Duration = Duration::from_millis(200);
+const REPLY: Duration = Duration::from_millis(500);
 #[cfg(windows)]
 const IDLE: Duration = Duration::from_secs(60);
 /// How often the idle check runs (the connection closes between 60 and 75 s idle).
@@ -533,7 +533,7 @@ impl Drop for ZeroU16 {
 
 /// Short bounded backoff steps (ms) when the host replies `ServerMsg::Busy` due to a transient `SHARED.try_lock()` hold
 /// (e.g. concurrent `Poll`, `GetConfig`, or settings hot-reload). Retries stay on the SAME live pipe and strictly inside
-/// the single 200 ms `REPLY` deadline so transient contention never aborts an open composition or drops a keystroke.
+/// the single 500 ms `REPLY` deadline so transient contention never aborts an open composition or drops a keystroke.
 const BUSY_BACKOFF_MS: [u64; 5] = [5, 10, 15, 20, 25];
 /// Minimum remaining budget (ms) inside `REPLY` required AFTER waking from backoff sleep to safely send and read one
 /// retry round-trip without turning `Busy` into `ERR_TIMEOUT` (well above the 5.5 ms p95 key decode time).
@@ -619,7 +619,7 @@ fn call(link: &mut Link, ctx: u64, k: Key, allow_learning: bool, left_context: &
 
 /// Mouse pick of candidate/prediction index `index` for `ctx` (WIN-W2 §1.3, WIN-W8 §1.3).
 /// Never reconnects on pipe failure (an open composition's host state cannot survive a dropped pipe);
-/// transient `ServerMsg::Busy` retries on the same live pipe inside the 200 ms `REPLY` deadline.
+/// transient `ServerMsg::Busy` retries on the same live pipe inside the 500 ms `REPLY` deadline.
 #[cfg(windows)]
 pub fn pick(ctx: u64, index: u32) -> Reply {
     if blocked() {
@@ -1941,6 +1941,7 @@ mod guard_tests {
     #[test]
     fn busy_retry_delay_backs_off_and_stops_within_budget() {
         use std::time::Duration;
+        assert_eq!(busy_retry_delay(0, Duration::from_millis(500)), Some(Duration::from_millis(5)));
         assert_eq!(busy_retry_delay(0, Duration::from_millis(200)), Some(Duration::from_millis(5)));
         assert_eq!(busy_retry_delay(1, Duration::from_millis(190)), Some(Duration::from_millis(10)));
         assert_eq!(busy_retry_delay(2, Duration::from_millis(175)), Some(Duration::from_millis(15)));
