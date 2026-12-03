@@ -64,11 +64,15 @@ $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer
 if (-not (Test-Path -LiteralPath $vswhere -PathType Leaf)) {
     throw "vswhere.exe not found at '$vswhere'"
 }
-$vsInstPath = (& $vswhere -latest -products '*' -requires Microsoft.Component.MSBuild -property installationPath | Select-Object -First 1)
-if ($LASTEXITCODE -ne 0 -or -not $vsInstPath) {
+$vsInstCandidates = @(& $vswhere -latest -products '*' -requires Microsoft.Component.MSBuild -property installationPath)
+if ($LASTEXITCODE -ne 0) {
     throw "vswhere.exe failed to locate Visual Studio installationPath (exit=$LASTEXITCODE)"
 }
-$vsInstPath = $vsInstPath.Trim()
+$vsInstPath = $vsInstCandidates | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -First 1
+if (-not $vsInstPath) {
+    throw 'vswhere.exe returned an empty Visual Studio installationPath'
+}
+$vsInstPath = ([string]$vsInstPath).Trim()
 $msbuildCandidates = @(& $vswhere -latest -products '*' -requires Microsoft.Component.MSBuild -find 'MSBuild\**\Bin\MSBuild.exe')
 if ($LASTEXITCODE -ne 0) { throw "vswhere.exe exited with $LASTEXITCODE" }
 $msbuild = $msbuildCandidates | Where-Object { $_ -match '\\amd64\\MSBuild\.exe$' } | Select-Object -First 1
