@@ -123,9 +123,12 @@ const HALF_PUNCT_SHIFT: [(char, u8); 21] = [
     ('/', 20),
 ];
 
-/// `OnTestKeyDown` does not advance the engine, so it can only say "may eat". With a composition or a candidate window open every mapped key may be
-/// eaten, whatever the config; that covers what the core takes with a window open (rules 3v-8, and rules 3m-8m of scheme 1: the digits 1-9, Up, Down, Left, Right,
-/// Space, Enter, Esc, Backspace, Page Up, Page Down, and in scheme 1 every other key too), checked against the real core by the host crate's `window_keys_match_the_core`.
+/// `OnTestKeyDown` does not advance the engine, so it can only say "may eat". Any key with `MOD_CAPS` is ALWAYS refused here (even with a composition or
+/// candidate window open), because `core/src/engine.rs` Rule 1 never handles `MOD_CAPSLOCK` in any state and leaves the composition untouched; refusing it in
+/// `OnTestKeyDown` keeps IMM32/CUAS hosts from swallowing `CapsLock+...` as `VK_PROCESSKEY`. Otherwise, with a composition or a candidate window open every
+/// mapped key may be eaten, whatever the config; that covers what the core takes with a window open (rules 3v-8, and rules 3m-8m of scheme 1: the digits 1-9,
+/// Up, Down, Left, Right, Space, Enter, Esc, Backspace, Page Up, Page Down, and in scheme 1 every other key too), checked against the real core by the host
+/// crate's `window_keys_match_the_core`.
 /// Without one, exactly the keys the core handles with an empty composition under `cfg` (`key_scheme`, `layout`, `punct_layout`,
 /// `half_punct_mask`, `english`, `abbreviation`, from this connection's `Welcome` / `T_CONFIG`; this module never reads the registry):
 /// - plain (`modifiers == 0`) character keys:
@@ -140,6 +143,9 @@ const HALF_PUNCT_SHIFT: [(char, u8); 21] = [
 /// Everything else the core passes through (rules 1 and 22): Space, Shift+letter when `!english_shadow`, Caps Lock on, other modifiers. Those must be
 /// refused here: in an IMM32 host a key `OnTestKeyDown` claims is lost when `OnKeyDown` then lets it go (docs/spec/windows-tip.md §5.4).
 pub fn may_eat(cfg: &ClientConfig, composing: bool, window: bool, k: Key) -> bool {
+    if k.modifiers & MOD_CAPS != 0 {
+        return false;
+    }
     if composing || window {
         return true;
     }
@@ -651,6 +657,24 @@ mod tests {
         assert_eq!(translate_ascii_composing(caps_a).modifiers, MOD_CAPS);
         let space = key(0x20, plain());
         assert_eq!(translate_ascii_composing(space).kind, 2);
+    }
+
+    #[test]
+    fn on_test_key_down_refuses_capslock_even_while_composing_or_window_open() {
+        let caps = Mods { caps: true, ..plain() };
+        let caps_shift = Mods { caps: true, shift: true, ..plain() };
+        for scheme in [0u8, 1] {
+            let c = cfg(scheme);
+            for (composing, window) in [(false, false), (true, false), (true, true), (false, true)] {
+                for vk in [0x41u32, 0x5A, 0x32, 0xBD, 0xBA, 0x20, 0x0D] {
+                    assert!(!may_eat(&c, composing, window, key(vk, caps)), "scheme={scheme} comp={composing} win={window} Caps+vk {vk:#x}");
+                    assert!(
+                        !may_eat(&c, composing, window, key(vk, caps_shift)),
+                        "scheme={scheme} comp={composing} win={window} Caps+Shift+vk {vk:#x}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

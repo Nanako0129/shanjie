@@ -2348,15 +2348,25 @@ mod tests {
         let caps = Mods { caps: true, ..plain };
         let caps_shift = Mods { caps: true, shift: true, ..plain };
 
-        // Positive cases: composing_before = true + !handled + empty preedit + candidate_selected == -1.
+        // Positive Rule 21 cases: composing_before = true + !handled + empty preedit + candidate_selected == -1.
         assert_eq!(passthrough_commit_char(true, &out, 0x32, shift), Some('@'));
+        assert_eq!(passthrough_commit_char(true, &out, 0x33, shift), Some('#'));
         assert_eq!(passthrough_commit_char(true, &out, 0xBD, shift), Some('_'));
         assert_eq!(passthrough_commit_char(true, &out, 0x41, shift), Some('A'));
-        assert_eq!(passthrough_commit_char(true, &out, 0x41, caps), Some('A'));
-        assert_eq!(passthrough_commit_char(true, &out, 0x41, caps_shift), Some('a'));
         assert_eq!(passthrough_commit_char(true, &out, 0x35, plain), Some('5'));
         assert_eq!(passthrough_commit_char(true, &out, 0x36, plain), Some('6'));
-        assert_eq!(passthrough_commit_char(true, &out, 0x20, caps), Some(' '));
+
+        // Rule 1 (CapsLock): core leaves preedit non-empty (never hits Rule 21), and `may_eat` refuses
+        // `MOD_CAPS` in `OnTestKeyDown` so CapsLock keys pass straight to the app; if a non-empty preedit
+        // ever reaches `passthrough_commit_char`, it must return None. On stale-composition `took_over`
+        // (empty preedit + !handled), `passthrough_ascii` still maps US CapsLock/Space accurately.
+        let rule1_non_empty = Out { commit: Vec::new(), preedit: vec![0x4F60], ..out.clone() };
+        assert_eq!(passthrough_commit_char(true, &rule1_non_empty, 0x41, caps), None);
+        assert_eq!(passthrough_commit_char(true, &rule1_non_empty, 0x20, caps), None);
+        let took_over_empty = Out { took_over: true, commit: Vec::new(), ..out.clone() };
+        assert_eq!(passthrough_commit_char(true, &took_over_empty, 0x41, caps), Some('A'));
+        assert_eq!(passthrough_commit_char(true, &took_over_empty, 0x41, caps_shift), Some('a'));
+        assert_eq!(passthrough_commit_char(true, &took_over_empty, 0x20, caps), Some(' '));
 
         // composing_before = false -> None.
         assert_eq!(passthrough_commit_char(false, &out, 0x32, shift), None);

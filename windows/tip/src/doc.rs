@@ -306,6 +306,8 @@ fn spaced_commit_or_reset<'a>(commit: &'a [u16], spacing_on: bool, blocked: bool
 }
 
 /// Inserts `units` at the current selection and moves the caret after the inserted range.
+/// Once `InsertTextAtSelection` has mutated the document, a trailing `caret_after` failure is ignored
+/// so callers never treat an already-inserted character as un-eaten (which would duplicate it in TSF-native apps).
 ///
 /// # Safety
 /// `ctx` is a live `ITfContext` inside synchronous write edit session `ec`.
@@ -314,7 +316,8 @@ unsafe fn insert_units_at_selection(ec: u32, ctx: &ITfContext, units: &[u16]) ->
     unsafe {
         let ins: ITfInsertAtSelection = ctx.cast()?;
         let range = ins.InsertTextAtSelection(ec, INSERT_TEXT_AT_SELECTION_FLAGS(0), units)?;
-        caret_after(ec, ctx, &range)
+        let _ = caret_after(ec, ctx, &range);
+        Ok(())
     }
 }
 
@@ -326,7 +329,8 @@ pub fn insert_plain_ascii(ec: u32, ctx: &ITfContext, ch: char) -> Result<()> {
 }
 
 /// Inserts `" " + ch` (or `ch` alone when privacy-blocked) at the selection for `CjkSpacing`
-/// when `ascii_mode && !composing` hits `LastCharKind::Han` with a strict `A-Za-z0-9` key.
+/// after `LastCharKind::Han` on a strict `A-Za-z0-9` key (both in `ascii_mode && !composing`
+/// and when `key_down` inserts a Rule 21 composing passthrough character).
 pub fn insert_spaced_ascii(ec: u32, ctx: &ITfContext, ch: char, last_kind: &mut LastCharKind) -> Result<()> {
     // SAFETY: live interfaces inside synchronous write edit session `ec`.
     let blocked = unsafe { context_blocks_cjk_spacing(ec, ctx, None) };
