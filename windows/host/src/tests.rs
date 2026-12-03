@@ -1453,8 +1453,11 @@ fn layout_hot_swap_invariants_and_pending_setter_retention() {
     for ch in ['o', '2'] {
         xo2_last = c.keyk(ctx, chr(ch));
     }
-    check(xo2_last.preedit == w("ㄨㄛ"), "Tone3Sandhi=0 retained across swap (ㄨㄛˊ refused)");
-    check(c.keyk(ctx, kind(ESC)).preedit.is_empty(), "Esc clears unfinished ㄨㄛ");
+    check(
+        xo2_last.preedit == w("ㄨㄛˊ") && xo2_last.active_span_utf16_start == 0 && xo2_last.active_span_utf16_len == 3,
+        "Tone3Sandhi=0 retained across swap (ㄨㄛˊ stays unconverted under KeyScheme=1 rule 10m)",
+    );
+    check(c.keyk(ctx, kind(ESC)).preedit.is_empty(), "Esc clears unfinished ㄨㄛˊ");
 
     // 5. Rebuild failure via ReloadDriver preserves live ClientConfig.layout == 1.
     let bad_dir = std::env::temp_dir().join(format!("shanjie-w7-bad-layout-{}", std::process::id()));
