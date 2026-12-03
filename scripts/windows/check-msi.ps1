@@ -513,6 +513,21 @@ public static class ShanjieResourceReader {
             Fail 'Binaries' 'shanjie-maintain.exe must NOT contain RT_RCDATA ID 101 (embedded MSI belongs only to setup.exe)'
         }
     }
+    foreach ($rel in 'shanjie-host.exe', 'shanjie-settings.exe', 'shanjie-maintain.exe') {
+        if (-not $files.ContainsKey($rel)) { continue }
+        $icoBytes = [ShanjieResourceReader]::ReadResource($files[$rel], 1, 14)
+        if (-not $icoBytes -or $icoBytes.Length -lt 6) {
+            Fail 'Binaries' "$rel has no embedded RT_GROUP_ICON ID 1"
+        } else {
+            $icoRes = [BitConverter]::ToUInt16($icoBytes, 0)
+            $icoType = [BitConverter]::ToUInt16($icoBytes, 2)
+            $icoCount = [BitConverter]::ToUInt16($icoBytes, 4)
+            Write-Host "  $rel RT_GROUP_ICON(1): count=$icoCount bytes=$($icoBytes.Length)"
+            if ($icoRes -ne 0 -or $icoType -ne 1 -or $icoCount -ne 8 -or $icoBytes.Length -ne (6 + $icoCount * 14)) {
+                Fail 'Binaries' "$rel RT_GROUP_ICON(1) invalid: reserved=$icoRes type=$icoType count=$icoCount len=$($icoBytes.Length)"
+            }
+        }
+    }
 }
 
 # installer-ca.dll: the only DLL in the Binary table; its static imports in the list; no delay-load; the four exports.

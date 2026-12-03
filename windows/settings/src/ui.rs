@@ -51,14 +51,14 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows, GetClientRect, GetDlgCtrlID, GetMessageW, GetScrollInfo, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, IsWindow, IsWindowVisible, LoadCursorW, MoveWindow, PostMessageW, PostQuitMessage, RegisterClassExW, ScrollWindowEx, SendMessageW, SetWindowTextW, ShowWindow,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows, GetClientRect, GetDlgCtrlID, GetMessageW, GetScrollInfo, GetSystemMetrics, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, IsWindow, IsWindowVisible, LoadCursorW, LoadImageW, MoveWindow, PostMessageW, PostQuitMessage, RegisterClassExW, ScrollWindowEx, SendMessageW, SetWindowTextW, ShowWindow,
     SystemParametersInfoW, TranslateMessage, BM_GETCHECK, BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX, BS_PUSHBUTTON, CBN_SELCHANGE, CBS_AUTOHSCROLL, CBS_DROPDOWN, CBS_DROPDOWNLIST,
-    CB_ADDSTRING, CB_GETCURSEL, CB_LIMITTEXT, CB_RESETCONTENT, CB_SETCURSEL, CS_HREDRAW, CS_VREDRAW, ES_AUTOHSCROLL, HMENU, IDCANCEL, IDC_ARROW, IDYES, LBN_DBLCLK, LBN_SELCHANGE, LBS_NOTIFY,
-    LB_ADDSTRING, LB_GETCURSEL, LB_GETTEXT, LB_GETTEXTLEN, LB_RESETCONTENT, LB_SETCURSEL, MSG, NONCLIENTMETRICSW, SB_LINEDOWN, SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP, SB_THUMBTRACK, SB_VERT,
-    SCROLLBAR_COMMAND, SCROLLINFO, SIF_ALL, SIF_POS, SPI_GETNONCLIENTMETRICS, SW_HIDE, SW_INVALIDATE, SW_SCROLLCHILDREN, SW_SHOW, SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    WINDOW_STYLE, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC, WM_DESTROY, WM_MOUSEWHEEL, WM_NCDESTROY, WM_SETFONT, WM_SIZE, WM_VSCROLL, WNDCLASSEXW, WS_BORDER, WS_CAPTION,
-    WS_CHILD, WS_CLIPCHILDREN, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    CB_ADDSTRING, CB_GETCURSEL, CB_LIMITTEXT, CB_RESETCONTENT, CB_SETCURSEL, CS_HREDRAW, CS_VREDRAW, ES_AUTOHSCROLL, HICON, HMENU, IDCANCEL, IDC_ARROW, IDYES, IMAGE_ICON, LBN_DBLCLK, LBN_SELCHANGE, LBS_NOTIFY,
+    LB_ADDSTRING, LB_GETCURSEL, LB_GETTEXT, LB_GETTEXTLEN, LB_RESETCONTENT, LB_SETCURSEL, LR_DEFAULTCOLOR, LR_SHARED, MSG, NONCLIENTMETRICSW, SB_LINEDOWN, SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP, SB_THUMBTRACK, SB_VERT,
+    SCROLLBAR_COMMAND, SCROLLINFO, SIF_ALL, SIF_POS, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, SPI_GETNONCLIENTMETRICS, SW_HIDE, SW_INVALIDATE, SW_SCROLLCHILDREN, SW_SHOW, SW_SHOWNORMAL,
+    SYSTEM_METRICS_INDEX, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WINDOW_STYLE, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC, WM_DESTROY, WM_MOUSEWHEEL, WM_NCDESTROY, WM_SETFONT, WM_SIZE,
+    WM_VSCROLL, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 /// Runs the ComCtl v6 `TaskDialogIndirect` confirmation (default button = Cancel) and clears learned
@@ -264,20 +264,35 @@ fn create_ui_font(dpi: u32) -> HFONT {
     HFONT::default()
 }
 
+pub(crate) unsafe fn load_shared_app_icon(hinst: HINSTANCE, cx_metric: SYSTEM_METRICS_INDEX, cy_metric: SYSTEM_METRICS_INDEX) -> HICON {
+    // SAFETY: `MAKEINTRESOURCEW(1)` loads shared icon from `RT_GROUP_ICON` ID 1.
+    unsafe {
+        let cx = GetSystemMetrics(cx_metric);
+        let cy = GetSystemMetrics(cy_metric);
+        LoadImageW(Some(hinst), PCWSTR(1usize as *const u16), IMAGE_ICON, cx, cy, LR_DEFAULTCOLOR | LR_SHARED)
+            .map(|h| HICON(h.0))
+            .unwrap_or_default()
+    }
+}
+
 fn register_classes(hinst: HINSTANCE) {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
         // SAFETY: plain window class registration.
         unsafe {
             let cursor = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
+            let h_icon = load_shared_app_icon(hinst, SM_CXICON, SM_CYICON);
+            let h_icon_sm = load_shared_app_icon(hinst, SM_CXSMICON, SM_CYSMICON);
             let main_cls = WNDCLASSEXW {
                 cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
                 style: CS_HREDRAW | CS_VREDRAW,
                 lpfnWndProc: Some(main_wnd_proc),
                 hInstance: hinst,
+                hIcon: h_icon,
                 hCursor: cursor,
                 hbrBackground: GetSysColorBrush(COLOR_3DFACE),
                 lpszClassName: window_class_name(),
+                hIconSm: h_icon_sm,
                 ..Default::default()
             };
             let _ = RegisterClassExW(&main_cls);

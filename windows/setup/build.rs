@@ -33,6 +33,7 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=shanjie-setup.manifest");
     println!("cargo:rerun-if-changed=../proto/src/winres.rs");
+    println!("cargo:rerun-if-changed=../assets/shanjie.ico");
     println!("cargo:rerun-if-changed=../setup-ui/src/sha256.rs");
     println!("cargo:rerun-if-changed=src/res_embed.rs");
 
@@ -89,16 +90,19 @@ fn main() {
         }
 
         let product_name = winres::env_product_name(release_ids);
-        let mut res_bytes = winres::build_version_res(&winres::VersionInfo {
-            version: ver_tuple,
-            version_str: &ver_str,
-            is_dll: false,
-            product_name: &product_name,
-            file_description: "善解輸入法安裝程式",
-            internal_name: "shanjie-setup.exe",
-            original_filename: "shanjie-setup.exe",
-            company_name: "善解輸入法",
-        });
+        let mut res_bytes = winres::build_version_and_icon_res(
+            &winres::VersionInfo {
+                version: ver_tuple,
+                version_str: &ver_str,
+                is_dll: false,
+                product_name: &product_name,
+                file_description: "善解輸入法安裝程式",
+                internal_name: "shanjie-setup.exe",
+                original_filename: "shanjie-setup.exe",
+                company_name: "善解輸入法",
+            },
+            include_bytes!("../assets/shanjie.ico"),
+        );
         if let Some((msi_bytes, _)) = msi_bytes_and_hash {
             res_embed::append_rcdata(&mut res_bytes, res_embed::EMBEDDED_MSI_RES_ID, &msi_bytes);
         }

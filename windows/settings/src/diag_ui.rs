@@ -39,9 +39,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW, GetScrollInfo, IsWindow, LoadCursorW, MoveWindow, PostMessageW, PostQuitMessage,
     RegisterClassExW, SendMessageW, SetForegroundWindow, ShowWindow, TranslateMessage, BN_CLICKED, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CS_HREDRAW, CS_VREDRAW, HMENU, IDC_ARROW, MSG,
-    SB_LINEDOWN, SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP, SB_THUMBTRACK, SB_VERT, SCROLLBAR_COMMAND, SCROLLINFO, SIF_ALL, SIF_POS, SW_SHOW, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_DESTROY,
-    WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT, WM_SETFONT, WM_SIZE, WM_VSCROLL, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU,
-    WS_VISIBLE, WS_VSCROLL,
+    SB_LINEDOWN, SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP, SB_THUMBTRACK, SB_VERT, SCROLLBAR_COMMAND, SCROLLINFO, SIF_ALL, SIF_POS, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, SW_SHOW,
+    WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT, WM_SETFONT, WM_SIZE, WM_VSCROLL, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
+    WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU, WS_VISIBLE, WS_VSCROLL,
 };
 
 const FMT_EXCLUDE_MONITOR: PCWSTR = w!("ExcludeClipboardContentFromMonitorProcessing");
@@ -174,14 +174,18 @@ fn register_preview_classes(hinst: HINSTANCE) {
         // SAFETY: plain class registration using this process's HINSTANCE.
         unsafe {
             let cursor = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
+            let h_icon = crate::ui::load_shared_app_icon(hinst, SM_CXICON, SM_CYICON);
+            let h_icon_sm = crate::ui::load_shared_app_icon(hinst, SM_CXSMICON, SM_CYSMICON);
             let dlg_cls = WNDCLASSEXW {
                 cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
                 style: CS_HREDRAW | CS_VREDRAW,
                 lpfnWndProc: Some(preview_wnd_proc),
                 hInstance: hinst,
+                hIcon: h_icon,
                 hCursor: cursor,
                 hbrBackground: GetSysColorBrush(COLOR_3DFACE),
                 lpszClassName: w!("ShanjieDiagPreviewDlg"),
+                hIconSm: h_icon_sm,
                 ..Default::default()
             };
             let _ = RegisterClassExW(&dlg_cls);

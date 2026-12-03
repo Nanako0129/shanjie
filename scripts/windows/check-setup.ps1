@@ -219,6 +219,21 @@ if (-not $mBytes) {
     }
 }
 
+# ---- [Icon] RT_GROUP_ICON ID 1 ----
+Section 'Icon (RT_GROUP_ICON ID 1)'
+$icoBytes = [SetupPeResourceReader]::ReadResource($Setup, 1, 14)
+if (-not $icoBytes -or $icoBytes.Length -lt 6) {
+    Fail 'Icon' 'missing or truncated embedded RT_GROUP_ICON ID 1'
+} else {
+    $icoRes = [BitConverter]::ToUInt16($icoBytes, 0)
+    $icoType = [BitConverter]::ToUInt16($icoBytes, 2)
+    $icoCount = [BitConverter]::ToUInt16($icoBytes, 4)
+    Write-Host "  RT_GROUP_ICON(1): reserved=$icoRes type=$icoType count=$icoCount bytes=$($icoBytes.Length)"
+    if ($icoRes -ne 0 -or $icoType -ne 1 -or $icoCount -ne 8 -or $icoBytes.Length -ne (6 + $icoCount * 14)) {
+        Fail 'Icon' "unexpected RT_GROUP_ICON(1) layout: reserved=$icoRes type=$icoType count=$icoCount len=$($icoBytes.Length)"
+    }
+}
+
 # ---- [EmbeddedMsi] RT_RCDATA ID 101 SHA-256 == input MSI ----
 Section 'EmbeddedMsi (RT_RCDATA ID 101)'
 $rcBytes = [SetupPeResourceReader]::ReadResource($Setup, 101, 10)
