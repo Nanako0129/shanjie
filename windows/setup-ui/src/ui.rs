@@ -889,13 +889,14 @@ fn start_operation(start_op: StartOp) {
         Some((
             st.hwnd as usize,
             st.cfg.mode,
+            st.cfg.bundled_version,
             st.cfg.embedded_msi_sha256,
             st.cfg.test_fail,
             st.cfg.facts.clone(),
             st.window_title,
         ))
     });
-    let Some((hwnd_raw, mode, embedded_sha, test_fail, facts, window_title)) = ctx else {
+    let Some((hwnd_raw, mode, bundled_version, embedded_sha, test_fail, facts, window_title)) = ctx else {
         return;
     };
 
@@ -949,6 +950,7 @@ fn start_operation(start_op: StartOp) {
                         return progress::ERR_EXTRACT_RESOURCE_MISSING;
                     };
                     let extracted = match extract::extract_embedded_msi(
+                        bundled_version,
                         &expected,
                         facts.elevated,
                         &facts.user_sid,
@@ -967,6 +969,7 @@ fn start_operation(start_op: StartOp) {
                         return progress::ERR_EXTRACT_RESOURCE_MISSING;
                     };
                     let extracted = match extract::extract_embedded_msi(
+                        bundled_version,
                         &expected,
                         facts.elevated,
                         &facts.user_sid,

@@ -9,7 +9,7 @@
 //!   - Fails closed on `ERROR_ALREADY_EXISTS` (never reuses an existing directory).
 //! - Pins the created directory with `FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT` and NO `FILE_SHARE_DELETE`,
 //!   verifies `!FILE_ATTRIBUTE_REPARSE_POINT` and directory owner.
-//! - Writes `shanjie.msi` with `CREATE_NEW | FILE_FLAG_OPEN_REPARSE_POINT` while streaming SHA-256; aborts and deletes on mismatch
+//! - Writes `bopomola-windows-x64-<ver>.msi` with `CREATE_NEW | FILE_FLAG_OPEN_REPARSE_POINT` while streaming SHA-256; aborts and deletes on mismatch
 //!   against compile-time `EMBEDDED_MSI_SHA256`.
 //! - RAII `Drop` removes the extracted MSI and directory on every exit path (success, cancel, failure, panic).
 
@@ -17,6 +17,7 @@
 use crate::progress::ERR_EXTRACT_TEMP_FAILED;
 use crate::progress::{ERR_EXTRACT_HASH_MISMATCH, ERR_EXTRACT_RESOURCE_MISSING};
 use crate::sha256::{self, Sha256};
+use crate::version::Version;
 
 /// Embedded MSI resource type (`RT_RCDATA = 10`) and resource ID (`101`).
 pub const RT_RCDATA_ID: u16 = 10;
@@ -75,6 +76,11 @@ pub fn format_temp_dir_name(random_16: &[u8; 16]) -> String {
     format!("shanjie-setup-{}", sha256::to_hex(random_16))
 }
 
+/// Formats the temporary MSI filename `bopomola-windows-x64-<major>.<minor>.<patch>.msi`.
+pub fn msi_temp_filename(version: Version) -> String {
+    format!("bopomola-windows-x64-{}.msi", version.display())
+}
+
 /// Verifies streaming SHA-256 of `bytes` against `expected` in 64 KiB chunks.
 pub fn verify_bytes_sha256(bytes: &[u8], expected: &[u8; 32]) -> Result<(), u32> {
     let mut hasher = Sha256::new();
@@ -123,7 +129,7 @@ mod win_impl {
     /// RAII handle to an extracted MSI in a protected temporary directory.
     ///
     /// Keeps the directory handle open without `FILE_SHARE_DELETE` until drop, preventing
-    /// directory rename/swap races while Windows Installer reads `shanjie.msi`.
+    /// directory rename/swap races while Windows Installer reads `bopomola-windows-x64-<ver>.msi`.
     pub struct ExtractedMsi {
         dir_wide: Vec<u16>,
         file_wide: Vec<u16>,
@@ -132,7 +138,7 @@ mod win_impl {
     }
 
     impl ExtractedMsi {
-        /// NUL-terminated UTF-16 path to the verified `shanjie.msi` file.
+        /// NUL-terminated UTF-16 path to the verified `bopomola-windows-x64-<ver>.msi` file.
         pub fn msi_path_wide(&self) -> &[u16] {
             &self.file_wide
         }
@@ -275,19 +281,28 @@ mod win_impl {
     /// Extracts embedded `RT_RCDATA` ID 101 into a freshly created protected directory and verifies
     /// its streaming SHA-256 against `expected_sha256`.
     pub fn extract_embedded_msi(
+        bundled_version: Version,
         expected_sha256: &[u8; 32],
         elevated: bool,
         user_sid_bytes: &[u8],
         user_sid_str: &str,
     ) -> Result<ExtractedMsi, u32> {
         let msi_bytes = read_embedded_resource()?;
-        extract_bytes_to_protected_dir(msi_bytes, expected_sha256, elevated, user_sid_bytes, user_sid_str)
+        extract_bytes_to_protected_dir(
+            msi_bytes,
+            bundled_version,
+            expected_sha256,
+            elevated,
+            user_sid_bytes,
+            user_sid_str,
+        )
     }
 
     /// Core hardened extraction routine, separated so unit tests can exercise it with synthetic bytes
     /// and tampered SHA-256 hashes without needing an embedded resource.
     pub fn extract_bytes_to_protected_dir(
         msi_bytes: &[u8],
+        bundled_version: Version,
         expected_sha256: &[u8; 32],
         elevated: bool,
         user_sid_bytes: &[u8],
@@ -303,7 +318,8 @@ mod win_impl {
         let parent = parent_temp_dir(elevated)?;
         let dir_name = format_temp_dir_name(&rand_bytes);
         let dir_str = format!("{parent}\\{dir_name}");
-        let file_str = format!("{dir_str}\\shanjie.msi");
+        let file_name = msi_temp_filename(bundled_version);
+        let file_str = format!("{dir_str}\\{file_name}");
         let dir_wide = wide_nul(&dir_str);
         let file_wide = wide_nul(&file_str);
 
@@ -378,7 +394,7 @@ mod win_impl {
             file_created: false,
         };
 
-        // Create shanjie.msi with CREATE_NEW | FILE_FLAG_OPEN_REPARSE_POINT.
+        // Create bopomola-windows-x64-<ver>.msi with CREATE_NEW | FILE_FLAG_OPEN_REPARSE_POINT.
         // SAFETY: creates a brand-new regular file inside our pinned, owner-verified directory.
         let file_handle = unsafe {
             CreateFileW(
@@ -504,6 +520,17 @@ mod tests {
         assert_eq!(verify_bytes_sha256(&tampered, &good), Err(ERR_EXTRACT_HASH_MISMATCH));
     }
 
+    #[test]
+    fn msi_temp_filename_formats_version_without_separators_or_spaces() {
+        let name = msi_temp_filename(Version { major: 1, minor: 2, patch: 3 });
+        assert_eq!(name, "bopomola-windows-x64-1.2.3.msi");
+        assert!(!name.contains(['/', '\\', ' ']));
+
+        let edge = msi_temp_filename(Version { major: 0, minor: 0, patch: 65535 });
+        assert_eq!(edge, "bopomola-windows-x64-0.0.65535.msi");
+        assert!(!edge.contains(['/', '\\', ' ']));
+    }
+
     #[cfg(windows)]
     #[test]
     fn windows_extract_verifies_hash_and_cleans_up_on_drop_and_mismatch() {
@@ -514,10 +541,12 @@ mod tests {
         let mut payload = MSI_OLE2_MAGIC.to_vec();
         payload.extend_from_slice(&[0x42u8; 4096]);
         let good_hash = sha256::digest(&payload);
+        let ver = Version { major: 1, minor: 2, patch: 3 };
 
         // 1. Valid extraction creates file, and Drop removes both file and directory.
         let extracted = extract_bytes_to_protected_dir(
             &payload,
+            ver,
             &good_hash,
             facts.elevated,
             &facts.user_sid,
@@ -526,6 +555,10 @@ mod tests {
         .expect("extract valid bytes");
         let msi_path_str = String::from_utf16_lossy(
             extracted.msi_path_wide().strip_suffix(&[0]).unwrap_or(extracted.msi_path_wide()),
+        );
+        assert!(
+            msi_path_str.ends_with("\\bopomola-windows-x64-1.2.3.msi"),
+            "unexpected extracted path: {msi_path_str}"
         );
         let msi_path = PathBuf::from(&msi_path_str);
         let dir_path = msi_path.parent().expect("parent dir").to_path_buf();
@@ -539,6 +572,7 @@ mod tests {
         wrong_hash[0] ^= 0xFF;
         let err = extract_bytes_to_protected_dir(
             &payload,
+            ver,
             &wrong_hash,
             facts.elevated,
             &facts.user_sid,
