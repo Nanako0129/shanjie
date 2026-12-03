@@ -1,6 +1,6 @@
 ﻿#Requires -Version 7
 <#
-Static security & packaging gate for the custom Win32 installer `bopomola-setup-<ver>-x64.exe` (WIN-W11 S1, S2, S8, S9, S11).
+Static security & packaging gate for the custom Win32 installer `bopomola-<ver>-x64-setup.exe` (WIN-W11 S1, S2, S8, S9, S11).
 
   check-setup.ps1 -Setup <file.exe> -Msi <file.msi> [-ExpectedVersion <M.m.p>] [-Work <dir>]
 

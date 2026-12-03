@@ -9,7 +9,7 @@
 //!   - Fails closed on `ERROR_ALREADY_EXISTS` (never reuses an existing directory).
 //! - Pins the created directory with `FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT` and NO `FILE_SHARE_DELETE`,
 //!   verifies `!FILE_ATTRIBUTE_REPARSE_POINT` and directory owner.
-//! - Writes `bopomola-windows-x64-<ver>.msi` with `CREATE_NEW | FILE_FLAG_OPEN_REPARSE_POINT` while streaming SHA-256; aborts and deletes on mismatch
+//! - Writes `bopomola-<ver>-x64.msi` with `CREATE_NEW | FILE_FLAG_OPEN_REPARSE_POINT` while streaming SHA-256; aborts and deletes on mismatch
 //!   against compile-time `EMBEDDED_MSI_SHA256`.
 //! - RAII `Drop` removes the extracted MSI and directory on every exit path (success, cancel, failure, panic).
 
@@ -76,9 +76,9 @@ pub fn format_temp_dir_name(random_16: &[u8; 16]) -> String {
     format!("shanjie-setup-{}", sha256::to_hex(random_16))
 }
 
-/// Formats the temporary MSI filename `bopomola-windows-x64-<major>.<minor>.<patch>.msi`.
+/// Formats the temporary MSI filename `bopomola-<major>.<minor>.<patch>-x64.msi`.
 pub fn msi_temp_filename(version: Version) -> String {
-    format!("bopomola-windows-x64-{}.msi", version.display())
+    format!("bopomola-{}-x64.msi", version.display())
 }
 
 /// Verifies streaming SHA-256 of `bytes` against `expected` in 64 KiB chunks.
@@ -129,7 +129,7 @@ mod win_impl {
     /// RAII handle to an extracted MSI in a protected temporary directory.
     ///
     /// Keeps the directory handle open without `FILE_SHARE_DELETE` until drop, preventing
-    /// directory rename/swap races while Windows Installer reads `bopomola-windows-x64-<ver>.msi`.
+    /// directory rename/swap races while Windows Installer reads `bopomola-<ver>-x64.msi`.
     pub struct ExtractedMsi {
         dir_wide: Vec<u16>,
         file_wide: Vec<u16>,
@@ -138,7 +138,7 @@ mod win_impl {
     }
 
     impl ExtractedMsi {
-        /// NUL-terminated UTF-16 path to the verified `bopomola-windows-x64-<ver>.msi` file.
+        /// NUL-terminated UTF-16 path to the verified `bopomola-<ver>-x64.msi` file.
         pub fn msi_path_wide(&self) -> &[u16] {
             &self.file_wide
         }
@@ -394,7 +394,7 @@ mod win_impl {
             file_created: false,
         };
 
-        // Create bopomola-windows-x64-<ver>.msi with CREATE_NEW | FILE_FLAG_OPEN_REPARSE_POINT.
+        // Create bopomola-<ver>-x64.msi with CREATE_NEW | FILE_FLAG_OPEN_REPARSE_POINT.
         // SAFETY: creates a brand-new regular file inside our pinned, owner-verified directory.
         let file_handle = unsafe {
             CreateFileW(
@@ -523,11 +523,11 @@ mod tests {
     #[test]
     fn msi_temp_filename_formats_version_without_separators_or_spaces() {
         let name = msi_temp_filename(Version { major: 1, minor: 2, patch: 3 });
-        assert_eq!(name, "bopomola-windows-x64-1.2.3.msi");
+        assert_eq!(name, "bopomola-1.2.3-x64.msi");
         assert!(!name.contains(['/', '\\', ' ']));
 
         let edge = msi_temp_filename(Version { major: 0, minor: 0, patch: 65535 });
-        assert_eq!(edge, "bopomola-windows-x64-0.0.65535.msi");
+        assert_eq!(edge, "bopomola-0.0.65535-x64.msi");
         assert!(!edge.contains(['/', '\\', ' ']));
     }
 
@@ -557,7 +557,7 @@ mod tests {
             extracted.msi_path_wide().strip_suffix(&[0]).unwrap_or(extracted.msi_path_wide()),
         );
         assert!(
-            msi_path_str.ends_with("\\bopomola-windows-x64-1.2.3.msi"),
+            msi_path_str.ends_with("\\bopomola-1.2.3-x64.msi"),
             "unexpected extracted path: {msi_path_str}"
         );
         let msi_path = PathBuf::from(&msi_path_str);

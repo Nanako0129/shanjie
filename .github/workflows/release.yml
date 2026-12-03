@@ -622,7 +622,7 @@ jobs:
     env:
       VERSION: ${{ needs.build.outputs.version }}
       WIN_VERSION: ${{ needs.build-windows.outputs.version }}
-      WIN_X64_SETUP: bopomola-windows-x64-${{ needs.build.outputs.version }}-setup.exe
+      WIN_X64_SETUP: bopomola-${{ needs.build.outputs.version }}-x64-setup.exe
       # The client's PROD_PUBKEY_B64 and the app's SUPublicEDKey (windows/settings/src/updater.rs tests that both match).
       FEED_PUBLIC_KEY: cM3S7qQf78Hi2yH5gwD+nZm5T/6Vw05tD9ZWET3Rcew=
     steps:
@@ -778,7 +778,7 @@ jobs:
       contents: read
     env:
       VERSION: ${{ needs.build.outputs.version }}
-      WIN_X64_SETUP: bopomola-windows-x64-${{ needs.build.outputs.version }}-setup.exe
+      WIN_X64_SETUP: bopomola-${{ needs.build.outputs.version }}-x64-setup.exe
       FEED_SHA256: ${{ needs.sign-windows-feed.outputs.manifest-sha256 }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -840,8 +840,8 @@ jobs:
       WIN_VERSION: ${{ needs.build-windows.outputs.version }}
       ZIP: bopomola-${{ needs.build.outputs.version }}.zip
       IZIP: bopomola-installer-${{ needs.build.outputs.version }}.zip
-      WIN_X64_MSI: bopomola-windows-x64-${{ needs.build.outputs.version }}.msi
-      WIN_X64_SETUP: bopomola-windows-x64-${{ needs.build.outputs.version }}-setup.exe
+      WIN_X64_MSI: bopomola-${{ needs.build.outputs.version }}-x64.msi
+      WIN_X64_SETUP: bopomola-${{ needs.build.outputs.version }}-x64-setup.exe
     steps:
       - name: Require a release tag
         run: |
@@ -1232,7 +1232,7 @@ jobs:
           ./scripts/windows/build-msi.ps1 binaries -Out $stageDir
           if ($LASTEXITCODE -ne 0) { throw "build-msi.ps1 binaries exited with $LASTEXITCODE" }
 
-          $msiName = "bopomola-windows-x64-$($env:SHANJIE_VERSION).msi"
+          $msiName = "bopomola-$($env:SHANJIE_VERSION)-x64.msi"
           $msiStage = Join-Path $stageDir $msiName
           $global:LASTEXITCODE = 0
           ./scripts/windows/build-msi.ps1 msi -Bin (Join-Path $stageDir 'bin') -Out $msiStage -Variant A
@@ -1242,7 +1242,7 @@ jobs:
           ./scripts/windows/check-msi.ps1 -Msi $msiStage
           if ($LASTEXITCODE -ne 0) { throw "check-msi.ps1 exited with $LASTEXITCODE" }
 
-          $setupName = "bopomola-windows-x64-$($env:SHANJIE_VERSION)-setup.exe"
+          $setupName = "bopomola-$($env:SHANJIE_VERSION)-x64-setup.exe"
           $setupStage = Join-Path $stageDir $setupName
           $global:LASTEXITCODE = 0
           ./scripts/windows/build-msi.ps1 setup -Msi $msiStage -Out $setupStage

@@ -967,7 +967,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $ver = "0.0.$env:RUN"
           $msi = "build/msi/out/bopomola-$ver-x64.msi"
-          $setupExe = "build/msi/out/bopomola-setup-$ver-x64.exe"
+          $setupExe = "build/msi/out/bopomola-$ver-x64-setup.exe"
           $env:SHANJIE_VERSION = $ver
 
           # 1. Fail-closed build.rs: missing SHANJIE_EMBED_MSI must fail under --features release-ids.
