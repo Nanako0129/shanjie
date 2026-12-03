@@ -1311,7 +1311,7 @@ jobs:
     # A pull request that changes only the Windows folders skips this (scripts/ci-changes.sh, mac_app); a push to main never does.
     if: needs.changes.outputs.run == 'true' && (github.event_name != 'pull_request' || needs.changes.outputs.mac_app == 'true')
     runs-on: xcode-27
-    timeout-minutes: 45  # the Swift tests took 394-479 s on runners up to twice as slow as each other; the timing-build run doubles it (first run 2026-11-23: 16 min untimed, still running at 12 min when the 30-minute limit hit)
+    timeout-minutes: 60  # the Swift tests took 394-479 s on runners up to twice as slow as each other; the timing-build run doubles it (first run 2026-11-23: 16 min untimed, still running at 12 min when the 30-minute limit hit). 45 min was then hit twice (2026-12-03: one main push and one PR run whose steps had all passed 2 s before the limit), with a 35-min green run in between
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
