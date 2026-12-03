@@ -830,6 +830,234 @@ fn scheme_1_has_no_punctuation_candidate_table() {
 }
 
 #[test]
+fn mac_scheme0_punct_matrix_unchanged() {
+    const ALL_SHIFT_SYMBOLS: [char; 21] = [
+        '\'', ',', '-', '.', '/', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', ';', '=', '[', '\\', ']', '`',
+    ];
+    const PLAIN_SYMBOLS: [char; 6] = ['[', ']', '\\', '\'', '=', '`'];
+    const ALL_CTRL_SYMBOLS: [char; 21] = [
+        ',', '.', ';', '\'', '[', ']', '\\', '/', '`', '-', '=', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9',
+    ];
+    const SHIFT_PUNCT_0: [(char, char); 13] = [
+        (',', '，'), ('.', '。'), ('/', '？'), ('1', '！'), (';', '：'),
+        ('[', '『'), (']', '』'), ('9', '（'), ('0', '）'), ('`', '～'),
+        ('\\', '｜'), ('\'', '“'), ('=', '＋'),
+    ];
+    const PLAIN_PUNCT_0: [(char, char); 6] = [('[', '「'), (']', '」'), ('\\', '、'), ('\'', '‘'), ('=', '＝'), ('`', '·')];
+    const SHIFT_PUNCT_1: [(char, char); 8] = [('\'', '；'), ('2', '＠'), ('3', '＃'), ('4', '＄'), ('5', '％'), ('6', '︿'), ('7', '＆'), ('8', '＊')];
+    const PLAIN_PUNCT_1: [(char, char); 2] = [('\'', '、'), ('\\', '＼')];
+
+    let pair = |layout: Layout, punct_layout: u32, hp_mask: u32| -> (Engine, Engine) {
+        let mut s0 = Engine::with_lexicon(lex(30), layout);
+        s0.set_candidate_vertical(true).unwrap();
+        s0.set_key_scheme(0).unwrap();
+        s0.set_punct_layout(punct_layout).unwrap();
+        s0.set_half_punct(hp_mask).unwrap();
+
+        let mut def = Engine::with_lexicon(lex(30), layout);
+        def.set_candidate_vertical(true).unwrap();
+        def.set_punct_layout(punct_layout).unwrap();
+        def.set_half_punct(hp_mask).unwrap();
+        (s0, def)
+    };
+    let send_both = |s0: &mut Engine, def: &mut Engine, key: Key| -> Output {
+        let o0 = k(s0, key);
+        let od = k(def, key);
+        assert!(o0 == od, "scheme 0 output differs from default for ch={:?} mod={}", key.ch, key.modifiers);
+        o0
+    };
+
+    // 1. All 21 Shift+<symbol> keys across PunctLayout {0, 1} and S0..S3.
+    for punct_layout in [0u32, 1] {
+        for ch in ALL_SHIFT_SYMBOLS {
+            let expected = if punct_layout == 1 {
+                SHIFT_PUNCT_1.iter().find(|&&(c, _)| c == ch).map(|&(_, p)| p)
+                    .or_else(|| SHIFT_PUNCT_0.iter().find(|&&(c, _)| c == ch).map(|&(_, p)| p))
+            } else {
+                SHIFT_PUNCT_0.iter().find(|&&(c, _)| c == ch).map(|&(_, p)| p)
+            };
+            let key = sh(ch);
+
+            // S0
+            let (mut s0, mut def) = pair(Layout::Standard, punct_layout, 0);
+            let o = send_both(&mut s0, &mut def, key);
+            if let Some(mark) = expected {
+                assert!(o.handled && o.commit.is_empty() && o.preedit == mark.to_string(), "pl={punct_layout} S0 Shift+{ch}");
+            } else {
+                assert!(!o.handled && o.commit.is_empty() && o.preedit.is_empty(), "pl={punct_layout} S0 Shift+{ch} passthrough");
+            }
+
+            // S1 (pending 's' = ㄋ)
+            let (mut s0, mut def) = pair(Layout::Standard, punct_layout, 0);
+            let before = run_pair(&mut s0, &mut def, &t("s"));
+            let o = send_both(&mut s0, &mut def, key);
+            if let Some(mark) = expected {
+                assert!(o.handled && o.commit.is_empty() && o.preedit == mark.to_string(), "pl={punct_layout} S1 Shift+{ch}");
+            } else {
+                assert!(o == before && o.handled && o.preedit == "ㄋ", "pl={punct_layout} S1 Shift+{ch} ignored");
+            }
+
+            // S2 (composition)
+            let (mut s0, mut def) = pair(Layout::Standard, punct_layout, 0);
+            let base = run_pair(&mut s0, &mut def, &t("su3")).preedit;
+            let o = send_both(&mut s0, &mut def, key);
+            if let Some(mark) = expected {
+                assert!(o.handled && o.commit.is_empty() && o.preedit == format!("{base}{mark}"), "pl={punct_layout} S2 Shift+{ch}");
+            } else {
+                assert!(!o.handled && o.commit == base && o.preedit.is_empty(), "pl={punct_layout} S2 Shift+{ch} rule 21");
+            }
+
+            // S3 (candidate window open)
+            let (mut s0, mut def) = pair(Layout::Standard, punct_layout, 0);
+            let mut keys = t("su3");
+            keys.push(kn(KeyKind::Down));
+            let w = run_pair(&mut s0, &mut def, &keys);
+            let o = send_both(&mut s0, &mut def, key);
+            assert!(o.selected.is_none());
+            if let Some(mark) = expected {
+                assert!(o.handled && o.commit.is_empty() && o.preedit == format!("{}{mark}", w.preedit), "pl={punct_layout} S3 Shift+{ch}");
+            } else {
+                assert!(!o.handled && o.commit == w.preedit && o.preedit.is_empty(), "pl={punct_layout} S3 Shift+{ch} rule 8+21");
+            }
+        }
+    }
+
+    // 2. All 6 plain symbol keys across Standard (PunctLayout {0, 1}) and ETen (`'`=ㄘ, `=`=ㄦ) in S0..S3.
+    for punct_layout in [0u32, 1] {
+        for ch in PLAIN_SYMBOLS {
+            let expected = if punct_layout == 1 {
+                PLAIN_PUNCT_1.iter().find(|&&(c, _)| c == ch).map(|&(_, p)| p)
+                    .or_else(|| PLAIN_PUNCT_0.iter().find(|&&(c, _)| c == ch).map(|&(_, p)| p))
+            } else {
+                PLAIN_PUNCT_0.iter().find(|&&(c, _)| c == ch).map(|&(_, p)| p)
+            }.unwrap();
+            let key = Key::ch(ch, 0);
+
+            for (state, seq) in [("S0", vec![]), ("S1", t("s")), ("S2", t("su3")), ("S3", [t("su3"), vec![kn(KeyKind::Down)]].concat())] {
+                let (mut s0, mut def) = pair(Layout::Standard, punct_layout, 0);
+                let prefix = if seq.is_empty() { String::new() } else { run_pair(&mut s0, &mut def, &seq).preedit };
+                let o = send_both(&mut s0, &mut def, key);
+                let want = if state == "S0" || state == "S1" { expected.to_string() } else { format!("{prefix}{expected}") };
+                assert!(o.handled && o.commit.is_empty() && o.selected.is_none() && o.preedit == want, "Std pl={punct_layout} {state} plain {ch}");
+            }
+        }
+    }
+    for ch in PLAIN_SYMBOLS {
+        let (mut s0, mut def) = pair(Layout::Eten, 0, HALF_PUNCT_ALL_MASK);
+        let o = send_both(&mut s0, &mut def, Key::ch(ch, 0));
+        if ch == '\'' {
+            assert!(o.handled && o.preedit == "ㄘ", "ETen scheme 0 plain ' stays ㄘ");
+        } else if ch == '=' {
+            assert!(o.handled && o.preedit == "ㄦ", "ETen scheme 0 plain = stays ㄦ");
+        } else {
+            assert!(o.handled && o.preedit == ch.to_string(), "ETen scheme 0 half_punct plain {ch}");
+        }
+    }
+
+    // 3. All 21 Ctrl+<symbol> keys in scheme 0 across S0..S3 (`Ctrl+\` inserts 、; all other 20 pass through).
+    for ch in ALL_CTRL_SYMBOLS {
+        let key = ctl(ch);
+        let is_bs = ch == '\\';
+
+        let (mut s0, mut def) = pair(Layout::Standard, 0, 0);
+        let o = send_both(&mut s0, &mut def, key);
+        assert!(o.handled == is_bs && o.commit.is_empty() && o.preedit == if is_bs { "、" } else { "" }, "S0 Ctrl+{ch}");
+
+        let (mut s0, mut def) = pair(Layout::Standard, 0, 0);
+        let before = run_pair(&mut s0, &mut def, &t("s"));
+        let o = send_both(&mut s0, &mut def, key);
+        if is_bs {
+            assert!(o.handled && o.preedit == "、", "S1 Ctrl+\\");
+        } else {
+            assert!(!o.handled && o == Output { handled: false, ..before }, "S1 Ctrl+{ch}");
+        }
+
+        let (mut s0, mut def) = pair(Layout::Standard, 0, 0);
+        let before = run_pair(&mut s0, &mut def, &t("su3"));
+        let o = send_both(&mut s0, &mut def, key);
+        if is_bs {
+            assert!(o.handled && o.preedit == format!("{}、", before.preedit), "S2 Ctrl+\\");
+        } else {
+            assert!(!o.handled && o == Output { handled: false, ..before }, "S2 Ctrl+{ch}");
+        }
+
+        let (mut s0, mut def) = pair(Layout::Standard, 0, 0);
+        let mut keys = t("su3");
+        keys.push(kn(KeyKind::Down));
+        let w = run_pair(&mut s0, &mut def, &keys);
+        let o = send_both(&mut s0, &mut def, key);
+        if is_bs {
+            assert!(o.handled && o.selected.is_none() && o.preedit == format!("{}、", w.preedit), "S3 Ctrl+\\");
+        } else {
+            assert!(!o.handled && o == Output { handled: false, ..w }, "S3 Ctrl+{ch}");
+        }
+    }
+
+    // 4. All 10 DEFAULT_PUNCT candidate tables, custom table (`……`/`⋯⋯`/`——`), and HalfPunctMask expansion in scheme 0.
+    let default_cases: &[(Key, &[&str])] = &[
+        (sh(','), &["，", "〈", "《", "︿", "︽"]),
+        (sh('.'), &["。", "．", "〉", "》", "﹀", "︾"]),
+        (sh(';'), &["：", "；"]),
+        (Key::ch('[', 0), &["「", "『", "《", "〔", "｛", "〈", "【", "〖"]),
+        (Key::ch(']', 0), &["」", "』", "》", "〕", "｝", "〉", "】", "〗"]),
+        (Key::ch('\\', 0), &["、", "＼", "／"]),
+        (ctl('\\'), &["、", "＼", "／"]),
+        (sh('['), &["『", "「", "《", "〔", "｛", "〈", "【", "〖"]),
+        (sh(']'), &["』", "」", "》", "〕", "｝", "〉", "】", "〗"]),
+        (Key::ch('\'', 0), &["‘", "’"]),
+        (sh('\''), &["“", "”"]),
+    ];
+    for &(key, want) in default_cases {
+        for (open_name, open_key) in [("Down", KeyKind::Down), ("Space", KeyKind::Space)] {
+            let (mut s0, mut def) = pair(Layout::Standard, 0, 0);
+            send_both(&mut s0, &mut def, key);
+            let d = send_both(&mut s0, &mut def, kn(open_key));
+            assert_eq!(d.candidates, *want, "DEFAULT_PUNCT mismatch for ch={:?} mod={} via {open_name}", key.ch, key.modifiers);
+        }
+    }
+
+    let custom = "。\t．\t……\t⋯⋯\n、\t——\n～\t——\n，\t、\t《\n";
+    for (key, want, pick_digit, picked) in [
+        (sh('.'), &["。", "．", "……", "⋯⋯"][..], '3', "……"),
+        (ctl('\\'), &["、", "——"][..], '2', "——"),
+        (sh('`'), &["～", "——"][..], '2', "——"),
+        (sh(','), &["，", "、", "《"][..], '3', "《"),
+    ] {
+        let (mut s0, mut def) = pair(Layout::Standard, 0, 0);
+        assert!(s0.set_punctuation(custom) && def.set_punctuation(custom));
+        send_both(&mut s0, &mut def, key);
+        let d = send_both(&mut s0, &mut def, kn(KeyKind::Down));
+        assert_eq!(d.candidates, want);
+        let p = send_both(&mut s0, &mut def, Key::ch(pick_digit, 0));
+        assert_eq!(p.preedit, picked);
+        assert_eq!(send_both(&mut s0, &mut def, kn(KeyKind::Enter)).commit, picked);
+    }
+
+    for (key, want, want_total) in [
+        (sh(','), &["<", "，", "＜", "〈", "《", "︿", "︽"][..], 7u32),
+        (Key::ch('[', 0), &["[", "「", "［", "『", "《", "〔", "｛", "〈", "【"][..], 10u32),
+        (sh('`'), &["~", "～"][..], 2u32),
+    ] {
+        let (mut s0, mut def) = pair(Layout::Standard, 0, HALF_PUNCT_ALL_MASK);
+        send_both(&mut s0, &mut def, key);
+        let d = send_both(&mut s0, &mut def, kn(KeyKind::Down));
+        assert_eq!(d.candidates, want);
+        assert_eq!(d.total, want_total);
+    }
+
+    fn run_pair(s0: &mut Engine, def: &mut Engine, keys: &[Key]) -> Output {
+        let mut out = None;
+        for &key in keys {
+            let o0 = k(s0, key);
+            let od = k(def, key);
+            assert!(o0 == od, "scheme 0 output differs from default for ch={:?} mod={}", key.ch, key.modifiers);
+            out = Some(o0);
+        }
+        out.unwrap()
+    }
+}
+
+#[test]
 fn rule_1m_passes_through_during_run_drun_and_ascii() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let mut app = Engine::new(&root.join("data/lexicon"), Layout::Standard).unwrap();
