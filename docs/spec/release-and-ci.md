@@ -205,13 +205,14 @@
 ### 5.1 觸發與 job
 
 - `push` 一個 `v*` tag：關卡、建置、簽章、發佈。
-- `workflow_dispatch`（只能在 `main` 上）：乾跑（版本 `0.0.0`），做關卡、macOS 建置／簽章與驗證、以及 `build-windows`（建置並以 `check-msi.ps1`／`check-setup.ps1` 核對 x64 安裝檔），不簽 feed、不發佈；macOS 兩個簽好的 zip 留成一天的 artifact `signed`，Windows x64 未簽章安裝檔與 `.sha256` 留成一天的 artifact `windows-release`，給虛擬機與實機驗收。
+- `workflow_dispatch`（只能在 `main` 上）：乾跑（版本 `0.0.0`），做關卡、macOS 建置／簽章與驗證、以及 `build-windows`（建置並以 `check-msi.ps1`／`check-setup.ps1` 核對 x64 安裝檔）與 `sign-windows-feed`／`verify-windows-feed`（用正式金鑰簽一份版本為字面值 `0.0.0` 的 `windows-update.txt` 並用用戶端的程式驗過），不簽 macOS 的 feed、不發佈；macOS 兩個簽好的 zip 留成一天的 artifact `signed`，Windows x64 未簽章安裝檔與 `.sha256` 留成一天的 artifact `windows-release`，`0.0.0` 的清單留成一天的 artifact `windows-feed`（不寫 main），給虛擬機與實機驗收。
 - 其他事件與 ref 一律拒絕（`gate`、`sign`、`publish` 各自再檢查一次）。
-- 頂層 `permissions: {}`，每個 job 自己寫權限。簽章材料與 tap 金鑰只存在 `release` Environment 的 secret，不放 repo secret；`sign` 與 `publish` 進這個 Environment，且各自只引用自己需要的 secret。
+- 頂層 `permissions: {}`，每個 job 自己寫權限。簽章材料與 tap 金鑰只存在 `release` Environment 的 secret，不放 repo secret；`sign`、`sign-windows-feed` 與 `publish` 進這個 Environment，且各自只引用自己需要的 secret（`sign-windows-feed` 只引用 `SPARKLE_PRIVATE_KEY`）。
 - `gate`（ubuntu-latest，120 分）：§5.2、§5.3。
 - `build`（xcode-27，30 分，沒有 secret）：用同一個 `rust-toolchain` 1.97.1；自己下載與核對七個模型資產（`release.yml` 內的一份，雜湊檔與 `scripts/fetch-models.sh` 相同）；`scripts/build-app.sh`（`SHANJIE_RELEASE_BUILD=1`、正式 bundle ID）與 `scripts/build-installer.sh build`，產物以 tar 傳給 `sign`（tar 保留模式與符號連結，upload-artifact 不保留）。
 - `sign`、`publish`：見 `docs/spec/install-and-update.md`；本份只涵蓋發版說明與 Release 的建立（§5.4–§5.6）。
-- Windows 發版建置與停用中的 SignPath Foundation 六階段隔離簽章管線：`build-windows`（windows-2025，60 分，無 secret、不進 `release` Environment）建置並以 `check-msi.ps1`／`check-setup.ps1` 核對未簽章 x64 安裝檔（`bopomola-windows-x64-<版本>.msi`、`bopomola-windows-x64-<版本>-setup.exe` 與純 ASCII LF-only `.sha256`，共 4 檔；`workflow_dispatch` 乾跑以版本 `0.0.0` 執行並僅留存 artifact），上傳為 `windows-release` 交給 `publish`（`needs: [build, sign, build-windows]`）獨立驗證後與 macOS 壓縮檔原子性一併附加至 GitHub Release（ARM64 實機驗證前僅留於 CI artifact），同時保留 5 支 PE（`windows-unsigned-binaries`）與 8 項 outputs。停用中的 SignPath 下游五個 job（`sign-windows-binaries` → `pack-windows-msi` → `sign-windows-msi` → `build-windows-setup` → `sign-windows-setup`）不進 `publish.needs`（不阻擋發佈），其中 `sign-windows-*` 進入 `release` Environment、零 `actions/checkout`、零 repo 腳本；細節見 `docs/spec/windows-tip.md` §7、§8。
+- Windows 發版建置與停用中的 SignPath Foundation 六階段隔離簽章管線：`build-windows`（windows-2025，60 分，無 secret、不進 `release` Environment）建置並以 `check-msi.ps1`／`check-setup.ps1` 核對未簽章 x64 安裝檔（`bopomola-windows-x64-<版本>.msi`、`bopomola-windows-x64-<版本>-setup.exe` 與純 ASCII LF-only `.sha256`，共 4 檔；`workflow_dispatch` 乾跑以版本 `0.0.0` 執行並僅留存 artifact），上傳為 `windows-release` 交給 `publish`（`needs: [build, sign, build-windows, sign-windows-feed, verify-windows-feed]`）獨立驗證後與 macOS 壓縮檔原子性一併附加至 GitHub Release（ARM64 實機驗證前僅留於 CI artifact），同時保留 5 支 PE（`windows-unsigned-binaries`）與 8 項 outputs。停用中的 SignPath 下游五個 job（`sign-windows-binaries` → `pack-windows-msi` → `sign-windows-msi` → `build-windows-setup` → `sign-windows-setup`）不進 `publish.needs`（不阻擋發佈），其中 `sign-windows-*` 進入 `release` Environment、零 `actions/checkout`、零 repo 腳本；細節見 `docs/spec/windows-tip.md` §7、§8。
+- Windows 的更新清單 `windows-update.txt`：`sign-windows-feed`（xcode-27，20 分，進 `release` Environment，`needs: [build, build-windows]`，不 checkout、不跑 repo 的程式）以固定順序的三行正文（`format=shanjie-windows-update-v1`、`version`、`sha256_x64`）加 `ed25519=` 簽章行產生並簽好清單，`sha256_x64` 是同一次發版的 x64 setup.exe 的雜湊、只是資訊；`verify-windows-feed`（ubuntu-24.04，30 分，沒有 secret）用 `windows/settings` 的 `parse_and_verify_manifest` 以 `PROD_PUBKEY_B64` 驗它，並對 workflow 裡組正文的片段餵惡意值（`windows/settings/check-feed-body.sh`）；`publish` 在建 Release 之前做預檢，在 Release 與 `appcast.xml` 之後帶 blob `sha=` 把它寫到 main 根目錄（只寫這一個路徑、版本只能往前）。格式、單向的網域分離、乾跑與重放的已接受風險見 `docs/spec/windows-tip.md` §7「清單的發佈端」；共用金鑰的輪換見 `docs/spec/install-and-update.md` §7.6。
 
 ### 5.2 關卡：發版說明必須在 repo 裡
 
@@ -262,7 +263,8 @@
 - 關卡腳本：`scripts/test-check-ci-gate.sh`（CI 的 `shell` job 跑）。
 - 說明檔關卡：`release.yml` 的 shell 片段沒有單獨的測試；改它時抽出來在本機跑四種情況：檔案不存在（結束碼非 0、訊息含檔名）、只有空白（非 0）、有內容（0）、`workflow_dispatch`（0，不檢查）。
 - `rg -- '--generate-notes' .github` 不得有輸出。
-- 推 tag 後核對：Release 本文等於說明檔、Latest 標在對的版本；`main` 的 `appcast.xml` 有這一版的項目（步驟見 `docs/releases/README.md` 與 `docs/spec/install-and-update.md`）。
+- 推 tag 後核對：Release 本文等於說明檔、Latest 標在對的版本；`main` 的 `appcast.xml` 有這一版的項目；`main` 的 `windows-update.txt` 用用戶端的程式驗過、版本是這一版（步驟見 `docs/releases/README.md` 與 `docs/spec/install-and-update.md`）。
+- `feed_body` 片段：`windows/settings/check-feed-body.sh .github/workflows/release.yml` 可在本機跑（`verify-windows-feed` 每次發版與乾跑都跑）。
 - 改動 `ci.yml` 的 job 分工時：每一步都還在某個 job 裡、結束碼 0；每個跑 cargo 的 job 的 log 印出 `rustc 1.97.1`；`grep -rn 'core-debug'` 沒有結果；§2 的 job 表與 `ci.yml` 一致；`scripts/test-ci-shard.sh` 通過。
 - 拆分或合併 job 前後，每個平台執行的測試集合必須相同（每個測試恰好一次、狀態相同）：用 `scripts/ci-testset.py` 比。
   - 做法：拆前與拆後各取該平台每個跑 `cargo test` 的 job 的 log（`gh run view --job <id> --log`），`scripts/ci-testset.py <log…>` 印出排序後的清單，兩份 `diff` 沒有輸出。清單每行是「套件/目標、測試名、`ok` 或 `ignored`」，每個測試執行檔另有一行 filtered out 數（`--skip` 濾掉的；Windows 的總數因此也要相同）；通過、略過、filtered out 的總數印在 stderr。

@@ -1038,6 +1038,146 @@ mod tests {
         assert_eq!(parse_and_verify_manifest(b"", TEST_PUBKEY_B64), Err(ManifestError::SizeOutOfRange));
     }
 
+    /// Fixed test-only seed (WIN-UPDFEED acceptance 2); never a release key.
+    const FEED_TEST_SEED: [u8; 32] = *b"shanjie-win-update-feed-test-key";
+    const FEED_SHA: &str = "5115555dfdc9f6a5c4a81d16379d5481da2fa877e0d2bfbcfea74a26bb2c9241";
+
+    fn b64(bytes: &[u8]) -> String {
+        const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for c in bytes.chunks(3) {
+            let n = (u32::from(c[0]) << 16) | (u32::from(*c.get(1).unwrap_or(&0)) << 8) | u32::from(*c.get(2).unwrap_or(&0));
+            for i in 0..4 {
+                out.push(if i <= c.len() { A[(n >> (18 - 6 * i)) as usize & 63] as char } else { '=' });
+            }
+        }
+        out
+    }
+
+    /// `(public key Base64, signed_part + "ed25519=<sig>\n")`, the signature taken over `signed_part` exactly.
+    fn feed_sign(signed_part: &str) -> (String, Vec<u8>) {
+        let (pk, sig) = ed25519::test_sign(&FEED_TEST_SEED, signed_part.as_bytes());
+        (b64(&pk), format!("{signed_part}ed25519={}\n", b64(&sig)).into_bytes())
+    }
+
+    /// The exact body release.yml's `feed_body` writes (WIN-UPDFEED §1.1).
+    fn feed_body(ver: &str) -> String {
+        format!("{EXPECTED_FORMAT_LINE}\nversion={ver}\nsha256_x64={FEED_SHA}\n")
+    }
+
+    #[test]
+    fn feed_test_signer_round_trips_through_strict_base64() {
+        let (pk, raw) = feed_sign(&feed_body("1.0.0"));
+        assert!(decode_base64_exact::<32>(&pk).is_some());
+        let line = std::str::from_utf8(&raw).unwrap().lines().last().unwrap().strip_prefix("ed25519=").unwrap().to_owned();
+        assert_eq!(line.len(), 88);
+        assert!(decode_base64_exact::<64>(&line).is_some());
+    }
+
+    #[test]
+    fn generator_shaped_manifests_verify_for_release_and_dry_run_versions() {
+        for (ver, tuple) in [("1.0.0", (1, 0, 0)), ("0.0.0", (0, 0, 0)), ("12.34.56", (12, 34, 56))] {
+            let (pk, raw) = feed_sign(&feed_body(ver));
+            let m = parse_and_verify_manifest(&raw, &pk).expect("generator-shaped manifest verifies");
+            assert_eq!(m.version, tuple);
+            assert_eq!(m.sha256_x64, FEED_SHA);
+            assert_eq!(m.sha256_arm64, None);
+        }
+        // The dry run's 0.0.0 never reads as an update for any installed version (WIN-UPDFEED §1.5).
+        assert!(!is_newer((0, 0, 0), (0, 0, 0)));
+        assert!(!is_newer((0, 0, 0), (1, 0, 0)));
+    }
+
+    /// WIN-UPDFEED acceptance 2: every mutation is validly signed by the test key where a signature applies, so the
+    /// rejection comes from the structural check named by the expected `ManifestError` variant.
+    #[test]
+    fn feed_mutations_are_rejected_with_their_manifest_error() {
+        let f = EXPECTED_FORMAT_LINE;
+        let v = "version=1.0.0";
+        let s = format!("sha256_x64={FEED_SHA}");
+        let (pk, good) = feed_sign(&feed_body("1.0.0"));
+        let good_s = String::from_utf8(good.clone()).unwrap();
+        let sig_line = good_s.lines().last().unwrap().to_owned();
+        let check = |raw: &[u8], want: ManifestError, what: &str| {
+            assert_eq!(parse_and_verify_manifest(raw, &pk), Err(want), "{what}");
+        };
+        let signed_check = |signed_part: String, want: ManifestError, what: &str| {
+            let (pk2, raw) = feed_sign(&signed_part);
+            assert_eq!(pk2, pk);
+            check(&raw, want, what);
+        };
+
+        // `format=` not on the first line (moved, or absent).
+        signed_check(format!("{v}\n{f}\n{s}\n"), ManifestError::MissingFormatHeader, "format= on line 2");
+        signed_check(format!("{v}\n{s}\n{f}\n"), ManifestError::MissingFormatHeader, "format= on the last body line");
+        signed_check(format!("{v}\n{s}\n"), ManifestError::MissingFormatHeader, "format= absent");
+        signed_check(format!("{f}x\n{v}\n{s}\n"), ManifestError::MissingFormatHeader, "format= with a suffix");
+
+        // `ed25519=` not on the last line, or followed by anything.
+        check(format!("{good_s}{v}\n").as_bytes(), ManifestError::MissingSignatureLine, "a line after ed25519=");
+        check(format!("{good_s}\n").as_bytes(), ManifestError::MissingSignatureLine, "an empty line after ed25519=");
+        check(format!("{}{sig_line} \n", feed_body("1.0.0")).as_bytes(), ManifestError::InvalidSignatureEncoding, "a space after the signature");
+        check(format!("{}{sig_line}x\n", feed_body("1.0.0")).as_bytes(), ManifestError::InvalidSignatureEncoding, "a byte after the signature");
+        signed_check(format!("{f}\n{v}\n{sig_line}\n{s}\n"), ManifestError::DuplicateKey, "ed25519= inside the signed body");
+
+        // Empty lines.
+        signed_check(format!("{f}\n\n{v}\n{s}\n"), ManifestError::InvalidLine, "an empty line in the body");
+        signed_check(format!("{f}\n{v}\n{s}\n\n"), ManifestError::InvalidLine, "an empty line before ed25519=");
+
+        // `format` or `ed25519` repeated.
+        signed_check(format!("{f}\n{v}\n{f}\n{s}\n"), ManifestError::DuplicateKey, "format= twice");
+        signed_check(format!("{f}\n{v}\n{s}\ned25519=AAAA\n"), ManifestError::DuplicateKey, "ed25519= twice");
+
+        // Unknown keys and repeated keys.
+        signed_check(format!("{f}\n{v}\n{s}\nurl=https://evil.example/\n"), ManifestError::UnknownKey, "unknown key url=");
+        signed_check(format!("{f}\nVersion=1.0.0\n{s}\n"), ManifestError::UnknownKey, "key with different case");
+        signed_check(format!("{f}\n{v}\n{v}\n{s}\n"), ManifestError::DuplicateKey, "version= twice");
+        signed_check(format!("{f}\n{v}\n{s}\n{s}\n"), ManifestError::DuplicateKey, "sha256_x64= twice");
+
+        // CRLF, signed or only on the signature line.
+        let (_, crlf_signed) = feed_sign(&format!("{f}\r\n{v}\r\n{s}\r\n"));
+        check(&crlf_signed, ManifestError::InvalidAscii, "CRLF body");
+        check(format!("{}{sig_line}\r\n", feed_body("1.0.0")).as_bytes(), ManifestError::InvalidAscii, "CRLF after ed25519=");
+
+        // No final LF.
+        check(&good[..good.len() - 1], ManifestError::MissingTrailingNewline, "missing final LF");
+
+        // Any single byte changed: always rejected; inside the signed body, as BadSignature whenever the changed byte
+        // stays printable ASCII (a byte turned into a control is refused earlier as InvalidAscii).
+        assert!(parse_and_verify_manifest(&good, &pk).is_ok(), "the unmutated manifest verifies");
+        let body_len = feed_body("1.0.0").len();
+        for i in 0..good.len() {
+            for flip in [0x01u8, 0x20] {
+                let mut t = good.clone();
+                t[i] ^= flip;
+                let got = parse_and_verify_manifest(&t, &pk);
+                assert!(got.is_err(), "byte {i} ^ {flip:#04x} accepted");
+                if i < body_len && good[i] != b'\n' && (0x20..=0x7E).contains(&t[i]) && t[i] != b'\n' {
+                    assert_eq!(got, Err(ManifestError::BadSignature), "byte {i} ^ {flip:#04x}");
+                }
+            }
+        }
+    }
+
+    /// WIN-UPDFEED §1.3: release.yml's `verify-windows-feed` runs this against the manifest `sign-windows-feed` produced,
+    /// with the production key. Ignored in ordinary runs; with `--ignored` a missing variable fails it, never skips it.
+    #[test]
+    #[ignore = "release.yml verify-windows-feed only (SHANJIE_FEED_MANIFEST, SHANJIE_FEED_VERSION, SHANJIE_FEED_SHA256_X64)"]
+    fn release_feed_manifest_verifies_with_the_production_key() {
+        let var = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("{k} is not set"));
+        let raw = std::fs::read(var("SHANJIE_FEED_MANIFEST")).expect("read the manifest");
+        let want_ver = var("SHANJIE_FEED_VERSION");
+        let want_sha = var("SHANJIE_FEED_SHA256_X64");
+        let m = parse_and_verify_manifest(&raw, PROD_PUBKEY_B64).expect("the manifest verifies with PROD_PUBKEY_B64");
+        assert_eq!(m.version, parse_version(&want_ver).expect("SHANJIE_FEED_VERSION is M.m.p"));
+        assert_eq!(m.sha256_x64, want_sha);
+        assert_eq!(m.sha256_arm64, None);
+        // Exactly the generator's three body lines, in order (WIN-UPDFEED §1.1).
+        let body = format!("{EXPECTED_FORMAT_LINE}\nversion={want_ver}\nsha256_x64={want_sha}\n");
+        assert!(raw.starts_with(body.as_bytes()), "the body is not exactly format, version, sha256_x64");
+        assert_eq!(raw[body.len()..].iter().filter(|&&b| b == b'\n').count(), 1, "more than one line after the body");
+    }
+
     #[test]
     fn tls_fallback_falls_back_only_on_invalid_parameter_to_tls12() {
         // Win11: TLS 1.2 | TLS 1.3 succeeds directly.
