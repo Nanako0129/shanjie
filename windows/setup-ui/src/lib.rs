@@ -226,10 +226,13 @@ mod r2_tests {
         assert_ne!(ok, 0, "spawn debugged child");
         let mut bytes = Vec::new();
         let mut exit = u32::MAX;
+        // 60 s timed out on loaded windows-2025 CI runners when parallel test binaries started under DEBUG_ONLY_THIS_PROCESS;
+        // 180 s absorbs runner contention while still bounding a hung child well inside the job timeout.
+        const DEBUG_EVENT_TIMEOUT_MS: u32 = 180_000;
         loop {
             let mut ev: DEBUG_EVENT = unsafe { std::mem::zeroed() };
             // SAFETY: valid DEBUG_EVENT out buffer.
-            assert_ne!(unsafe { WaitForDebugEvent(&mut ev, 60_000) }, 0, "debug event");
+            assert_ne!(unsafe { WaitForDebugEvent(&mut ev, DEBUG_EVENT_TIMEOUT_MS) }, 0, "debug event");
             let mut verdict = DBG_CONTINUE;
             let mut done = false;
             // SAFETY: reads matching union field for dwDebugEventCode.

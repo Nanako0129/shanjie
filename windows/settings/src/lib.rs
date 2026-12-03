@@ -132,10 +132,13 @@ mod r2_tests {
         unsafe { CreateProcessW(PCWSTR::null(), Some(PWSTR(cmd.as_mut_ptr())), None, None, false, DEBUG_ONLY_THIS_PROCESS, None, PCWSTR::null(), &si, &mut pi) }.expect("spawn child");
         let mut bytes = Vec::new();
         let mut exit = u32::MAX;
+        // 60 s timed out on loaded windows-2025 CI runners when parallel test binaries started under DEBUG_ONLY_THIS_PROCESS;
+        // 180 s absorbs runner contention while still bounding a hung child well inside the job timeout.
+        const DEBUG_EVENT_TIMEOUT_MS: u32 = 180_000;
         loop {
             let mut ev = DEBUG_EVENT::default();
             // SAFETY: valid out struct.
-            unsafe { WaitForDebugEvent(&mut ev, 60_000) }.expect("debug event");
+            unsafe { WaitForDebugEvent(&mut ev, DEBUG_EVENT_TIMEOUT_MS) }.expect("debug event");
             let mut verdict = DBG_CONTINUE;
             let mut done = false;
             // SAFETY: matching union arm.
