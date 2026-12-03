@@ -305,6 +305,26 @@ fn spaced_commit_or_reset<'a>(commit: &'a [u16], spacing_on: bool, blocked: bool
     }
 }
 
+/// Inserts `units` at the current selection and moves the caret after the inserted range.
+///
+/// # Safety
+/// `ctx` is a live `ITfContext` inside synchronous write edit session `ec`.
+unsafe fn insert_units_at_selection(ec: u32, ctx: &ITfContext, units: &[u16]) -> Result<()> {
+    // SAFETY: caller contract.
+    unsafe {
+        let ins: ITfInsertAtSelection = ctx.cast()?;
+        let range = ins.InsertTextAtSelection(ec, INSERT_TEXT_AT_SELECTION_FLAGS(0), units)?;
+        caret_after(ec, ctx, &range)
+    }
+}
+
+/// Inserts a single ASCII character `ch` at the selection and moves the caret after it.
+pub fn insert_plain_ascii(ec: u32, ctx: &ITfContext, ch: char) -> Result<()> {
+    let units = [ch as u16];
+    // SAFETY: live `ctx` inside synchronous write edit session `ec`.
+    unsafe { insert_units_at_selection(ec, ctx, &units) }
+}
+
 /// Inserts `" " + ch` (or `ch` alone when privacy-blocked) at the selection for `CjkSpacing`
 /// when `ascii_mode && !composing` hits `LastCharKind::Han` with a strict `A-Za-z0-9` key.
 pub fn insert_spaced_ascii(ec: u32, ctx: &ITfContext, ch: char, last_kind: &mut LastCharKind) -> Result<()> {
@@ -313,11 +333,7 @@ pub fn insert_spaced_ascii(ec: u32, ctx: &ITfContext, ch: char, last_kind: &mut 
     let (units, len) = spaced_ascii_units(ch, blocked, last_kind);
     let slice = &units[..len];
     // SAFETY: live `ctx` inside synchronous write edit session `ec`.
-    unsafe {
-        let ins: ITfInsertAtSelection = ctx.cast()?;
-        let range = ins.InsertTextAtSelection(ec, INSERT_TEXT_AT_SELECTION_FLAGS(0), slice)?;
-        caret_after(ec, ctx, &range)
-    }
+    unsafe { insert_units_at_selection(ec, ctx, slice) }
 }
 
 /// `OnKeyDown` step 3 (docs/spec/windows-tip.md §3.7), in this order: `commit` replaces the composition range (or goes in at the selection) and ends the

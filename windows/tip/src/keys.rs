@@ -268,6 +268,30 @@ pub fn translate_ascii_composing(k: Key) -> Key {
     k
 }
 
+/// Maps a US physical key + modifiers to the printable ASCII character it produces when
+/// passed through to an app (Rule 21 / `composing_before && !out.handled` while `OnTestKeyDown`
+/// already claimed the key, docs/spec/windows-tip.md §3.6/§3.7).
+pub fn passthrough_ascii(vk: u32, m: Mods) -> Option<char> {
+    if m.ctrl || m.alt || m.win {
+        return None;
+    }
+    if (0x41..=0x5A).contains(&vk) {
+        let ch = if m.shift ^ m.caps { vk } else { vk + 0x20 };
+        return char::from_u32(ch);
+    }
+    if (0x30..=0x39).contains(&vk) {
+        let base = char::from_u32(vk)?;
+        return if m.shift { shift_ascii_char(base) } else { Some(base) };
+    }
+    if let Some(&(_, base)) = OEM.iter().find(|(v, _)| *v == vk) {
+        return if m.shift { shift_ascii_char(base) } else { Some(base) };
+    }
+    if vk == 0x20 {
+        return Some(' ');
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -627,5 +651,102 @@ mod tests {
         assert_eq!(translate_ascii_composing(caps_a).modifiers, MOD_CAPS);
         let space = key(0x20, plain());
         assert_eq!(translate_ascii_composing(space).kind, 2);
+    }
+
+    #[test]
+    fn passthrough_ascii_maps_us_physical_keys_and_rejects_non_printable_or_system_mods() {
+        let shift = Mods { shift: true, ..plain() };
+        let caps = Mods { caps: true, ..plain() };
+        let caps_shift = Mods { caps: true, shift: true, ..plain() };
+
+        // Letters A..Z: Shift ^ Caps controls case.
+        for vk in 0x41..=0x5A {
+            let upper = char::from_u32(vk).unwrap();
+            let lower = char::from_u32(vk + 0x20).unwrap();
+            assert_eq!(passthrough_ascii(vk, plain()), Some(lower), "plain {vk:#x}");
+            assert_eq!(passthrough_ascii(vk, shift), Some(upper), "Shift {vk:#x}");
+            assert_eq!(passthrough_ascii(vk, caps), Some(upper), "CapsLock {vk:#x}");
+            assert_eq!(passthrough_ascii(vk, caps_shift), Some(lower), "CapsLock+Shift {vk:#x}");
+        }
+
+        // Digits 0..9: Shift maps to US symbols; CapsLock does NOT shift digits.
+        let shifted_digits = [
+            (0x30, '0', ')'),
+            (0x31, '1', '!'),
+            (0x32, '2', '@'),
+            (0x33, '3', '#'),
+            (0x34, '4', '$'),
+            (0x35, '5', '%'),
+            (0x36, '6', '^'),
+            (0x37, '7', '&'),
+            (0x38, '8', '*'),
+            (0x39, '9', '('),
+        ];
+        for (vk, base, shifted) in shifted_digits {
+            assert_eq!(passthrough_ascii(vk, plain()), Some(base), "plain digit {vk:#x}");
+            assert_eq!(passthrough_ascii(vk, caps), Some(base), "CapsLock digit {vk:#x}");
+            assert_eq!(passthrough_ascii(vk, shift), Some(shifted), "Shift digit {vk:#x}");
+            assert_eq!(passthrough_ascii(vk, caps_shift), Some(shifted), "CapsLock+Shift digit {vk:#x}");
+        }
+
+        // All 11 US OEM keys: Shift maps to US shifted symbol; CapsLock does NOT shift OEM.
+        let oem_cases = [
+            (0xBA, ';', ':'),
+            (0xBF, '/', '?'),
+            (0xC0, '`', '~'),
+            (0xDB, '[', '{'),
+            (0xDC, '\\', '|'),
+            (0xDD, ']', '}'),
+            (0xDE, '\'', '"'),
+            (0xBB, '=', '+'),
+            (0xBD, '-', '_'),
+            (0xBC, ',', '<'),
+            (0xBE, '.', '>'),
+        ];
+        for (vk, base, shifted) in oem_cases {
+            assert_eq!(passthrough_ascii(vk, plain()), Some(base), "plain OEM {vk:#x}");
+            assert_eq!(passthrough_ascii(vk, caps), Some(base), "CapsLock OEM {vk:#x}");
+            assert_eq!(passthrough_ascii(vk, shift), Some(shifted), "Shift OEM {vk:#x}");
+            assert_eq!(passthrough_ascii(vk, caps_shift), Some(shifted), "CapsLock+Shift OEM {vk:#x}");
+        }
+
+        // Space (including CapsLock+Space and Shift+Space).
+        for m in [plain(), shift, caps, caps_shift] {
+            assert_eq!(passthrough_ascii(0x20, m), Some(' '));
+        }
+
+        // Ctrl, Alt, Win combinations must always return None.
+        for vk in [0x41, 0x32, 0xBD, 0xBA, 0x20] {
+            for m in [
+                Mods { ctrl: true, ..plain() },
+                Mods { ctrl: true, shift: true, ..plain() },
+                Mods { alt: true, ..plain() },
+                Mods { win: true, ..plain() },
+                Mods { ctrl: true, alt: true, ..plain() },
+            ] {
+                assert_eq!(passthrough_ascii(vk, m), None, "sys mod vk {vk:#x}");
+            }
+        }
+
+        // Non-printable special, navigation, modifier, numpad, and function keys must return None.
+        let non_printable = [
+            0x0D, // VK_RETURN
+            0x1B, // VK_ESCAPE
+            0x09, // VK_TAB
+            0x08, // VK_BACK
+            0x2E, // VK_DELETE
+            0x25, 0x26, 0x27, 0x28, // arrows
+            0x24, 0x23, // Home, End
+            0x21, 0x22, // PageUp, PageDown
+            0x10, 0x11, 0x12, 0x14, // Shift, Ctrl, Alt, CapsLock
+            0x60, 0x6B, // Numpad0, Add
+            0x70, 0x7B, // F1, F12
+            0xE5, 0x00, // VK_PROCESSKEY, 0
+        ];
+        for vk in non_printable {
+            for m in [plain(), shift, caps] {
+                assert_eq!(passthrough_ascii(vk, m), None, "non-printable vk {vk:#x}");
+            }
+        }
     }
 }

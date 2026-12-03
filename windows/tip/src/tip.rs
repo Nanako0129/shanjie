@@ -21,8 +21,9 @@ use crate::doc::{self, Comp, CompSlot};
 use crate::guard;
 #[cfg(windows)]
 use crate::guids::{CLSID_SHANJIE, DISPLAY_ATTR_ACTIVE, DISPLAY_ATTR_COMPOSING, LANGID_ZH_TW, PROFILE_SHANJIE};
+use crate::keys::{self, Mods};
 #[cfg(windows)]
-use crate::keys::{self, map_key, may_eat, may_eat_either, Key, Mods};
+use crate::keys::{map_key, may_eat, may_eat_either, Key};
 #[cfg(windows)]
 use crate::langbar::{self, LangBarButton, LearningPause};
 #[cfg(windows)]
@@ -36,7 +37,8 @@ use crate::timing;
 #[cfg(windows)]
 use crate::token;
 #[cfg(windows)]
-use shanjie_win_proto::{ClientConfig, Out};
+use shanjie_win_proto::ClientConfig;
+use shanjie_win_proto::Out;
 #[cfg(windows)]
 use std::cell::{Cell, RefCell};
 #[cfg(windows)]
@@ -121,6 +123,18 @@ pub(crate) const fn settings_launch_fallback_flags(packaged: bool, last_err: u32
         return None;
     }
     Some(settings_launch_flags(packaged) & !FLAG_CREATE_BREAKAWAY_FROM_JOB)
+}
+
+/// Returns the printable ASCII character to insert directly when `OnTestKeyDown` already claimed
+/// the key (`composing_before == true`) and the core returned without handling the key itself
+/// (`!out.handled && out.preedit.is_empty() && out.candidate_selected < 0`, e.g. Rule 21), so
+/// IMM32/CUAS hosts do not swallow `VK_PROCESSKEY`.
+pub(crate) fn passthrough_commit_char(composing_before: bool, out: &Out, vk: u32, mods: Mods) -> Option<char> {
+    if composing_before && !out.core_error && !out.handled && out.preedit.is_empty() && out.candidate_selected < 0 {
+        keys::passthrough_ascii(vk, mods)
+    } else {
+        None
+    }
 }
 
 /// `PROCESS_CREATION_DESKTOP_APP_BREAKAWAY_OVERRIDE` (`WinBase.h`): breaks a packaged Medium caller's child out of the MSIX container.
@@ -1505,6 +1519,7 @@ impl TextService_Impl {
                 unsafe { c.composition.GetRange().ok() }
             });
             let composing = svc.comp.borrow().is_some();
+            let composing_before = composing || svc.sel_open.get();
             // WIN-W4 §1.3 (F8): sample `GUID_PROP_INPUTSCOPE` & Win32 Edit/RichEdit `ES_PASSWORD` before every `ClientMsg::Key` inside the sync edit session.
             // SAFETY: `ec` is the active edit session cookie for `ctx2`.
             let privacy = unsafe { crate::privacy_gate::sample_context(ec, &ctx2, comp_range.as_ref()) };
@@ -1560,9 +1575,28 @@ impl TextService_Impl {
             let mut kind = svc.last_char_kind.get();
             match doc::apply(ec, &ctx2, &svc.comp, &sink, atoms, &out, spacing_on, &mut kind) {
                 Ok(()) => {
-                    if !out.handled {
-                        kind = cjk_spacing::passthrough_next_kind(vk, mods);
-                    }
+                    let eaten = if let Some(ch) = passthrough_commit_char(composing_before, &out, vk, mods) {
+                        let res = if spacing_on && kind == LastCharKind::Han && cjk_spacing::strict_ascii_alnum(vk, mods).is_some() {
+                            doc::insert_spaced_ascii(ec, &ctx2, ch, &mut kind)
+                        } else {
+                            let r = doc::insert_plain_ascii(ec, &ctx2, ch);
+                            if r.is_ok() {
+                                kind = cjk_spacing::passthrough_next_kind(vk, mods);
+                            }
+                            r
+                        };
+                        if res.is_ok() {
+                            true
+                        } else {
+                            kind = LastCharKind::Unknown;
+                            false
+                        }
+                    } else {
+                        if !out.handled {
+                            kind = cjk_spacing::passthrough_next_kind(vk, mods);
+                        }
+                        out.handled
+                    };
                     svc.last_char_kind.set(kind);
                     if out.preedit.is_empty() && out.candidate_selected < 0 {
                         *svc.last_preedit.borrow_mut() = (Vec::new(), 0, None);
@@ -1575,7 +1609,7 @@ impl TextService_Impl {
                     let action = capture_action(ec, &ctx2, &svc.comp, &out, t_out, privacy.suppress_cand);
                     o2.set(Outcome {
                         ran: true,
-                        eaten: out.handled,
+                        eaten,
                         page_keys_open,
                         sel_open,
                         action,
@@ -2278,6 +2312,80 @@ mod tests {
         for &err in &[0u32, 1, 2, 3, 4, 6, 87, 193, 740, u32::MAX] {
             assert_eq!(settings_launch_fallback_flags(false, err), None, "unpackaged must not retry on error {err}");
             assert_eq!(settings_launch_fallback_flags(true, err), None, "packaged must not retry on error {err}");
+        }
+    }
+
+    fn rule21_out() -> Out {
+        Out {
+            config_gen: 1,
+            ran: true,
+            core_error: false,
+            took_over: false,
+            handled: false,
+            pending: false,
+            pred_pending: false,
+            commit: vec![0x300C],
+            preedit: Vec::new(),
+            cursor_utf16: 0,
+            candidate_selected: -1,
+            candidate_first: 0,
+            candidate_total: 0,
+            candidate_vertical: 0,
+            candidate_columns: 0,
+            english_run_utf16_start: 0,
+            english_run_utf16_len: 0,
+            active_span_utf16_start: 0,
+            active_span_utf16_len: 0,
+            candidates: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn passthrough_commit_char_inserts_only_on_composing_rule21_printable_ascii() {
+        let out = rule21_out();
+        let plain = Mods::default();
+        let shift = Mods { shift: true, ..plain };
+        let caps = Mods { caps: true, ..plain };
+        let caps_shift = Mods { caps: true, shift: true, ..plain };
+
+        // Positive cases: composing_before = true + !handled + empty preedit + candidate_selected == -1.
+        assert_eq!(passthrough_commit_char(true, &out, 0x32, shift), Some('@'));
+        assert_eq!(passthrough_commit_char(true, &out, 0xBD, shift), Some('_'));
+        assert_eq!(passthrough_commit_char(true, &out, 0x41, shift), Some('A'));
+        assert_eq!(passthrough_commit_char(true, &out, 0x41, caps), Some('A'));
+        assert_eq!(passthrough_commit_char(true, &out, 0x41, caps_shift), Some('a'));
+        assert_eq!(passthrough_commit_char(true, &out, 0x35, plain), Some('5'));
+        assert_eq!(passthrough_commit_char(true, &out, 0x36, plain), Some('6'));
+        assert_eq!(passthrough_commit_char(true, &out, 0x20, caps), Some(' '));
+
+        // composing_before = false -> None.
+        assert_eq!(passthrough_commit_char(false, &out, 0x32, shift), None);
+        assert_eq!(passthrough_commit_char(false, &out, 0x41, shift), None);
+
+        // out.handled = true -> None.
+        let handled = Out { handled: true, ..out.clone() };
+        assert_eq!(passthrough_commit_char(true, &handled, 0x32, shift), None);
+
+        // out.core_error = true -> None.
+        let err = Out { core_error: true, ..out.clone() };
+        assert_eq!(passthrough_commit_char(true, &err, 0x32, shift), None);
+
+        // !out.preedit.is_empty() -> None.
+        let with_preedit = Out { preedit: vec![0x4F60], ..out.clone() };
+        assert_eq!(passthrough_commit_char(true, &with_preedit, 0x32, shift), None);
+
+        // out.candidate_selected >= 0 -> None.
+        let with_cand = Out { candidate_selected: 0, ..out.clone() };
+        assert_eq!(passthrough_commit_char(true, &with_cand, 0x32, shift), None);
+
+        // System modifiers -> None.
+        assert_eq!(passthrough_commit_char(true, &out, 0x41, Mods { ctrl: true, ..plain }), None);
+        assert_eq!(passthrough_commit_char(true, &out, 0x41, Mods { alt: true, ..plain }), None);
+        assert_eq!(passthrough_commit_char(true, &out, 0x41, Mods { win: true, ..plain }), None);
+
+        // Non-printable special / navigation keys -> None.
+        for vk in [0x0D, 0x1B, 0x25, 0x09, 0x08, 0x2E, 0x21, 0x70] {
+            assert_eq!(passthrough_commit_char(true, &out, vk, plain), None, "vk {vk:#x}");
         }
     }
 
