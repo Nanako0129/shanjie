@@ -512,6 +512,16 @@ const PLAIN_PUNCT: [(char, char); 6] = [('[', '「'), (']', '」'), ('\\', '、'
 /// A key not listed here is layout 0's. The test `punct_layout_1_cells_are_the_lexicon_rows` reads the file.
 const SHIFT_PUNCT_1: [(char, char); 8] = [('\'', '；'), ('2', '＠'), ('3', '＃'), ('4', '＄'), ('5', '％'), ('6', '︿'), ('7', '＆'), ('8', '＊')];
 const PLAIN_PUNCT_1: [(char, char); 2] = [('\'', '、'), ('\\', '＼')];
+/// Key scheme 1 rule 1m (docs/spec/keys-and-composition.md §4.1.1): the 6 empirically measured Win11 Microsoft Bopomofo
+/// `Ctrl+<symbol>` full-width punctuation keys; all other `Ctrl+<key>` (including `Ctrl+\`) pass through.
+const MS_CTRL_PUNCT: [(char, char); 6] = [
+    (',', '，'),
+    ('.', '。'),
+    (';', '；'),
+    ('\'', '、'),
+    ('[', '【'),
+    (']', '】'),
+];
 
 /// All 27 non-Zhuyin symbol keys controlled by `Engine::set_half_punct` (bits 0..=26).
 pub const HALF_PUNCT_ALL_MASK: u32 = (1u32 << 27) - 1;
@@ -5311,12 +5321,16 @@ impl Engine {
             self.forget_highlighted()?;
             return self.handled();
         }
-        let ctrl_bs = is_char && k.ch == '\\' && m == MOD_CONTROL;
-        // Key scheme 1, K11 (docs/spec/keys-and-composition.md §4.1, step 3): Ctrl+, and Ctrl+. put a full-width mark into the composition, an exception to rule 1 like Ctrl+\
-        // (any unfinished syllable goes, an open window closes). Not with an English run or digit buffer open, nor in the ASCII state: those pass on as rule 1 says.
-        if ms && is_char && m == MOD_CONTROL && (k.ch == ',' || k.ch == '.') && self.run.is_empty() && self.drun.is_none() && !self.ascii {
-            self.clear_pred();
-            return self.insert_punct(if k.ch == ',' { '，' } else { '。' });
+        let ctrl_bs = !ms && is_char && k.ch == '\\' && m == MOD_CONTROL;
+        // Key scheme 1, rule 1m (docs/spec/keys-and-composition.md §4.1.1, step 3): the 6 measured Microsoft Bopomofo
+        // Ctrl+<symbol> keys put a full-width mark into the composition, an exception to rule 1 (any unfinished syllable
+        // goes, an open window closes); Ctrl+\ and all other Ctrl+<key> pass through. Not with an English run or
+        // digit buffer open, nor in the ASCII state: those pass on as rule 1 says.
+        if ms && is_char && m == MOD_CONTROL && self.run.is_empty() && self.drun.is_none() && !self.ascii {
+            if let Some(&(_, p)) = MS_CTRL_PUNCT.iter().find(|&&(c, _)| c == k.ch) {
+                self.clear_pred();
+                return self.insert_punct(p);
+            }
         }
         // 1o (docs/spec/keys-and-composition.md §4.1, step 3, before rule 1): Option, or Option+Shift, with a key of the main block, outside the ASCII state. Apple's
         // Zhuyin (measured 2026-11-20): the full-width character goes into the composition as rule 2 puts a mark in; behind an unfinished syllable the key does
@@ -5338,7 +5352,7 @@ impl Engine {
         if m & (MOD_OPTION | MOD_COMMAND | MOD_CAPSLOCK) != 0 || (m & MOD_CONTROL != 0 && !ctrl_bs) {
             return self.passthrough(String::new());
         }
-        // Rule 16u: any other key that gets past rules 1 and 5q ends a run of Up presses (the ones above that change the composition, ⌘⌫ and Ctrl+, Ctrl+.,
+        // Rule 16u: any other key that gets past rules 1 and 5q ends a run of Up presses (the ones above that change the composition, ⌘⌫ and rule 1m's Ctrl+<symbol> keys,
         // fail `UpRun`'s check instead).
         if k.kind != KeyKind::Up {
             self.up_run = None;
@@ -5425,44 +5439,47 @@ impl Engine {
         if !self.run.is_empty() {
             return self.run_key(k);
         }
-        // Partial half-width punctuation (`set_half_punct`): before key scheme 1 rule 2m and rule 2 (`punct_of`).
-        if let Some(p) = self.half_punct_of(k.ch, m, is_char) {
-            return self.insert_half_punct(p);
-        }
-        // Key scheme 1, K8-K10 and K24a (step 7, in rule 2's place for these two keys): Shift+, and Shift+. are the half-width `<` `>`. With a window open they
-        // are eaten (K24a). Nothing composed: passed on (K8). Only an unfinished syllable: it goes and the character is committed, never passed on (K9; an IMM32
-        // host drops a key that was claimed and then passed on, docs/spec/windows-tip.md §5.4). Otherwise the character becomes a half-width unit at the cursor
-        // (K10, and K9a after the unfinished syllable went).
-        if ms && is_char && m == MOD_SHIFT && (k.ch == ',' || k.ch == '.') {
-            if self.cands.is_some() {
-                self.mark_noop();
-                return self.handled();
+        if ms {
+            // Key scheme 1, rule 2m (docs/spec/keys-and-composition.md §4.1.1, step 7): all 21 Shift+<symbol> keys and
+            // 6 plain non-Zhuyin/non-tone symbol keys produce half-width ASCII (half_punct_of and Mac rule 2 do not run).
+            // With a window open they are eaten (K24a). Nothing composed: passed on (K8). Only an unfinished syllable: it
+            // goes and the character is committed, never passed on (K9; IMM32 drops a claimed-then-passed key,
+            // docs/spec/windows-tip.md §5.4). Otherwise the character becomes a half-width unit at the cursor (K10, K9a).
+            if let Some(c) = self.ms_punct_of(k.ch, m, is_char) {
+                if self.cands.is_some() {
+                    self.mark_noop();
+                    return self.handled();
+                }
+                if !self.syls.is_empty() {
+                    return self.insert_punct(c);
+                }
+                if self.pend.iter().any(Option::is_some) {
+                    self.clear_pend();
+                    self.clear_left(); // the app's text changes under the cursor, as at a rule 22 pass-through
+                    return Ok(self.view(true, c.to_string()));
+                }
+                self.clear_left();
+                return self.passthrough(String::new());
             }
-            let c = if k.ch == ',' { '<' } else { '>' };
-            if !self.syls.is_empty() {
-                return self.insert_punct(c);
-            }
-            if self.pend.iter().any(Option::is_some) {
-                self.clear_pend();
-                self.clear_left(); // the app's text changes under the cursor, as at a rule 22 pass-through
-                return Ok(self.view(true, c.to_string()));
-            }
-            self.clear_left();
-            return self.passthrough(String::new());
-        }
-        // 2: punctuation.
-        let punct = if ctrl_bs {
-            Some('、')
-        } else if is_char && m == MOD_SHIFT {
-            self.punct_of(&SHIFT_PUNCT_1, &SHIFT_PUNCT, k.ch)
-        } else if is_char && m == 0 && !self.is_zhuyin_or_tone(k.ch) {
-            self.punct_of(&PLAIN_PUNCT_1, &PLAIN_PUNCT, k.ch)
         } else {
-            None
-        };
-        if let Some(p) = punct {
-            // docs/spec/keys-and-composition.md §8.2: into the composition at the cursor, not committed. Anything unfinished is dropped.
-            return self.insert_punct(p);
+            // Partial half-width punctuation (`set_half_punct`): before Mac rule 2 (`punct_of`).
+            if let Some(p) = self.half_punct_of(k.ch, m, is_char) {
+                return self.insert_half_punct(p);
+            }
+            // 2: punctuation.
+            let punct = if ctrl_bs {
+                Some('、')
+            } else if is_char && m == MOD_SHIFT {
+                self.punct_of(&SHIFT_PUNCT_1, &SHIFT_PUNCT, k.ch)
+            } else if is_char && m == 0 && !self.is_zhuyin_or_tone(k.ch) {
+                self.punct_of(&PLAIN_PUNCT_1, &PLAIN_PUNCT, k.ch)
+            } else {
+                None
+            };
+            if let Some(p) = punct {
+                // docs/spec/keys-and-composition.md §8.2: into the composition at the cursor, not committed. Anything unfinished is dropped.
+                return self.insert_punct(p);
+            }
         }
         let plain = m == 0;
         // Key scheme 1, K3, K3a and K7 (before step 8, with no window open; with one, K24 eats the key in `candidate_key_ms`): Shift+letter. Only an unfinished
@@ -5769,8 +5786,8 @@ impl Engine {
 
     /// Key scheme 1's rules 3-8 (docs/spec/keys-and-composition.md §4.1, K12-K17 and K21-K24) for a vertical window that opened under it: the visible range is a whole
     /// page, so `first` stays a multiple of `PAGE_SIZE` and `sel` inside `first..first + PAGE_SIZE`. No key that reaches here closes the window and goes on (rule 8): each is
-    /// consumed, and the ones without a row (Backspace, Tab, Right, Left, Home, Delete, a Zhuyin key, Shift+letter) change nothing. Always `Ok(true)`. The keys of rule 2 (punctuation, Ctrl+\)
-    /// never get here: step 7 closes the window and inserts the mark first, in both schemes.
+    /// consumed, and the ones without a row (Backspace, Tab, Right, Left, Home, Delete, a Zhuyin key, Shift+letter) change nothing. Always `Ok(true)`. Under `key_scheme == 1`,
+    /// symbol keys (rule 2m) and the 6 `Ctrl+<symbol>` keys (rule 1m) never get here: steps 3 and 7 handle them before `candidate_key_ms` (`Ctrl+\` passes through at rule 1).
     fn candidate_key_ms(&mut self, k: Key) -> Result<bool, EngineError> {
         let Some(c) = &mut self.cands else { return Ok(false) };
         let (len, sel, first) = (c.list.len(), c.sel, c.first);
@@ -5888,6 +5905,20 @@ impl Engine {
 
     fn is_zhuyin_or_tone(&self, ch: char) -> bool {
         self.layout.symbol_of(ch).is_some() || self.layout.tone_of(ch).is_some()
+    }
+
+    /// Key scheme 1 rule 2m: all 21 Shift+<symbol> keys and 6 plain non-Zhuyin/non-tone symbol keys produce half-width ASCII.
+    fn ms_punct_of(&self, ch: char, m: u32, is_char: bool) -> Option<char> {
+        if !is_char {
+            return None;
+        }
+        if m == MOD_SHIFT {
+            HALF_PUNCT_SHIFT.iter().find(|e| e.keycap == ch).map(|e| e.ascii)
+        } else if m == 0 && !self.is_zhuyin_or_tone(ch) {
+            HALF_PUNCT_PLAIN.iter().find(|e| e.keycap == ch).map(|e| e.ascii)
+        } else {
+            None
+        }
     }
 
     /// Partial half-width punctuation (`set_half_punct`): returns the half-width ASCII mark when the key's bit is set.
@@ -6291,6 +6322,13 @@ impl Engine {
                 return;
             }
             let typed = self.syls[touching][PUNCT_PREFIX.len()..].to_string();
+            if self.key_scheme == 1 {
+                // Key scheme 1 (Win11 Microsoft Bopomofo): no punctuation candidate table (`……`, `⋯⋯`, `——`, etc.)
+                // and no half-to-full expansion; list only the typed mark.
+                list.push((typed, 1));
+                self.cands = Some(Cands::new(list, self.cand_vertical, true, self.vertical_expand));
+                return;
+            }
             let from_half_punct = self.fixed.iter().any(|f| f.start == touching && f.end == touching + 1 && f.from_half_punct);
             let half_full = if from_half_punct {
                 typed.chars().next().and_then(|c| self.half_punct_full(c))

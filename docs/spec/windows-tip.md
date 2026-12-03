@@ -209,9 +209,9 @@ Linux `debug` job 在既有步驟之後加三步：
 - 字元鍵（`0`–`9`、`A`–`Z`、`VK_OEM_1`–`VK_OEM_7`、`VK_OEM_PLUS`、`VK_OEM_MINUS`、`VK_OEM_COMMA`、`VK_OEM_PERIOD`）送 kind 1，`ch` 是美式鍵盤上該鍵**不按 Shift** 的字元（`a`、`1`、`,`、`;`、`` ` ``、`\` …）。標準注音排列依實體鍵位，與目前的鍵盤配置無關，所以用固定的表，不呼叫 `ToUnicode`。
 - 修飾鍵：Shift → bit0、Ctrl → bit1，Caps Lock 為開時帶 bit4（`GetKeyState` 的 toggle 位元；核心第 1 條直通）。帶 Alt 或 Win 的鍵（含 AltGr＝Ctrl+Alt）不送核心，`pfEaten = FALSE`。
 - **`OnTestKeyDown` 不推進引擎**，只回答「可能會吃」，函式是 `may_eat(&cfg, composing, sel_open, key)`：當此文件處於工作列切換之暫時英數模式且組字區空時一律直通（不送常駐程序），唯一例外為 `CjkSpacing` 開啟、非密碼管理器／非排除程式、前字在記憶體記為 `Han` 且鍵為不帶其他修飾的 `A–Z`/`a–z`/`0–9`（含 `Shift+A–Z`，不含 `Shift+數字`），由 TIP 直接插入空白加半形字元；暫時英數模式且組字開著、為標準注音不省韻時，Shift＋可視 ASCII 字元會在 `OnKeyDown` 轉成無修飾 `KIND_CHAR` 送核心。這個實例有開著的組字時，任何換得出來的鍵都回 TRUE；沒有組字時，剛好是核心在組字區空時會處理的鍵才回 TRUE，依 `ClientConfig` 的 `key_scheme`、`layout`、`punct_layout`、`half_punct_mask`、`english` 與 `abbreviation`：
-  - 無修飾鍵的字元鍵：標準排列（`layout != 1`）一律回 TRUE（注音、聲調、標點鍵，規則 2、14、22a）；**倚天排列（`layout == 1`）時 `5` 與 `6` 既非注音、非聲調、亦非 `PLAIN_PUNCT`，核心會直接直通（`handled = 0`），因此必須回 FALSE**，其餘 45 個字元鍵回 TRUE；
-  - `MOD_SHIFT`：先檢查 `half_punct_mask`（bits 0..=20，於規則 2m 之前生效，含 `Shift+,`/`Shift+.`/`Shift+-`/`Shift+2..8` 等）；若未命中且 `english_shadow` 為真（`english && layout == 0 && !abbreviation`），納入 `Shift+A..Z`；否則依 `SHIFT_PUNCT`（`key_scheme == 1` 時排除 `Shift+,` 與 `Shift+.`），且 `punct_layout == 1`（小麥）額外納入 `Shift+2..8`；
-  - `MOD_CONTROL`：Ctrl+\（核心第 1 條的例外，修飾位元恰為 Ctrl），`key_scheme == 1` 時另含 Ctrl+, 與 Ctrl+.（規則 1m）；
+  - 無修飾鍵的字元鍵：`key_scheme == 0`（Mac）下標準排列（`layout != 1`）一律回 TRUE，倚天排列（`layout == 1`）下 `5` 與 `6` 既非注音、非聲調、亦非 `PLAIN_PUNCT` 而回 FALSE（其餘 45 鍵回 TRUE）；`key_scheme == 1`（微軟注音）下單按符號鍵 `[`、`]`、`\`、`'`、`=`、`` ` `` 在非注音／非聲調鍵時照規則 2m 直通而回 FALSE（倚天排列的 `'`＝ㄘ、`=`＝ㄦ 維持回 TRUE，倚天 `5`/`6` 仍回 FALSE）；
+  - `MOD_SHIFT`：若 `english_shadow` 為真（`english && layout == 0 && !abbreviation`），納入 `Shift+A..Z`；`key_scheme == 1`（微軟注音）下其餘所有 `Shift+` 符號鍵皆依規則 2m 直通給 App 出半形 ASCII，一律回 FALSE（不讀取 `half_punct_mask` 與 `punct_layout`）；`key_scheme == 0`（Mac）下則先檢查 `half_punct_mask`（bits 0..=20），未命中時依 `SHIFT_PUNCT`，且 `punct_layout == 1`（小麥）額外納入 `Shift+2..8`；
+  - `MOD_CONTROL`：`key_scheme == 0` 下僅含 `Ctrl+\`（核心第 1 條例外）；`key_scheme == 1` 下含實測有效的 6 鍵 `Ctrl+,`、`Ctrl+.`、`Ctrl+;`、`Ctrl+'`、`Ctrl+[`、`Ctrl+]`（規則 1m），`Ctrl+\` 與其餘 14 個 `Ctrl+<key>` 皆回 FALSE；
   - 其他回 FALSE，鍵直接交給 App，包括核心會直通的空白鍵、無 `english_shadow` 時的 Shift＋英文字母與 Caps Lock 開著時的鍵（規則 1、22）。理由見 §5.4：IMM32 宿主裡 `OnTestKeyDown` 回 TRUE 而 `OnKeyDown` 放行的鍵會消失（特別是倚天 S0 的 `5`/`6` 不會在「執行」對話框被吞成 `VK_PROCESSKEY`）。**候選窗開著或已進入預測列（`sel_open == true`）時**照「有組字」算（`composing || sel_open`）：換得出來的鍵都回 TRUE，其中核心要吃的鍵（數字 1–9、↑↓←→、Tab、空白、Enter、Esc、Backspace、直排一般候選窗的 Page Up／Page Down）一個都不漏；Page Up、Page Down 在 `page_keys_open == false`（含未開窗、被動與已進入預測列）時不換成按鍵，所以回 FALSE。
 - **`ClientConfig` 只來自這條連線的 `Welcome` 與 `T_CONFIG`**（§5.3），DLL 不讀登錄：`client::config()` 回這個執行緒目前連線快取的 `ClientConfig`，沒有連線時是 `None`（連線因閒置關閉後可由 `last_config()` 保留經過版本不符降級處理後的最後已知設定）。收到 `Out` 或 `Polled` 時若 `config_gen` 不同，或在 `OnSetThreadFocus`／`OnSetFocus`（非組字）時，DLL 送 `T_GET_CONFIG` 刷新快取的 `ClientConfig`（§5.4）。組字區空而還不知道 `ClientConfig` 時：任何有效組合下都回 FALSE 的鍵（`may_eat_either`）不連線、直接回 FALSE；其他鍵（含 `Shift+A..Z`）先 `client::ready()`（連上，§5.4），再用連線的 `ClientConfig` 判斷（含倚天連上後拒絕 `5`/`6`）。組字中與窗開著時照上面，換得出來的鍵都回 TRUE。
 - 驗證：`keys::tests`（各平台都跑，含 `eten_punct_layout_and_half_punct_rules`、`entered_and_passive_prediction_rows_do_not_claim_page_keys` 與 `ascii_mode_composing_translates_shifted_printable_ascii_and_preserves_modifiers`）；常駐程序 crate 的 `window_keys_match_the_core`（雙按鍵習慣 × 雙鍵盤排列）與 `may_eat_matches_the_core_in_both_schemes` 對真的核心逐組合核對 `(scheme ∈ {0, 1}) × (layout ∈ {0, 1}) × (punct_layout ∈ {0, 1}) × (half_punct_mask ∈ {0, 0x006099FF, 0x07FFFFFF})` 以及 `(scheme ∈ {0, 1}) × (layout ∈ {0, 1}) × (english ∈ {false, true}) × (abbreviation ∈ {false, true})`，乘上每個虛擬鍵與 Shift、Ctrl、Caps Lock 的每種組合（Alt、Win 不送）。組字區空：雙向，0 漏吃、0 誤吃，並明確斷言倚天 S0 的 `5`/`6` 回 FALSE；有未完成音節、組字中與窗開著：核對「核心處理的鍵 `may_eat` 都回 TRUE」。
@@ -512,8 +512,9 @@ Windows 版的按鍵預設照這張表（核心的按鍵習慣 1，`docs/spec/ke
 | S2 Shift+Enter | 照原樣送出組字，不換行 | 送出組字，再把換行交給 App |
 | S2 ↑ | 換游標前那個字：第一次換成單字清單的第 3 項、第二次換成第 2 項，第三次開窗（目前的字排第一） | 忽略 |
 | S2 Shift＋字母 | 字母接進組字 | 送出組字，再把按鍵交給 App（中英混打關著時） |
-| S0／S2 Shift+, 、Shift+. | 送出或接進半形「<」「>」 | 全形標點「，」「。」插進組字區 |
-| Ctrl+, 、Ctrl+. | 組字放全形「，」「。」 | 不處理，直接交給 App |
+| S0／S2 單按符號鍵（`[` `]` `\` `'` `=` `` ` ``）與所有 `Shift+<symbol>` | 全部輸出對應半形 ASCII（S0 直通進文件、S1 丟掉 ㄋ 送出、S2 插入半形單位、S3 吃掉留窗）；倚天 `'` `=` 維持注音 | 全形標點（依 Mac 規則 2、`PunctLayout` 與 `HalfPunctMask`；`Shift+2..8` 與 `Shift+-` 在未開對應設定時直通／送出） |
+| `Ctrl+<key>`（21 鍵實測） | 僅 6 鍵放全形標點：`Ctrl+,` `，`、`Ctrl+.` `。`、`Ctrl+;` `；`、`Ctrl+'` `、`、`Ctrl+[` `【`、`Ctrl+]` `】`；`Ctrl+\` 與其餘 14 鍵無輸出（直通） | 僅 `Ctrl+\` 放「、」，`Ctrl+,` `Ctrl+.` 等其餘 `Ctrl+<key>` 不處理、直接交給 App |
+| 標點候選表（對標點按 `↓`） | 不展開標點候補表（按 `Ctrl+.` `↓` 僅列 `["。"]`，無 `……`／`⋯⋯`／`——`） | 展開 `WINDOWS_PUNCT_TABLE`／`DEFAULT_PUNCT` 替代（`。` 下有 `……`／`⋯⋯`，`、`／`～` 下有 `——`） |
 | S3 Backspace | 不動作 | 關候選窗 |
 | S3 ↑ | 跳到最後一頁的最後一項（循環） | 上一個；直排在第一個時不動 |
 | S3 Tab、→ | 候選窗展開成三欄 | Tab：關窗、送出組字、把 Tab 交給 App；→：下一個 |
@@ -537,9 +538,9 @@ Windows 版的按鍵預設照這張表（核心的按鍵習慣 1，`docs/spec/ke
 | 單按 Shift | 切中英（各視窗各自記） | 刻意不做（Windows 本身以 Shift 鍵切換輸入法語言，與單按 Shift 切換衝突；中英模式可由工作列圖示左鍵切換並於游標旁顯示「英」／「注」提示，或交由 Windows 自己的 `Ctrl+Space`／`Win+Space`） |
 | Ctrl+Space | 切中英（各視窗各自記） | 不做（交由 Windows／App 處理） |
 | 一般候選窗底部列（▲▼／◀▶、圖示）、捲動點、展開成三欄、滑鼠點選與滾輪翻頁 | 有 | 已實作（§3.15：支援直排 1×9／3×9 與橫排 1×9／5×9 展開、底部列 ▲▼／◀▶ 翻頁鈕與滾輪 `T_PAGE`、展開鈕、設定齒輪鈕、右側捲動點與 `T_PICK` 滑鼠點選；僅細部圖示與像素間距依本機 Direct2D 繪製） |
-| 組字中或窗開著時的標點鍵（`[`、`]`、`\`、`'`、`=`、`` ` ``、Shift+/、Shift+1、Ctrl+\ 等，規則 2） | 沒有量 | 照規則 2：關窗（若有）、丟掉未完成音節，插入全形標點；與微軟注音是否相同沒有量 |
+| 單按與 `Shift+`／`Ctrl+` 標點鍵（規則 1m／2m）與標點候選表 | 依 Win11 25H2 實測對齊（21 鍵 `Ctrl+<key>` 與 81 列標點矩陣） | **已對齊**（習慣 1：6 鍵 `Ctrl+<symbol>` 全形、`Ctrl+\` 直通、單按與 `Shift+<symbol>` 半形 ASCII、S3 吃掉留窗、無 `……`／`⋯⋯`／`——` 標點表；`KeyScheme = 0` 可切回 Mac 標點） |
 
-Windows 版標點候選註記（`docs/spec/keys-and-composition.md` §8.3）：Windows 沒有 macOS 的系統標點表，常駐程序於載入與詞包熱重建時主動呼叫 `shanjie_engine_set_punctuation` 安裝內建公開標點表（§3.4，保留 `DEFAULT_PUNCT` 10 列並以 MIT 來源的 `data/lexicon/mcbpmf-data.txt` 補上 `……`、`⋯⋯`、`——`）。按 `Ctrl+.`（習慣 1）或 `Shift+.`（習慣 0）打「。」再按 `↓` 可選 `……` 與 `⋯⋯`；按 `\` 或 `Ctrl+\` 打「、」，以及按 Shift+`` ` ``（`Shift+~`）打「～」，再按 `↓` 皆可選 `——`。
+Windows 版標點候選註記（`docs/spec/keys-and-composition.md` §8.3）：Windows 沒有 macOS 的系統標點表，常駐程序於載入與詞包熱重建時主動呼叫 `shanjie_engine_set_punctuation` 安裝內建公開標點表（§3.4，保留 `DEFAULT_PUNCT` 10 列並以 MIT 來源的 `data/lexicon/mcbpmf-data.txt` 補上 `……`、`⋯⋯`、`——`）。該表與 `PunctLayout`／`HalfPunctMask` 皆在切換至 **Mac 按鍵習慣（`KeyScheme = 0`）** 時生效：按 `Shift+.` 打「。」再按 `↓` 可選 `……` 與 `⋯⋯`；按 `\` 或 `Ctrl+\` 打「、」，以及按 Shift+`` ` ``（`Shift+~`）打「～」，再按 `↓` 皆可選 `——`。在 Windows 預設的 **微軟注音習慣（`KeyScheme = 1`）** 下，對齊 Win11 微軟注音實測，不展開標點候選表（`Ctrl+.` + `↓` 僅列 `["。"]`，不會選到 `……` 或 `⋯⋯`）。
 
 ## 5. 常駐程序（`windows/host`）
 

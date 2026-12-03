@@ -1027,7 +1027,7 @@ fn punct_key(c: char, shift: bool) -> Key {
 fn punct_layout_1_cells_are_the_lexicon_rows() {
     let expected: Vec<char> = PUNCT_LAYOUT_1_KEYS.iter().map(|&(_, _, us)| mcbpmf_punct(us)).collect();
     assert!(expected.iter().collect::<String>() == "、；＼＠＃＄％︿＆＊", "the lexicon rows are the table of docs/spec/keys-and-composition.md §8.1");
-    for (&(c, shift, _), &p) in PUNCT_LAYOUT_1_KEYS.iter().zip(&expected) {
+    for (&(c, shift, us), &p) in PUNCT_LAYOUT_1_KEYS.iter().zip(&expected) {
         let mut e = layout1(Layout::Standard);
         let o = k(&mut e, punct_key(c, shift));
         assert!(o.handled && o.commit.is_empty() && o.preedit == p.to_string(), "{c} {shift}: {}", o.preedit);
@@ -1038,7 +1038,8 @@ fn punct_layout_1_cells_are_the_lexicon_rows() {
             typ(&mut e, NIHAO);
             typ(&mut e, "c"); // pending ㄏ is dropped
             let o = k(&mut e, punct_key(c, shift));
-            assert!(o.handled && o.commit.is_empty() && o.preedit == format!("你好{p}") && o.candidates.is_empty(), "scheme {scheme} {c} {shift}: {}", o.preedit);
+            let mark = if scheme == 0 { p } else { us };
+            assert!(o.handled && o.commit.is_empty() && o.preedit == format!("你好{mark}") && o.candidates.is_empty(), "scheme {scheme} {c} {shift}: {}", o.preedit);
         }
     }
 }

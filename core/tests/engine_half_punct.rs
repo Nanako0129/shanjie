@@ -168,7 +168,7 @@ fn mask_zero_matches_baseline_across_punct_layouts_and_guards_ascii_and_rule2m()
 }
 
 #[test]
-fn all_mask_inserts_all_27_keys_respects_eten_and_overrides_rule2m() {
+fn all_mask_inserts_all_27_keys_respects_eten_and_yields_to_rule2m() {
     // Standard: all 21 Shift+ keys and 6 plain keys insert half-width without premature commit.
     for s in &SPECS {
         let mut e = eng(Layout::Standard);
@@ -202,34 +202,24 @@ fn all_mask_inserts_all_27_keys_respects_eten_and_overrides_rule2m() {
         }
     }
 
-    // `key_scheme == 1`: checked bits 18/19 insert `<`/`>` via Rule 2 even on empty composition and with `from_half_punct == true`.
-    for (ch, ascii, full, sec) in [(',', '<', "，", "＜"), ('.', '>', "。", "＞")] {
-        let mut e = eng(Layout::Standard);
-        e.set_key_scheme(1).unwrap();
-        e.set_half_punct(HALF_PUNCT_ALL_MASK).unwrap();
-        let o = k(&mut e, shift(ch));
-        assert!(o.handled && o.commit.is_empty() && o.preedit == ascii.to_string());
-        let d = kk(&mut e, KeyKind::Down);
-        assert!(d.candidates.starts_with(&[ascii.to_string(), full.to_string(), sec.to_string()]), "cands: {:?}", d.candidates);
-    }
-
-    // `key_scheme == 1`: unchecked bits 18/19 preserve Rule 2m even when other bits are set.
-    let without_angles = HALF_PUNCT_ALL_MASK & !((1u32 << 18) | (1u32 << 19));
-    for ch in [',', '.'] {
-        let mut e = eng(Layout::Standard);
-        e.set_key_scheme(1).unwrap();
-        e.set_half_punct(without_angles).unwrap();
-        let empty = k(&mut e, shift(ch));
-        assert!(!empty.handled && empty.commit.is_empty() && empty.preedit.is_empty(), "empty composition passes through");
-        typ(&mut e, "s");
-        let pend = k(&mut e, shift(ch));
-        assert!(pend.handled && pend.preedit.is_empty());
-        assert_eq!(pend.commit, if ch == ',' { "<" } else { ">" });
-        typ(&mut e, "su3");
-        let after = k(&mut e, shift(ch));
-        assert!(after.handled && after.commit.is_empty());
-        let d = kk(&mut e, KeyKind::Down);
-        assert_eq!(d.candidates, vec![if ch == ',' { "<" } else { ">" }]);
+    // `key_scheme == 1`: Rule 2m handles all 27 symbol keys as half-width ASCII directly regardless of `half_punct_mask`
+    // (S0 passes through, S1 commits half-width ASCII, S2 inserts half-width ASCII with no full-width Down expansion).
+    for mask in [0u32, HALF_PUNCT_DEFAULT_MASK, HALF_PUNCT_ALL_MASK] {
+        for s in &SPECS {
+            let mut e = eng(Layout::Standard);
+            e.set_key_scheme(1).unwrap();
+            e.set_half_punct(mask).unwrap();
+            let empty = k(&mut e, spec_key(s));
+            assert!(!empty.handled && empty.commit.is_empty() && empty.preedit.is_empty(), "scheme 1 mask {mask:#x} bit {} S0 passes through", s.bit);
+            typ(&mut e, "s");
+            let pend = k(&mut e, spec_key(s));
+            assert!(pend.handled && pend.preedit.is_empty() && pend.commit == s.ascii.to_string(), "scheme 1 mask {mask:#x} bit {} S1 commits", s.bit);
+            typ(&mut e, "su3");
+            let after = k(&mut e, spec_key(s));
+            assert!(after.handled && after.commit.is_empty() && after.preedit.ends_with(s.ascii), "scheme 1 mask {mask:#x} bit {} S2 inserts", s.bit);
+            let d = kk(&mut e, KeyKind::Down);
+            assert_eq!(d.candidates, vec![s.ascii.to_string()], "scheme 1 mask {mask:#x} bit {} has no full-width expansion", s.bit);
+        }
     }
 }
 

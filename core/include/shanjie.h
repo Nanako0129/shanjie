@@ -203,21 +203,24 @@ int32_t shanjie_engine_set_candidate_vertical(ShanjieEngine *engine, uint32_t en
 // key-scheme (docs/spec/keys-and-composition.md §4.1, the `m` rows): set_key_scheme 0 or 1 (2 otherwise, state unchanged), default 0, like
 //   set_candidate_vertical in its codes and its snapshot (handled 1, commit ""); 1 when engine or out is NULL. 0 is the key rules
 //   as they are (the macOS shell never calls this). 1 adds the Microsoft Zhuyin habits the Windows text service uses: Enter and Shift+Enter
-//   do nothing on an unfinished syllable; Shift+letter, Shift+, and Shift+. type a half-width unit in a composition (the upper-case letter, `<` `>`,
-//   dropping an unfinished syllable), and so do Space and the tone keys when the composition has no unfinished syllable (a space, the tone
-//   mark; with one they complete it, rule 10); Tab does nothing; Ctrl+, and Ctrl+. type the full-width marks (Ctrl+, Ctrl+. are otherwise passed
-//   on, rule 1); Shift+Enter sends the composition and is handled (no line break); Up in a composition swaps the character before the cursor
+//   do nothing on an unfinished syllable; Shift+letter types a half-width upper-case letter in a composition (dropping an unfinished syllable);
+//   all 21 Shift+<symbol> keys and the 6 plain non-Zhuyin/non-tone symbol keys (`[ ] \ ' = `` ` ``; ETen keeps `'` and `=` as Zhuyin) follow rule 2m
+//   and produce half-width ASCII (bypassing `set_punct_layout`, `set_half_punct`, and Mac rule 2: passed on in S0, committed in S1 alone, inserted
+//   into the composition in S2, eaten with window kept open in S3); Space and the tone keys in S2 type a space or tone mark unit (with an unfinished
+//   syllable they complete it, rule 10); Tab does nothing; rule 1m maps the 6 measured `Ctrl+<symbol>` keys (`Ctrl+,` `，`, `Ctrl+.` `。`, `Ctrl+;` `；`,
+//   `Ctrl+'` `、`, `Ctrl+[` `【`, `Ctrl+]` `】`) to full-width marks in the composition, while `Ctrl+\` and all other `Ctrl+<key>` pass through (rule 1);
+//   Shift+Enter sends the composition and is handled (no line break); Up in a composition swaps the character before the cursor
 //   (rule 16u: the third item of [the character shown, then the syllable's single characters in lexicon order], then the second, each a pick of that
 //   one character as the candidate window would make it; the third press opens the window), and Down (and that third Up) opens the window with the
 //   item the composition shows over its span first and selected (rule 15d). Where such a key would otherwise be passed on after dropping
-//   an unfinished syllable (Shift+letter, Shift+, Shift+. with nothing but the unfinished syllable), the core puts the character in
-//   `commit` and returns handled 1 instead. A vertical candidate window that opens under 1 moves by whole pages
+//   an unfinished syllable (Shift+letter, or any rule 2m symbol with nothing but the unfinished syllable), the core puts the character in
+//   `commit` and returns handled 1 instead. Under scheme 1, opening candidates on a punctuation unit lists only the typed mark itself (no punctuation
+//   candidate table such as `……`, `⋯⋯`, `——` and no half-to-full expansion). A vertical candidate window that opens under 1 moves by whole pages
 //   (candidate_first is always a multiple of 9): Up/Down wrap around the whole list, Space and Page Down turn to the next page (selecting its first
 //   row; after the last page, the first), Page Up the previous (before the first page, the last), End goes to the last row, Shift+Enter closes the window
-//   and keeps the composition, and Backspace, Tab, Left, Right, Home, Delete, Zhuyin keys, Shift+letter and Shift+, Shift+. are
-//   eaten with the window left open (the punctuation keys of rule 2, such as [ ] \ ' = ` and Shift+/ Shift+1, still close the window and insert the
-//   full-width mark, in both schemes; the keys punctuation layout 1 adds, set_punct_layout, are rule 2 keys in both schemes too). The scheme in force for a key is read once when the key arrives: the one the open window opened with, else the
-//   current setting. So a window that is already open keeps its scheme for every key, also for the keys it closes under and lets go on (Ctrl+, Shift+,
+//   and keeps the composition, and Backspace, Tab, Left, Right, Home, Delete, Zhuyin keys, Shift+letter and all rule 2m symbol keys are
+//   eaten with the window left open. The scheme in force for a key is read once when the key arrives: the one the open window opened with, else the
+//   current setting. So a window that is already open keeps its scheme for every key, also for the keys it closes under and lets go on (Ctrl+, Ctrl+.
 //   Shift+letter, Tab, Space ...); a setting changed with a window open reaches the next key after the window closed. Call it after every engine
 //   creation, like set_candidate_vertical.
 int32_t shanjie_engine_set_key_scheme(ShanjieEngine *engine, uint32_t scheme, ShanjieOutput **out); // 0 or 1; returns a snapshot
@@ -238,8 +241,7 @@ int32_t shanjie_engine_page(ShanjieEngine *engine, int32_t delta, ShanjieOutput 
 //   U+FF05 U+FE3F U+FF06 U+FF0A (0: no punctuation, rules 21 and 22). The added keys are rule 2 keys like the others (the unfinished syllable
 //   goes, a window closes, the mark goes into the composition), an unshifted one only where it is no Zhuyin or tone key of the keyboard layout
 //   (ETen's ' stays a Zhuyin key). Rules 1 and 1o, the ASCII state, an open English or digit run and the punctuation candidates are untouched.
-//   The next key reads the value. Call it after every engine creation, like set_candidate_vertical (the macOS shell does; the Windows text
-//   service never calls it).
+//   The next key reads the value. Applies under key_scheme 0 (Mac); under key_scheme 1 (MS), rule 2m outputs half-width ASCII for all symbols. Call it after every engine creation, like set_candidate_vertical (the macOS shell does).
 int32_t shanjie_engine_set_punct_layout(ShanjieEngine *engine, uint32_t layout, ShanjieOutput **out); // 0 or 1; returns a snapshot
 #define SHANJIE_HALF_PUNCT_DEFAULT_MASK 0x006099FFu // default 14 keys when enabled (bits 0..8, 11, 12, 15, 21, 22)
 #define SHANJIE_HALF_PUNCT_ALL_MASK     0x07FFFFFFu // all 27 non-Zhuyin symbol keys (bits 0..26)
@@ -250,8 +252,8 @@ int32_t shanjie_engine_set_punct_layout(ShanjieEngine *engine, uint32_t layout, 
 //   bits 21..26 (unshifted keycap, only where not a Zhuyin or tone key of the layout): 21 `, 22 = (ETen stays ㄦ), 23 [, 24 ], 25 \, 26 ' (ETen stays ㄘ)
 //   Return codes and snapshot as shanjie_engine_set_punct_layout: 0 on success (handled 1, commit "", display unchanged;
 //   the next key reads it), 1 when engine or out is NULL, 2 when any bit outside SHANJIE_HALF_PUNCT_ALL_MASK is set
-//   (state unchanged, *out NULL), 4 internal error. Rules 1 and 1o and the ASCII state are untouched; Down on a unit
-//   inserted by this mask offers its half-width and full-width alternatives.
+//   (state unchanged, *out NULL), 4 internal error. Applies under key_scheme 0 (Mac); under key_scheme 1 (MS), rule 2m handles all 27 symbol keys as half-width ASCII directly. Rules 1 and 1o and the ASCII state are untouched; Down on a unit
+//   inserted by this mask under key_scheme 0 offers its half-width and full-width alternatives.
 int32_t shanjie_engine_set_half_punct(ShanjieEngine *engine, uint32_t mask, ShanjieOutput **out); // 27-bit mask; returns a snapshot
 // V3 (docs/spec/prediction.md §6): set_abbreviation 0 or 1 (2 otherwise, state unchanged), default 0, like
 //   set_prediction in its codes and its snapshot (handled 1, commit "" unless turning it on ends an English run, below); 1 when engine or out is NULL. With 1 (and the

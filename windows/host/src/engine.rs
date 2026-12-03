@@ -2429,16 +2429,16 @@ mod tests {
         let applied = unsafe {
             apply_windows_punctuation_raw(e)
                 && snap(|o| core_ffi::shanjie_engine_set_candidate_vertical(e, 1, o))
-                && snap(|o| core_ffi::shanjie_engine_set_key_scheme(e, 1, o))
+                && snap(|o| core_ffi::shanjie_engine_set_key_scheme(e, 0, o))
         };
-        check(applied, "shanjie_engine_set_punctuation and scheme 1 setup succeed");
+        check(applied, "shanjie_engine_set_punctuation and scheme 0 setup succeed");
 
-        // Scheme 1: `C+.` produces `。`, opening both `……` and `⋯⋯`; picking `……` commits exact `……`.
-        let period_cands = open_candidates(e, "C+.");
-        check(period_cands == ["。", "．", "〉", "》", "﹀", "︾", "\u{2026}\u{2026}", "\u{22EF}\u{22EF}"], "scheme 1 period candidates");
-        check(pick_and_commit(e, "C+.", "\u{2026}\u{2026}") == "\u{2026}\u{2026}", "scheme 1 picking …… commits exact ……");
+        // Scheme 0 (Mac): `S+.` produces `。` with `……` and `⋯⋯`; picking `……` commits exact `……`.
+        let period_cands = open_candidates(e, "S+.");
+        check(period_cands == ["。", "．", "〉", "》", "﹀", "︾", "\u{2026}\u{2026}", "\u{22EF}\u{22EF}"], "scheme 0 period candidates");
+        check(pick_and_commit(e, "S+.", "\u{2026}\u{2026}") == "\u{2026}\u{2026}", "scheme 0 picking …… commits exact ……");
 
-        // `\` and `C+\` produce `、`, `S+`` produces `～`; all offer `——` and commit exact `——`.
+        // Scheme 0: `\` and `C+\` produce `、`, `S+`` produces `～`; all offer `——` and commit exact `——`.
         for (seq, head) in [("\\", "、"), ("C+\\", "、"), ("S+`", "～")] {
             let cands = open_candidates(e, seq);
             check(cands.first().map(String::as_str) == Some(head), "head matches typed mark");
@@ -2446,9 +2446,9 @@ mod tests {
             check(pick_and_commit(e, seq, "\u{2014}\u{2014}") == "\u{2014}\u{2014}", "picking —— commits exact ——");
         }
 
-        // All existing DEFAULT_PUNCT marks keep their original alternatives intact.
+        // Scheme 0: all existing DEFAULT_PUNCT marks keep their original alternatives intact.
         for (seq, want) in [
-            ("C+,", &["，", "〈", "《", "︿", "︽"][..]),
+            ("S+,", &["，", "〈", "《", "︿", "︽"][..]),
             ("S+;", &["：", "；"][..]),
             ("[", &["「", "『", "《", "〔", "｛", "〈", "【", "〖"][..]),
             ("]", &["」", "』", "》", "〕", "｝", "〉", "】", "〗"][..]),
@@ -2462,11 +2462,32 @@ mod tests {
             let _ = send_key(e, kind(ESC));
         }
 
-        // Scheme 0: `S+.` also produces `。` with `……` and `⋯⋯`, and `S+,` keeps `，`.
+        // Scheme 1 (Windows MS default): no punctuation candidate table (`Rule 1m` Ctrl+<symbol> lists only typed mark;
+        // `Ctrl+\` passes through; `Rule 2m` symbols pass through in S0 and list only half-width ASCII in S2).
         // SAFETY: exclusive access to `e`.
-        check(unsafe { snap(|o| core_ffi::shanjie_engine_set_key_scheme(e, 0, o)) }, "switch to scheme 0");
-        check(pick_and_commit(e, "S+.", "\u{2026}\u{2026}") == "\u{2026}\u{2026}", "scheme 0 picking …… commits exact ……");
-        let comma0 = open_candidates(e, "S+,");
-        check(comma0 == ["，", "〈", "《", "︿", "︽"], "scheme 0 comma preserves DEFAULT_PUNCT alternatives");
+        check(unsafe { snap(|o| core_ffi::shanjie_engine_set_key_scheme(e, 1, o)) }, "switch to scheme 1");
+        for (seq, want) in [("C+,", "，"), ("C+.", "。"), ("C+;", "；"), ("C+'", "、"), ("C+[", "【"), ("C+]", "】")] {
+            let cands = open_candidates(e, seq);
+            check(cands == [want], "scheme 1 punct Down lists only typed mark");
+            let seven = send_key(e, chr('7'));
+            check(seven.handled && seven.candidate_selected == 0 && seven.preedit == want, "scheme 1 digit 7 does not pick ……");
+            let chosen = send_key(e, kind(ENTER));
+            check(chosen.candidate_selected == -1 && chosen.preedit == want, "Enter closes window with typed mark");
+            let committed = send_key(e, kind(ENTER));
+            check(committed.preedit.is_empty() && committed.commit == want, "second Enter commits typed mark");
+        }
+        // SAFETY: live engine owned by this test.
+        check(unsafe { reset(e) }, "reset engine");
+        let cbs = send_key(e, parse_keys("C+\\")[0]);
+        check(!cbs.handled && cbs.commit.is_empty(), "scheme 1 Ctrl+\\ passes through");
+        for (seq, want) in [("\\", "\\"), ("S+`", "~")] {
+            // SAFETY: live engine owned by this test.
+            check(unsafe { reset(e) }, "reset engine");
+            let s0_out = send_key(e, parse_keys(seq)[0]);
+            check(!s0_out.handled && s0_out.commit.is_empty(), "scheme 1 symbol passes through in S0");
+            let cands = open_candidates(e, &format!("s u 3 {seq}"));
+            check(cands == [want], "scheme 1 half-width Down lists only typed ASCII");
+            let _ = send_key(e, kind(ESC));
+        }
     }
 }

@@ -1431,9 +1431,20 @@ fn layout_hot_swap_invariants_and_pending_setter_retention() {
     }
     let after_sp = c.keyk(ctx, kind(ENTER));
     check(after_sp.commit == w("你 "), "ETen layout + KeyScheme=1 retained across pending_eng swap");
+    // Under KeyScheme=1 (MS), Rule 2m bypasses HalfPunct/PunctLayout so S+1 (`!`) and S+' (`"`) pass through in S0.
+    let s1_ms = c.keyk(ctx, parse_keys("S+1")[0]);
+    check(!s1_ms.handled && s1_ms.commit.is_empty(), "KeyScheme=1 Rule 2m passes S+1 through in S0");
+    let sq_ms = c.keyk(ctx, parse_keys("S+'")[0]);
+    check(!sq_ms.handled && sq_ms.commit.is_empty(), "KeyScheme=1 Rule 2m passes S+' through in S0");
+    // Switch ONLY KeyScheme -> 0 (leaving PunctLayout=1 and HalfPunct=1 untouched) to prove both were retained across the swap.
+    let mut cfg_mac = cfg_mid.clone();
+    cfg_mac.key_scheme = 0;
+    let gen_mac = engine::apply_settings_in_place(&cfg_mac);
+    check(gen_mac > committed.config_gen && engine::client_config().key_scheme == 0, "in-place KeyScheme=0 update");
     c.keyk(ctx, parse_keys("S+1")[0]);
     c.keyk(ctx, parse_keys("S+'")[0]);
     check(c.keyk(ctx, kind(ENTER)).commit == w("!；"), "HalfPunct=1 + PunctLayout=1 retained across swap");
+    engine::apply_settings_in_place(&cfg_mid);
     for k in parse_keys("p 9 2 e y 3") {
         c.keyk(ctx, k);
     }
@@ -1633,19 +1644,16 @@ fn windows_punctuation_table_works_in_loaded_and_rebuilt_engines() {
         committed.commit
     };
 
-    let check_punct_on_direct = |core: &Direct, scheme: u32| {
-        let period_seq = if scheme == 1 { "C+." } else { "S+." };
-        let comma_seq = if scheme == 1 { "C+," } else { "S+," };
-
+    let check_punct_on_direct = |core: &Direct| {
         // `。` -> includes both `……` (U+2026 U+2026) and `⋯⋯` (U+22EF U+22EF); picking `……` commits exact `……`.
         core.reset();
-        for k in parse_keys(period_seq) {
+        for k in parse_keys("S+.") {
             let _ = core.key(k);
         }
         let open = core.key(kind(DOWN));
         check(open.selected == 0, "period down opens candidates");
         check(open.candidates.contains(&w("\u{2026}\u{2026}")) && open.candidates.contains(&w("\u{22EF}\u{22EF}")), "period candidates include …… and ⋯⋯");
-        check(pick_direct(core, period_seq, "\u{2026}\u{2026}") == w("\u{2026}\u{2026}"), "picking …… commits exact ……");
+        check(pick_direct(core, "S+.", "\u{2026}\u{2026}") == w("\u{2026}\u{2026}"), "picking …… commits exact ……");
 
         // `、` (`\` and `C+\`) and `～` (`S+``) -> include `——` (U+2014 U+2014) and commit exact `——`.
         for seq in ["\\", "C+\\", "S+`"] {
@@ -1660,7 +1668,7 @@ fn windows_punctuation_table_works_in_loaded_and_rebuilt_engines() {
 
         // All existing DEFAULT_PUNCT marks keep their original alternatives intact.
         for (seq, want) in [
-            (comma_seq, &["，", "〈", "《", "︿", "︽"][..]),
+            ("S+,", &["，", "〈", "《", "︿", "︽"][..]),
             ("S+;", &["：", "；"][..]),
             ("[", &["「", "『", "《", "〔", "｛", "〈", "【", "〖"][..]),
             ("]", &["」", "』", "》", "〕", "｝", "〉", "】", "〗"][..]),
@@ -1679,24 +1687,64 @@ fn windows_punctuation_table_works_in_loaded_and_rebuilt_engines() {
         }
     };
 
-    // 1. Direct engine in KeyScheme 1 (Windows default) and KeyScheme 0; also assert C ABI rc == 0 (idempotent re-apply).
+    // 1. Direct engine in KeyScheme 0 (Mac): WINDOWS_PUNCT_TABLE expands …… / ⋯⋯ / —— and DEFAULT_PUNCT alternatives.
+    //    Direct engine in KeyScheme 1 (MS default): no punctuation candidate table (`C+.` + `Down` lists only `。`;
+    //    `\` / `S+`` pass through in S0 and list only `\` / `~` in S2). Also assert C ABI rc == 0 (idempotent re-apply).
+    let s0 = Direct::with_scheme(0);
+    check_punct_on_direct(&s0);
+
     let s1 = Direct::with_scheme(1);
-    check_punct_on_direct(&s1, 1);
     // SAFETY: live engine handle on this thread; `apply_windows_punctuation_raw` checks rc == 0.
     check(unsafe { engine::apply_windows_punctuation_raw(s1.0) }, "shanjie_engine_set_punctuation returns 0 on idempotent re-apply");
+    let check_ms_no_punct_table = |core: &Direct| {
+        for (seq, want) in [("C+,", "，"), ("C+.", "。"), ("C+;", "；"), ("C+'", "、"), ("C+[", "【"), ("C+]", "】")] {
+            core.reset();
+            for k in parse_keys(seq) {
+                let _ = core.key(k);
+            }
+            let open = core.key(kind(DOWN));
+            check(open.selected == 0 && open.candidates == vec![w(want)], "scheme 1 punct Down lists only typed mark");
+            let seven = core.key(chr('7'));
+            check(seven.handled && seven.preedit == w(want) && seven.selected == 0, "scheme 1 C+. + Down + 7 keeps 。");
+            let chosen = core.key(kind(ENTER));
+            check(chosen.preedit == w(want) && chosen.selected == -1, "Enter closes without ……/⋯⋯");
+        }
+        // `C+\` passes through in S0; `\` and `S+`` pass through in S0 and list only half-width ASCII in S2.
+        core.reset();
+        let cbs = core.key(parse_keys("C+\\")[0]);
+        check(!cbs.handled && cbs.commit.is_empty(), "scheme 1 Ctrl+\\ passes through");
+        for (seq, want) in [("\\", "\\"), ("S+`", "~")] {
+            core.reset();
+            let s0_out = core.key(parse_keys(seq)[0]);
+            check(!s0_out.handled && s0_out.commit.is_empty(), "scheme 1 symbol passes through in S0");
+            core.reset();
+            for k in parse_keys("s u 3") {
+                let _ = core.key(k);
+            }
+            let s2_sym = core.key(parse_keys(seq)[0]);
+            check(s2_sym.handled && s2_sym.preedit.ends_with(&w(want)), "scheme 1 symbol inserts half-width in S2");
+            let open = core.key(kind(DOWN));
+            check(open.selected == 0 && open.candidates == vec![w(want)], "scheme 1 half-width Down lists only typed ASCII");
+        }
+    };
+    check_ms_no_punct_table(&s1);
 
-    let s0 = Direct::with_scheme(0);
-    check_punct_on_direct(&s0, 0);
-
-    // 2. Rebuilt engine via `rebuild_from_shared` also installs the Windows punctuation table.
+    // 2. Rebuilt engine via `rebuild_from_shared` also installs the Windows punctuation table (active in scheme 0, bypassed in scheme 1).
     // SAFETY: live engine exclusive to this thread.
     let shared = unsafe { engine::share(s1.0) }.need("shanjie_engine_share succeeds");
-    let mut cfg = Settings::default();
-    cfg.key_scheme = 1;
-    let rebuilt = engine::rebuild_from_shared(&shared, crate::testkit::repo_root(), &cfg).need("rebuild_from_shared succeeds");
-    let rebuilt = std::mem::ManuallyDrop::new(rebuilt);
-    let rebuilt_direct = Direct(rebuilt.as_ptr()); // `Direct::drop` frees the handle via `shanjie_engine_free`.
-    check_punct_on_direct(&rebuilt_direct, 1);
+    let mut cfg0 = Settings::default();
+    cfg0.key_scheme = 0;
+    let rebuilt0 = engine::rebuild_from_shared(&shared, crate::testkit::repo_root(), &cfg0).need("rebuild_from_shared scheme 0 succeeds");
+    let rebuilt0 = std::mem::ManuallyDrop::new(rebuilt0);
+    let rebuilt0_direct = Direct(rebuilt0.as_ptr()); // `Direct::drop` frees the handle via `shanjie_engine_free`.
+    check_punct_on_direct(&rebuilt0_direct);
+
+    let mut cfg1 = Settings::default();
+    cfg1.key_scheme = 1;
+    let rebuilt1 = engine::rebuild_from_shared(&shared, crate::testkit::repo_root(), &cfg1).need("rebuild_from_shared scheme 1 succeeds");
+    let rebuilt1 = std::mem::ManuallyDrop::new(rebuilt1);
+    let rebuilt1_direct = Direct(rebuilt1.as_ptr());
+    check_ms_no_punct_table(&rebuilt1_direct);
 }
 
 /// Real pipe server integration check for Windows punctuation candidates (`……`, `⋯⋯`, `——`).
