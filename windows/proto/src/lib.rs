@@ -185,9 +185,6 @@ pub struct ClientConfig {
     /// Effective 27-bit half-width punctuation mask (`0` when `HalfPunct == 0`; high 5 bits must be 0).
     pub half_punct_mask: u32,
     pub english: bool,
-    pub shift_toggle: bool,
-    /// 0 both / 1 right / 2 left.
-    pub shift_side: u8,
     pub cjk_spacing: bool,
     pub prediction: bool,
     pub browser_first_syllable: bool,
@@ -353,8 +350,6 @@ impl Enc {
         self.u8(c.punct_layout);
         self.u32(c.half_punct_mask);
         self.flag(c.english);
-        self.flag(c.shift_toggle);
-        self.u8(c.shift_side);
         self.flag(c.cjk_spacing);
         self.flag(c.prediction);
         self.flag(c.browser_first_syllable);
@@ -573,8 +568,6 @@ impl<'a> Dec<'a> {
         let punct_layout = self.u8().filter(|&v| v <= 1)?;
         let half_punct_mask = self.u32().filter(|&v| v <= settings::HALF_PUNCT_ALL_MASK)?;
         let english = self.flag()?;
-        let shift_toggle = self.flag()?;
-        let shift_side = self.u8().filter(|&v| v <= 2)?;
         let cjk_spacing = self.flag()?;
         let prediction = self.flag()?;
         let browser_first_syllable = self.flag()?;
@@ -596,8 +589,6 @@ impl<'a> Dec<'a> {
             punct_layout,
             half_punct_mask,
             english,
-            shift_toggle,
-            shift_side,
             cjk_spacing,
             prediction,
             browser_first_syllable,
@@ -891,8 +882,6 @@ mod tests {
             punct_layout: 1,
             half_punct_mask: settings::HALF_PUNCT_DEFAULT_MASK,
             english: true,
-            shift_toggle: true,
-            shift_side: 2,
             cjk_spacing: true,
             prediction: true,
             browser_first_syllable: true,
@@ -1134,12 +1123,11 @@ mod tests {
     fn client_config_rejects_every_out_of_range_field() {
         let base = cfg();
         assert!(decode_server(&encode_server(1, &ServerMsg::Config(base)).unwrap()).is_some());
-        let bad: [fn(&mut ClientConfig); 13] = [
+        let bad: [fn(&mut ClientConfig); 12] = [
             |c| c.key_scheme = 2,
             |c| c.layout = 2,
             |c| c.punct_layout = 2,
             |c| c.half_punct_mask = 0x0800_0000,
-            |c| c.shift_side = 3,
             |c| c.profile_mode = 3,
             |c| c.rerank_levels_mask = 8,
             |c| c.learning_status_flags = 4,
@@ -1158,7 +1146,7 @@ mod tests {
             assert!(decode_server(&fw).is_none(), "bad Welcome ClientConfig {i}");
         }
         // Invalid bool bytes in ClientConfig (english, demote_sensitive, rerank).
-        for offset in [15usize, 27, 28] {
+        for offset in [15usize, 25, 26] {
             let mut f = encode_server(1, &ServerMsg::Config(base)).unwrap();
             f[HEADER_LEN + offset] = 2;
             assert!(decode_server(&f).is_none(), "invalid bool at body offset {offset} in ClientConfig");

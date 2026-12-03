@@ -11,26 +11,26 @@ use std::collections::VecDeque;
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Instant;
 
-pub const SHIFT_CAP: usize = 200;
+pub const ASCII_CAP: usize = 200;
 pub const OTHER_CAP: usize = 800;
 const BASENAME_MAX: usize = 128;
 
 struct DiagState {
     enabled: bool,
     clear_gen: u64,
-    shift: VecDeque<String>,
+    ascii: VecDeque<String>,
     other: VecDeque<String>,
 }
 
 impl DiagState {
     const fn new() -> Self {
-        Self { enabled: true, clear_gen: 0, shift: VecDeque::new(), other: VecDeque::new() }
+        Self { enabled: true, clear_gen: 0, ascii: VecDeque::new(), other: VecDeque::new() }
     }
 
     fn set_enabled(&mut self, on: bool) {
         if self.enabled != on {
             self.enabled = on;
-            self.shift.clear();
+            self.ascii.clear();
             self.other.clear();
             self.clear_gen = self.clear_gen.wrapping_add(1);
         }
@@ -46,18 +46,18 @@ impl DiagState {
         self.other.push_back(line);
     }
 
-    fn push_shift(&mut self, line: String) {
+    fn push_ascii(&mut self, line: String) {
         if !self.enabled {
             return;
         }
-        if self.shift.len() >= SHIFT_CAP {
-            self.shift.pop_front();
+        if self.ascii.len() >= ASCII_CAP {
+            self.ascii.pop_front();
         }
-        self.shift.push_back(line);
+        self.ascii.push_back(line);
     }
 
     fn export(&self) -> (u64, bool, Vec<u16>) {
-        if !self.enabled || (self.shift.is_empty() && self.other.is_empty()) {
+        if !self.enabled || (self.ascii.is_empty() && self.other.is_empty()) {
             return (self.clear_gen, true, Vec::new());
         }
         let mut out = String::with_capacity(1024);
@@ -66,7 +66,7 @@ impl DiagState {
             out.push_str(line);
             out.push('\n');
         }
-        for line in &self.shift {
+        for line in &self.ascii {
             out.push_str(line);
             out.push('\n');
         }
@@ -103,7 +103,7 @@ fn uptime_ms() -> u64 {
 pub fn init(enabled: bool) {
     let mut g = lock();
     g.enabled = enabled;
-    g.shift.clear();
+    g.ascii.clear();
     g.other.clear();
 }
 
@@ -176,11 +176,11 @@ pub fn record_settings_reload(config_gen: u64, key_scheme: u8, rerank: bool, w1_
     lock().push_other(format!("t={ms} event=settings_reload gen={config_gen} scheme={key_scheme} rerank={} packs={w1_packs} rebuild_ok={}", u8::from(rerank), u8::from(rebuild_ok)));
 }
 
-/// Records a host-observed `T_SET_ASCII` toggle event (W3; never records `interrupted` or typed text).
-pub fn record_shift(tag: &str) {
+/// Records a host-observed `T_SET_ASCII` toggle event (never records `interrupted` or typed text).
+pub fn record_ascii(tag: &str) {
     let clean = sanitize_basename(tag);
     let ms = uptime_ms();
-    lock().push_shift(format!("t={ms} event=shift tag={clean}"));
+    lock().push_ascii(format!("t={ms} event=ascii tag={clean}"));
 }
 
 /// Exports the current diagnostic snapshot (`(clear_gen, empty, text_utf16)`).
@@ -210,7 +210,7 @@ mod tests {
         let mut s = DiagState::new();
         assert_eq!(s.clear_gen, 0);
         s.push_other("t=1 event=app_switch app=notepad.exe".into());
-        s.push_shift("t=2 event=shift tag=tap".into());
+        s.push_ascii("t=2 event=ascii tag=ascii_on".into());
         let (g0, empty0, text0) = s.export();
         assert_eq!(g0, 0);
         assert!(!empty0);
@@ -224,7 +224,7 @@ mod tests {
         // true -> false clears and increments clear_gen.
         s.set_enabled(false);
         assert_eq!(s.clear_gen, 1);
-        assert!(s.other.is_empty() && s.shift.is_empty());
+        assert!(s.other.is_empty() && s.ascii.is_empty());
         let (g1, empty1, text1) = s.export();
         assert_eq!(g1, 1);
         assert!(empty1 && text1.is_empty());
@@ -246,13 +246,13 @@ mod tests {
         for i in 0..(OTHER_CAP + 50) {
             s.push_other(format!("other-{i}"));
         }
-        for i in 0..(SHIFT_CAP + 50) {
-            s.push_shift(format!("shift-{i}"));
+        for i in 0..(ASCII_CAP + 50) {
+            s.push_ascii(format!("ascii-{i}"));
         }
         assert_eq!(s.other.len(), OTHER_CAP);
-        assert_eq!(s.shift.len(), SHIFT_CAP);
+        assert_eq!(s.ascii.len(), ASCII_CAP);
         assert_eq!(s.other.front().unwrap(), "other-50");
-        assert_eq!(s.shift.front().unwrap(), "shift-50");
+        assert_eq!(s.ascii.front().unwrap(), "ascii-50");
         let (_, empty, text) = s.export();
         assert!(!empty && text.len() <= proto::DIAG_MAX_UTF16 && proto::diag_text_ok(&text));
     }

@@ -211,8 +211,6 @@ const DEFAULT_CLIENT_CONFIG: ClientConfig = ClientConfig {
     punct_layout: 0,
     half_punct_mask: 0,
     english: true,
-    shift_toggle: false,
-    shift_side: 0,
     cjk_spacing: false,
     prediction: true,
     browser_first_syllable: false,
@@ -817,7 +815,7 @@ unsafe fn apply_changed_setters_raw(e: *mut ShanjieEngine, old: &Settings, new: 
 /// Starts `rerank_thread` / `pred_thread` lazily via `Once` when `Rerank` / `Prediction` flips `0 -> 1`.
 /// Updates BOTH `g.eng` and `g.pending_eng` (if queued) so a pending swap never reverts settings,
 /// and refreshes per-boot hashed `AppProfiles` immediately for live open connections
-/// (while leaving per-document ASCII mode untouched, decoupled from `ShiftToggle`; WIN-W12 §1.1).
+/// (while leaving per-document ASCII mode untouched; WIN-W12 §1.1).
 /// Invariant (b): `ClientConfig.layout` strictly preserves `g.live_layout` (never changes while `pending_eng` is parked).
 /// Increments `config_gen` only when `ClientConfig` (at `g.live_layout`) or active engine setters changed.
 pub fn apply_settings_in_place(new: &Settings) -> u64 {
@@ -1981,8 +1979,7 @@ pub fn set_ascii_with_auth(me: Owner, on: bool, auth: LearnAuth) -> Answer {
         let _ = core_ffi::shanjie_engine_set_learning_read(e, u32::from(auth.read));
         let _ = core_ffi::shanjie_engine_set_learning(e, u32::from(allow_write));
     }
-    // WIN-W12 §1.1: `set_ascii` is decoupled from `shift_toggle` (`ShiftToggle` only gates keyboard lone-Shift tap),
-    // so taskbar left-click `OnClick` toggles Chinese/English freely even with default `ShiftToggle = 0`.
+    // Taskbar left-click `OnClick` toggles Chinese/English freely via `T_SET_ASCII` (WIN-W12 §1.1).
     let effective_on = on;
     let ascii_on = g.client_config.layout == 0 && !g.client_config.abbreviation;
     let mut o: *mut ShanjieOutput = ptr::null_mut();

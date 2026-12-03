@@ -1661,7 +1661,6 @@ fn w3_set_ascii_isolation_and_lifecycle() {
     let mut st_on = shanjie_win_proto::settings::Settings::default();
     st_on.key_scheme = 0;
     st_on.rerank = true;
-    st_on.shift_toggle = true;
     engine::apply_settings_in_place(&st_on);
 
     let (a, b) = (owner(303), owner(304));
@@ -1731,26 +1730,25 @@ fn w3_set_ascii_isolation_and_lifecycle() {
     probe::set_test_layout_abbr(0, false);
     engine::release(a);
 
-    // 7. WIN-W12 §1.1: `set_ascii` is decoupled from `ShiftToggle`: `ShiftToggle = 0` still allows
-    //    entering and maintaining ASCII mode (for taskbar left-click `OnClick`) and does NOT reset `self.ascii` on reload.
+    // 7. WIN-W12 §1.1: `set_ascii` allows entering and maintaining ASCII mode for taskbar left-click `OnClick`
+    //    and unrelated settings reload does NOT reset `self.ascii`.
     let mut s_off = Settings::default();
     s_off.key_scheme = 0;
-    s_off.shift_toggle = false;
     engine::apply_settings_in_place(&s_off);
     let _ = type_keys(a, "s u 3");
     let a_on_st0 = match engine::set_ascii(a, true) {
         Answer::Out(o) => o,
-        _ => fail("expected Out for owner set_ascii(true) with shift_toggle=false"),
+        _ => fail("expected Out for owner set_ascii(true)"),
     };
-    check(!a_on_st0.core_error && a_on_st0.handled, "set_ascii(true) works with shift_toggle=false");
+    check(!a_on_st0.core_error && a_on_st0.handled, "set_ascii(true) works with default settings");
     let o_en = key(a, Key { kind: 1, ch: u32::from('x'), modifiers: 0 });
-    check(o_en.preedit == w("你x") && o_en.english_run_utf16_len == 1, "ASCII mode persists with shift_toggle=false");
-    // Unrelated in-place reload with shift_toggle=false does not drop ASCII mode.
+    check(o_en.preedit == w("你x") && o_en.english_run_utf16_len == 1, "ASCII mode persists");
+    // Unrelated in-place reload does not drop ASCII mode.
     let mut s_off2 = s_off.clone();
     s_off2.demote_sensitive = false;
     engine::apply_settings_in_place(&s_off2);
     let o_en2 = key(a, Key { kind: 1, ch: u32::from('y'), modifiers: 0 });
-    check(o_en2.preedit == w("你xy") && o_en2.english_run_utf16_len == 2, "reload with shift_toggle=false preserves taskbar ASCII mode");
+    check(o_en2.preedit == w("你xy") && o_en2.english_run_utf16_len == 2, "unrelated reload preserves taskbar ASCII mode");
     engine::release(a);
 
     restore_test_baseline();
@@ -1768,7 +1766,6 @@ fn w3_set_ascii_composition_end_promotes_pending_eng_and_bumps_config_gen() {
     cfg0.key_scheme = 0;
     cfg0.layout = 0;
     cfg0.rerank = true;
-    cfg0.shift_toggle = true;
     engine::apply_settings_in_place(&cfg0);
 
     let src = Direct::with(0, true);
@@ -1835,7 +1832,6 @@ fn w3_set_ascii_with_auth_enforces_learning_gate_and_clears_left_context() {
     cfg.key_scheme = 0;
     cfg.rerank = false;
     cfg.prediction = false;
-    cfg.shift_toggle = true;
     let e = engine::load_with_settings(repo_root(), &cfg).need("load engine");
     // SAFETY: `e` is unexposed.
     let cdir = unsafe { engine::open_learning_raw(e, &dir) }.need("open learning dir");

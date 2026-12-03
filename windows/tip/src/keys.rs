@@ -175,8 +175,6 @@ const fn max_eat_cfg(key_scheme: u8) -> ClientConfig {
         punct_layout: 1,
         half_punct_mask: HALF_PUNCT_ALL_MASK,
         english: true,
-        shift_toggle: false,
-        shift_side: 0,
         cjk_spacing: false,
         prediction: false,
         browser_first_syllable: false,

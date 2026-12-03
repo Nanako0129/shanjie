@@ -81,7 +81,6 @@ pub(crate) fn sanitize_mismatched_config(mut cfg: ClientConfig) -> ClientConfig 
     cfg.candidate_vertical = true;
     cfg.prediction = false;
     cfg.english = false;
-    cfg.shift_toggle = false;
     cfg.browser_first_syllable = false;
     cfg.abbreviation = false;
     cfg.cjk_spacing = false;
@@ -840,7 +839,7 @@ pub fn config() -> Option<ClientConfig> {
 }
 
 /// The live connection's `ClientConfig` if connected, else the most recent sanitized `ClientConfig` observed on this thread
-/// (preserves `cjk_spacing` / `shift_toggle` across 60 s idle pipe closes without waking the host).
+/// (preserves `cjk_spacing` across 60 s idle pipe closes without waking the host).
 #[cfg(windows)]
 pub fn last_config() -> Option<ClientConfig> {
     config().or_else(|| LAST_CONFIG.try_with(|c| c.try_borrow().ok().and_then(|g| *g)).ok().flatten())
@@ -1452,7 +1451,6 @@ mod tests {
             candidate_vertical: false,
             prediction: true,
             english: true,
-            shift_toggle: true,
             browser_first_syllable: true,
             abbreviation: true,
             cjk_spacing: true,
@@ -1461,7 +1459,7 @@ mod tests {
         server.write_all(&proto::encode_server(3, &ServerMsg::Config(raw_cfg_v2)).unwrap(), soon()).expect("config written");
         assert!(super::get_config_on(&mut l));
         assert!(l.config.candidate_vertical && !l.config.prediction && !l.config.english);
-        assert!(!l.config.shift_toggle && !l.config.browser_first_syllable && !l.config.abbreviation && !l.config.cjk_spacing);
+        assert!(!l.config.browser_first_syllable && !l.config.abbreviation && !l.config.cjk_spacing);
         assert!(l.config.key_scheme == 0 && l.config.layout == 1 && l.config.config_gen == 8);
 
         // PollResult::Snapshot with passive prediction row sanitizes and remains snapshot_ok.
@@ -1764,7 +1762,6 @@ mod guard_tests {
             candidate_vertical: false,
             prediction: true,
             english: true,
-            shift_toggle: true,
             browser_first_syllable: true,
             abbreviation: true,
             cjk_spacing: true,
@@ -1777,7 +1774,6 @@ mod guard_tests {
         assert!(sanitized.candidate_vertical);
         assert!(!sanitized.prediction);
         assert!(!sanitized.english);
-        assert!(!sanitized.shift_toggle);
         assert!(!sanitized.browser_first_syllable);
         assert!(!sanitized.abbreviation);
         assert!(!sanitized.cjk_spacing);
