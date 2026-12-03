@@ -645,6 +645,15 @@ pub extern "C" fn sj_settings_get_diag_preview_json() -> *mut c_char {
     })
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn recheck_diag_gen(clear_gen: u64, empty: bool) -> Option<u64> {
+    if empty {
+        None
+    } else {
+        Some(clear_gen)
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn sj_settings_copy_diag_checked(hwnd: isize, preview_clear_gen: u64, text_utf8: *const c_char) -> i32 {
     guard::run(-1, || {
@@ -663,7 +672,9 @@ pub extern "C" fn sj_settings_copy_diag_checked(hwnd: isize, preview_clear_gen: 
             };
             let owner = if hwnd != 0 { Some(HWND(hwnd as *mut c_void)) } else { None };
             let utf16: Vec<u16> = text.encode_utf16().collect();
-            match diag_ui::copy_diag_checked(owner, &utf16, preview_clear_gen, || crate::pipe::get_diag(&me).map(|d| d.clear_gen)) {
+            match diag_ui::copy_diag_checked(owner, &utf16, preview_clear_gen, || {
+                crate::pipe::get_diag(&me).and_then(|d| recheck_diag_gen(d.clear_gen, d.empty))
+            }) {
                 CopyOutcome::Copied => 1,
                 CopyOutcome::Aborted => 0,
                 CopyOutcome::Failed => -1,
@@ -882,5 +893,13 @@ mod tests {
 
         // Both out pointers NULL is also safe.
         assert_eq!(sj_settings_upsert_app_profile(ptr::null(), 0, ptr::null_mut(), ptr::null_mut()), 0);
+    }
+
+    #[test]
+    fn recheck_diag_gen_rejects_empty_snapshot_even_when_gen_matches() {
+        assert_eq!(recheck_diag_gen(0, true), None);
+        assert_eq!(recheck_diag_gen(7, true), None);
+        assert_eq!(recheck_diag_gen(0, false), Some(0));
+        assert_eq!(recheck_diag_gen(7, false), Some(7));
     }
 }

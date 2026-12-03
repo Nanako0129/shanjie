@@ -12,15 +12,9 @@
 - `windows/host`：常駐程序 `shanjie-host.exe`，每個使用者的每個登入工作階段一支，只有它載入模型、監視 HKCU 設定熱重載並保存記憶體內診斷緩衝（§5）。
 - `windows/proto`：DLL、設定程式與常駐程序之間的線上格式（`PROTO = 6`）、HKCU 設定綱要與驗證（`settings.rs`），以及兩種身分（開發版、正式版）的名稱表 `ids.rs`，純 Rust、不分平台（§5.3、§6.1）。
 - `windows/tip`：TSF 文字服務 DLL，常駐程序的薄客戶端，不相依核心，自己用 Direct2D 與 DirectWrite 畫候選窗（§3.15）與工作列模式圖示（`langbar.rs`，§3.14），並透過 `ITfFnConfigure::Show` 啟動同資料夾的設定程式（§3.5）。`crate-type = ["cdylib", "rlib"]`（rlib 給單元測試），除了純函式模組與輔助函式（`appinfo`、`candlayout`、`cjk_spacing`、`keys`、`langbar` 純規則與選單規格、`leftctx`、`poll`、`privacy_gate`、`timing` 行格式與事件碼、`tip` 設定啟動旗標、`cand` 數字標籤／可見列夾限與密碼範圍判斷、`client` 版本不符降級與選單權杖判定輔助，各平台都編、都測）之外都在 `cfg(windows)` 裡，在 macOS 與 Linux 上其餘是空的，不影響既有的建置與測試。
-<<<<<<< HEAD
-- `windows/settings`：獨立原生 Win32（ComCtl v6）設定程式 `shanjie-settings.exe`，分六頁（一般、選字、外觀、選字記憶、診斷、關於），以防 symlink 方式讀寫 HKCU，並經 named pipe 向常駐程序取診斷文字與清除記憶（§7），另支援封閉 CLI 參數 `--check-update`、`--clear-learning`、`--open-update`（§3.14）。
-- `windows/installer`、`windows/installer-ca`、`windows/setup-ui`、`windows/maintain`、`windows/setup`、`scripts/windows`：Windows 安裝程式（MSI、自訂動作 DLL、自製原生 Win32 安裝程式 `bopomola-<版本>-x64-setup.exe` 與維護程式 `shanjie-maintain.exe`）與建置、核對腳本（§6、§8）。
-- CI 的 `windows` 與 `windows-tests` job，以及 `windows` 與 Linux `debug` job 的 rowstats 比對（`rowstats` job，§2.9）；`windows-msi` job 建並核對 MSI 與 `bopomola-<版本>-x64-setup.exe`（§6.9、§8）。
-=======
 - `windows/settings`、`windows/settings-ui`：獨立 C++/WinRT + Windows App SDK（WinUI 3 模組化自包含）設定程式 `shanjie-settings.exe`，靜態連結 Rust 後端函式庫 `shanjie_settings.lib`（`staticlib` + `rlib`），分六頁（一般、選字、外觀、選字記憶、診斷、關於），以防 symlink 方式讀寫 HKCU，並經 named pipe 向常駐程序取診斷文字與清除記憶（§7），另支援封閉 CLI 參數 `--check-update`、`--clear-learning`、`--open-update`（§3.14）。
 - `windows/installer`、`windows/installer-ca`、`windows/setup-ui`、`windows/maintain`、`windows/setup`、`scripts/windows`：Windows 安裝程式（MSI、自訂動作 DLL、自製原生 Win32 安裝程式 `bopomola-<版本>-x64-setup.exe` 與維護程式 `shanjie-maintain.exe`）與建置、核對腳本（§6、§8）。
 - CI 的 `windows` 與 `windows-tests` job，以及 `windows` 與 Linux `debug` job 的 rowstats 比對（`rowstats` job，§2.9）；`windows-msi` job 建並核對 MSI 與 `bopomola-<版本>-x64-setup.exe`（§6.9、§8）。
->>>>>>> b823fba2 (feat(win-settings): replace Win32 GDI settings app with modular self-contained C++/WinRT WinUI 3 UI)
 - 微軟注音量測（§4）：只是參考資料，程式不讀它。
 
 ### 1.2 現況
@@ -31,13 +25,8 @@
 - 語意校正預設開（標準強度，依 §5.5 第 5 點於組字起點取用最多 64 純量值前文並套用 `ProfileMode`／`AppProfiles` 聊天或書面情境）：按鍵先顯示 n-gram 的字，重排在常駐程序的背景執行緒算，DLL 用計時器來問、算完就換上（§5.2、§5.4）。選字在對應前文與情境下和 Mac 開語意校正相同；開關與強度可在設定程式調整並熱套用。
 - 即時預測預設開（§3.4、§3.15、§5.2）：按鍵與背景重排後在常駐程序的背景預測執行緒計算預測列，經 `Out` 與 `Poll` 送到 DLL 顯示（被動列首格帶 `⇥`，`Tab`／`→` 進入可 1–9 選，亦支援滑鼠點選，並支援橫排／直排預測列、100 ms 慣性保留、`BrowserFirstSyllable` 瀏覽器首音節隱藏與密碼／PIN 欄抑制）；開關可在設定程式熱套用。
 - 組字中按空白鍵或 ↓ 開出候選窗，支援直排 1×9、直排 3×9 展開（習慣 1 預設啟用 `set_vertical_expand(1)`，Tab／→ 展開）、橫排 1×9 與橫排 5×9 展開（依 HKCU `CandidateVertical` 熱切換），含底部列（▲▼／◀▶ 翻頁鈕送 `T_PAGE`、展開鈕、與 `ITfFnConfigure::Show` 共用同一權杖白名單與 2 秒節流之設定齒輪鈕）、右側捲動點、滑鼠點選（`T_PICK`）與滾輪翻頁（`T_PAGE`），並實作 `ITfCandidateListUIElement`（UILess 模式）與組字目前詞段／英文 run 反白底色標示（§3.10、§3.15）。
-<<<<<<< HEAD
-- 有設定程式（`shanjie-settings.exe`，6 頁原生 Win32 ComCtl v6，§7），由 MSI 於每機開始功能表建立唯一一份捷徑（`%ProgramData%\Microsoft\Windows\Start Menu\Programs\善解輸入法設定.lnk`，§6.2），並實作 `ITfFnConfigure::Show` 供標準 TSF COM 呼叫端或候選窗設定齒輪鈕啟動（Windows 11 現代「設定」`SettingsHandlers_Language.dll` 實測寫死微軟內建輸入法 CLSID、不查詢第三方 `IID_ITfFnConfigure`，見 §3.5 與 §7）；常駐程序監視 HKCU 熱重載，其中 `KeyScheme`（預設 1 微軟注音，0 改回 Mac 版規則）、`Layout`（0 標準／1 倚天，預設 0）、`PunctLayout`（0 蘋果／1 小麥，預設 0）、`HalfPunct`＋`HalfPunctMask`（27 位元半形標點自訂）、`FuzzyFlags`（6 位元模糊輸入）、`Tone3Sandhi`（變調與口語讀音）、`Abbreviation`（可省略韻母）、`English`＋`EnglishReversalGuard`＋`EnglishKeyOrder`＋`EnglishOverwrite`（中英混打與子選項，預設開）、`CjkSpacing`（中英自動空白，預設關）、`Prediction`、`CandidateVertical`、`DemoteSensitive`、`Rerank`、`RerankLevel`、`ProfileMode`（0 自動／1 聊天／2 書面，預設 0）、`AppProfiles`（各 App 覆寫表，上限 256 筆）、`Packs`（遮罩 `0x1F`，預設 `29`＝ACG｜IT｜迷因｜美妝，經典台詞預設關）與 `BrowserFirstSyllable` 等客戶端設定均於冷啟動與熱重載即時生效。
-- 有安裝程式：一份每台機器安裝的 MSI，裝正式版身分（含 `shanjie-settings.exe`、`shanjie-maintain.exe` 與唯一一份每機開始功能表捷徑），搭配內嵌已簽章 MSI 的自製原生 Win32 安裝程式 `bopomola-<版本>-x64-setup.exe` 與維護程式 `shanjie-maintain.exe`，和開發版身分可以並存（§6、§8）。真的 MSI 在測試 VM 驗收過大部分的路（§6 寫「真的 MSI」「測試 VM」的那些）；標「推論」與「待驗收」的還沒在真的 MSI 上量過。
-=======
 - 有設定程式（`shanjie-settings.exe`，6 頁 C++/WinRT WinUI 3 介面＋Rust 靜態連結後端，§7），由 MSI 於每機開始功能表建立唯一一份捷徑（`%ProgramData%\Microsoft\Windows\Start Menu\Programs\善解輸入法設定.lnk`，§6.2），並實作 `ITfFnConfigure::Show` 供標準 TSF COM 呼叫端或候選窗設定齒輪鈕啟動（Windows 11 現代「設定」`SettingsHandlers_Language.dll` 實測寫死微軟內建輸入法 CLSID、不查詢第三方 `IID_ITfFnConfigure`，見 §3.5 與 §7）；常駐程序監視 HKCU 熱重載，其中 `KeyScheme`（預設 1 微軟注音，0 改回 Mac 版規則）、`Layout`（0 標準／1 倚天，預設 0）、`PunctLayout`（0 蘋果／1 小麥，預設 0）、`HalfPunct`＋`HalfPunctMask`（27 位元半形標點自訂）、`FuzzyFlags`（6 位元模糊輸入）、`Tone3Sandhi`（變調與口語讀音）、`Abbreviation`（可省略韻母）、`English`＋`EnglishReversalGuard`＋`EnglishKeyOrder`＋`EnglishOverwrite`（中英混打與子選項，預設開）、`CjkSpacing`（中英自動空白，預設關）、`Prediction`、`CandidateVertical`、`DemoteSensitive`、`Rerank`、`RerankLevel`、`ProfileMode`（0 自動／1 聊天／2 書面，預設 0）、`AppProfiles`（各 App 覆寫表，上限 256 筆）、`Packs`（遮罩 `0x1F`，預設 `29`＝ACG｜IT｜迷因｜美妝，經典台詞預設關）與 `BrowserFirstSyllable` 等客戶端設定均於冷啟動與熱重載即時生效。
 - 有安裝程式：一份每台機器安裝的 MSI，裝正式版身分（含 `shanjie-settings.exe`、`shanjie-maintain.exe` 與唯一一份每機開始功能表捷徑），搭配內嵌已簽章 MSI 的自製原生 Win32 安裝程式 `bopomola-<版本>-x64-setup.exe` 與維護程式 `shanjie-maintain.exe`，和開發版身分可以並存（§6、§8）。真的 MSI 在測試 VM 驗收過大部分的路（§6 寫「真的 MSI」「測試 VM」的那些）；標「推論」與「待驗收」的還沒在真的 MSI 上量過。
->>>>>>> b823fba2 (feat(win-settings): replace Win32 GDI settings app with modular self-contained C++/WinRT WinUI 3 UI)
 - 有選字記憶（學習檔，§2.5、§3.5、§5、§6.7–§6.8、§7）：常駐程序以跨工作階段獨占鎖 `host.lock` 保護 `%LOCALAPPDATA%\<IDS.timing_dir>\learning` 並在熱切換後自動續接、依權杖權威分級讀寫並白名單過濾修飾鍵（`T_PICK`／`T_PAGE` 亦依組字當下的 `ctx_allow_learning` 嚴格防呆）；TSF DLL 每鍵以 `ITfContext::GetAppProperty(&GUID_PROP_INPUTSCOPE)` 取樣 10 個敏感 `InputScope` 碼（5 個密碼／PIN、5 個帳號／私密），加上唯讀 Win32 Edit/RichEdit `ES_PASSWORD` 樣式檢查與 10 個密碼管理器名單；設定程式「選字記憶」頁提供線上與加鎖離線清除；MSI 解除安裝提供「保留設定」與「保留選字記憶」雙勾及零提權 `DeleteMemory` 自訂動作。
 - 有工作列輸入指示器模式圖示與原生右鍵選單（`windows/tip/src/langbar.rs`、`PROTO = 6`、`T_MENU_ACTION = 0x0C`，§3.14）：以 `GUID_LBI_INPUTMODE` 在工作列顯示「解」／「英」圓角方框圖示（隨 `SystemUsesLightTheme` 與 `WM_SETTINGCHANGE` 切換淺／深對比），左鍵 `OnClick(TF_LBI_CLK_LEFT)` 依目前文件切換中英（涵蓋 Win32／MSIX／提升權限／AppContainer），右鍵由 `OnClick(TF_LBI_CLK_RIGHT)`（工作列 `InputIndicator`）與 `InitMenu`／`OnMenuSelect`（傳統浮動語言列）共用 `build_menu_spec`／`dispatch_menu_cmd` 展開 14 項原生選單；所有 HKCU 寫入、視窗啟動與更新頁開啟一律委由常駐程序與 `shanjie-settings.exe` 執行，DLL 零 HKCU 寫入與零 `ShellExecuteW`（Win11 25H2 工作列圖示、深淺主題與左鍵已於 VM 驗收，右鍵原生選單待 VM 驗收）。
 - 沒有簽章（§3.14；自動更新與簽章發版流程另見 §7 與 `.github/workflows/release.yml`）。
@@ -1058,9 +1047,9 @@ C++/WinRT + Windows App SDK（WinUI 3 模組化自包含）視窗子系統執行
   - 透過 `RegOpenCurrentUser` + 逐層 `REG_OPTION_OPEN_LINK` 開啟／建立機碼，每次開啟與建立後檢查 `SymbolicLinkValue` 型別不得為 `REG_LINK`（含 TOCTOU 複檢）；偵測到連結立刻中止讀寫並退回安全狀態。
 - **與常駐程序通訊**（`pipe.rs`）：
   - 連 named pipe 一律帶 `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`，連線後執行與 DLL 相同的完整 `server_ok` 驗證（pipe 擁有者 SID、工作階段、伺服器程序權杖為同使用者非沙箱非受限 Medium、映像路徑為同資料夾 `shanjie-host.exe`）。
-- **診斷預覽與剪貼簿隱私**（`diag_ui.rs`）：
-  - 預覽視窗採用自訂繪製的唯讀、不可選取畫布（`ShanjieDiagCanvas`），避免其他程式透過標準 Edit 控制項訊息擷取文字。
-  - 按下複製時重新向常駐程序查詢一次 `T_GET_DIAG` 並比對 `clear_gen`（若使用者剛切換 `DiagLog` 清空紀錄則中止複製）；寫入剪貼簿時同時附加三種 Windows 剪貼簿隱私排除格式（`ExcludeClipboardContentFromMonitorProcessing`、`CanIncludeInClipboardHistory`、`CanUploadToCloudClipboard`，值皆為 `DWORD 0`），任一格式設定失敗立即清空剪貼簿並回報失敗。
+- **診斷預覽與剪貼簿隱私**（`windows/settings-ui/src/main_window.cpp`、`windows/settings/src/ffi.rs`、`windows/settings/src/diag_ui.rs`）：
+  - 預覽視窗採用 WinUI 3 `ContentDialog` 內嵌不可選取之唯讀文字區塊（`IsTextSelectionEnabled(false)`），避免其他程式透過標準編輯控制項訊息擷取文字。
+  - 按下複製時經 `sj_settings_copy_diag_checked` → `diag_ui::copy_diag_checked` 重新向常駐程序查詢一次 `T_GET_DIAG`，若快照為空（`empty == true`）或 `clear_gen` 不符（使用者剛切換 `DiagLog` 清空紀錄或常駐程序已重啟）一律中止複製；寫入剪貼簿時同時附加三種 Windows 剪貼簿隱私排除格式（`ExcludeClipboardContentFromMonitorProcessing`、`CanIncludeInClipboardHistory`、`CanUploadToCloudClipboard`，值皆為 `DWORD 0`），任一格式設定失敗立即清空剪貼簿並回報失敗。
 
 ## 8. 自製原生 Win32 安裝程式與維護程式（`windows/setup-ui`、`windows/maintain`、`windows/setup`）
 

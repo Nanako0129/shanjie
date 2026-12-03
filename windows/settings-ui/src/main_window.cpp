@@ -1415,7 +1415,9 @@ mux::UIElement MainWindow::BuildPage1Candidates() {
         rightStack.Children().Append(acgBinding.toggle);
         muxc::TextBlock acgSubTb;
         root.Children().Append(MakeSettingCard(L"動漫與遊戲詞", acgSub, rightStack, &acgSubTb));
-        muxa::AutomationProperties::SetAutomationId(acgSubTb, L"319");
+        if (m_state.acg_date && !m_state.acg_date->empty()) {
+            muxa::AutomationProperties::SetAutomationId(acgSubTb, L"319");
+        }
     }
     root.Children().Append(MakeBoolToggleCard(L"經典台詞", L"收錄常見影劇、動漫與網路名言句型", 315, s.pack_quotes, "PackQuotes"));
     root.Children().Append(MakeBoolToggleCard(L"資訊與 AI 詞", L"收錄程式開發、雲端與人工智慧專有名詞", 316, s.pack_it, "PackIt"));
@@ -1950,7 +1952,12 @@ void MainWindow::StartUpdateCheck() {
             }
             self->m_checkingUpdate = false;
             if (result) {
-                self->m_state.update = *result;
+                self->m_state.update.status = result->status;
+                self->m_state.update.has_available_version = result->has_available_version;
+                self->m_state.update.avail_major = result->avail_major;
+                self->m_state.update.avail_minor = result->avail_minor;
+                self->m_state.update.avail_patch = result->avail_patch;
+                self->m_state.update.status_text = result->status_text;
             } else {
                 self->m_state.update.status = "error";
                 self->m_state.update.has_available_version = false;

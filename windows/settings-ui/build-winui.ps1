@@ -64,6 +64,11 @@ $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer
 if (-not (Test-Path -LiteralPath $vswhere -PathType Leaf)) {
     throw "vswhere.exe not found at '$vswhere'"
 }
+$vsInstPath = (& $vswhere -latest -products '*' -requires Microsoft.Component.MSBuild -property installationPath | Select-Object -First 1)
+if ($LASTEXITCODE -ne 0 -or -not $vsInstPath) {
+    throw "vswhere.exe failed to locate Visual Studio installationPath (exit=$LASTEXITCODE)"
+}
+$vsInstPath = $vsInstPath.Trim()
 $msbuildCandidates = @(& $vswhere -latest -products '*' -requires Microsoft.Component.MSBuild -find 'MSBuild\**\Bin\MSBuild.exe')
 if ($LASTEXITCODE -ne 0) { throw "vswhere.exe exited with $LASTEXITCODE" }
 $msbuild = $msbuildCandidates | Where-Object { $_ -match '\\amd64\\MSBuild\.exe$' } | Select-Object -First 1
@@ -73,6 +78,24 @@ if (-not $msbuild) {
 if (-not $msbuild -or -not (Test-Path -LiteralPath $msbuild -PathType Leaf)) {
     throw 'MSBuild.exe not found via vswhere.exe'
 }
+
+$vcTargetsRoot = Join-Path $vsInstPath 'MSBuild\Microsoft\VC'
+$toolsetDirs = @(Get-ChildItem -LiteralPath $vcTargetsRoot -Directory -ErrorAction SilentlyContinue |
+    Where-Object { $_.Name -match '^v\d+$' } |
+    Sort-Object { [int]($_.Name.Substring(1)) } -Descending |
+    ForEach-Object {
+        $ptDir = Join-Path $_.FullName "Platforms\$Platform\PlatformToolsets"
+        if (Test-Path -LiteralPath $ptDir -PathType Container) {
+            Get-ChildItem -LiteralPath $ptDir -Directory | Where-Object {
+                $_.Name -match '^v14\d+$' -and
+                (Test-Path -LiteralPath (Join-Path $_.FullName 'Toolset.targets') -PathType Leaf)
+            }
+        }
+    } | Sort-Object { [int]($_.Name.Substring(1)) } -Descending)
+if ($toolsetDirs.Count -eq 0) {
+    throw "No MSVC v14x PlatformToolset found for platform '$Platform' under '$vcTargetsRoot'"
+}
+$platformToolset = $toolsetDirs[0].Name
 
 $nugetPackages = if ($env:NUGET_PACKAGES) { $env:NUGET_PACKAGES } else { Join-Path $env:USERPROFILE '.nuget\packages' }
 $nugetPackages = [IO.Path]::GetFullPath($nugetPackages)
@@ -217,6 +240,7 @@ $msbuildArgs = @(
     '/t:Build',
     "/p:Configuration=$Configuration",
     "/p:Platform=$Platform",
+    "/p:PlatformToolset=$platformToolset",
     '/p:ResolveNuGetPackages=false',
     "/p:ShanjieNuGetPackages=$nugetPackages",
     "/p:ShanjieRustLibDir=$rustLibFull",
@@ -230,7 +254,7 @@ $msbuildArgs = @(
     "/p:ShanjieUpdateTest=$(if ($UpdateTest) { '1' } else { '0' })",
     "/p:OutDir=$outBuildDir"
 )
-Write-Host "Building $vcxproj ($Configuration|$Platform, v$Version, ReleaseIds=$($ReleaseIds.IsPresent)) ..."
+Write-Host "Building $vcxproj ($Configuration|$Platform, toolset=$platformToolset, v$Version, ReleaseIds=$($ReleaseIds.IsPresent)) ..."
 & $msbuild @msbuildArgs
 if ($LASTEXITCODE -ne 0) { throw "MSBuild exited with $LASTEXITCODE" }
 
