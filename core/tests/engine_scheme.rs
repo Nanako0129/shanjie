@@ -133,15 +133,18 @@ fn the_keys_of_an_open_window_follow_the_scheme_it_opened_with() {
         e.set_key_scheme(then).unwrap();
         (e, w)
     };
-    for key in [sh(','), sh('.'), sh('a'), kn(KeyKind::Tab), with_mod(KeyKind::Tab, MOD_SHIFT), kn(KeyKind::Backspace)] {
+    for key in [sh(','), sh('.'), sh('/'), sh('1'), Key::ch('[', 0), sh('a'), kn(KeyKind::Tab), with_mod(KeyKind::Tab, MOD_SHIFT), kn(KeyKind::Backspace)] {
         let (mut e, w) = fresh(1, 0);
         assert!(k(&mut e, key) == w, "scheme 1 window: K24a, K24, K17, K12 eat the key and the window stays");
     }
-    for (key, mark) in [(',', '，'), ('.', '。')] {
+    for (key, mark) in [(',', '，'), ('.', '。'), (';', '；'), ('\'', '、'), ('[', '【'), (']', '】')] {
         let (mut e, w) = fresh(1, 0);
         let o = k(&mut e, ctl(key));
-        assert!(o.handled && o.selected.is_none() && o.preedit == format!("{}{mark}", w.preedit), "scheme 1 window: K11");
+        assert!(o.handled && o.selected.is_none() && o.preedit == format!("{}{mark}", w.preedit), "scheme 1 window: K11 Ctrl+{key}");
     }
+    let (mut e, w) = fresh(1, 0);
+    let o = k(&mut e, ctl('\\'));
+    assert!(!o.handled && o.candidates == w.candidates && o.selected == Some(0), "scheme 1 window: Ctrl+\\ passes through");
     // (b) A scheme 0 window, the setting then 1: every key still takes its scheme 0 row.
     for (key, full) in [(',', '，'), ('.', '。')] {
         let (mut e, w) = fresh(0, 1);
@@ -151,6 +154,14 @@ fn the_keys_of_an_open_window_follow_the_scheme_it_opened_with() {
         let o = k(&mut e, ctl(key));
         assert!(!o.handled && o.candidates == w.candidates && o.selected == Some(0), "scheme 0 window: rule 1 passes Ctrl+{key} on, the window stays");
     }
+    for key in [';', '\'', '[', ']'] {
+        let (mut e, w) = fresh(0, 1);
+        let o = k(&mut e, ctl(key));
+        assert!(!o.handled && o.candidates == w.candidates && o.selected == Some(0), "scheme 0 window: rule 1 passes Ctrl+{key} on");
+    }
+    let (mut e, w) = fresh(0, 1);
+    let o = k(&mut e, ctl('\\'));
+    assert!(o.handled && o.selected.is_none() && o.preedit == format!("{}、", w.preedit), "scheme 0 window: Ctrl+\\ inserts 、");
     let (mut e, w) = fresh(0, 1);
     let o = k(&mut e, sh('a'));
     assert!(!o.handled && o.commit == w.preedit && o.selected.is_none(), "scheme 0 window: the window closes, rule 21 sends the composition and passes Shift+a on (not K7)");
@@ -593,32 +604,32 @@ fn k19_shift_enter_in_a_composition() {
 #[test]
 fn k11_ctrl_comma_and_period() {
     for scheme in SCHEMES {
-        for (key, mark) in [(',', '，'), ('.', '。')] {
+        for (key, mark) in [(',', '，'), ('.', '。'), (';', '；'), ('\'', '、'), ('[', '【'), (']', '】')] {
             // S0
             let mut e = eng(30, Some(scheme));
             let o = k(&mut e, ctl(key));
             if scheme == 0 {
-                assert!(!o.handled && o.commit.is_empty() && o.preedit.is_empty(), "rule 1");
+                assert!(!o.handled && o.commit.is_empty() && o.preedit.is_empty(), "rule 1 Ctrl+{key}");
             } else {
-                assert!(o.handled && o.commit.is_empty() && o.preedit == mark.to_string(), "K11 in S0");
+                assert!(o.handled && o.commit.is_empty() && o.preedit == mark.to_string(), "K11 in S0 Ctrl+{key}");
             }
             // S1: the unfinished syllable goes.
             let mut e = eng(30, Some(scheme));
             let before = typ(&mut e, "s");
             let o = k(&mut e, ctl(key));
             if scheme == 0 {
-                assert!(!o.handled && o == Output { handled: false, ..before.clone() }, "rule 1 changes nothing");
+                assert!(!o.handled && o == Output { handled: false, ..before.clone() }, "rule 1 Ctrl+{key} changes nothing");
             } else {
-                assert!(o.handled && o.preedit == mark.to_string(), "K11 in S1");
+                assert!(o.handled && o.preedit == mark.to_string(), "K11 in S1 Ctrl+{key}");
             }
             // S2: after the composition.
             let mut e = eng(30, Some(scheme));
             let base = base_of(&mut e);
             let o = k(&mut e, ctl(key));
             if scheme == 0 {
-                assert!(!o.handled && o.preedit == base);
+                assert!(!o.handled && o.preedit == base, "rule 1 Ctrl+{key}");
             } else {
-                assert!(o.handled && o.preedit == format!("{base}{mark}"), "K11 in S2");
+                assert!(o.handled && o.preedit == format!("{base}{mark}"), "K11 in S2 Ctrl+{key}");
             }
             // S3: the window closes first.
             let mut e = eng(30, Some(scheme));
@@ -626,19 +637,196 @@ fn k11_ctrl_comma_and_period() {
             let base = w.preedit.clone();
             let o = k(&mut e, ctl(key));
             if scheme == 0 {
-                assert!(!o.handled && o.candidates == w.candidates && o.selected == Some(0), "rule 1: the window stays");
+                assert!(!o.handled && o.candidates == w.candidates && o.selected == Some(0), "rule 1 Ctrl+{key}: the window stays");
             } else {
-                assert!(o.handled && o.selected.is_none() && o.preedit == format!("{base}{mark}"), "K11 in S3");
+                assert!(o.handled && o.selected.is_none() && o.preedit == format!("{base}{mark}"), "K11 in S3 Ctrl+{key}");
             }
         }
     }
-    // Other Control keys still pass through, in scheme 1.
+    // Ctrl+\ inserts 、 in scheme 0 (S0..S3), and passes through in scheme 1 (S0..S3).
+    for scheme in SCHEMES {
+        let mut e = eng(30, Some(scheme));
+        let o = k(&mut e, ctl('\\'));
+        if scheme == 0 {
+            assert!(o.handled && o.preedit == "、");
+        } else {
+            assert!(!o.handled && o.commit.is_empty() && o.preedit.is_empty());
+        }
+        let mut e = eng(30, Some(scheme));
+        let before = typ(&mut e, "s");
+        let o = k(&mut e, ctl('\\'));
+        if scheme == 0 {
+            assert!(o.handled && o.preedit == "、");
+        } else {
+            assert!(!o.handled && o == Output { handled: false, ..before });
+        }
+        let mut e = eng(30, Some(scheme));
+        let base = base_of(&mut e);
+        let o = k(&mut e, ctl('\\'));
+        if scheme == 0 {
+            assert!(o.handled && o.preedit == format!("{base}、"));
+        } else {
+            assert!(!o.handled && o.preedit == base);
+        }
+        let mut e = eng(30, Some(scheme));
+        let w = open_win(&mut e);
+        let base = w.preedit.clone();
+        let o = k(&mut e, ctl('\\'));
+        if scheme == 0 {
+            assert!(o.handled && o.selected.is_none() && o.preedit == format!("{base}、"));
+        } else {
+            assert!(!o.handled && o.candidates == w.candidates && o.selected == Some(0));
+        }
+    }
+    // All remaining 14 Ctrl+<key> (and Ctrl+a, Ctrl+Shift+,) pass through in scheme 1 across S0..S3.
+    let inactive = ['/', '`', '-', '=', '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', 'a'];
+    for ch in inactive {
+        let mut e = eng(30, Some(1));
+        assert!(!k(&mut e, ctl(ch)).handled, "S0 Ctrl+{ch}");
+        let mut e = eng(30, Some(1));
+        let s1 = typ(&mut e, "s");
+        let o = k(&mut e, ctl(ch));
+        assert!(!o.handled && o == Output { handled: false, ..s1 }, "S1 Ctrl+{ch}");
+        let mut e = eng(30, Some(1));
+        let s2 = typ(&mut e, "su3");
+        let o = k(&mut e, ctl(ch));
+        assert!(!o.handled && o == Output { handled: false, ..s2 }, "S2 Ctrl+{ch}");
+        let mut e = eng(30, Some(1));
+        let w = open_win(&mut e);
+        let o = k(&mut e, ctl(ch));
+        assert!(!o.handled && o.candidates == w.candidates && o.selected == Some(0), "S3 Ctrl+{ch}");
+    }
     let mut e = eng(30, Some(1));
     let before = typ(&mut e, "su3");
-    for key in [ctl('a'), ctl('/'), Key::ch(',', MOD_CONTROL | MOD_SHIFT)] {
-        let o = k(&mut e, key);
-        assert!(!o.handled && o.preedit == before.preedit);
+    assert!(!k(&mut e, Key::ch(',', MOD_CONTROL | MOD_SHIFT)).handled && k(&mut e, ctl('a')).preedit == before.preedit);
+}
+
+#[test]
+fn rule_2m_all_plain_and_shifted_symbols_and_mac_preserved() {
+    const MS_SHIFT: [(char, char); 21] = [
+        ('\'', '"'), (',', '<'), ('-', '_'), ('.', '>'), ('/', '?'),
+        ('0', ')'), ('1', '!'), ('2', '@'), ('3', '#'), ('4', '$'),
+        ('5', '%'), ('6', '^'), ('7', '&'), ('8', '*'), ('9', '('),
+        (';', ':'), ('=', '+'), ('[', '{'), ('\\', '|'), (']', '}'),
+        ('`', '~'),
+    ];
+    const MS_PLAIN: [char; 6] = ['[', ']', '\\', '\'', '=', '`'];
+
+    // Scheme 1: all 21 Shift+<symbol> and 6 plain symbol keys follow Rule 2m in S0/S1/S2/S3,
+    // even if punct_layout=1 or half_punct_mask=ALL is set.
+    for (punct_layout, hp_mask) in [(0, 0), (1, HALF_PUNCT_ALL_MASK)] {
+        for (ch, ascii, is_shift) in MS_SHIFT.iter().map(|&(k, a)| (k, a, true)).chain(MS_PLAIN.iter().map(|&k| (k, k, false))) {
+            let key = if is_shift { sh(ch) } else { Key::ch(ch, 0) };
+            // S0: passthrough.
+            let mut e = eng(30, Some(1));
+            e.set_punct_layout(punct_layout).unwrap();
+            e.set_half_punct(hp_mask).unwrap();
+            let o = k(&mut e, key);
+            assert!(!o.handled && o.commit.is_empty() && o.preedit.is_empty(), "scheme 1 S0 {ch} shift={is_shift}");
+            // S1: pending dropped, half-width ASCII committed.
+            let mut e = eng(30, Some(1));
+            e.set_punct_layout(punct_layout).unwrap();
+            e.set_half_punct(hp_mask).unwrap();
+            typ(&mut e, "s");
+            let o = k(&mut e, key);
+            assert!(o.handled && o.commit == ascii.to_string() && o.preedit.is_empty(), "scheme 1 S1 {ch} shift={is_shift}");
+            // S2: inserted as half-width unit at cursor.
+            let mut e = eng(30, Some(1));
+            e.set_punct_layout(punct_layout).unwrap();
+            e.set_half_punct(hp_mask).unwrap();
+            let base = base_of(&mut e);
+            let o = k(&mut e, key);
+            assert!(o.handled && o.commit.is_empty() && o.preedit == format!("{base}{ascii}"), "scheme 1 S2 {ch} shift={is_shift}");
+            // S3: eaten, window stays open.
+            let mut e = eng(30, Some(1));
+            e.set_punct_layout(punct_layout).unwrap();
+            e.set_half_punct(hp_mask).unwrap();
+            let w = open_win(&mut e);
+            let o = k(&mut e, key);
+            assert!(o == w, "scheme 1 S3 {ch} shift={is_shift} eats & keeps window open");
+        }
     }
+
+    // Scheme 1 ETen: plain ' and = stay Zhuyin (ㄘ, ㄦ), while [ ] \ ` take Rule 2m.
+    for (ch, zh) in [('\'', "ㄘ"), ('=', "ㄦ")] {
+        let mut e = Engine::with_lexicon(lex(30), Layout::Eten);
+        e.set_key_scheme(1).unwrap();
+        let o = k(&mut e, Key::ch(ch, 0));
+        assert!(o.handled && o.preedit == zh, "ETen scheme 1 plain {ch} stays Zhuyin");
+    }
+    for ch in ['[', ']', '\\', '`'] {
+        let mut e = Engine::with_lexicon(lex(30), Layout::Eten);
+        e.set_key_scheme(1).unwrap();
+        let o = k(&mut e, Key::ch(ch, 0));
+        assert!(!o.handled && o.commit.is_empty() && o.preedit.is_empty(), "ETen scheme 1 plain {ch} passes through in S0");
+    }
+
+    // Scheme 0 (Mac): full-width punctuation across PunctLayout 0/1 and HalfPunctMask remains untouched.
+    let mac_shift0 = [
+        (',', '，'), ('.', '。'), ('/', '？'), ('1', '！'), (';', '：'),
+        ('[', '『'), (']', '』'), ('9', '（'), ('0', '）'), ('`', '～'),
+        ('\\', '｜'), ('\'', '“'), ('=', '＋'),
+    ];
+    let mac_plain0 = [('[', '「'), (']', '」'), ('\\', '、'), ('\'', '‘'), ('=', '＝'), ('`', '·')];
+    for (ch, full) in mac_shift0 {
+        let mut e = eng(30, Some(0));
+        let o = k(&mut e, sh(ch));
+        assert!(o.handled && o.preedit == full.to_string(), "Mac layout 0 Shift+{ch}");
+    }
+    for (ch, full) in mac_plain0 {
+        let mut e = eng(30, Some(0));
+        let o = k(&mut e, Key::ch(ch, 0));
+        assert!(o.handled && o.preedit == full.to_string(), "Mac layout 0 plain {ch}");
+    }
+    let mut e1 = eng(30, Some(0));
+    e1.set_punct_layout(1).unwrap();
+    assert_eq!(k(&mut e1, Key::ch('\'', 0)).preedit, "、");
+    e1.reset(ResetMode::Discard);
+    assert_eq!(k(&mut e1, sh('\'')).preedit, "；");
+    e1.reset(ResetMode::Discard);
+    assert_eq!(k(&mut e1, Key::ch('\\', 0)).preedit, "＼");
+    e1.reset(ResetMode::Discard);
+    assert_eq!(k(&mut e1, sh('2')).preedit, "＠");
+}
+
+#[test]
+fn scheme_1_has_no_punctuation_candidate_table() {
+    let custom_table = "。\t．\t……\t⋯⋯\n、\t——\n～\t——\n";
+    // Scheme 1: even when a custom table is installed via set_punctuation, Down lists only the typed mark;
+    // Ctrl+. + Down + 7 + Enter returns "。" (never …… or ⋯⋯).
+    let mut e = eng(30, Some(1));
+    assert!(e.set_punctuation(custom_table));
+    k(&mut e, ctl('.'));
+    let d = kk(&mut e, KeyKind::Down);
+    assert_eq!(d.candidates, vec!["。"], "scheme 1 Down on 。 has no candidate table");
+    let after7 = k(&mut e, Key::ch('7', 0));
+    assert!(after7.handled && after7.selected == Some(0) && after7.preedit == "。", "7 does not pick ……");
+    let after8 = k(&mut e, Key::ch('8', 0));
+    assert!(after8.handled && after8.selected == Some(0) && after8.preedit == "。", "8 does not pick ⋯⋯");
+    let chosen = kk(&mut e, KeyKind::Enter);
+    assert!(chosen.selected.is_none() && chosen.preedit == "。");
+    assert_eq!(kk(&mut e, KeyKind::Enter).commit, "。");
+
+    for (key, mark) in [(',', "，"), (';', "；"), ('\'', "、"), ('[', "【"), (']', "】")] {
+        let mut e = eng(30, Some(1));
+        assert!(e.set_punctuation(custom_table));
+        k(&mut e, ctl(key));
+        let d = kk(&mut e, KeyKind::Down);
+        assert_eq!(d.candidates, vec![mark], "scheme 1 Ctrl+{key} Down lists only {mark}");
+    }
+
+    // Scheme 0 (Mac): DEFAULT_PUNCT and set_punctuation alternatives remain intact.
+    let mut m_def = eng(30, Some(0));
+    k(&mut m_def, sh('.'));
+    let d_def = kk(&mut m_def, KeyKind::Down);
+    assert_eq!(d_def.candidates, vec!["。", "．", "〉", "》", "﹀", "︾"]);
+
+    let mut m_tbl = eng(30, Some(0));
+    assert!(m_tbl.set_punctuation(custom_table));
+    k(&mut m_tbl, sh('.'));
+    let d_tbl = kk(&mut m_tbl, KeyKind::Down);
+    assert_eq!(d_tbl.candidates, vec!["。", "．", "……", "⋯⋯"]);
+    assert_eq!(k(&mut m_tbl, Key::ch('3', 0)).preedit, "……");
 }
 
 // ---------- S3 ----------

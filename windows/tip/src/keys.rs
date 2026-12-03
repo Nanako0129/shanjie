@@ -94,6 +94,10 @@ pub fn page_keys_open(out: &shanjie_win_proto::Out) -> bool {
 /// The keycaps whose Shift form is a punctuation key of docs/spec/keys-and-composition.md §8.1 (Shift+, gives ，, Shift+1 gives ！, …).
 const SHIFT_PUNCT: [char; 13] = [',', '.', '/', '1', ';', '\\', '=', '[', ']', '9', '0', '`', '\''];
 
+/// Key scheme 1 (Win11 Microsoft Bopomofo): the 6 active `Ctrl+<symbol>` keys and 6 plain symbol keys (`'`, `=` are Zhuyin on ETen).
+const MS_CTRL_PUNCT: [char; 6] = [',', '.', ';', '\'', '[', ']'];
+const MS_PLAIN_PUNCT: [char; 6] = ['[', ']', '\\', '\'', '=', '`'];
+
 /// Bit positions in `ClientConfig.half_punct_mask` for `MOD_SHIFT` character keys (bits 0..=20 in `shanjie.h` / `core/src/engine.rs`).
 const HALF_PUNCT_SHIFT: [(char, u8); 21] = [
     ('`', 0),
@@ -124,12 +128,15 @@ const HALF_PUNCT_SHIFT: [(char, u8); 21] = [
 /// Space, Enter, Esc, Backspace, Page Up, Page Down, and in scheme 1 every other key too), checked against the real core by the host crate's `window_keys_match_the_core`.
 /// Without one, exactly the keys the core handles with an empty composition under `cfg` (`key_scheme`, `layout`, `punct_layout`,
 /// `half_punct_mask`, `english`, `abbreviation`, from this connection's `Welcome` / `T_CONFIG`; this module never reads the registry):
-/// - plain (`modifiers == 0`) character keys: every mapped key on Standard (`layout != 1`), and every mapped key EXCEPT `'5'` and `'6'` on ETen (`layout == 1`, where
-///   `5` and `6` are neither Zhuyin, tone, nor `PLAIN_PUNCT`, so the core passes them through);
-/// - `MOD_SHIFT`: any keycap whose bit is set in `cfg.half_punct_mask` (checked BEFORE scheme 1 rule 2m, matching `core/src/engine.rs`),
-///   else `Shift+A..Z` when `english_shadow` (`cfg.english && cfg.layout == 0 && !cfg.abbreviation`) is true,
-///   else `SHIFT_PUNCT` (excluding `,` and `.` in scheme 1), plus `'2'..='8'` when `cfg.punct_layout == 1` (McBopomofo);
-/// - `MOD_CONTROL`: `\` in both schemes, plus `,` and `.` in scheme 1.
+/// - plain (`modifiers == 0`) character keys:
+///   - `key_scheme == 0` (Mac): every mapped key on Standard (`layout != 1`), and every mapped key EXCEPT `'5'` and `'6'` on ETen (`layout == 1`, where
+///     `5` and `6` are neither Zhuyin, tone, nor `PLAIN_PUNCT`, so the core passes them through);
+///   - `key_scheme == 1` (MS): passes through `MS_PLAIN_PUNCT` (`[ ] \ ' = ` `` ` ``) when not Zhuyin/tone on the layout (ETen keeps `'` `=` as Zhuyin; ETen `5` `6` still pass through);
+/// - `MOD_SHIFT`:
+///   - `Shift+A..Z` when `english_shadow` (`cfg.english && cfg.layout == 0 && !cfg.abbreviation`) is true (both schemes);
+///   - `key_scheme == 1`: all shifted symbols pass through to the app as half-width ASCII (regardless of `half_punct_mask` / `punct_layout`);
+///   - `key_scheme == 0`: any keycap whose bit is set in `cfg.half_punct_mask`, else `SHIFT_PUNCT`, plus `'2'..='8'` when `cfg.punct_layout == 1` (McBopomofo);
+/// - `MOD_CONTROL`: `\` in scheme 0; `,` `.` `;` `'` `[` `]` in scheme 1 (`Ctrl+\` passes through in scheme 1).
 /// Everything else the core passes through (rules 1 and 22): Space, Shift+letter when `!english_shadow`, Caps Lock on, other modifiers. Those must be
 /// refused here: in an IMM32 host a key `OnTestKeyDown` claims is lost when `OnKeyDown` then lets it go (docs/spec/windows-tip.md §5.4).
 pub fn may_eat(cfg: &ClientConfig, composing: bool, window: bool, k: Key) -> bool {
@@ -145,24 +152,37 @@ pub fn may_eat(cfg: &ClientConfig, composing: bool, window: bool, k: Key) -> boo
     let ms = cfg.key_scheme == 1;
     let eten = cfg.layout == 1;
     let english_shadow = cfg.english && !eten && !cfg.abbreviation;
-    let comma_or_period = ch == ',' || ch == '.';
     match k.modifiers {
-        0 => !(eten && (ch == '5' || ch == '6')),
+        0 => {
+            if eten && (ch == '5' || ch == '6') {
+                return false;
+            }
+            if ms && MS_PLAIN_PUNCT.contains(&ch) {
+                return eten && (ch == '\'' || ch == '=');
+            }
+            true
+        }
         MOD_SHIFT => {
+            if english_shadow && ch.is_ascii_lowercase() {
+                return true;
+            }
+            if ms {
+                return false;
+            }
             if let Some(&(_, bit)) = HALF_PUNCT_SHIFT.iter().find(|(c, _)| *c == ch) {
                 if (cfg.half_punct_mask >> u32::from(bit)) & 1 == 1 {
                     return true;
                 }
             }
-            if english_shadow && ch.is_ascii_lowercase() {
-                return true;
-            }
-            if ms && comma_or_period {
-                return false;
-            }
             SHIFT_PUNCT.contains(&ch) || (cfg.punct_layout == 1 && ('2'..='8').contains(&ch))
         }
-        MOD_CONTROL => ch == '\\' || (ms && comma_or_period),
+        MOD_CONTROL => {
+            if ms {
+                MS_CTRL_PUNCT.contains(&ch)
+            } else {
+                ch == '\\'
+            }
+        }
         _ => false,
     }
 }
@@ -413,25 +433,40 @@ mod tests {
         let c1_no_en = ClientConfig { english: false, ..c1 };
         let shift = Mods { shift: true, ..plain() };
         let ctrl = Mods { ctrl: true, ..plain() };
-        // Shift+, and Shift+. are passed on by the core (rule 2m, K8): refused in scheme 1, still eaten in scheme 0.
-        for vk in [0xBC, 0xBE] {
+        // In scheme 1, ALL 21 Shift+<symbol> keys pass through in S0 (even with punct_layout=1 or half_punct_mask=ALL);
+        // in scheme 0, the 13 SHIFT_PUNCT keys are still eaten.
+        let shift_13 = [0xBC, 0xBE, 0xBF, 0x31, 0xBA, 0xDC, 0xBB, 0xDB, 0xDD, 0x39, 0x30, 0xC0, 0xDE];
+        for vk in shift_13 {
             assert!(may_eat(&c0, false, false, key(vk, shift)), "scheme 0, Shift+vk {vk:#x}");
             assert!(!may_eat(&c1, false, false, key(vk, shift)), "scheme 1, Shift+vk {vk:#x}");
         }
-        // The other Shift punctuation is eaten in both.
-        for vk in [0xBF, 0x31, 0xBA, 0xDC, 0xBB, 0xDB, 0xDD, 0x39, 0x30, 0xC0, 0xDE] {
-            assert!(may_eat(&c0, false, false, key(vk, shift)) && may_eat(&c1, false, false, key(vk, shift)), "Shift+vk {vk:#x}");
+        for vk in (0x32..=0x38).chain([0xBD]) {
+            assert!(!may_eat(&c0, false, false, key(vk, shift)), "scheme 0 baseline, Shift+vk {vk:#x}");
+            assert!(!may_eat(&c1, false, false, key(vk, shift)), "scheme 1, Shift+vk {vk:#x}");
         }
-        // Ctrl+, and Ctrl+. are the full-width marks in scheme 1 (rule 1m), passed on in scheme 0; Ctrl+\ is eaten in both; other Ctrl keys in neither.
-        for vk in [0xBC, 0xBE] {
-            assert!(!may_eat(&c0, false, false, key(vk, ctrl)) && may_eat(&c1, false, false, key(vk, ctrl)), "Ctrl+vk {vk:#x}");
+        // In scheme 1, the 6 plain non-Zhuyin/non-tone symbol keys ([ ] \ ' = `) pass through in S0 on Standard;
+        // in scheme 0 they are eaten. Plain Zhuyin keys (such as a, 1, ,) remain eaten in both.
+        for vk in [0xDB, 0xDD, 0xDC, 0xDE, 0xBB, 0xC0] {
+            assert!(may_eat(&c0, false, false, key(vk, plain())), "scheme 0 plain vk {vk:#x} eaten");
+            assert!(!may_eat(&c1, false, false, key(vk, plain())), "scheme 1 plain vk {vk:#x} passed through");
+        }
+        for vk in [0x41, 0x31, 0xBC, 0xBE, 0xBF, 0xBA, 0xBD] {
+            assert!(may_eat(&c1, false, false, key(vk, plain())), "scheme 1 Zhuyin/tone vk {vk:#x} eaten");
+        }
+        // Ctrl+<symbol>: 6 active MS keys (, . ; ' [ ]) eaten in scheme 1, passed in scheme 0;
+        // Ctrl+\ eaten in scheme 0, passed in scheme 1; all other 14 Ctrl keys passed in both.
+        for vk in [0xBC, 0xBE, 0xBA, 0xDE, 0xDB, 0xDD] {
+            assert!(!may_eat(&c0, false, false, key(vk, ctrl)), "scheme 0 Ctrl+vk {vk:#x} passed");
+            assert!(may_eat(&c1, false, false, key(vk, ctrl)), "scheme 1 Ctrl+vk {vk:#x} eaten");
             assert!(!may_eat(&c1, false, false, key(vk, Mods { ctrl: true, shift: true, ..plain() })), "Ctrl+Shift+vk {vk:#x}");
             assert!(!may_eat(&c1, false, false, key(vk, Mods { ctrl: true, caps: true, ..plain() })), "Ctrl+Caps+vk {vk:#x}");
         }
-        assert!(may_eat(&c0, false, false, key(0xDC, ctrl)) && may_eat(&c1, false, false, key(0xDC, ctrl)));
-        assert!(!may_eat(&c1, false, false, key(0x41, ctrl)) && !may_eat(&c1, false, false, key(0x20, ctrl)));
-        // Unchanged in scheme 1: plain keys eaten; Space, Shift+letter (without shadow), Enter and the like passed on.
-        assert!(may_eat(&c1, false, false, key(0x41, plain())) && may_eat(&c1, false, false, key(0xBC, plain())));
+        assert!(may_eat(&c0, false, false, key(0xDC, ctrl)) && !may_eat(&c1, false, false, key(0xDC, ctrl)), "Ctrl+\\ eaten only in scheme 0");
+        for vk in (0x30..=0x39).chain([0xBF, 0xC0, 0xBD, 0xBB, 0x41, 0x20]) {
+            assert!(!may_eat(&c0, false, false, key(vk, ctrl)), "scheme 0 inactive Ctrl+vk {vk:#x}");
+            assert!(!may_eat(&c1, false, false, key(vk, ctrl)), "scheme 1 inactive Ctrl+vk {vk:#x}");
+        }
+        // Space, Shift+letter (without shadow), Enter and the like passed on.
         assert!(!may_eat(&c1_no_en, false, false, key(0x20, plain())) && !may_eat(&c1_no_en, false, false, key(0x41, shift)) && !may_eat(&c1_no_en, false, false, key(0x0D, plain())));
         // A scheme the host never sends is read as 0.
         let c2 = cfg(2);
@@ -458,10 +493,23 @@ mod tests {
         assert!(may_eat_either(key(0x35, plain())), "5 eaten on Standard");
         assert!(may_eat_either(key(0x41, shift)), "Shift+A..Z admitted so uncached thread connects to read cfg.english");
         assert!(may_eat_either(key(0xBC, shift)), "eaten in scheme 0 / half_punct");
-        assert!(may_eat_either(key(0xBC, ctrl)), "eaten in scheme 1");
+        for vk in [0xBC, 0xBE, 0xBA, 0xDE, 0xDB, 0xDD] {
+            assert!(may_eat_either(key(vk, ctrl)), "Ctrl+vk {vk:#x} eaten in scheme 1");
+        }
+        assert!(may_eat_either(key(0xDC, ctrl)), "Ctrl+\\ eaten in scheme 0");
         assert!(may_eat_either(key(0xBD, shift)), "Shift+- eaten when half_punct bit 11 set");
         assert!(may_eat_either(key(0x32, shift)), "Shift+2 eaten on McBopomofo / half_punct");
-        for k in [key(0x20, plain()), key(0x0D, plain()), key(0x41, ctrl), key(0x41, Mods { caps: true, ..plain() })] {
+        for k in [
+            key(0x20, plain()),
+            key(0x0D, plain()),
+            key(0x41, ctrl),
+            key(0xBF, ctrl),
+            key(0xC0, ctrl),
+            key(0xBD, ctrl),
+            key(0xBB, ctrl),
+            key(0x31, ctrl),
+            key(0x41, Mods { caps: true, ..plain() }),
+        ] {
             assert!(!may_eat_either(k));
         }
     }
@@ -469,31 +517,40 @@ mod tests {
     #[test]
     fn eten_punct_layout_and_half_punct_rules() {
         let shift = Mods { shift: true, ..plain() };
-        // ETen layout in S0 with no modifiers: 5 and 6 MUST return false; all other mapped chars return true.
-        let eten = ClientConfig { layout: 1, ..cfg(1) };
-        assert!(!may_eat(&eten, false, false, key(0x35, plain())), "ETen S0 5 passes through");
-        assert!(!may_eat(&eten, false, false, key(0x36, plain())), "ETen S0 6 passes through");
-        for vk in (0x30..=0x39).filter(|&v| v != 0x35 && v != 0x36).chain(0x41..=0x5A).chain([0xBA, 0xBB, 0xBC, 0xBD, 0xBE, 0xBF, 0xC0, 0xDB, 0xDC, 0xDD, 0xDE]) {
-            assert!(may_eat(&eten, false, false, key(vk, plain())), "ETen S0 vk {vk:#x} eaten");
+        // ETen layout in S0 with no modifiers:
+        // - scheme 0: 5 and 6 MUST return false; all other mapped chars (including [ ] \ ' = `) return true.
+        // - scheme 1: 5, 6, and non-Zhuyin plain symbols [ ] \ ` return false; ' (ㄘ) and = (ㄦ) remain Zhuyin and return true.
+        let eten0 = ClientConfig { layout: 1, ..cfg(0) };
+        let eten1 = ClientConfig { layout: 1, ..cfg(1) };
+        assert!(!may_eat(&eten0, false, false, key(0x35, plain())) && !may_eat(&eten0, false, false, key(0x36, plain())));
+        assert!(!may_eat(&eten1, false, false, key(0x35, plain())) && !may_eat(&eten1, false, false, key(0x36, plain())));
+        for vk in [0xDB, 0xDD, 0xDC, 0xC0] {
+            assert!(may_eat(&eten0, false, false, key(vk, plain())), "ETen scheme 0 plain vk {vk:#x} eaten");
+            assert!(!may_eat(&eten1, false, false, key(vk, plain())), "ETen scheme 1 plain vk {vk:#x} passed through");
         }
-        // McBopomofo punct_layout == 1 adds Shift+2..8.
-        let mcb = ClientConfig { punct_layout: 1, ..cfg(1) };
+        for vk in [0xDE, 0xBB] {
+            assert!(may_eat(&eten0, false, false, key(vk, plain())), "ETen scheme 0 Zhuyin vk {vk:#x} eaten");
+            assert!(may_eat(&eten1, false, false, key(vk, plain())), "ETen scheme 1 Zhuyin vk {vk:#x} eaten");
+        }
+        for vk in (0x30..=0x39).filter(|&v| v != 0x35 && v != 0x36).chain(0x41..=0x5A).chain([0xBA, 0xBB, 0xBC, 0xBD, 0xBE, 0xBF, 0xDE]) {
+            assert!(may_eat(&eten1, false, false, key(vk, plain())), "ETen scheme 1 S0 vk {vk:#x} eaten");
+        }
+        // Under key_scheme == 0 (Mac): McBopomofo punct_layout == 1 adds Shift+2..8; half_punct_mask eats masked keys.
+        let mcb0 = ClientConfig { punct_layout: 1, ..cfg(0) };
         for vk in 0x32..=0x38 {
-            assert!(!may_eat(&cfg(1), false, false, key(vk, shift)), "Apple Shift+{vk:#x} passed");
-            assert!(may_eat(&mcb, false, false, key(vk, shift)), "McBopomofo Shift+{vk:#x} eaten");
+            assert!(!may_eat(&cfg(0), false, false, key(vk, shift)), "Mac Apple Shift+{vk:#x} passed");
+            assert!(may_eat(&mcb0, false, false, key(vk, shift)), "Mac McBopomofo Shift+{vk:#x} eaten");
         }
-        // Half-punct default mask eats Shift+2..8 and Shift+- even in Apple punct_layout, while leaving Shift+, / Shift+. off in scheme 1.
-        let hp_def = ClientConfig { half_punct_mask: shanjie_win_proto::settings::HALF_PUNCT_DEFAULT_MASK, ..cfg(1) };
+        let hp_def0 = ClientConfig { half_punct_mask: shanjie_win_proto::settings::HALF_PUNCT_DEFAULT_MASK, ..cfg(0) };
         for vk in 0x32..=0x38 {
-            assert!(may_eat(&hp_def, false, false, key(vk, shift)), "half_punct default Shift+{vk:#x}");
+            assert!(may_eat(&hp_def0, false, false, key(vk, shift)), "Mac half_punct default Shift+{vk:#x}");
         }
-        assert!(may_eat(&hp_def, false, false, key(0xBD, shift)), "half_punct default Shift+-");
-        assert!(!may_eat(&hp_def, false, false, key(0xBC, shift)), "scheme 1 Shift+, still passed under default mask");
-        assert!(!may_eat(&hp_def, false, false, key(0xBE, shift)), "scheme 1 Shift+. still passed under default mask");
-        // Half-punct bits 18 and 19 override scheme 1 rule 2m (evaluated before rule 2m in core/src/engine.rs).
-        let hp_all = ClientConfig { half_punct_mask: HALF_PUNCT_ALL_MASK, ..cfg(1) };
-        assert!(may_eat(&hp_all, false, false, key(0xBC, shift)), "bit 18 eats Shift+, even in scheme 1");
-        assert!(may_eat(&hp_all, false, false, key(0xBE, shift)), "bit 19 eats Shift+. even in scheme 1");
+        assert!(may_eat(&hp_def0, false, false, key(0xBD, shift)), "Mac half_punct default Shift+-");
+        // Under key_scheme == 1 (MS): punct_layout and half_punct_mask do NOT apply in S0 (all Shift+<symbol> pass through).
+        let ms_all = ClientConfig { punct_layout: 1, half_punct_mask: HALF_PUNCT_ALL_MASK, ..cfg(1) };
+        for vk in (0x30..=0x39).chain([0xBA, 0xBB, 0xBC, 0xBD, 0xBE, 0xBF, 0xC0, 0xDB, 0xDC, 0xDD, 0xDE]) {
+            assert!(!may_eat(&ms_all, false, false, key(vk, shift)), "scheme 1 ignores punct_layout/half_punct for Shift+{vk:#x}");
+        }
     }
 
     #[test]
