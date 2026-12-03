@@ -174,11 +174,14 @@ fn register_preview_classes(hinst: HINSTANCE) {
         // SAFETY: plain class registration using this process's HINSTANCE.
         unsafe {
             let cursor = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
+            let (h_icon, h_icon_sm) = crate::theme::win_paint::load_app_icons(hinst);
             let dlg_cls = WNDCLASSEXW {
                 cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
                 style: CS_HREDRAW | CS_VREDRAW,
                 lpfnWndProc: Some(preview_wnd_proc),
                 hInstance: hinst,
+                hIcon: h_icon,
+                hIconSm: h_icon_sm,
                 hCursor: cursor,
                 hbrBackground: GetSysColorBrush(COLOR_3DFACE),
                 lpszClassName: w!("ShanjieDiagPreviewDlg"),
@@ -492,7 +495,7 @@ fn create_preview_windows(owner: Option<HWND>, hinst: HINSTANCE, ui_font: HFONT,
             None,
         )
         .ok()?;
-        crate::ui::set_immersive_dark_mode(dlg, dark);
+        crate::theme::win_paint::set_immersive_dark_mode(dlg, dark);
 
         let canvas = CreateWindowExW(
             Default::default(),
