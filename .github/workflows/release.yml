@@ -1301,8 +1301,8 @@ jobs:
         run: |
           Set-StrictMode -Version Latest
           $ErrorActionPreference = 'Stop'
-          $dir = 'build/win/unsigned-pe'
-          $expected = @('installer-ca.dll', 'shanjie-host.exe', 'shanjie-maintain.exe', 'shanjie-settings.exe', 'shanjie_tip.dll')
+          $dir = [IO.Path]::GetFullPath('build/win/unsigned-pe', (Get-Location).Path)
+          $expected = @('installer-ca.dll', 'shanjie-host.exe', 'shanjie-maintain.exe', 'shanjie-settings.exe', 'shanjie_tip.dll') | Sort-Object
           $actual = @(Get-ChildItem -LiteralPath $dir -Recurse | ForEach-Object { $_.Name } | Sort-Object)
           if (($actual -join ',') -cne ($expected -join ',')) {
             throw "unexpected unsigned-pe directory contents: $($actual -join ', ')"
