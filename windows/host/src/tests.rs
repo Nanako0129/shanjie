@@ -2741,9 +2741,9 @@ fn learning_status_flags_reports_cannot_save_live_and_rejects_reserved_bits() {
     check(engine::clear_learning(), "clear_learning succeeds after removing obstacle");
     check(engine::client_config().learning_status_flags == 0, "learning_status_flags returns to 0 after successful clear");
 
-    // Verify wire decoder rejects any reserved bit in `learning_status_flags` (body offset 26 in PROTO 6).
+    // Verify wire decoder rejects any reserved bit in `learning_status_flags` (body offset 24 in PROTO 6).
     let mut cfg_frame = proto::encode_server(7, &ServerMsg::Config(engine::client_config())).need("encode Config");
-    let flags_off = proto::HEADER_LEN + 26;
+    let flags_off = proto::HEADER_LEN + 24;
     for bad in [4u8, 8, 0x80, 0xFF] {
         cfg_frame[flags_off] = bad;
         check(proto::decode_server(&cfg_frame).is_none(), "reserved learning_status_flags bit rejected by decode_server");
@@ -2756,7 +2756,7 @@ fn learning_status_flags_reports_cannot_save_live_and_rejects_reserved_bits() {
 
 /// WIN-W3 §1.2 / §3.1: `T_SET_ASCII` over the pipe enforces owner isolation, forwards `english_run_utf16_start/len`,
 /// records `ascii_on`/`ascii_off` in `diag` only when `DiagLog == 1`, never records `interrupted`, and `Shift+letter`
-/// never writes any Shift diagnostic row.
+/// never writes any ascii diagnostic row.
 #[test]
 fn t_set_ascii_pipe_isolation_and_diag_hygiene() {
     use crate::diag;
@@ -2768,28 +2768,27 @@ fn t_set_ascii_pipe_isolation_and_diag_hygiene() {
     let mut st_on = shanjie_win_proto::settings::Settings::default();
     st_on.key_scheme = 0;
     st_on.rerank = true;
-    st_on.shift_toggle = true;
     engine::apply_settings_in_place(&st_on);
     diag::init(true);
 
     let mut a = Client::welcomed();
     let mut b = Client::welcomed();
 
-    // 1. A types Shift+G (English run) -> english_run_utf16_start/len forwarded; ZERO shift diag written!
+    // 1. A types Shift+G (English run) -> english_run_utf16_start/len forwarded; ZERO ascii diag written!
     let o_sg = a.keyk(1, Key { kind: 1, ch: b'g' as u32, modifiers: 1 });
     check(o_sg.preedit == w("G") && o_sg.english_run_utf16_start == 0 && o_sg.english_run_utf16_len == 1, "Shift+G forwards english_run_utf16");
     let (_, _, diag0_u16) = diag::export();
     let diag0 = String::from_utf16_lossy(&diag0_u16);
-    check(!diag0.contains("event=shift") && !diag0.contains("interrupted"), "Shift+letter writes zero shift diag rows");
+    check(!diag0.contains("event=ascii") && !diag0.contains("interrupted"), "Shift+letter writes zero ascii diag rows");
 
-    // 2. Non-owner B sends T_SET_ASCII -> core_error=true, took_over=true, handled=false; A's run stays intact; no shift diag recorded.
+    // 2. Non-owner B sends T_SET_ASCII -> core_error=true, took_over=true, handled=false; A's run stays intact; no ascii diag recorded.
     let ServerMsg::Out(b_denied) = b.call(&ClientMsg::SetAscii { ctx: 2, on: true }) else {
         fail("expected Out from SetAscii");
     };
     check(b_denied.ran && b_denied.core_error && b_denied.took_over && !b_denied.handled, "non-owner SetAscii returns non-destructive error");
     let (_, _, diag1_u16) = diag::export();
     let diag1 = String::from_utf16_lossy(&diag1_u16);
-    check(!diag1.contains("event=shift"), "denied non-owner SetAscii writes no shift diag");
+    check(!diag1.contains("event=ascii"), "denied non-owner SetAscii writes no ascii diag");
 
     // 3. Owner A sends T_SET_ASCII(true) -> translated '!' enters preedit; T_SET_ASCII(false) closes run.
     let ServerMsg::Out(a_on) = a.call(&ClientMsg::SetAscii { ctx: 1, on: true }) else {
@@ -2805,10 +2804,10 @@ fn t_set_ascii_pipe_isolation_and_diag_hygiene() {
 
     let (_, empty2, diag2_u16) = diag::export();
     let diag2 = String::from_utf16_lossy(&diag2_u16);
-    check(!empty2 && diag2.contains("event=shift tag=ascii_on") && diag2.contains("event=shift tag=ascii_off"), "DiagLog=1 records host-observed T_SET_ASCII");
+    check(!empty2 && diag2.contains("event=ascii tag=ascii_on") && diag2.contains("event=ascii tag=ascii_off"), "DiagLog=1 records host-observed T_SET_ASCII");
     check(!diag2.contains("interrupted") && !diag2.contains("G!"), "no interrupted and no typed text in diag");
 
-    // 4. DiagLog=0 suppresses shift diag.
+    // 4. DiagLog=0 suppresses ascii diag.
     diag::set_enabled(false);
     let _ = a.call(&ClientMsg::SetAscii { ctx: 1, on: true });
     let (_, empty3, text3) = diag::export();

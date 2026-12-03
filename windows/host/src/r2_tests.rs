@@ -163,8 +163,8 @@ fn contains(hay: &[u8], needle: &str) -> bool {
 }
 
 #[test]
-fn child_w3_english_and_shift() {
-    if !is_child("child_w3_english_and_shift") {
+fn child_w3_english_and_ascii() {
+    if !is_child("child_w3_english_and_ascii") {
         return;
     }
     crate::testkit::installed();
@@ -178,29 +178,29 @@ fn child_w3_english_and_shift() {
         let _ = crate::engine::key(owner, shanjie_win_proto::Key { kind: 1, ch: u32::from(b), modifiers: 0 });
     }
     let _ = crate::engine::set_ascii(owner, true);
-    crate::diag::record_shift("ascii_on");
+    crate::diag::record_ascii("ascii_on");
     for b in MARKER.bytes() {
         let _ = crate::engine::key(owner, shanjie_win_proto::Key { kind: 1, ch: u32::from(b), modifiers: 0 });
     }
     let _ = crate::engine::set_ascii(owner, false);
-    crate::diag::record_shift("ascii_off");
+    crate::diag::record_ascii("ascii_off");
     let _ = crate::engine::key(owner, shanjie_win_proto::Key { kind: 3, ch: 0, modifiers: 0 });
     crate::engine::release(owner);
 
     let (_, _, diag_u16) = crate::diag::export();
     let diag_s = String::from_utf16_lossy(&diag_u16);
-    assert!(diag_s.contains("event=shift tag=ascii_on") && diag_s.contains("event=shift tag=ascii_off"));
+    assert!(diag_s.contains("event=ascii tag=ascii_on") && diag_s.contains("event=ascii tag=ascii_off"));
     assert!(!diag_s.contains(MARKER), "diag output leaked typed English/ASCII marker");
 }
 
 #[test]
-fn r2_w3_english_and_shift_never_leak_text() {
-    let (ok, out, err) = run_child("child_w3_english_and_shift");
+fn r2_w3_english_and_ascii_never_leak_text() {
+    let (ok, out, err) = run_child("child_w3_english_and_ascii");
     assert!(ok, "w3 child failed");
     assert!(out.contains("1 passed"), "w3 child actually ran");
     assert!(!out.contains(MARKER) && !err.contains(MARKER), "marker leaked to stdout or stderr");
 
-    let (exit, dbg) = run_under_debugger("child_w3_english_and_shift");
+    let (exit, dbg) = run_under_debugger("child_w3_english_and_ascii");
     assert!(exit == 0, "w3 child failed under the debugger");
     assert!(contains(&dbg, RAN), "w3 child really ran under the debugger");
     assert!(!contains(&dbg, MARKER), "marker leaked into debug output");

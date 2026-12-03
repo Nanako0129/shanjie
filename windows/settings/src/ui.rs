@@ -167,8 +167,6 @@ const ID_ENGLISH: usize = 304;
 const ID_ENGLISH_REV_GUARD: usize = 305;
 const ID_ENGLISH_KEY_ORDER: usize = 306;
 const ID_ENGLISH_OVERWRITE: usize = 307;
-const ID_SHIFT_TOGGLE: usize = 308;
-const ID_SHIFT_SIDE: usize = 309;
 const ID_CJK_SPACING: usize = 310;
 const ID_DEMOTE_SENSITIVE: usize = 311;
 const ID_RERANK: usize = 312;
@@ -1032,7 +1030,6 @@ fn update_dynamic_controls() {
         push(ID_ENGLISH_KEY_ORDER, std_layout && s.english);
         push(ID_ENGLISH_REV_GUARD, std_layout && s.english && s.english_key_order);
         push(ID_ENGLISH_OVERWRITE, std_layout && s.english);
-        push(ID_SHIFT_SIDE, s.shift_toggle);
         push(ID_RERANK, s.demote_sensitive);
         push(ID_RERANK_LEVEL, rerank_level_control_enabled(s.demote_sensitive, s.rerank, st.host_cfg));
         push(ID_FUZZY_BASE + 4, std_layout);
@@ -1374,12 +1371,6 @@ fn rebuild_pane() {
             b.add_checkbox("重打同一個位置算英文", pad + scale(16, dpi), y, full_w, chk_h, ID_ENGLISH_OVERWRITE, s.english_overwrite);
             y += row + scale(4, dpi);
 
-            b.add_checkbox("單按 Shift 切換中英", pad, y, full_w, chk_h, ID_SHIFT_TOGGLE, s.shift_toggle);
-            y += row;
-            b.add_label("Shift 鍵位置：", pad + scale(16, dpi), y + scale(3, dpi), lbl_w - scale(16, dpi), chk_h, 0);
-            b.add_combo(&["兩側皆可", "右 Shift", "左 Shift"], usize::from(s.shift_side.min(2)), ctl_x, y, ctl_w, scale(120, dpi), ID_SHIFT_SIDE);
-            y += row + scale(4, dpi);
-
             b.add_checkbox("中英文之間自動加空格", pad, y, full_w, chk_h, ID_CJK_SPACING, s.cjk_spacing);
             y += row;
             b.add_checkbox("避免把敏感字詞排在前面", pad, y, full_w, chk_h, ID_DEMOTE_SENSITIVE, s.demote_sensitive);
@@ -1620,10 +1611,6 @@ fn handle_pane_command(id: usize, code: u32) {
                     st.settings.profile_mode = (sel as u8).min(2);
                     (settings::VAL_PROFILE_MODE, u32::from(st.settings.profile_mode))
                 }
-                ID_SHIFT_SIDE => {
-                    st.settings.shift_side = (sel as u8).min(2);
-                    (settings::VAL_SHIFT_SIDE, u32::from(st.settings.shift_side))
-                }
                 ID_RERANK_LEVEL => {
                     st.settings.rerank_level = (sel as u8).min(2);
                     (settings::VAL_RERANK_LEVEL, u32::from(st.settings.rerank_level))
@@ -1789,7 +1776,6 @@ fn handle_pane_command(id: usize, code: u32) {
         | ID_ENGLISH_REV_GUARD
         | ID_ENGLISH_KEY_ORDER
         | ID_ENGLISH_OVERWRITE
-        | ID_SHIFT_TOGGLE
         | ID_CJK_SPACING
         | ID_DEMOTE_SENSITIVE
         | ID_RERANK
@@ -1831,10 +1817,6 @@ fn handle_pane_command(id: usize, code: u32) {
                     ID_ENGLISH_OVERWRITE => {
                         st.settings.english_overwrite = on;
                         settings::VAL_ENGLISH_OVERWRITE
-                    }
-                    ID_SHIFT_TOGGLE => {
-                        st.settings.shift_toggle = on;
-                        settings::VAL_SHIFT_TOGGLE
                     }
                     ID_CJK_SPACING => {
                         st.settings.cjk_spacing = on;

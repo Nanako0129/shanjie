@@ -717,7 +717,7 @@ fn serve(p: &Pipe, conn: u64, sctx: &ServerCtx) {
                 let m = match engine::set_ascii_with_auth(Owner { conn, ctx }, on, auth) {
                     Answer::Out(o) => {
                         if !o.core_error && !o.took_over {
-                            diag::record_shift(if on { "ascii_on" } else { "ascii_off" });
+                            diag::record_ascii(if on { "ascii_on" } else { "ascii_off" });
                         }
                         ServerMsg::Out(o)
                     }

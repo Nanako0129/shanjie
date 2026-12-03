@@ -16,7 +16,6 @@ pub mod langbar;
 pub mod leftctx;
 pub mod poll;
 pub mod privacy_gate;
-pub mod shift_tap;
 
 #[cfg_attr(not(windows), allow(dead_code))]
 mod cand;

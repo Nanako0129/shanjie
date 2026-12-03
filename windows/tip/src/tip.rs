@@ -32,8 +32,6 @@ use crate::modehint;
 #[cfg(windows)]
 use crate::poll::{self, ApplyEffect, Asked, Poller, Presentation, RowAction, WriteOutcome};
 #[cfg(windows)]
-use crate::shift_tap::{self, ShiftTap};
-#[cfg(windows)]
 use crate::timing;
 #[cfg(windows)]
 use crate::token;
@@ -168,8 +166,8 @@ pub struct TextService {
     /// the user changed later (for example Ctrl+Space in that window) is kept. Holding the references keeps their addresses unique;
     /// a manager is removed when TSF uninitialises it (`OnUninitDocumentMgr`), and the list is cleared on Deactivate.
     seen_dims: RefCell<Vec<ITfDocumentMgr>>,
-    /// Document managers currently in per-document ASCII mode (toggled by taskbar `OnClick` or W3 lone Shift tap).
-    /// Decoupled from `cfg.shift_toggle` (WIN-W12 §1.1); cleaned on `OnUninitDocumentMgr` / `Deactivate`.
+    /// Document managers currently in per-document ASCII mode (toggled via taskbar `OnClick`).
+    /// Cleaned on `OnUninitDocumentMgr` / `Deactivate`.
     ascii_dims: RefCell<Vec<ITfDocumentMgr>>,
     /// Most recently focused document manager on this thread: fallback when taskbar `OnClick` / `InitMenu` steals focus (§1.1).
     last_focus_dim: RefCell<Option<ITfDocumentMgr>>,
@@ -177,8 +175,6 @@ pub struct TextService {
     last_field_sensitive: Cell<bool>,
     /// Native TSF taskbar input-indicator button (`GUID_LBI_INPUTMODE`, WIN-W12).
     langbar: RefCell<Option<ComObject<LangBarButton>>>,
-    /// Lone Shift tap state machine (`shift_tap.rs`).
-    shift_tap: RefCell<ShiftTap>,
     /// Memory-only previous-character category for `CjkSpacing` (strictly zero TSF `GetText` calls).
     last_char_kind: Cell<LastCharKind>,
     /// When to ask the host for the rerank / prediction of the open composition (docs/spec/windows-tip.md §5.4).
@@ -378,7 +374,6 @@ impl TextService {
             last_focus_dim: RefCell::new(None),
             last_field_sensitive: Cell::new(false),
             langbar: RefCell::new(None),
-            shift_tap: RefCell::new(ShiftTap::default()),
             last_char_kind: Cell::new(LastCharKind::Unknown),
             poller: RefCell::new(Poller::default()),
             presentation: RefCell::new(Presentation::default()),
@@ -704,7 +699,6 @@ impl TextService_Impl {
         guard::com_with(f, || {
             drop(self.comp.try_borrow_mut().map(|mut c| c.take()));
             let _ = self.last_preedit.try_borrow_mut().map(|mut p| *p = (Vec::new(), 0, None));
-            let _ = self.shift_tap.try_borrow_mut().map(|mut s| s.interrupt());
             self.last_char_kind.set(LastCharKind::Unknown);
             self.cand_closed();
             modehint::hide();
@@ -718,7 +712,6 @@ impl TextService_Impl {
             client::reset_after_panic();
             drop(self.comp.try_borrow_mut().map(|mut c| c.take()));
             let _ = self.last_preedit.try_borrow_mut().map(|mut p| *p = (Vec::new(), 0, None));
-            let _ = self.shift_tap.try_borrow_mut().map(|mut s| s.interrupt());
             self.last_char_kind.set(LastCharKind::Unknown);
             self.cand_closed();
             modehint::hide();
@@ -974,8 +967,7 @@ impl TextService_Impl {
         self.ascii_dims.borrow().iter().any(|x| same_com_identity(x, dim))
     }
 
-    /// WIN-W12 §1.1: `ShiftToggle = 0` ONLY disables single-Shift keyboard toggling.
-    /// Per-document English mode toggled via the taskbar button stays active regardless of `shift_toggle`.
+    /// Per-document English mode toggled via the taskbar button.
     fn is_ascii_mode(&self, ctx: &ITfContext) -> bool {
         let Some(dim) = self.doc_mgr_for(ctx) else {
             return false;
@@ -992,11 +984,6 @@ impl TextService_Impl {
             dims.push(dim.clone());
             true
         }
-    }
-
-    fn toggle_ascii_mode(&self, ctx: &ITfContext) -> Option<bool> {
-        let dim = self.doc_mgr_for(ctx)?;
-        Some(self.toggle_ascii_dim(&dim))
     }
 
     fn current_ascii_mode(&self) -> bool {
@@ -1036,7 +1023,7 @@ impl TextService_Impl {
     }
 
     /// Left-click handler from `LangBarButton::OnClick` (WIN-W12 §1.1, S10).
-    /// Toggles Chinese/English for the focused document regardless of `ShiftToggle`, across Win32/MSIX/Elevated/AppContainer apps.
+    /// Toggles Chinese/English for the focused document across Win32/MSIX/Elevated/AppContainer apps.
     pub(crate) fn toggle_ascii_from_langbar(&self) {
         if !self.active.get() || client::blocked() || !self.keyboard_open() {
             return;
@@ -1301,7 +1288,6 @@ impl TextService_Impl {
     fn deactivate(&self) -> Result<()> {
         self.guarded(|| {
             self.end_own_composition();
-            self.shift_tap.borrow_mut().interrupt();
             self.last_char_kind.set(LastCharKind::Unknown);
             self.last_field_sensitive.set(false);
             cand::destroy();
@@ -1332,31 +1318,15 @@ impl TextService_Impl {
         }
     }
 
-    /// Observes a Shift key-down (from either `OnTestKeyDown` or `OnKeyDown`) or interrupts any
-    /// in-progress lone-Shift press on a non-Shift key. Returns `true` iff `vk` is a Shift key.
-    fn observe_shift_or_interrupt_down(&self, vk: u32, lparam: LPARAM) -> bool {
-        if !shift_tap::is_shift_vk(vk) {
-            self.shift_tap.borrow_mut().interrupt();
-            return false;
-        }
-        let msg_side = shift_tap::shift_side_from_msg(vk, lparam.0);
-        let zero_sc = shift_tap::is_zero_scancode_shift(vk, lparam.0);
-        let env = shift_tap::read_env();
-        match shift_tap::resolve_down_side(msg_side, zero_sc, env) {
-            Some(side) => self.shift_tap.borrow_mut().on_shift_down(
-                side,
-                shift_tap::is_repeat_lparam(lparam.0),
-                env,
-                client::now_ms(),
-            ),
-            None => self.shift_tap.borrow_mut().interrupt(),
-        }
-        true
+    /// Pure Shift key-down never eats, never bumps the poller, and must not overwrite
+    /// `last_char_kind` before `Shift+A..Z` arrives (preserving `CjkSpacing` across Han -> Shift+A).
+    fn is_shift_vk(vk: u32) -> bool {
+        matches!(vk, 0x10 | 0xA0 | 0xA1)
     }
 
-    fn test_key_down(&self, pic: Ref<'_, ITfContext>, wparam: WPARAM, lparam: LPARAM) -> Result<bool> {
+    fn test_key_down(&self, pic: Ref<'_, ITfContext>, wparam: WPARAM, _lparam: LPARAM) -> Result<bool> {
         let vk = wparam.0 as u32;
-        if self.observe_shift_or_interrupt_down(vk, lparam) {
+        if Self::is_shift_vk(vk) {
             return Ok(false);
         }
 
@@ -1433,117 +1403,17 @@ impl TextService_Impl {
         Ok(eat)
     }
 
-    /// Handles a Shift key-up (from either `OnTestKeyUp` or `OnKeyUp`).
-    /// `ShiftTap::on_shift_up` consumes `self.press.take()?` atomically so duplicate
-    /// `OnTestKeyUp` + `OnKeyUp` notifications toggle at most once. Always returns `Ok(false)`.
-    fn handle_shift_up(&self, pic: Ref<'_, ITfContext>, wparam: WPARAM, lparam: LPARAM) -> Result<bool> {
-        let vk = wparam.0 as u32;
-        if !shift_tap::is_shift_vk(vk) {
-            return Ok(false);
-        }
-        let msg_side = shift_tap::shift_side_from_msg(vk, lparam.0);
-        let zero_sc = shift_tap::is_zero_scancode_shift(vk, lparam.0);
-        let env = shift_tap::read_env();
-        let Some(side) = self.shift_tap.borrow().resolve_up_side(msg_side, zero_sc, env) else {
-            self.shift_tap.borrow_mut().interrupt();
-            return Ok(false);
-        };
-        let Some(side) = self.shift_tap.borrow_mut().on_shift_up(side, env, client::now_ms()) else {
-            return Ok(false);
-        };
-        if !self.active.get() || client::blocked() {
-            return Ok(false);
-        }
-        let ctx = pic.ok()?.clone();
-        if !self.keyboard_open() || !Self::context_usable(&ctx) {
-            return Ok(false);
-        }
-        let cfg = match client::config() {
-            Some(c) => c,
-            None => {
-                let _ = client::ready();
-                match client::config().or_else(client::last_config) {
-                    Some(c) => c,
-                    None => return Ok(false),
-                }
-            }
-        };
-        if !cfg.shift_toggle {
-            // WIN-W12 §1.1: `ShiftToggle = 0` only disables keyboard Shift-tap; never clears taskbar-toggled `ascii_dims`.
-            return Ok(false);
-        }
-        if !shift_tap::side_allowed(cfg.shift_side, side) {
-            return Ok(false);
-        }
-        let Some(new_on) = self.toggle_ascii_mode(&ctx) else {
-            return Ok(false);
-        };
-        let tid = self.tid.get();
-        if self.comp.borrow().is_none() {
-            // Empty composition: do NOT send T_SET_ASCII; show floating mode hint if not password/PIN.
-            let target = Rc::new(Cell::new(None));
-            let (t2, ctx2) = (target.clone(), ctx.clone());
-            let granted = doc::request(&ctx, tid, doc::SYNC_READ, move |ec| {
-                t2.set(modehint::capture_from_context(ec, &ctx2, None));
-                Ok(())
-            });
-            if granted.is_ok() {
-                if let Some(hint_target) = target.take() {
-                    modehint::show(hint_target, new_on);
-                }
-            }
-            self.sync_langbar_icon(false);
-            return Ok(false);
-        }
-
-        // Composition is open: send T_SET_ASCII in a synchronous write edit session.
-        self.poller.borrow_mut().key();
-        self.invalidate_presentation();
-        let me = ctx_id(&ctx);
-        let atoms = self.atoms();
-        let sink: ITfCompositionSink = self.to_interface();
-        let svc = self.to_object();
-        let spacing_on = self.cjk_spacing_active();
-        let outcome = Rc::new(Cell::new(Outcome::default()));
-        let (o2, ctx2) = (outcome.clone(), ctx.clone());
-        let granted = doc::request(&ctx, tid, doc::SYNC_WRITE, move |ec| {
-            let svc = svc.get();
-            let reply = client::set_ascii(me, new_on);
-            let t_out = timing::now_us();
-            let mut port = RealSetAsciiPort { svc, ec, ctx: &ctx2, tid, me, atoms, sink: &sink, spacing_on };
-            o2.set(process_set_ascii_reply(&mut port, reply, t_out));
-            Ok(())
-        });
-        if granted.is_err() {
-            // Edit session refused: revert local per-document toggle so TIP and host do not diverge.
-            let _ = self.toggle_ascii_mode(&ctx);
-            if let Err(e) = &granted {
-                timing::diag_value(timing::EV_KEY_SESSION_REFUSED, e.code().0 as u32 as u64);
-            }
-            return Ok(false);
-        }
-        let o = outcome.take();
-        if o.ran {
-            cand::prewarm();
-        }
-        if let Some(hint_target) = finish_set_ascii(self, granted.is_ok(), o) {
-            modehint::show(hint_target, new_on);
-        }
-        self.sync_langbar_icon(false);
+    fn test_key_up(&self, _pic: Ref<'_, ITfContext>, _wparam: WPARAM, _lparam: LPARAM) -> Result<bool> {
         Ok(false)
     }
 
-    fn test_key_up(&self, pic: Ref<'_, ITfContext>, wparam: WPARAM, lparam: LPARAM) -> Result<bool> {
-        self.handle_shift_up(pic, wparam, lparam)
+    fn key_up(&self, _pic: Ref<'_, ITfContext>, _wparam: WPARAM, _lparam: LPARAM) -> Result<bool> {
+        Ok(false)
     }
 
-    fn key_up(&self, pic: Ref<'_, ITfContext>, wparam: WPARAM, lparam: LPARAM) -> Result<bool> {
-        self.handle_shift_up(pic, wparam, lparam)
-    }
-
-    fn key_down(&self, pic: Ref<'_, ITfContext>, wparam: WPARAM, lparam: LPARAM) -> Result<bool> {
+    fn key_down(&self, pic: Ref<'_, ITfContext>, wparam: WPARAM, _lparam: LPARAM) -> Result<bool> {
         let vk = wparam.0 as u32;
-        if self.observe_shift_or_interrupt_down(vk, lparam) {
+        if Self::is_shift_vk(vk) {
             return Ok(false);
         }
         let t0 = timing::now_us();
@@ -1938,7 +1808,6 @@ impl TextService_Impl {
                 client::reset_after_panic();
                 drop(self.comp.try_borrow_mut().map(|mut c| c.take()));
                 let _ = self.last_preedit.try_borrow_mut().map(|mut p| *p = (Vec::new(), 0, None));
-                let _ = self.shift_tap.try_borrow_mut().map(|mut s| s.interrupt());
                 self.last_char_kind.set(LastCharKind::Unknown);
                 self.cand_closed();
                 modehint::hide();
@@ -1949,7 +1818,6 @@ impl TextService_Impl {
 
     fn composition_terminated(&self, ecwrite: u32, pcomposition: Ref<'_, ITfComposition>) -> Result<()> {
         self.guarded(|| {
-            self.shift_tap.borrow_mut().interrupt();
             self.last_char_kind.set(LastCharKind::Unknown);
             // Only the composition this instance holds (the same interface pointer) is cleared; any other one is not ours to touch.
             let Ok(done) = pcomposition.ok() else { return Ok(()) };
@@ -2007,10 +1875,7 @@ impl ITfTextInputProcessorEx_Impl for TextService_Impl {
 #[cfg(windows)]
 impl ITfKeyEventSink_Impl for TextService_Impl {
     fn OnSetFocus(&self, _fforeground: BOOL) -> Result<()> {
-        self.guarded(|| {
-            let _ = self.shift_tap.try_borrow_mut().map(|mut s| s.interrupt());
-            Ok(())
-        })
+        Ok(())
     }
     fn OnTestKeyDown(&self, pic: Ref<'_, ITfContext>, wparam: WPARAM, lparam: LPARAM) -> Result<BOOL> {
         self.guarded_key(|| self.test_key_down(pic, wparam, lparam))
@@ -2069,7 +1934,6 @@ impl ITfThreadMgrEventSink_Impl for TextService_Impl {
     /// A different document got the focus: the composition of the old one ends, its text stays.
     fn OnSetFocus(&self, pdimfocus: Ref<'_, ITfDocumentMgr>, _pdimprevfocus: Ref<'_, ITfDocumentMgr>) -> Result<()> {
         self.guarded(|| {
-            self.shift_tap.borrow_mut().interrupt();
             self.last_char_kind.set(LastCharKind::Unknown);
             self.last_field_sensitive.set(false);
             modehint::hide();
@@ -2097,7 +1961,6 @@ impl ITfThreadMgrEventSink_Impl for TextService_Impl {
 impl ITfThreadFocusSink_Impl for TextService_Impl {
     fn OnSetThreadFocus(&self) -> Result<()> {
         self.guarded(|| {
-            self.shift_tap.borrow_mut().interrupt();
             self.last_char_kind.set(LastCharKind::Unknown);
             self.last_field_sensitive.set(false);
             if let Some(m) = self.thread_mgr.borrow().clone() {
@@ -2117,7 +1980,6 @@ impl ITfThreadFocusSink_Impl for TextService_Impl {
     /// The focus went to another thread (another window of the same process included).
     fn OnKillThreadFocus(&self) -> Result<()> {
         self.guarded(|| {
-            self.shift_tap.borrow_mut().interrupt();
             self.last_char_kind.set(LastCharKind::Unknown);
             self.last_field_sensitive.set(false);
             modehint::hide();
@@ -2490,7 +2352,7 @@ mod tests {
     mod win_tests {
         use super::*;
         use std::cell::Cell;
-        use windows::Win32::Foundation::{E_NOTIMPL, RECT, TRUE};
+        use windows::Win32::Foundation::{E_NOTIMPL, RECT};
         use windows::Win32::UI::TextServices::{
             IEnumTfContextViews, IEnumTfContexts, IEnumTfProperties, ITfContextView, ITfContext_Impl, ITfDocumentMgr_Impl, ITfEditSession, ITfProperty, ITfRange, ITfRangeBackup,
             ITfReadOnlyProperty, TF_CONTEXT_EDIT_CONTEXT_FLAGS, TF_SELECTION, TS_STATUS,
@@ -2683,34 +2545,6 @@ mod tests {
             assert!(!same_com_identity(&a_fn, &b_fn));
         }
 
-        #[test]
-        fn shift_msg_scancodes_and_key_sink_on_key_down_up_paths() {
-            // Win11 RichEditD2DPT sends VK_SHIFT (0x10) with hardware scan code 0x2A (LShift) or 0x36 (RShift).
-            let l_down = 0x002A_0001isize;
-            let l_up = 0xC02A_0001u32 as i32 as isize;
-            let r_down = 0x0036_0001isize;
-            let r_up = 0xC036_0001u32 as i32 as isize;
-            assert_eq!(shift_tap::shift_side_from_msg(0x10, l_down), Some(shift_tap::ShiftSide::Left));
-            assert_eq!(shift_tap::shift_side_from_msg(0x10, l_up), Some(shift_tap::ShiftSide::Left));
-            assert_eq!(shift_tap::shift_side_from_msg(0x10, r_down), Some(shift_tap::ShiftSide::Right));
-            assert_eq!(shift_tap::shift_side_from_msg(0x10, r_up), Some(shift_tap::ShiftSide::Right));
-
-            let svc = ComObject::new(TextService::new());
-            // Non-Shift OnKeyDown interrupts an in-progress Shift press even without OnTestKeyDown.
-            svc.shift_tap.borrow_mut().on_shift_down(
-                shift_tap::ShiftSide::Left,
-                false,
-                shift_tap::ShiftEnv { left_down: true, ..Default::default() },
-                1000,
-            );
-            assert!(!svc.observe_shift_or_interrupt_down(0x41, LPARAM(0x001E_0001)));
-            assert_eq!(svc.OnKeyUp(Ref::default(), WPARAM(0x10), LPARAM(l_up)).unwrap(), FALSE);
-            assert_eq!(svc.OnKeyUp(Ref::default(), WPARAM(0x41), LPARAM(0xC01E_0001u32 as i32 as isize)).unwrap(), FALSE);
-            // Direct Shift observation returns true for Shift VKs and OnKeyUp returns Ok(FALSE).
-            assert!(svc.observe_shift_or_interrupt_down(0x10, LPARAM(l_down)));
-            assert_eq!(svc.OnKeyUp(Ref::default(), WPARAM(0x10), LPARAM(l_up)).unwrap(), FALSE);
-        }
-
         #[implement(ITfDocumentMgr)]
         struct MockDocMgr;
 
@@ -2863,23 +2697,20 @@ mod tests {
         }
 
         #[test]
-        fn on_set_focus_interrupts_shift_tap_and_shift_key_down_skips_poller_bump() {
+        fn shift_key_down_skips_poller_bump_and_key_up_returns_false() {
             let svc = ComObject::new(TextService::new());
-            svc.shift_tap.borrow_mut().on_shift_down(
-                shift_tap::ShiftSide::Left,
-                false,
-                shift_tap::ShiftEnv { left_down: true, ..Default::default() },
-                1000,
-            );
-            <TextService_Impl as ITfKeyEventSink_Impl>::OnSetFocus(&svc, TRUE).unwrap();
-            let env_up = shift_tap::ShiftEnv::default();
-            assert_eq!(svc.shift_tap.borrow_mut().on_shift_up(shift_tap::ShiftSide::Left, env_up, 1050), None);
-
-            // Arm poller and take a tick request; Shift OnKeyDown must not bump poller generation.
+            svc.last_char_kind.set(LastCharKind::Han);
+            let l_down = 0x002A_0001isize;
+            let l_up = 0xC02A_0001u32 as i32 as isize;
+            // Arm poller and take a tick request; Shift OnKeyDown must not bump poller generation
+            // or overwrite `last_char_kind`, and OnTestKeyUp / OnKeyUp always return FALSE.
             svc.poller.borrow_mut().key_answered(true, false, 100, 1000, |_, _, _| {});
             let req = svc.poller.borrow_mut().tick(130, Some(7), false).expect("tick armed");
-            let l_down = 0x002A_0001isize;
+            assert_eq!(svc.OnTestKeyDown(Ref::default(), WPARAM(0x10), LPARAM(l_down)).unwrap(), FALSE);
             assert_eq!(svc.OnKeyDown(Ref::default(), WPARAM(0x10), LPARAM(l_down)).unwrap(), FALSE);
+            assert_eq!(svc.last_char_kind.get(), LastCharKind::Han);
+            assert_eq!(svc.OnTestKeyUp(Ref::default(), WPARAM(0x10), LPARAM(l_up)).unwrap(), FALSE);
+            assert_eq!(svc.OnKeyUp(Ref::default(), WPARAM(0x10), LPARAM(l_up)).unwrap(), FALSE);
             let mut port = MockPollPort { comp_id: 7, asked: Cell::new(false) };
             svc.poller.borrow_mut().session(req, &mut port);
             assert!(port.asked.get(), "Shift OnKeyDown must not invalidate pending poll generation");
@@ -2929,10 +2760,9 @@ mod tests {
         }
 
         /// WIN-W12 §1.1: verifies that taskbar `OnClick` toggles per-document ASCII mode and fires
-        /// `OnUpdate(TF_LBI_ICON | TF_LBI_TOOLTIP)` even without `ShiftToggle`, and that `ascii_dims`
-        /// survives across focus checks.
+        /// `OnUpdate(TF_LBI_ICON | TF_LBI_TOOLTIP)`, and that `ascii_dims` survives across focus checks.
         #[test]
-        fn langbar_onclick_toggles_ascii_mode_and_notifies_sink_decoupled_from_shift_toggle() {
+        fn langbar_onclick_toggles_ascii_mode_and_notifies_sink() {
             use windows::Win32::Foundation::POINT;
             use windows::Win32::UI::TextServices::{ITfLangBarItemSink, TF_LBI_CLK_LEFT, TF_LBI_ICON, TF_LBI_TOOLTIP};
 
