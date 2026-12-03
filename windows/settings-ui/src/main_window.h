@@ -122,6 +122,8 @@ private:
         void Reset() { *this = PageControls{}; }
 
         // Page 0
+        winrt::Microsoft::UI::Xaml::Controls::ComboBox punctLayoutCombo{nullptr};
+        int punctLayoutComboMode = -1;
         winrt::Microsoft::UI::Xaml::Controls::TextBlock punctSubtitle{nullptr};
         ToggleBinding halfPunctToggle{};
         winrt::Microsoft::UI::Xaml::Controls::Button halfPunctResetBtn{nullptr};

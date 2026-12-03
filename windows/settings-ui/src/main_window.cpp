@@ -450,10 +450,28 @@ void MainWindow::UpdateDynamicControls() {
     };
 
     // Page 0
+    const bool msScheme = (s.key_scheme == 1);
+    if (m_ctrls.punctLayoutCombo) {
+        const int wantMode = msScheme ? 1 : 0;
+        if (m_ctrls.punctLayoutComboMode != wantMode) {
+            SyncGuard guard(m_syncing);
+            m_ctrls.punctLayoutCombo.Items().Clear();
+            if (msScheme) {
+                m_ctrls.punctLayoutCombo.Items().Append(winrt::box_value(L"微軟注音（原廠）"));
+                m_ctrls.punctLayoutCombo.SelectedIndex(0);
+            } else {
+                m_ctrls.punctLayoutCombo.Items().Append(winrt::box_value(L"蘋果"));
+                m_ctrls.punctLayoutCombo.Items().Append(winrt::box_value(L"小麥"));
+                m_ctrls.punctLayoutCombo.SelectedIndex(std::clamp<int>(s.punct_layout, 0, 1));
+            }
+            m_ctrls.punctLayoutComboMode = wantMode;
+        }
+        m_ctrls.punctLayoutCombo.IsEnabled(!msScheme);
+    }
     if (m_ctrls.punctSubtitle) {
-        if (s.key_scheme == 1) {
+        if (msScheme) {
             m_ctrls.punctSubtitle.Text(
-                L"選擇全形標點符號的按鍵組合（僅於按鍵習慣設為 Mac 時生效；微軟注音模式一律採用原廠標點）");
+                L"微軟注音模式一律採用原廠標點；按鍵習慣切回 Mac 可選擇蘋果或小麥");
         } else {
             m_ctrls.punctSubtitle.Text(L"選擇全形標點符號的按鍵組合");
         }
@@ -790,14 +808,22 @@ mux::UIElement MainWindow::BuildPage0General() {
             s.layout = static_cast<uint8_t>(std::clamp(idx, 0, 1));
             sj_settings_write_dword("Layout", s.layout);
         })));
-    root.Children().Append(MakeSettingCard(
-        L"標點排列",
-        L"選擇全形標點符號的按鍵組合",
-        MakeCombo(203, L"標點排列", {L"蘋果", L"小麥"}, s.punct_layout, [&s](int idx) {
+    {
+        auto punctCombo = MakeCombo(203, L"標點排列", {L"蘋果", L"小麥"}, s.punct_layout, [&s](int idx) {
+            if (s.key_scheme == 1) {
+                return;
+            }
             s.punct_layout = static_cast<uint8_t>(std::clamp(idx, 0, 1));
             sj_settings_write_dword("PunctLayout", s.punct_layout);
-        }),
-        &m_ctrls.punctSubtitle));
+        });
+        m_ctrls.punctLayoutCombo = punctCombo;
+        m_ctrls.punctLayoutComboMode = 0;
+        root.Children().Append(MakeSettingCard(
+            L"標點排列",
+            L"選擇全形標點符號的按鍵組合",
+            punctCombo,
+            &m_ctrls.punctSubtitle));
+    }
 
     // Section: 半形符號
     root.Children().Append(MakeSectionHeader(L"半形符號"));
