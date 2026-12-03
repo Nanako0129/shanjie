@@ -54,18 +54,22 @@ use windows_sys::Win32::UI::Controls::{
 use windows_sys::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
-    GetSystemMetrics, GetWindowRect, IsWindow, LoadCursorW, MessageBoxW, PostMessageW,
-    PostQuitMessage, RegisterClassExW, SendMessageW, SetWindowPos, SetWindowTextW, ShowWindow,
-    TranslateMessage, BM_GETCHECK, BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX, BS_OWNERDRAW,
-    CS_HREDRAW, CS_VREDRAW, ES_MULTILINE, ES_READONLY, HMENU, IDC_ARROW, IDCONTINUE, IDTRYAGAIN,
-    IDYES, MB_CANCELTRYCONTINUE, MB_ICONWARNING, MB_YESNO, MSG, SM_CXSCREEN, SM_CYSCREEN,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SW_SHOW, WM_APP, WM_CLOSE, WM_COMMAND,
-    WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM,
-    WM_ERASEBKGND, WM_NCDESTROY, WM_PAINT, WM_SETFONT, WM_SETTINGCHANGE, WNDCLASSEXW, WS_BORDER,
-    WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP,
-    WS_VISIBLE, WS_VSCROLL,
+    CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW, DrawIconEx,
+    GetClientRect, GetMessageW, GetSystemMetrics, GetWindowRect, IsWindow, LoadCursorW,
+    LoadImageW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW,
+    SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, BM_GETCHECK, BM_SETCHECK,
+    BN_CLICKED, BS_AUTOCHECKBOX, BS_OWNERDRAW, CS_HREDRAW, CS_VREDRAW, DI_NORMAL, ES_MULTILINE,
+    ES_READONLY, HICON, HMENU, IDC_ARROW, IDCONTINUE, IDTRYAGAIN, IDYES, IMAGE_ICON,
+    LR_DEFAULTCOLOR, LR_SHARED, MB_CANCELTRYCONTINUE, MB_ICONWARNING, MB_YESNO, MSG, SM_CXICON,
+    SM_CXSCREEN, SM_CXSMICON, SM_CYICON, SM_CYSCREEN, SM_CYSMICON, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOZORDER, SW_SHOW, WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLOREDIT,
+    WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM, WM_ERASEBKGND, WM_NCDESTROY,
+    WM_PAINT, WM_SETFONT, WM_SETTINGCHANGE, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD,
+    WS_CLIPCHILDREN, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    WS_VSCROLL,
 };
+
+const APP_ICON_RES_ID: usize = 1;
 
 const CF_UNICODETEXT: u32 = 13;
 const WM_APP_PROGRESS: u32 = WM_APP + 1;
@@ -149,7 +153,7 @@ impl Page {
         }
     }
 
-    fn shows_seal(&self) -> bool {
+    fn shows_header_icon(&self) -> bool {
         matches!(
             self,
             Self::WelcomeInstall { .. }
@@ -175,7 +179,6 @@ struct Fonts {
     small: HFONT,
     small_bold: HFONT,
     detail: HFONT,
-    seal: HFONT,
 }
 
 impl Fonts {
@@ -203,39 +206,17 @@ impl Fonts {
                 )
             }
         };
-        let seal_px = -theme::scale_dip(SEAL_SIZE_DIP * 62 / 108, dpi);
-        let seal_face = wide_nul("PMingLiU");
-        // SAFETY: Win32 GDI font creation.
-        let seal = unsafe {
-            CreateFontW(
-                seal_px,
-                0,
-                0,
-                0,
-                700,
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET as u32,
-                OUT_DEFAULT_PRECIS as u32,
-                CLIP_DEFAULT_PRECIS as u32,
-                CLEARTYPE_QUALITY as u32,
-                (DEFAULT_PITCH | FF_DONTCARE) as u32,
-                seal_face.as_ptr(),
-            )
-        };
         Self {
             title: make(TITLE_PT, 700, "PMingLiU"),
             body: make(BODY_PT, 400, "Microsoft JhengHei UI"),
             small: make(SMALL_PT, 400, "Microsoft JhengHei UI"),
             small_bold: make(SMALL_PT, 700, "Microsoft JhengHei UI"),
             detail: make(DETAIL_PT, 400, "Consolas"),
-            seal,
         }
     }
 
     fn destroy(&mut self) {
-        for f in [&mut self.title, &mut self.body, &mut self.small, &mut self.small_bold, &mut self.detail, &mut self.seal] {
+        for f in [&mut self.title, &mut self.body, &mut self.small, &mut self.small_bold, &mut self.detail] {
             if !f.is_null() {
                 // SAFETY: GDI font created by CreateFontW above.
                 unsafe { DeleteObject(*f as HGDIOBJ) };
@@ -287,6 +268,7 @@ struct UiState {
     palette: Palette,
     fonts: Fonts,
     brushes: Brushes,
+    header_icon: HICON,
     page: Page,
     installed_info: Option<(String, Option<Version>)>,
     children: Vec<(usize, HWND)>,
@@ -294,6 +276,27 @@ struct UiState {
     cancel_flag: Option<Arc<AtomicBool>>,
     progress_marquee: bool,
     window_title: &'static str,
+}
+
+impl UiState {
+    fn destroy_header_icon(&mut self) {
+        if !self.header_icon.is_null() {
+            // SAFETY: `header_icon` was loaded without `LR_SHARED` via `LoadImageW`.
+            unsafe { DestroyIcon(self.header_icon) };
+            self.header_icon = std::ptr::null_mut();
+        }
+    }
+}
+
+unsafe fn load_app_icon(hinst: HINSTANCE, cx: i32, cy: i32, flags: u32) -> HICON {
+    // SAFETY: `MAKEINTRESOURCEW(1)` integer resource identifier for `RT_GROUP_ICON` ID 1.
+    unsafe { LoadImageW(hinst, APP_ICON_RES_ID as *const u16, IMAGE_ICON, cx, cy, flags) as HICON }
+}
+
+unsafe fn load_header_icon(hinst: HINSTANCE, dpi: u32) -> HICON {
+    let size = theme::scale_dip(SEAL_SIZE_DIP, dpi);
+    // SAFETY: loads an unshared DPI-sized icon handle owned by `UiState` (freed via `DestroyIcon`).
+    unsafe { load_app_icon(hinst, size, size, LR_DEFAULTCOLOR) }
 }
 
 thread_local! {
@@ -333,9 +336,21 @@ fn register_class(hinst: HINSTANCE, class_name: &str) {
     static ONCE: Once = Once::new();
     let cls_w = wide_nul(class_name);
     ONCE.call_once(|| {
-        // SAFETY: registers main Win32 window class once.
+        // SAFETY: registers main Win32 window class once with shared app icons from `RT_GROUP_ICON` ID 1.
         unsafe {
             let cursor = LoadCursorW(std::ptr::null_mut(), IDC_ARROW);
+            let h_icon = load_app_icon(
+                hinst,
+                GetSystemMetrics(SM_CXICON),
+                GetSystemMetrics(SM_CYICON),
+                LR_DEFAULTCOLOR | LR_SHARED,
+            );
+            let h_icon_sm = load_app_icon(
+                hinst,
+                GetSystemMetrics(SM_CXSMICON),
+                GetSystemMetrics(SM_CYSMICON),
+                LR_DEFAULTCOLOR | LR_SHARED,
+            );
             let wc = WNDCLASSEXW {
                 cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
                 style: CS_HREDRAW | CS_VREDRAW,
@@ -343,12 +358,12 @@ fn register_class(hinst: HINSTANCE, class_name: &str) {
                 cbClsExtra: 0,
                 cbWndExtra: 0,
                 hInstance: hinst,
-                hIcon: std::ptr::null_mut(),
+                hIcon: h_icon,
                 hCursor: cursor,
                 hbrBackground: std::ptr::null_mut(),
                 lpszMenuName: std::ptr::null(),
                 lpszClassName: cls_w.as_ptr(),
-                hIconSm: std::ptr::null_mut(),
+                hIconSm: h_icon_sm,
             };
             RegisterClassExW(&wc);
         }
@@ -1341,58 +1356,14 @@ fn handle_files_in_use(hwnd: HWND) -> i32 {
     }
 }
 
-fn paint_seal(hdc: HDC, x: i32, y: i32, dpi: u32, pal: &Palette, seal_font: HFONT) {
+fn paint_header_icon(hdc: HDC, x: i32, y: i32, dpi: u32, icon: HICON) {
+    if icon.is_null() {
+        return;
+    }
     let size = theme::scale_dip(SEAL_SIZE_DIP, dpi);
-    let r_outer = (size * 14 / 108).max(4);
-    let inset = (size * 6 / 108).max(3);
-    let pen_w = (size * 25 / 1080).max(1);
-    let r_inner = (r_outer - inset).max(2);
-
-    // SAFETY: standard Win32 GDI drawing with matched object restoration and deletion.
+    // SAFETY: `icon` is a valid DPI-sized HICON owned by `UiState`.
     unsafe {
-        let seal_brush = CreateSolidBrush(pal.seal);
-        let null_pen = GetStockObject(NULL_PEN);
-        let old_b = SelectObject(hdc, seal_brush as HGDIOBJ);
-        let old_p = SelectObject(hdc, null_pen);
-        RoundRect(hdc, x, y, x + size, y + size, r_outer * 2, r_outer * 2);
-
-        let ring_pen = CreatePen(PS_SOLID, pen_w, pal.bg);
-        let null_brush = GetStockObject(NULL_BRUSH);
-        SelectObject(hdc, null_brush);
-        SelectObject(hdc, ring_pen as HGDIOBJ);
-        RoundRect(
-            hdc,
-            x + inset,
-            y + inset,
-            x + size - inset,
-            y + size - inset,
-            r_inner * 2,
-            r_inner * 2,
-        );
-
-        let old_f = SelectObject(hdc, seal_font as HGDIOBJ);
-        SetBkMode(hdc, TRANSPARENT as i32);
-        SetTextColor(hdc, pal.bg);
-        let glyph = wide_nul("解");
-        let mut rc = RECT {
-            left: x,
-            top: y - theme::scale_dip(1, dpi),
-            right: x + size,
-            bottom: y + size,
-        };
-        DrawTextW(
-            hdc,
-            glyph.as_ptr(),
-            -1,
-            &mut rc,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-        );
-
-        SelectObject(hdc, old_f);
-        SelectObject(hdc, old_p);
-        SelectObject(hdc, old_b);
-        DeleteObject(ring_pen as HGDIOBJ);
-        DeleteObject(seal_brush as HGDIOBJ);
+        DrawIconEx(hdc, x, y, icon, size, size, 0, std::ptr::null_mut(), DI_NORMAL);
     }
 }
 
@@ -1485,13 +1456,14 @@ fn handle_paint(hwnd: HWND) {
         let heading_w = wide_nul(&heading);
         let body_w = wide_nul(&body);
 
-        let title_x = if st.page.shows_seal() {
-            paint_seal(hdc, margin, header_y, dpi, &st.palette, st.fonts.seal);
+        let show_icon = st.page.shows_header_icon();
+        let title_x = if show_icon {
+            paint_header_icon(hdc, margin, header_y, dpi, st.header_icon);
             margin + sc(SEAL_SIZE_DIP + HEADER_GAP_DIP)
         } else {
             margin
         };
-        let header_h = if st.page.shows_seal() {
+        let header_h = if show_icon {
             sc(SEAL_SIZE_DIP)
         } else {
             sc(42)
@@ -1711,6 +1683,9 @@ fn handle_dpi_changed(hwnd: HWND, new_dpi: u32) {
             st.dpi = dpi;
             st.fonts.destroy();
             st.fonts = Fonts::create(dpi);
+            st.destroy_header_icon();
+            // SAFETY: reloads DPI-scaled app icon owned by `UiState`.
+            st.header_icon = unsafe { load_header_icon(st.hinst, dpi) };
         }
     });
     rebuild_page_controls();
@@ -1875,6 +1850,7 @@ pub fn run(cfg: UiConfig) -> i32 {
 
         let fonts = Fonts::create(dpi);
         let brushes = Brushes::create(&pal);
+        let header_icon = load_header_icon(hinst, dpi);
 
         UI.with(|cell| {
             *cell.borrow_mut() = Some(UiState {
@@ -1885,6 +1861,7 @@ pub fn run(cfg: UiConfig) -> i32 {
                 palette: pal,
                 fonts,
                 brushes,
+                header_icon,
                 page: initial_page,
                 installed_info: installed,
                 children: Vec::new(),
@@ -1909,11 +1886,12 @@ pub fn run(cfg: UiConfig) -> i32 {
             DispatchMessageW(&msg);
         }
 
-        // Wait for any worker thread (if still finishing) and release GDI objects cleanly.
+        // Wait for any worker thread (if still finishing) and release GDI/icon objects cleanly.
         let leftover = UI.with(|cell| {
             cell.borrow_mut().take().map(|mut st| {
                 st.fonts.destroy();
                 st.brushes.destroy();
+                st.destroy_header_icon();
                 (st.hwnd, st.worker)
             })
         });
