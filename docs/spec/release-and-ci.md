@@ -64,7 +64,7 @@
 
 - 每個跑 cargo 的 job（`core`、`debug`、`debug-tests`、`windows`、`windows-tests`、`windows-msi`、`python`、`swift`、`shell`）都有同一個 `dtolnay/rust-toolchain` 步驟，`toolchain: 1.97.1`；action 本身釘在 master 的一個 commit（它的 `stable` 分支每次合併都重生）。`swift` 的這一步另外用 `targets` 輸入裝 `aarch64-apple-ios` 與 `aarch64-apple-ios-sim`（§3.5 的 iOS 檢查）。
 - repo 沒有 `rust-toolchain` 檔，工具鏈只靠這一步固定。理由：評測分數要與 Python 參考實作的 golden 逐位元組相同，編譯器的程式碼生成變動曾讓一個分數差 1 ulp（`powf` 被降成 `exp10`）。
-- `release.yml` 的 `build`、`build-windows`、`pack-windows-msi` 與 `build-windows-setup` 都用同一個版本與同一個 action；改版本要兩個檔一起改。
+- `release.yml` 的 `build` 與 `build-windows` 都用同一個版本與同一個 action；改版本要兩個檔一起改。
 - 工作區的 debug 測試用 `[profile.test] opt-level = 1`（`Cargo.toml`），保留 debug assertions 與整數溢位檢查；完全不最佳化時，逐鍵的預測掃描讓 dev302 重播超過 job 上限（當時 20 分鐘；重播現在在 `debug-tests`，每片 45 分鐘）。
 
 ### 2.2 模型下載：`scripts/fetch-models.sh`
@@ -211,7 +211,7 @@
 - `gate`（ubuntu-latest，120 分）：§5.2、§5.3。
 - `build`（xcode-27，30 分，沒有 secret）：用同一個 `rust-toolchain` 1.97.1；自己下載與核對七個模型資產（`release.yml` 內的一份，雜湊檔與 `scripts/fetch-models.sh` 相同）；`scripts/build-app.sh`（`SHANJIE_RELEASE_BUILD=1`、正式 bundle ID）與 `scripts/build-installer.sh build`，產物以 tar 傳給 `sign`（tar 保留模式與符號連結，upload-artifact 不保留）。
 - `sign`、`publish`：見 `docs/spec/install-and-update.md`；本份只涵蓋發版說明與 Release 的建立（§5.4–§5.6）。
-- Windows 發版建置與停用中的 SignPath Foundation 六階段隔離簽章管線：`build-windows`（windows-2025，60 分，無 secret、不進 `release` Environment）建置並以 `check-msi.ps1`／`check-setup.ps1` 核對未簽章 x64 安裝檔（`bopomola-windows-x64-<版本>.msi`、`bopomola-windows-x64-<版本>-setup.exe` 與純 ASCII LF-only `.sha256`，共 4 檔；`workflow_dispatch` 乾跑以版本 `0.0.0` 執行並僅留存 artifact），上傳為 `windows-release` 交給 `publish`（`needs: [build, sign, build-windows, sign-windows-feed, verify-windows-feed]`）獨立驗證後與 macOS 壓縮檔原子性一併附加至 GitHub Release（ARM64 實機驗證前僅留於 CI artifact），同時保留 5 支 PE（`windows-unsigned-binaries`）與 8 項 outputs。停用中的 SignPath 下游五個 job（`sign-windows-binaries` → `pack-windows-msi` → `sign-windows-msi` → `build-windows-setup` → `sign-windows-setup`）不進 `publish.needs`（不阻擋發佈），其中 `sign-windows-*` 進入 `release` Environment、零 `actions/checkout`、零 repo 腳本；細節見 `docs/spec/windows-tip.md` §7、§8。
+- Windows 發版建置：`build-windows`（windows-2025，60 分，無 secret、不進 `release` Environment）建置並以 `check-msi.ps1`／`check-setup.ps1` 核對未簽章 x64 安裝檔（`bopomola-windows-x64-<版本>.msi`、`bopomola-windows-x64-<版本>-setup.exe` 與純 ASCII LF-only `.sha256`，共 4 檔；`workflow_dispatch` 乾跑以版本 `0.0.0` 執行並僅留存 artifact），上傳為 `windows-release` 交給 `publish`（`needs: [build, sign, build-windows, sign-windows-feed, verify-windows-feed]`）獨立驗證後與 macOS 壓縮檔原子性一併附加至 GitHub Release（ARM64 實機驗證前僅留於 CI artifact），同時保留 5 支 PE（`windows-unsigned-binaries`）與 8 項 outputs（目前只有 `version` 被下游使用）。`release.yml` 已沒有 SignPath job，簽章管線待簽章下來後再加回；未簽章的 x64 安裝檔照舊由 `build-windows` → `publish` 發佈。細節見 `docs/spec/windows-tip.md` §7、§8。
 - Windows 的更新清單 `windows-update.txt`：`sign-windows-feed`（xcode-27，20 分，進 `release` Environment，`needs: [build, build-windows]`，不 checkout、不跑 repo 的程式）以固定順序的三行正文（`format=shanjie-windows-update-v1`、`version`、`sha256_x64`）加 `ed25519=` 簽章行產生並簽好清單，`sha256_x64` 是同一次發版的 x64 setup.exe 的雜湊、只是資訊；`verify-windows-feed`（ubuntu-24.04，30 分，沒有 secret）用 `windows/settings` 的 `parse_and_verify_manifest` 以 `PROD_PUBKEY_B64` 驗它，並對 workflow 裡組正文的片段餵惡意值（`windows/settings/check-feed-body.sh`）；`publish` 在建 Release 之前做預檢，在 Release 與 `appcast.xml` 之後帶 blob `sha=` 把它寫到 main 根目錄（只寫這一個路徑、版本只能往前）。格式、單向的網域分離、乾跑與重放的已接受風險見 `docs/spec/windows-tip.md` §7「清單的發佈端」；共用金鑰的輪換見 `docs/spec/install-and-update.md` §7.6。
 
 ### 5.2 關卡：發版說明必須在 repo 裡
