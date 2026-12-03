@@ -24,7 +24,7 @@ in this script.
   build-msi.ps1 setup -Msi <file.msi> -Out <file.exe> [-TestFail]
       Builds shanjie-setup.exe (--features release-ids; `-TestFail` adds `test-fail`, for VM Variant-T rollback testing only and strictly
       rejected by check-setup.ps1 and release.yml) with SHANJIE_EMBED_MSI pointing at -Msi, and writes the resulting executable to -Out
-      (e.g., bopomola-setup-<version>-x64.exe).
+      (e.g., bopomola-<version>-x64-setup.exe).
 
 Runs in PowerShell 7 on Windows with cargo, and WiX 3 under %WIX%.
 #>

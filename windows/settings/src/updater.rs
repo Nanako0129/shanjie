@@ -93,8 +93,8 @@ pub enum WinInstallerKind {
 pub fn release_asset_name(arch: WinArch, kind: WinInstallerKind, ver: (u16, u16, u16)) -> String {
     let arch_s = arch.as_str();
     match kind {
-        WinInstallerKind::Msi => format!("bopomola-windows-{arch_s}-{}.{}.{}.msi", ver.0, ver.1, ver.2),
-        WinInstallerKind::SetupExe => format!("bopomola-windows-{arch_s}-{}.{}.{}-setup.exe", ver.0, ver.1, ver.2),
+        WinInstallerKind::Msi => format!("bopomola-{}.{}.{}-{arch_s}.msi", ver.0, ver.1, ver.2),
+        WinInstallerKind::SetupExe => format!("bopomola-{}.{}.{}-{arch_s}-setup.exe", ver.0, ver.1, ver.2),
     }
 }
 
@@ -1303,26 +1303,26 @@ mod tests {
         let x64_msi = release_asset_name(WinArch::X64, WinInstallerKind::Msi, ver);
         let x64_setup = release_asset_name(WinArch::X64, WinInstallerKind::SetupExe, ver);
 
-        assert_eq!(x64_msi, "bopomola-windows-x64-1.0.0.msi");
-        assert_eq!(x64_setup, "bopomola-windows-x64-1.0.0-setup.exe");
+        assert_eq!(x64_msi, "bopomola-1.0.0-x64.msi");
+        assert_eq!(x64_setup, "bopomola-1.0.0-x64-setup.exe");
 
         assert_eq!(
             release_checksum_asset_name(WinArch::X64, WinInstallerKind::Msi, ver),
-            "bopomola-windows-x64-1.0.0.msi.sha256"
+            "bopomola-1.0.0-x64.msi.sha256"
         );
         assert_eq!(
             release_checksum_asset_name(WinArch::X64, WinInstallerKind::SetupExe, ver),
-            "bopomola-windows-x64-1.0.0-setup.exe.sha256"
+            "bopomola-1.0.0-x64-setup.exe.sha256"
         );
 
         // Future ARM64 naming helper remains ready even though v1.0.0 ships x64 only.
         assert_eq!(
             release_asset_name(WinArch::Arm64, WinInstallerKind::Msi, ver),
-            "bopomola-windows-arm64-1.0.0.msi"
+            "bopomola-1.0.0-arm64.msi"
         );
         assert_eq!(
             release_asset_name(WinArch::Arm64, WinInstallerKind::SetupExe, ver),
-            "bopomola-windows-arm64-1.0.0-setup.exe"
+            "bopomola-1.0.0-arm64-setup.exe"
         );
 
         for name in [&x64_msi, &x64_setup] {
@@ -1338,8 +1338,8 @@ mod tests {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let release_yml = std::fs::read_to_string(root.join(".github/workflows/release.yml")).expect("read release.yml");
         for template in [
-            "bopomola-windows-x64-${{ needs.build.outputs.version }}.msi",
-            "bopomola-windows-x64-${{ needs.build.outputs.version }}-setup.exe",
+            "bopomola-${{ needs.build.outputs.version }}-x64.msi",
+            "bopomola-${{ needs.build.outputs.version }}-x64-setup.exe",
         ] {
             assert!(
                 release_yml.contains(template),
@@ -1347,7 +1347,7 @@ mod tests {
             );
         }
         assert!(
-            !release_yml.contains("bopomola-windows-arm64-"),
+            !release_yml.contains("-arm64.msi") && !release_yml.contains("-arm64-setup.exe"),
             ".github/workflows/release.yml must not ship ARM64 assets in v1.0.0"
         );
     }

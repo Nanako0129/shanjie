@@ -1,4 +1,4 @@
-//! `shanjie-setup.exe` (`bopomola-setup-<ver>-x64.exe`) — custom Win32 installer embedding
+//! `shanjie-setup.exe` (`bopomola-<ver>-x64-setup.exe`) — custom Win32 installer embedding
 //! the signed MSI into `RT_RCDATA` ID 101 with compile-time SHA-256 verification (WIN-W11).
 //!
 //! Windows GUI subsystem, static CRT, `asInvoker` manifest. Empty binary on non-Windows targets
