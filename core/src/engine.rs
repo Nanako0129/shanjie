@@ -2896,6 +2896,9 @@ impl Engine {
             return Ok(None);
         }
         self.setting_changed();
+        if scheme == 0 {
+            self.pend_tone = None;
+        }
         self.key_scheme = scheme as u8;
         self.handled().map(Some)
     }
@@ -5445,10 +5448,11 @@ impl Engine {
         let ctrl_bs = !ms && is_char && k.ch == '\\' && m == MOD_CONTROL;
         // Key scheme 1, rule 1m (docs/spec/keys-and-composition.md §4.1.1, step 3): the 6 measured Microsoft Bopomofo
         // Ctrl+<symbol> keys put a full-width mark into the composition, an exception to rule 1 (any unfinished syllable
-        // goes, an open window closes); Ctrl+\ and all other Ctrl+<key> pass through. Not with an English run or
-        // digit buffer open, nor in the ASCII state: those pass on as rule 1 says.
-        if ms && is_char && m == MOD_CONTROL && self.run.is_empty() && self.drun.is_none() && !self.ascii {
+        // goes, including `drun_is_s1()`, and an open window closes); Ctrl+\ and all other Ctrl+<key> pass through.
+        // Not with an English run or digit-showing `drun` open, nor in the ASCII state: those pass on as rule 1 says.
+        if ms && is_char && m == MOD_CONTROL && self.run.is_empty() && (self.drun.is_none() || self.drun_is_s1()) && !self.ascii {
             if let Some(&(_, p)) = MS_CTRL_PUNCT.iter().find(|&&(c, _)| c == k.ch) {
+                self.drun = None;
                 self.clear_pred();
                 return self.insert_punct(p);
             }

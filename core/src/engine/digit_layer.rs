@@ -612,8 +612,8 @@ impl Engine {
             || (self.key_scheme == 1
                 && self.drun_is_s1()
                 && k.kind == KeyKind::Char
-                && ((k.modifiers == MOD_SHIFT && (k.ch.is_ascii_alphabetic() || k.ch == ',' || k.ch == '.'))
-                    || (k.modifiers == MOD_CONTROL && (k.ch == ',' || k.ch == '.'))));
+                && k.modifiers == MOD_SHIFT
+                && (k.ch.is_ascii_alphabetic() || k.ch == ',' || k.ch == '.'));
         let (commit, _) = self.digit_end(by_screen)?;
         let tail = self.pend.iter().any(Option::is_some);
         if k.kind == KeyKind::Enter && !commit.is_empty() && self.syls.is_empty() && !tail {

@@ -1644,6 +1644,13 @@ fn rule2_ms_s1_tone_key_highlights_whole_segment_without_converting() {
     typ(&mut e, "s3");
     let sa = k(&mut e, sh('a'));
     assert!(sa.handled && sa.commit == "A" && sa.preedit.is_empty());
+
+    // Switching key_scheme 1 -> 0 clears pend_tone so it never lingers.
+    let mut e = eng(30, Some(1));
+    assert_eq!(typ(&mut e, "s3").preedit, "ㄋˇ");
+    let sw = e.set_key_scheme(0).unwrap().unwrap();
+    assert_eq!(sw.preedit, "ㄋ");
+    assert_eq!((sw.active_span_utf16_start, sw.active_span_utf16_len), (0, 1));
 }
 
 // ---------- Rule 3: S1 Shift+letter with mixed-English ON ----------
@@ -1722,6 +1729,41 @@ fn rule3_ms_s1_shift_letter_with_english_on_drops_s1_including_digit_layer() {
     let mut e = make(1);
     let o = k(&mut e, sh('a'));
     assert!(o.handled && o.commit.is_empty() && o.preedit == "A" && o.english_run_utf16_len == 1);
+
+    // 6. Digit-key S1 (`1` = ㄅ, `2` = ㄉ) + Ctrl+, / Ctrl+. and Shift+, / Shift+. (empty and non-empty syls),
+    //    vs multi-char buffered digits (`123`) + Ctrl+, / Ctrl+. (still passes through via Rule 1).
+    for (digit_key, zh_char) in [('1', "ㄅ"), ('2', "ㄉ")] {
+        for (punct_ch, full) in [(',', '，'), ('.', '。')] {
+            let mut e = make(1);
+            assert_eq!(k(&mut e, Key::ch(digit_key, 0)).preedit, zh_char);
+            let o = k(&mut e, ctl(punct_ch));
+            assert!(o.handled && o.commit.is_empty() && o.preedit == full.to_string(), "digit {digit_key} empty + Ctrl+{punct_ch}");
+
+            let mut e = make(1);
+            let base = typ(&mut e, "su3").preedit;
+            assert_eq!(k(&mut e, Key::ch(digit_key, 0)).preedit, format!("{base}{zh_char}"));
+            let o = k(&mut e, ctl(punct_ch));
+            assert!(o.handled && o.commit.is_empty() && o.preedit == format!("{base}{full}"), "digit {digit_key} non-empty + Ctrl+{punct_ch}");
+        }
+        for (punct_ch, half) in [(',', '<'), ('.', '>')] {
+            let mut e = make(1);
+            assert_eq!(k(&mut e, Key::ch(digit_key, 0)).preedit, zh_char);
+            let o = k(&mut e, sh(punct_ch));
+            assert!(o.handled && o.commit == half.to_string() && o.preedit.is_empty(), "digit {digit_key} empty + Shift+{punct_ch}");
+
+            let mut e = make(1);
+            let base = typ(&mut e, "su3").preedit;
+            assert_eq!(k(&mut e, Key::ch(digit_key, 0)).preedit, format!("{base}{zh_char}"));
+            let o = k(&mut e, sh(punct_ch));
+            assert!(o.handled && o.commit.is_empty() && o.preedit == format!("{base}{half}"), "digit {digit_key} non-empty + Shift+{punct_ch}");
+        }
+    }
+    for punct_ch in [',', '.'] {
+        let mut e = make(1);
+        assert_eq!(typ(&mut e, "123").preedit, "123");
+        let o = k(&mut e, ctl(punct_ch));
+        assert!(!o.handled && o.commit.is_empty() && o.preedit == "123", "123 + Ctrl+{punct_ch} passes through");
+    }
 }
 
 // ---------- scheme 0 is what it was ----------
