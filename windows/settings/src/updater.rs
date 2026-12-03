@@ -728,13 +728,18 @@ mod win_impl {
     }
 
     /// Opens the official GitHub release page for `ver` in the user's browser (W9-02).
-    pub fn open_download_page(hwnd: Option<HWND>, ver: (u16, u16, u16)) {
+    pub(crate) fn open_download_page_checked(hwnd: Option<HWND>, ver: (u16, u16, u16)) -> bool {
         let url = download_url_for(ver);
         let url_w = wide_nul(&url);
         // SAFETY: hardcoded official HTTPS release-tag URL template with strictly numeric version components.
-        unsafe {
-            let _ = ShellExecuteW(hwnd, w!("open"), PCWSTR(url_w.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
-        }
+        let h = unsafe { ShellExecuteW(hwnd, w!("open"), PCWSTR(url_w.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };
+        (h.0 as isize) > 32
+    }
+
+    /// Opens the official GitHub release page for `ver` in the user's browser (W9-02).
+    #[allow(dead_code)]
+    pub fn open_download_page(hwnd: Option<HWND>, ver: (u16, u16, u16)) {
+        let _ = open_download_page_checked(hwnd, ver);
     }
 
     /// Re-reads and re-validates `HKCU\<IDS.settings_key>\Update` (anti-link) and opens ONLY
@@ -934,7 +939,9 @@ mod win_impl {
 }
 
 #[cfg(windows)]
-pub use win_impl::{check_now, open_download_page, run_background_check, run_open_update};
+pub(crate) use win_impl::open_download_page_checked;
+#[cfg(windows)]
+pub use win_impl::{check_now, run_background_check, run_open_update};
 #[cfg(all(windows, test))]
 use win_impl::fetch_https_manifest;
 

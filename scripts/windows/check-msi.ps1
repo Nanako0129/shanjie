@@ -153,13 +153,50 @@ $expectedDirs.Add('PacksDir',             @{ Parent = 'DataDir';              Na
 $expectedDirs.Add('LmDir',                @{ Parent = 'DataDir';              Name = 'lm';        ExactName = $true })
 $expectedDirs.Add('LicensesDir',          @{ Parent = 'InstallDir';           Name = 'LICENSES';  ExactName = $true })
 $seenDirs = [Collections.Generic.Dictionary[string, Xml.XmlNode]]::new([StringComparer]::Ordinal)
+$winuiDirIds = [Collections.Generic.List[string]]::new()
 foreach ($d in $allDirs) {
     $id = Attr $d 'Id'
     if (-not $id) { Fail 'Directory' "Directory without Id: $($d.OuterXml)"; continue }
     if ($seenDirs.ContainsKey($id)) { Fail 'Directory' "duplicate Directory Id '$id'"; continue }
     $seenDirs[$id] = $d
     if (-not $expectedDirs.Contains($id)) {
-        Fail 'Directory' "unexpected Directory '$id' (Name='$(Attr $d 'Name')')"
+        if ($id -cnotmatch '[a-z]') {
+            Fail 'Directory' "unexpected Directory '$id' has no lower-case letter (public property)"
+            continue
+        }
+        $allowedWinuiDirAttrs = @('Id', 'Name', 'ShortName')
+        foreach ($a in $d.Attributes) {
+            if ($allowedWinuiDirAttrs -cnotcontains $a.Name) {
+                Fail 'Directory' "WinUI Directory '$id' has unexpected attribute '$($a.Name)'='$($a.Value)'"
+            }
+        }
+        $segs = [Collections.Generic.List[string]]::new()
+        $cur = $d
+        $underInstallDir = $false
+        while ($null -ne $cur -and $cur.LocalName -eq 'Directory') {
+            $curId = Attr $cur 'Id'
+            if ($curId -ceq 'InstallDir') {
+                $underInstallDir = $true
+                break
+            }
+            $curName = Attr $cur 'Name'
+            if (-not $curName -or $curName -eq '.' -or $curName -eq '..' -or $curName -match '[\\/]') {
+                $segs.Clear()
+                break
+            }
+            $segs.Insert(0, $curName)
+            $cur = $cur.ParentNode
+        }
+        if (-not $underInstallDir -or $segs.Count -eq 0) {
+            Fail 'Directory' "unexpected Directory '$id' (Name='$(Attr $d 'Name')') outside InstallDir WinUI subtree"
+            continue
+        }
+        $relDir = $segs -join '\'
+        if ($relDir -inotmatch '^(zh-TW|zh-Hant|en-US|Microsoft\.UI\.Xaml(\\[A-Za-z0-9_.-]+)*)$') {
+            Fail 'Directory' "unexpected Directory '$id' at '$relDir' (not in WinUI 3 allowlist: zh-TW, zh-Hant, en-US, Microsoft.UI.Xaml)"
+            continue
+        }
+        $winuiDirIds.Add($id)
         continue
     }
     $spec = $expectedDirs[$id]
@@ -239,8 +276,45 @@ foreach ($f in Nodes '//w:File') {
     if ($null -ne (Attr $f 'SelfRegCost')) { Fail 'SelfReg' "$rel has SelfRegCost" }
 }
 foreach ($e in $expectedFiles) { if (-not $files.ContainsKey($e)) { Fail 'Files' "missing $e" } }
-foreach ($k in $files.Keys) { if ($expectedFiles -notcontains $k) { Fail 'Files' "not in the list: $k" } }
+$winuiFiles = [Collections.Generic.List[string]]::new()
+foreach ($k in ($files.Keys | Sort-Object)) {
+    if ($expectedFiles -contains $k) { continue }
+    $inWinuiRoot = ($k -notlike '*\*')
+    $inWinuiDir = ($k -ilike 'zh-TW\*' -or $k -ilike 'zh-Hant\*' -or $k -ilike 'en-US\*' -or $k -ilike 'Microsoft.UI.Xaml\*')
+    if (-not $inWinuiRoot -and -not $inWinuiDir) {
+        Fail 'Files' "not in the list: $k"
+        continue
+    }
+    $leafLower = (Split-Path -Leaf $k).ToLowerInvariant()
+    if ($leafLower -eq 'onnxruntime.dll' -or $leafLower -eq 'directml.dll' -or
+        $leafLower -like '*widgets*' -or $leafLower -like '*appsdk.ai*' -or $leafLower -like '*windowsappsdk.ai*' -or
+        $leafLower -like '*.pdb' -or $leafLower -like '*.lib' -or $leafLower -like '*.exp' -or
+        $leafLower -like '*.ilk' -or $leafLower -like '*.pri.xml' -or $leafLower -like '*.recipe' -or
+        $leafLower -like '*.lastcodeanalysissucceeded') {
+        Fail 'Files' "forbidden non-modular or debug file in MSI: $k"
+        continue
+    }
+    $winuiFiles.Add($k)
+}
 foreach ($k in @($files.Keys)) { if (-not $files[$k] -or -not (Test-Path -LiteralPath $files[$k] -PathType Leaf)) { Fail 'Files' "$k was not extracted"; $files.Remove($k) } }
+Write-Host "WinUI payload files: $($winuiFiles.Count)"
+if ($winuiFiles.Count -eq 0) {
+    Fail 'Files' 'missing WinUI 3 payload files'
+} else {
+    if (-not $files.ContainsKey('Microsoft.UI.Xaml.dll')) {
+        Fail 'Files' 'missing WinUI 3 core runtime Microsoft.UI.Xaml.dll'
+    } elseif ((Get-Item -LiteralPath $files['Microsoft.UI.Xaml.dll']).Length -le 0) {
+        Fail 'Files' 'Microsoft.UI.Xaml.dll is empty'
+    }
+    if (-not $files.ContainsKey('shanjie-settings.pri')) {
+        Fail 'Files' 'missing unpackaged WinUI 3 merged PRI file shanjie-settings.pri'
+    } elseif ((Get-Item -LiteralPath $files['shanjie-settings.pri']).Length -le 0) {
+        Fail 'Files' 'shanjie-settings.pri is empty'
+    }
+    if (@($winuiFiles | Where-Object { $_ -ilike 'zh-TW\*' }).Count -lt 1) {
+        Fail 'Files' 'missing zh-TW WinUI 3 resource files'
+    }
+}
 
 # The models and the colloquial attribution list equal data/*.sha256.
 $hashFiles = @{
@@ -688,7 +762,7 @@ elseif (-not (@(Nodes "w:Condition[@Action='show']" $optional[0]) | Where-Object
 
 # ---- components: closed-world scope and KeyPath audit (no overlap with [Registry] on CRun or [Shortcut] on CSettings) ----
 Section 'Component'
-$installSubtree = @('InstallDir', 'DataDir', 'LexiconDir', 'PacksDir', 'LmDir', 'LicensesDir')
+$installSubtree = @('InstallDir', 'DataDir', 'LexiconDir', 'PacksDir', 'LmDir', 'LicensesDir') + @($winuiDirIds)
 $allComponents = @(Nodes '//w:Component')
 foreach ($c in $allComponents) {
     $cid = Attr $c 'Id'

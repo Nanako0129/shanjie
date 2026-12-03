@@ -818,7 +818,7 @@ jobs:
           LOG="$RUNNER_TEMP/verify-feed.log"
           rc=0
           SHANJIE_FEED_MANIFEST="$F" SHANJIE_FEED_VERSION="$VERSION" SHANJIE_FEED_SHA256_X64="$SHA" \
-            cargo test --release --locked -p shanjie-settings --bin shanjie-settings -- \
+            cargo test --release --locked -p shanjie-settings --lib -- \
             --ignored --exact updater::tests::release_feed_manifest_verifies_with_the_production_key > "$LOG" 2>&1 || rc=$?
           cat "$LOG"
           [ "$rc" -eq 0 ] || fail "the client refused windows-update.txt (exit $rc)"
@@ -1235,7 +1235,7 @@ jobs:
           $msiName = "bopomola-$($env:SHANJIE_VERSION)-x64.msi"
           $msiStage = Join-Path $stageDir $msiName
           $global:LASTEXITCODE = 0
-          ./scripts/windows/build-msi.ps1 msi -Bin (Join-Path $stageDir 'bin') -Out $msiStage -Variant A
+          ./scripts/windows/build-msi.ps1 msi -Bin (Join-Path $stageDir 'bin') -WinuiPayload (Join-Path $stageDir 'winui') -Out $msiStage -Variant A
           if ($LASTEXITCODE -ne 0) { throw "build-msi.ps1 msi exited with $LASTEXITCODE" }
 
           $global:LASTEXITCODE = 0
