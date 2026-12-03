@@ -9,7 +9,8 @@
        Version  MAJOR.MINOR.PATCH, from SHANJIE_VERSION.
        Repo     the repository root (data files and licences).
        Bin      the folder of shanjie_tip.dll, shanjie-host.exe, shanjie-settings.exe, shanjie-maintain.exe and installer-ca.dll (release identity, signed there when signing exists).
-       Gen      the folder of the file build-msi.ps1 writes: CC-BY-SA-4.0-attribution.txt. -->
+       Gen      the folder of the file build-msi.ps1 writes: CC-BY-SA-4.0-attribution.txt.
+     Generated fragment winui-payload.wxs (from -WinuiPayload) supplies DirectoryRef InstallDir subdirectories and ComponentGroup WinUIPayload. -->
 <?if $(var.Variant) != "A" AND $(var.Variant) != "T" ?>
 <?error Variant must be A or T ?>
 <?endif ?>
@@ -17,7 +18,7 @@
   <Product Id="*" Name="善解輸入法" Language="1028" Codepage="950" Version="$(var.Version)" Manufacturer="善解輸入法" UpgradeCode="FB841E3C-8E3D-4303-8BC3-80CF831BF022">
     <Package InstallerVersion="500" Compressed="yes" InstallScope="perMachine" Languages="1028" SummaryCodepage="950" />
     <MajorUpgrade Schedule="afterInstallInitialize" AllowSameVersionUpgrades="yes" DowngradeErrorMessage="這台電腦已經裝了較新版本的善解輸入法。" />
-    <MediaTemplate EmbedCab="yes" />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
 
     <!-- Block any command-line override that clears or downgrades ALLUSERS (e.g. ALLUSERS="" or ALLUSERS=2) or sets MSIINSTALLPERUSER=1,
          which would redirect ProgramMenuFolder to per-user %APPDATA% or produce a mixed install. An installed product can always be repaired or removed. -->
@@ -109,6 +110,9 @@
       <Component Id="CLicMoeConcised" Directory="LicensesDir" Guid="*"><File Id="FLicMoeConcised" Source="$(var.Repo)\LICENSES\MOE-dict-concised-terms.txt" KeyPath="yes" /></Component>
       <Component Id="CLicColloquial" Directory="LicensesDir" Guid="*"><File Id="FLicColloquial" Source="$(var.Repo)\data\lm\colloquial-attribution.tsv" KeyPath="yes" /></Component>
       <Component Id="CLicCcBySa" Directory="LicensesDir" Guid="*"><File Id="FLicCcBySa" Source="$(var.Gen)\CC-BY-SA-4.0-attribution.txt" KeyPath="yes" /></Component>
+
+      <!-- Modular self-contained Windows App SDK (WinUI 3) payload for shanjie-settings.exe (generated into winui-payload.wxs by build-msi.ps1). -->
+      <ComponentGroupRef Id="WinUIPayload" />
 
       <!-- Logon start of the resident host (Explorer starts it as the user, Medium); given the logon argument it ends at once unless 善解 is enabled for that user. -->
       <Component Id="CRun" Directory="InstallDir" Guid="*">

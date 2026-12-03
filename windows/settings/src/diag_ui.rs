@@ -174,8 +174,8 @@ fn register_preview_classes(hinst: HINSTANCE) {
         // SAFETY: plain class registration using this process's HINSTANCE.
         unsafe {
             let cursor = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
-            let h_icon = crate::ui::load_shared_app_icon(hinst, SM_CXICON, SM_CYICON);
-            let h_icon_sm = crate::ui::load_shared_app_icon(hinst, SM_CXSMICON, SM_CYSMICON);
+            let h_icon = crate::helpers::load_shared_app_icon(hinst, SM_CXICON, SM_CYICON);
+            let h_icon_sm = crate::helpers::load_shared_app_icon(hinst, SM_CXSMICON, SM_CYSMICON);
             let dlg_cls = WNDCLASSEXW {
                 cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
                 style: CS_HREDRAW | CS_VREDRAW,
@@ -496,7 +496,7 @@ fn create_preview_windows(owner: Option<HWND>, hinst: HINSTANCE, ui_font: HFONT,
             None,
         )
         .ok()?;
-        crate::ui::set_immersive_dark_mode(dlg, dark);
+        crate::helpers::set_immersive_dark_mode(dlg, dark);
 
         let canvas = CreateWindowExW(
             Default::default(),
@@ -557,6 +557,7 @@ fn create_preview_windows(owner: Option<HWND>, hinst: HINSTANCE, ui_font: HFONT,
 }
 
 /// Displays the read-only non-selectable diagnostic preview dialog modally over `owner`.
+#[allow(dead_code)]
 pub fn show_diag_preview(owner: HWND, me: Rc<Facts>, snap: DiagSnapshot, ui_font: HFONT, dark: bool) {
     // SAFETY: Win32 modal popup lifecycle with balanced EnableWindow, DestroyWindow, and font cleanup.
     unsafe {

@@ -4,8 +4,11 @@ version = "0.0.0"
 edition = "2021"
 publish = false
 
-# WIN-W1 §1.4: pure Win32 Common Controls v6 settings app (shanjie-settings.exe).
-# Empty binary on non-Windows targets (main.rs gates Windows code on cfg(windows)).
+# A2 WinUI 3 settings backend core (staticlib + rlib) linked into shanjie-settings.exe.
+
+[lib]
+name = "shanjie_settings"
+crate-type = ["staticlib", "rlib"]
 
 [features]
 # Marker check parity with shanjie-tip and shanjie-host; never enabled in shipped MSI builds.

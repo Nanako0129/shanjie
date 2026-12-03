@@ -368,16 +368,19 @@ jobs:
           set -euo pipefail
           cargo build --release --locked -p shanjie-tip --features timing
           cargo build --release --locked -p shanjie-host --features timing
-          cargo build --release --locked -p shanjie-settings --features timing
+          cargo build --release --locked -p shanjie-settings --lib --features timing
+          pwsh -NoProfile -File windows/settings-ui/build-winui.ps1 -Arch x64 -RustLibDir target/release -OutExeDir build/ci-winui/timing/bin -OutPayloadDir build/ci-winui/timing/winui -Timing
           cargo build --release --locked -p shanjie-tip
           cargo build --release --locked -p shanjie-host
-          cargo build --release --locked -p shanjie-settings
+          cargo build --release --locked -p shanjie-settings --lib
+          pwsh -NoProfile -File windows/settings-ui/build-winui.ps1 -Arch x64 -RustLibDir target/release -OutExeDir target/release -OutPayloadDir build/ci-winui/default/winui
 
       # docs/spec/windows-tip.md §5.10: none of the binaries import a C runtime DLL (static CRT, §3.1) or delay-load imports; the DLL imports d2d1.dll and dwrite.dll; the DLL exports no
       # `shanjie_` symbol and `cargo tree` shows no `core` under it.
       - name: shanjie-tip, shanjie-host and shanjie-settings binaries
         run: |
           set -euo pipefail
+          test -s build/ci-winui/default/winui/Microsoft.UI.Xaml.dll
           found="$("/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe" -latest -products '*' -find 'VC/Tools/MSVC/**/bin/Hostx64/x64/dumpbin.exe')"
           first="${found%%$'\n'*}"
           first="${first%$'\r'}"
@@ -432,7 +435,10 @@ jobs:
           arm64_crt="${arm64_crt%%$'\n'*}"
           arm64_crt="${arm64_crt%$'\r'}"
           test -n "$arm64_crt" || { echo "error: MSVC ARM64 libcmt.lib not found on runner" >&2; exit 1; }
-          cargo build --release --locked --target aarch64-pc-windows-msvc -p shanjie-tip -p shanjie-host -p shanjie-settings -p shanjie-maintain -p shanjie-installer-ca
+          cargo build --release --locked --target aarch64-pc-windows-msvc -p shanjie-tip -p shanjie-host -p shanjie-maintain -p shanjie-installer-ca
+          cargo build --release --locked --target aarch64-pc-windows-msvc -p shanjie-settings --lib
+          pwsh -NoProfile -File windows/settings-ui/build-winui.ps1 -Arch arm64 -RustLibDir target/aarch64-pc-windows-msvc/release -OutExeDir target/aarch64-pc-windows-msvc/release -OutPayloadDir build/ci-winui/arm64/winui
+          test -s build/ci-winui/arm64/winui/Microsoft.UI.Xaml.dll
           found="$("$vswhere" -latest -products '*' -find 'VC/Tools/MSVC/**/bin/Hostx64/x64/dumpbin.exe')"
           first="${found%%$'\n'*}"
           first="${first%$'\r'}"
@@ -888,7 +894,7 @@ jobs:
             cargo build --release --locked --target-dir build/msi/broken/x64-tip -p shanjie-tip --features release-ids
             if ($LASTEXITCODE -ne 0) { throw 'cargo build of x64 shanjie-tip for wrong-arch-binary failed' }
             Copy-Item -Force build/msi/broken/x64-tip/release/shanjie_tip.dll "$mixBin/shanjie_tip.dll"
-            ./scripts/windows/build-msi.ps1 msi -Arch arm64 -Bin $mixBin -SkipValidation -Out 'build/msi/broken/wrong-arch-binary.msi'
+            ./scripts/windows/build-msi.ps1 msi -Arch arm64 -Bin $mixBin -WinuiPayload build/msi/a/winui -SkipValidation -Out 'build/msi/broken/wrong-arch-binary.msi'
             $wb = Fails 'build/msi/broken/wrong-arch-binary.msi'
             $wbNew = @($wb.Lines | Where-Object { $a.Lines -notcontains $_ })
             Write-Host "---- wrong-arch-binary: exit $($wb.Rc)"; $wbNew | ForEach-Object { Write-Host "  $_" }
@@ -925,14 +931,20 @@ jobs:
           $env:SHANJIE_PRODUCT_NAME = $wxsXml.Wix.Product.Name
           $cargoArgs = @('build', '--release', '--locked', '--target-dir', 'build/msi/update-test/cargo')
           if ($env:ARCH -eq 'arm64') { $cargoArgs += @('--target', 'aarch64-pc-windows-msvc') }
-          $cargoArgs += @('-p', 'shanjie-settings', '--features', 'release-ids,update-test')
+          $cargoArgs += @('-p', 'shanjie-settings', '--lib', '--features', 'release-ids,update-test')
           & cargo @cargoArgs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $exe = if ($env:ARCH -eq 'arm64') {
-            'build/msi/update-test/cargo/aarch64-pc-windows-msvc/release/shanjie-settings.exe'
+          $rustLibDir = if ($env:ARCH -eq 'arm64') {
+            'build/msi/update-test/cargo/aarch64-pc-windows-msvc/release'
           } else {
-            'build/msi/update-test/cargo/release/shanjie-settings.exe'
+            'build/msi/update-test/cargo/release'
           }
+          New-Item -ItemType Directory -Force build/msi/update-test/bin | Out-Null
+          foreach ($item in Get-ChildItem -LiteralPath build/msi/a/bin -File) {
+            Copy-Item -LiteralPath $item.FullName -Destination (Join-Path build/msi/update-test/bin $item.Name) -Force
+          }
+          ./windows/settings-ui/build-winui.ps1 -Arch $env:ARCH -RustLibDir $rustLibDir -OutExeDir build/msi/update-test/bin -OutPayloadDir build/msi/update-test/winui -Version $env:SHANJIE_VERSION -ReleaseIds -UpdateTest
+          $exe = 'build/msi/update-test/bin/shanjie-settings.exe'
           $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
           $dumpbin = @(& $vswhere -latest -products '*' -find 'VC/Tools/MSVC/**/bin/Hostx64/x64/dumpbin.exe') | Select-Object -First 1
           $exports = @(& $dumpbin -nologo /exports $exe | ForEach-Object { $_.TrimEnd("`r") })
@@ -940,12 +952,7 @@ jobs:
           if (-not ($exports -match '\sSjMarkUpdateTest(\s|$)')) { throw 'update-test shanjie-settings.exe has no SjMarkUpdateTest export' }
           Write-Host 'shanjie-settings.exe (update-test) exports SjMarkUpdateTest'
 
-          New-Item -ItemType Directory -Force build/msi/update-test/bin | Out-Null
-          foreach ($item in Get-ChildItem -LiteralPath build/msi/a/bin -File) {
-            Copy-Item -LiteralPath $item.FullName -Destination (Join-Path build/msi/update-test/bin $item.Name) -Force
-          }
-          Copy-Item -LiteralPath $exe -Destination build/msi/update-test/bin/shanjie-settings.exe -Force
-          ./scripts/windows/build-msi.ps1 msi -Arch $env:ARCH -Bin build/msi/update-test/bin -SkipValidation -Out build/msi/update-test/broken-update-test.msi
+          ./scripts/windows/build-msi.ps1 msi -Arch $env:ARCH -Bin build/msi/update-test/bin -WinuiPayload build/msi/update-test/winui -SkipValidation -Out build/msi/update-test/broken-update-test.msi
           $out = pwsh -NoProfile -File scripts/windows/check-msi.ps1 -Arch $env:ARCH -Msi build/msi/update-test/broken-update-test.msi -Work build/msi/update-test/check 2>&1 | Out-String
           $rc = $LASTEXITCODE
           $lines = @($out -split "`r?`n" | Where-Object { $_.StartsWith('FAIL [') })

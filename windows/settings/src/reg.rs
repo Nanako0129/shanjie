@@ -251,6 +251,7 @@ pub fn delete_app_profile(name: &str) -> Result<(), u32> {
 }
 
 /// Reads Windows light/dark app theme (`true` = dark mode).
+#[allow(dead_code)]
 pub fn is_dark_mode() -> bool {
     let Ok(hkcu) = open_hkcu(KEY_READ) else { return false };
     let Ok(key) = open_path_nolink(hkcu.0, r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", KEY_READ) else {
