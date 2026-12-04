@@ -296,17 +296,14 @@ fn normalize_process_priority() -> HostPrioReadback {
             ControlMask: 0,
             StateMask: 0,
         };
-        let (eco_ctrl, eco_state, eco_err) = if GetProcessInformation(
+        let (eco_ctrl, eco_state, eco_err) = match GetProcessInformation(
             h,
             ProcessPowerThrottling,
             (&mut power_out as *mut PROCESS_POWER_THROTTLING_STATE).cast(),
             std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
-        )
-        .is_ok()
-        {
-            (power_out.ControlMask, power_out.StateMask, 0)
-        } else {
-            (0, 0, GetLastError().0)
+        ) {
+            Ok(()) => (power_out.ControlMask, power_out.StateMask, 0),
+            Err(e) => (0, 0, pipeio::win32(&e)),
         };
         HostPrioReadback { prio_class, mem_prio, mem_ok, eco_ctrl, eco_state, eco_err }
     }

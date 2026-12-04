@@ -2021,3 +2021,101 @@ fn config_cache_reads_never_block_while_shared_is_held() {
 
     restore_test_baseline();
 }
+
+#[test]
+fn config_cache_refreshes_learning_flags_after_in_place_setter_auto_commit() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    installed();
+    quiet();
+    idle();
+    pred_idle();
+    let _restore = RestoreBaseline;
+
+    let dir = std::env::temp_dir().join(format!("shanjie-win-fix-a-setter-flags-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp learning dir");
+
+    let mut cfg = Settings::default();
+    cfg.key_scheme = 0;
+    cfg.rerank = false;
+    cfg.prediction = false;
+    cfg.english = true;
+    let e = engine::load_with_settings(repo_root(), &cfg).need("load engine");
+    // SAFETY: `e` is unexposed.
+    let cdir = unsafe { engine::open_learning_raw(e, &dir) }.need("open learning dir");
+    engine::install_with_learning(e, &cfg, Some(cdir));
+    check(engine::client_config().learning_status_flags == 0, "fresh learning store starts with flags == 0");
+
+    let policy = ClientPolicy::chat_desktop();
+    let a = owner(407);
+    let auth = engine::LearnAuth { write: true, read: true };
+    let obstacle = dir.join("learning.tsv.tmp");
+    let send_k = |k: Key| -> Out {
+        match engine::key_with_context_and_auth(a, k, policy, &[], auth) {
+            Answer::Out(o) => {
+                check(o.ran && !o.core_error && proto::out_ok(&o), "key usable Out");
+                o
+            }
+            _ => fail("expected Out from key_with_context_and_auth"),
+        }
+    };
+
+    // Helper: fill 127 units (with a picked non-top word so commit writes learning) + open English run `'z'`,
+    // then disabling `english` flushes `'z'` as the 128th unit -> auto-commit -> learning rewrite.
+    let fill_127_and_open_english = || {
+        for k in parse_keys("q / 6 c j i 3 u 4") {
+            send_k(k);
+        }
+        let w_open = send_k(kind(crate::testkit::DOWN));
+        check(w_open.candidate_selected >= 0 && w_open.candidates.len() >= 2, "opens candidate window");
+        let _ = match engine::pick_with_auth(a, 1, auth) {
+            Answer::Out(o) => o,
+            _ => fail("expected Out from pick_with_auth"),
+        };
+        let syl_keys = parse_keys("s u 3");
+        for _ in 0..124 {
+            for &k in &syl_keys {
+                send_k(k);
+            }
+        }
+        let on_out = match engine::set_ascii_with_auth(a, true, auth) {
+            Answer::Out(o) => o,
+            _ => fail("expected Out from set_ascii_with_auth(true)"),
+        };
+        check(!on_out.core_error, "set_ascii_with_auth(true) succeeds");
+        send_k(Key { kind: 1, ch: u32::from('z'), modifiers: 0 });
+    };
+
+    // 1. `update_in_place_field(|s| s.english = false)` refreshes `CONFIG_CACHE` after setter auto-commit.
+    fill_127_and_open_english();
+    std::fs::create_dir_all(&obstacle).expect("create obstacle dir for update_in_place_field");
+    let _ = engine::update_in_place_field(|s| s.english = false);
+    check(
+        engine::client_config().learning_status_flags == proto::LEARNING_STATUS_CANNOT_SAVE,
+        "update_in_place_field refreshes ConfigCache learning_status_flags after setter auto-commit",
+    );
+
+    let _ = std::fs::remove_dir(&obstacle);
+    check(engine::clear_learning(), "clear_learning resets obstacle after update_in_place_field");
+    check(engine::client_config().learning_status_flags == 0, "flags reset to 0 after clear_learning");
+    engine::release(a);
+    let _ = engine::update_in_place_field(|s| s.english = true);
+
+    // 2. `apply_settings_in_place` disabling `english` also refreshes `CONFIG_CACHE` after setter auto-commit.
+    fill_127_and_open_english();
+    std::fs::create_dir_all(&obstacle).expect("create obstacle dir for apply_settings_in_place");
+    let mut cfg_off = cfg.clone();
+    cfg_off.english = false;
+    let _ = engine::apply_settings_in_place(&cfg_off);
+    check(
+        engine::client_config().learning_status_flags == proto::LEARNING_STATUS_CANNOT_SAVE,
+        "apply_settings_in_place refreshes ConfigCache learning_status_flags after setter auto-commit",
+    );
+
+    let _ = std::fs::remove_dir(&obstacle);
+    check(engine::clear_learning(), "clear_learning resets obstacle after apply_settings_in_place");
+    check(engine::client_config().learning_status_flags == 0, "flags reset to 0 after second clear_learning");
+
+    engine::release(a);
+    let _ = std::fs::remove_dir_all(&dir);
+}

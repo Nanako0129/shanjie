@@ -449,6 +449,8 @@ pub fn update_in_place_field(mutate: impl FnOnce(&mut Settings)) -> u64 {
             // SAFETY: live parked engine under `SHARED`.
             unsafe { apply_changed_setters_raw(pending.eng.as_ptr(), &old, &updated) };
         }
+        // Re-read after setters: `set_english(false)` / `set_abbreviation(true)` can flush an open run and rewrite the learning store.
+        next_cfg.learning_status_flags = compute_learning_status_flags(&g);
         if !updated.rerank {
             drop(rr().discard());
             RR_CHANGED.notify_all();
@@ -909,6 +911,8 @@ pub fn apply_settings_in_place(new: &Settings) -> u64 {
             // SAFETY: live parked engine under `SHARED`.
             unsafe { apply_changed_setters_raw(pending.eng.as_ptr(), &old, new) };
         }
+        // Re-read after setters: `set_english(false)` / `set_abbreviation(true)` can flush an open run and rewrite the learning store.
+        next_cfg.learning_status_flags = compute_learning_status_flags(&g);
         if !new.rerank {
             drop(rr().discard());
             RR_CHANGED.notify_all();
