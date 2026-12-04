@@ -765,6 +765,29 @@ impl Lm {
         None
     }
 
+    /// `word_id` of each of `words` (`u32::MAX`: not in the model), in their order. Words that come ascending by their bytes (a lexicon's
+    /// words by number) cost one walk of the vocabulary together: the ids from 2 on are strictly ascending by bytes (`parse` checks it), so a
+    /// word at or above every word before it has its id at or after where the walk stands. A word below an earlier one, or a sentence
+    /// marker, is looked up by `word_id` itself.
+    pub(crate) fn word_ids<'a>(&self, words: impl Iterator<Item = &'a str>) -> Vec<u32> {
+        let raw: &[u8] = &self.raw;
+        let word = |j: usize| &raw[self.voff[j] as usize + 2..self.voff[j + 1] as usize];
+        let (mut j, mut top) = (2usize, &b""[..]);
+        words
+            .map(|w| {
+                let wb = w.as_bytes();
+                if wb < top || w == "<s>" || w == "</s>" {
+                    return self.word_id(w).unwrap_or(u32::MAX);
+                }
+                top = wb;
+                while j < self.v && word(j) < wb {
+                    j += 1;
+                }
+                if j < self.v && word(j) == wb { j as u32 } else { u32::MAX }
+            })
+            .collect()
+    }
+
     fn ctx_of(&self, id: Option<u32>) -> Ctx {
         let idx = id.and_then(|id| {
             LeU32Slice(&self.raw[self.ctx_id_off..self.ctx_id_off + 4 * self.c]).binary_search(&id).ok()

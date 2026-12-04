@@ -78,8 +78,8 @@
 | `lp` 是有限的數 | `EntScore` |
 | `wlen` ≥ 1 且等於那個讀音的音節數 | `EntWordLen` |
 | 照 (−`lp`、`wlen`、`rd`、`wix`) 不嚴格遞增（基底的重複列可以同分） | `EntOrder` |
-| `wid` 等於模型給那個詞的編號，模型沒有就是 `u32::MAX` | `EntModelId` |
-| 以 `rd` 分組（計數排序），每組的 `wix` 排序後等於主詞庫那個讀音底下每一列的 `find_wix` 排序後的結果（多重集合相等：基底可以在同一個讀音底下重複列同一個詞） | `EntWords` |
+| `wid` 等於模型給那個詞的編號（`Lm::word_id`），模型沒有就是 `u32::MAX`。每個詞的編號先照詞的編號順序走一趟模型的詞表算好（`Lm::word_ids`：兩邊都照位元組遞增，一趟走完；和逐詞 `word_id` 是同一個函式，測試 `word_ids_are_word_id_of_each_word`），每個項目再查表 | `EntModelId` |
+| 以 `rd` 分組（計數排序），每組項目的詞（`word_by_wix(wix)`）和主詞庫那個讀音底下每一列的詞是同一個多重集合（基底可以在同一個讀音底下重複列同一個詞）。直接比詞本身，不逐列 `find_wix`：`find_wix` 是 `word_by_wix` 的反函式，所以等於「每組的 `wix` 是每一列 `find_wix` 的多重集合」；筆數不同、或某一列的詞沒有編號，都不相等 | `EntWords` |
 | 前綴鍵數少於 0x7FFF | `PrefixCount` |
 | 各鍵的字元、各鍵的桶依序剛好鋪滿兩個池 | `PrefixLayout` |
 | 每個鍵 1～32 個字元 | `PrefixKeyLen` |

@@ -347,6 +347,8 @@ fn phases(d: &Dirs, mask: u32, rounds: usize) {
         let i = Instant::now();
         let n = Engine::new_shared(&shared, L, d.packs_arg(mask)).expect("new_shared");
         t[5].push(ms(i));
+        #[cfg(feature = "phase-timing")]
+        eprintln!("laps new_shared {}", core::phase::laps());
         predidx_seen(&n);
         drop((n, shared, e));
     }

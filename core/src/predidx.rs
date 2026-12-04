@@ -325,11 +325,14 @@ fn check_rd_to_lex(rd: &U32s, base: &Lexicon, t: &SylTables) -> R<()> {
 /// The entries against the lexicon and the model (`rd_to_lex` checked before): the fields' ranges, the index order (not strict: two rows of one
 /// word under one reading may tie), each model id the model's own for the word, and per reading the words the lexicon lists under it, each as
 /// often (so a word has exactly the entries the build gives it, which bounds the chains `LpzCore::build` walks). The sum of the first
-/// syllables' character counts over the entries is returned for the buckets' check. O(N log W); the two allocations are sized by the
-/// sections' lengths.
+/// syllables' character counts over the entries is returned for the buckets' check. O(N + W + V) but for the readings with several entries,
+/// whose words are sorted; the allocations are sized by the sections' lengths and the lexicon's word count.
 fn check_ents(ents: &Ents, rd: &U32s, base: &Lexicon, lm: &Lm, t: &SylTables) -> R<u64> {
     use PredidxError as E;
     let (n_rd, n_words) = (rd.len(), base.core_word_count());
+    // The model's id of every word of the lexicon, by word number: one walk of the two sorted vocabularies (`Lm::word_ids`) instead of a
+    // search of the model's per entry. The same function of the word as `Lm::word_id`.
+    let wids = lm.word_ids((0..n_words as u32).map(|w| base.word_by_wix(w)));
     let mut ends = vec![0u32; n_rd];
     let (mut first_total, mut prev) = (0u64, None::<Ent>);
     for e in ents.iter() {
@@ -349,13 +352,14 @@ fn check_ents(ents: &Ents, rd: &U32s, base: &Lexicon, lm: &Lm, t: &SylTables) ->
         if prev.is_some_and(|p| ent_order(&p, &e) == Ordering::Greater) {
             return Err(E::EntOrder);
         }
-        if e.wid != lm.word_id(base.word_by_wix(e.wix)).unwrap_or(u32::MAX) {
+        if e.wid != wids[e.wix as usize] {
             return Err(E::EntModelId);
         }
         ends[e.rd as usize] += 1;
         first_total += t.first_chars(base, r).ok_or(E::RdSyllable)?.len() as u64;
         prev = Some(e);
     }
+    drop(wids);
     // A counting sort of the words by reading: `ends[rd]` becomes where the group of `rd` starts, then (as it is filled) where it ends.
     let mut at = 0u32;
     for c in ends.iter_mut() {
@@ -366,19 +370,29 @@ fn check_ents(ents: &Ents, rd: &U32s, base: &Lexicon, lm: &Lm, t: &SylTables) ->
         wixs[ends[e.rd as usize] as usize] = e.wix;
         ends[e.rd as usize] += 1;
     }
-    let (mut start, mut want) = (0usize, Vec::new());
+    // Per reading, the entries' words against the lexicon's rows of it, as multisets of the words themselves: a word number is its word
+    // (`word_by_wix`, read in place) and `find_wix` is the inverse of that, so this is the multiset of `find_wix` of the rows without a search
+    // per row. A row whose word has no number equals no entry's word.
+    let (mut start, mut got, mut want) = (0usize, Vec::<&str>::new(), Vec::<&str>::new());
     for (k, &end) in ends.iter().enumerate() {
-        let got = &mut wixs[start..end as usize];
-        got.sort_unstable();
-        want.clear();
-        for p in base.range(rd.get(k) as usize) {
-            want.push(base.find_wix(base.entry(p).0).ok_or(E::EntWords)?);
-        }
-        want.sort_unstable();
-        if got != want.as_slice() {
+        let (group, rows) = (&wixs[start..end as usize], base.range(rd.get(k) as usize));
+        start = end as usize;
+        if group.len() != rows.len() {
             return Err(E::EntWords);
         }
-        start = end as usize;
+        if let [one] = group {
+            if base.word_by_wix(*one) != base.entry(rows.start).0 {
+                return Err(E::EntWords);
+            }
+            continue;
+        }
+        (got.clear(), want.clear());
+        got.extend(group.iter().map(|&w| base.word_by_wix(w)));
+        want.extend(rows.map(|p| base.entry(p).0));
+        (got.sort_unstable(), want.sort_unstable());
+        if got != want {
+            return Err(E::EntWords);
+        }
     }
     Ok(first_total)
 }
@@ -465,7 +479,9 @@ pub(crate) fn load(image: Arc<Image>, base: Arc<Lexicon>, lm: &Lm, capped: &Capp
     let prefixes = Prefixes { chars: table(SEG_KEY_CHARS), tab: table(SEG_KEY_TAB), pos: table(SEG_BUCKETS) };
     let t = SylTables::new(&base);
     check_rd_to_lex(&rd_to_lex, &base, &t)?;
+    crate::lap!("predidx_rd");
     let first_total = check_ents(&ents, &rd_to_lex, &base, lm, &t)?;
+    crate::lap!("predidx_ents");
     check_prefixes(&prefixes, &ents, &rd_to_lex, &base, &t, first_total)?;
     crate::lap!("predidx_validate");
     Ok(IndexCore::assemble(base, ents, t.syls, rd_to_lex, prefixes, lm))

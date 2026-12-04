@@ -343,12 +343,36 @@ fn entry_cases() {
     let word = (p.ents[lone].wix + 1) % n_words;
     let wid = t.lm.word_id(t.base.word_by_wix(word)).unwrap_or(u32::MAX);
     assert_eq!(t.case(|p| (p.ents[lone].wix, p.ents[lone].wid) = (word, wid)), Some(E::EntWords));
+    // The same in a reading with several entries (as many words as the lexicon lists, one of them another word).
+    let multi = (1..last)
+        .find(|&i| p.ents[i - 1].lp > p.ents[i].lp && p.ents[i].lp > p.ents[i + 1].lp && p.ents.iter().filter(|e| e.rd == p.ents[i].rd).count() > 1)
+        .expect("premise: such an entry in a reading with several");
+    let word = (0..n_words).find(|&w| p.ents.iter().all(|e| e.rd != p.ents[multi].rd || e.wix != w)).expect("premise: a word the reading lacks");
+    let wid = t.lm.word_id(t.base.word_by_wix(word)).unwrap_or(u32::MAX);
+    assert_eq!(t.case(|p| (p.ents[multi].wix, p.ents[multi].wid) = (word, wid)), Some(E::EntWords));
     // Every entry the same word, everything else by the rules: refused by the same check (and at once: see the shipped data's test).
     let w0 = p.ents[0].wix;
     let wid0 = p.ents[0].wid;
     assert_eq!(t.case(|p| p.ents.iter_mut().for_each(|e| (e.wix, e.wid) = (w0, wid0))), Some(E::EntWords));
     // An entry of a repeated row dropped (the buckets left as they are): the reading no longer lists the word twice.
     assert_eq!(t.case(|p| { p.ents.pop(); }), Some(E::EntWords), "an entry short");
+}
+
+/// `Lm::word_ids` is `Lm::word_id` word by word, whatever the order of the words: ascending (the lexicon's words by number, one walk),
+/// descending, repeated, the markers, words the model lacks.
+#[test]
+fn word_ids_are_word_id_of_each_word() {
+    let t = toy("wids");
+    let by_wix: Vec<&str> = (0..t.base.core_word_count() as u32).map(|w| t.base.word_by_wix(w)).collect();
+    assert!(by_wix.windows(2).all(|p| p[0].as_bytes() < p[1].as_bytes()), "premise: the lexicon's words ascend with their numbers");
+    let mut rev = by_wix.clone();
+    rev.reverse();
+    let mixed = ["馬", "", "<s>", "八", "八", "</s>", "的", "不在", "\u{10ffff}", "大", "<", "馬"];
+    for words in [&by_wix[..], &rev[..], &mixed[..], &[][..]] {
+        let want: Vec<u32> = words.iter().map(|w| t.lm.word_id(w).unwrap_or(u32::MAX)).collect();
+        assert_eq!(t.lm.word_ids(words.iter().copied()), want, "{words:?}");
+    }
+    assert!(t.lm.word_ids(by_wix.iter().copied()).iter().any(|&i| i != u32::MAX), "premise: the model has some of the words");
 }
 
 #[test]
@@ -516,6 +540,8 @@ fn the_shipped_index_mapped_equals_the_index_built() {
     let demote = crate::lm::Demote::parse(&std::fs::read_to_string(d.join("demote.tsv")).unwrap()).unwrap();
     let capped = crate::engine::capped_core_streamed(&base, &d, &lm, Some(&demote)).unwrap();
     let built = capped.index_core(base.clone(), &lm);
+    let by_wix = || (0..base.core_word_count() as u32).map(|w| base.word_by_wix(w));
+    assert_eq!(lm.word_ids(by_wix()), by_wix().map(|w| lm.word_id(w).unwrap_or(u32::MAX)).collect::<Vec<u32>>(), "the one walk gives every word its model id");
     let image = build_image(&d, &lm_path).unwrap();
     assert_eq!(image, encode(&built, &Bind::of(&base, &lm, &capped), TOOL), "two builds, the same bytes");
     println!("predidx: the shipped image is {} bytes", image.len());
