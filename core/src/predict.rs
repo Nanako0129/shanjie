@@ -188,12 +188,14 @@ impl Ents {
     /// Entry `i`; panics past the end, like a slice.
     #[inline]
     pub(crate) fn get(&self, i: usize) -> Ent {
+        self.view().get(i)
+    }
+    /// Every entry, with where they are found once (`EntsView`).
+    #[inline]
+    pub(crate) fn view(&self) -> EntsView<'_> {
         match self {
-            Ents::Built(v) => v[i],
-            Ents::Mapped { image, off, n } => {
-                assert!(i < *n, "an entry position past the end");
-                Ent::from_le(image[off + i * ENT_BYTES..off + (i + 1) * ENT_BYTES].try_into().expect("24 bytes"))
-            }
+            Ents::Built(v) => EntsView::Native(v),
+            Ents::Mapped { image, off, n } => EntsView::Le(image[*off..off + n * ENT_BYTES].as_chunks::<ENT_BYTES>().0),
         }
     }
     pub(crate) fn iter(&self) -> impl Iterator<Item = Ent> + '_ {
@@ -202,6 +204,25 @@ impl Ents {
             Ents::Mapped { image, off, n } => (None, Some(image[*off..off + n * ENT_BYTES].as_chunks::<ENT_BYTES>().0.iter().map(Ent::from_le))),
         };
         built.into_iter().flatten().chain(mapped.into_iter().flatten())
+    }
+}
+
+/// The entries of an `Ents`: native values, or the little-endian bytes of each. What a scan holds (`Merge`), so that an entry costs one bounds
+/// check and its decoding, not the walk from the index to the image again.
+#[derive(Clone, Copy)]
+pub(crate) enum EntsView<'a> {
+    Native(&'a [Ent]),
+    Le(&'a [[u8; ENT_BYTES]]),
+}
+
+impl EntsView<'_> {
+    /// Entry `i`; panics past the end, like a slice.
+    #[inline]
+    pub(crate) fn get(self, i: usize) -> Ent {
+        match self {
+            EntsView::Native(v) => v[i],
+            EntsView::Le(v) => Ent::from_le(&v[i]),
+        }
     }
 }
 
@@ -600,6 +621,11 @@ impl std::ops::Deref for Index {
 #[derive(Clone, Copy)]
 struct Hit(Ent, bool);
 
+/// Where an entry is: its position in its part's entries and whether the part is the layer's. 8 bytes where a `Hit` is 32: what a scan
+/// keeps of every word it lists (`tiered`), the entry being read again from its place where the order needs it.
+#[derive(Clone, Copy)]
+struct Pos(u32, bool);
+
 /// Entry positions of one part, in index order: a bucket's list, or every position.
 #[derive(Clone, Copy)]
 enum Positions<'i> {
@@ -608,12 +634,14 @@ enum Positions<'i> {
 }
 
 impl Positions<'_> {
+    #[inline]
     fn len(&self) -> usize {
         match self {
             Positions::List(v) => v.len(),
             Positions::All(n) => *n,
         }
     }
+    #[inline]
     fn at(&self, k: usize) -> usize {
         match self {
             Positions::List(v) => v.at(k) as usize,
@@ -627,6 +655,10 @@ impl Positions<'_> {
 /// then handed out without a comparison.
 struct Merge<'i> {
     idx: &'i Index,
+    /// The core's entries, its `rd_to_lex` and the lexicon's keys, each found once for the whole scan.
+    ents: EntsView<'i>,
+    rds: U32View<'i>,
+    keys: crate::Keys<'i>,
     a: Positions<'i>,
     b: Positions<'i>,
     ai: usize,
@@ -637,22 +669,53 @@ struct Merge<'i> {
 
 impl<'i> Iterator for Merge<'i> {
     type Item = Hit;
+    #[inline]
     fn next(&mut self) -> Option<Hit> {
-        let idx = self.idx;
-        let core = &idx.core;
+        self.next_pos().map(|p| self.hit(p))
+    }
+}
+
+impl<'i> Merge<'i> {
+    fn new(idx: &'i Index, a: Positions<'i>, b: Positions<'i>) -> Merge<'i> {
+        Merge { idx, ents: idx.core.ents.view(), rds: idx.core.rd_to_lex.all(), keys: idx.lex.keys(), a, b, ai: 0, bi: 0, run: 0 }
+    }
+
+    /// The entry at `p`.
+    #[inline]
+    fn hit(&self, p: Pos) -> Hit {
+        match (&self.idx.layer, p.1) {
+            (Some(l), true) => Hit(l.ents[p.0 as usize], true),
+            _ => Hit(self.ents.get(p.0 as usize), false),
+        }
+    }
+
+    /// The syllable ids of the entry's reading (`Index::hsyl_ids`).
+    #[inline]
+    fn syl_ids(&self, h: &Hit) -> KeyIds<'i> {
+        let r = match (&self.idx.layer, h.1) {
+            (Some(l), true) => l.rd_to_lex[h.0.rd as usize],
+            _ => self.rds.at(h.0.rd as usize),
+        };
+        self.keys.key_of(r as usize)
+    }
+
+    /// The place of the next entry, in index order (`hit` reads the entry).
+    fn next_pos(&mut self) -> Option<Pos> {
+        let (idx, ents) = (self.idx, self.ents);
         let Some(l) = &idx.layer else {
             let k = self.ai;
             self.ai += 1;
-            return (k < self.a.len()).then(|| Hit(core.ents.get(self.a.at(k)), false));
+            return (k < self.a.len()).then(|| Pos(self.a.at(k) as u32, false));
         };
         loop {
             if self.run == 0 {
                 let n = self.a.len();
                 if self.bi < self.b.len() {
-                    let y = l.ents[self.b.at(self.bi)];
+                    let yi = self.b.at(self.bi);
+                    let y = l.ents[yi];
                     // The same order as inside a part; two entries of different parts never share a reading, so the reading decides before the word.
                     let before = |k: usize| {
-                        let x = core.ents.get(self.a.at(k));
+                        let x = ents.get(self.a.at(k));
                         y.lp.partial_cmp(&x.lp).unwrap_or(Ordering::Equal).then(x.wlen.cmp(&y.wlen)).then(if x.rd < l.ins[y.rd as usize] { Ordering::Less } else { Ordering::Greater }) == Ordering::Less
                     };
                     // Gallop: `lo` is before the layer's entry, `hi` is not (or is the end); then a binary search between them.
@@ -674,7 +737,7 @@ impl<'i> Iterator for Merge<'i> {
                     self.run = end - self.ai;
                     if self.run == 0 {
                         self.bi += 1;
-                        return Some(Hit(y, true));
+                        return Some(Pos(yi as u32, true));
                     }
                 } else if self.ai < n {
                     self.run = n - self.ai;
@@ -686,7 +749,7 @@ impl<'i> Iterator for Merge<'i> {
             self.ai += 1;
             self.run -= 1;
             if l.dead_ents[i / 64] >> (i % 64) & 1 == 0 {
-                return Some(Hit(core.ents.get(i), false));
+                return Some(Pos(i as u32, false));
             }
         }
     }
@@ -709,15 +772,18 @@ impl Index {
         self.core.toneless.contains(chars) || self.layer.as_ref().is_some_and(|l| l.toneless.contains(chars))
     }
 
+    #[inline]
     fn syl(&self, s: u32) -> Option<&Syl> {
         syl_in(&self.core.syls, self.layer.as_ref().map_or(&[], |l| &l.syls), s)
     }
 
+    #[inline]
     fn hword(&self, h: Hit) -> &str {
         self.lex.word_by_wix(h.0.wix)
     }
 
     /// The syllable ids of the entry's reading.
+    #[inline]
     fn hsyl_ids(&self, h: Hit) -> KeyIds<'_> {
         let r = match (&self.layer, h.1) {
             (Some(l), true) => l.rd_to_lex[h.0.rd as usize],
@@ -728,6 +794,7 @@ impl Index {
 
     /// The entry's reading as a sort key over both parts: the place among the core's readings first, a layer reading before the core reading
     /// at its place.
+    #[inline]
     fn rk(&self, h: Hit) -> u64 {
         match (&self.layer, h.1) {
             (Some(l), true) => (l.ins[h.0.rd as usize] as u64) << 32 | h.0.rd as u64,
@@ -740,16 +807,16 @@ impl Index {
     }
 
     /// The entries of the bucket of `prefix`, in index order.
-    fn bucket<'i>(&'i self, prefix: &[char]) -> Option<impl Iterator<Item = Hit> + 'i> {
+    fn bucket<'i>(&'i self, prefix: &[char]) -> Option<Merge<'i>> {
         let a = self.core.by_prefix.get(prefix);
         let b = self.layer.as_ref().and_then(|l| l.by_prefix.get(prefix)).map(|v| U32View::Native(&v[..]));
         let none = U32View::Native(&[]);
-        (a.is_some() || b.is_some()).then(|| Merge { idx: self, a: Positions::List(a.unwrap_or(none)), b: Positions::List(b.unwrap_or(none)), ai: 0, bi: 0, run: 0 })
+        (a.is_some() || b.is_some()).then(|| Merge::new(self, Positions::List(a.unwrap_or(none)), Positions::List(b.unwrap_or(none))))
     }
 
     /// Every entry, in index order.
     fn all(&self) -> impl Iterator<Item = Hit> + '_ {
-        Merge { idx: self, a: Positions::All(self.core.ents.len()), b: Positions::All(self.layer.as_ref().map_or(0, |l| l.ents.len())), ai: 0, bi: 0, run: 0 }
+        Merge::new(self, Positions::All(self.core.ents.len()), Positions::All(self.layer.as_ref().map_or(0, |l| l.ents.len())))
     }
 }
 
@@ -1367,7 +1434,7 @@ pub(crate) fn predict_capped(
 ) -> Vec<(String, f64, bool, Vec<String>)> {
     let cfg = cfg.into();
     let (succ, ctx) = (lm.successor_ids(v), lm.context_of(v));
-    let classify = |e: &Ent, _: &str| {
+    let classify = |Hit(e, _): Hit| {
         let wid = (e.wid != u32::MAX).then_some(e.wid);
         (!wid.is_some_and(|w| succ.binary_search(&w).is_ok()) as usize, lm.word_by_id(cfg, ctx, wid, e.lp))
     };
@@ -1375,7 +1442,8 @@ pub(crate) fn predict_capped(
 }
 
 /// The words compatible with `units` (prefix reading, or also the abbreviation reading in `Mode::PA`), one entry per word in bucket order,
-/// split into tiers by `classify` (tier, score), each tier ordered by (-score, word length, reading, word) and cut to `limit`, the tiers
+/// split into tiers by `classify` (tier, score) from the entry (its word, `Index::hword`, is a walk into the lexicon that only a `classify`
+/// that needs it pays), each tier ordered by (-score, word length, reading, word) and cut to `limit`, the tiers
 /// in order, at most `limit` in all: (entry, score, tier). When `max_chars` is `Some(mc)`, words longer than `mc` characters are skipped
 /// during the scan before `limit`. Shared by `predict`, `predict_digits` and `predict_english`.
 fn tiered<'i>(
@@ -1384,29 +1452,32 @@ fn tiered<'i>(
     mode: Mode,
     limit: usize,
     max_chars: Option<usize>,
-    mut classify: impl FnMut(&Ent, &str) -> (usize, f64),
+    mut classify: impl FnMut(Hit) -> (usize, f64),
 ) -> Vec<(Hit, f64, usize)> {
-    let Some(bucket) = units.first().and_then(|u| idx.bucket(u.chars.as_slice())) else { return Vec::new() };
+    let Some(mut bucket) = units.first().and_then(|u| idx.bucket(u.chars.as_slice())) else { return Vec::new() };
     let mut seen = HashSet::new();
-    let mut tiers: [Vec<(f64, Hit)>; 3] = Default::default();
+    // A tier keeps each word's score and the place of its entry, not the entry: a bucket lists tens of thousands of words.
+    let mut tiers: [Vec<(f64, Pos)>; 3] = Default::default();
     let syl = |s: u32| idx.syl(s);
-    for h in bucket {
+    while let Some(p) = bucket.next_pos() {
+        let h = bucket.hit(p);
         let e = &h.0;
         if max_chars.is_some_and(|mc| e.wlen as usize > mc) {
             continue;
         }
-        let syls = idx.hsyl_ids(h);
+        let syls = bucket.syl_ids(&h);
         if (compat_prefix(units, syls, syl) || (mode == Mode::PA && compat_abbr(units, syls, syl))) && seen.insert(e.wix) {
-            let (t, s) = classify(e, idx.hword(h));
-            tiers[t].push((s, h));
+            let (t, s) = classify(h);
+            tiers[t].push((s, p));
         }
     }
     let mut out: Vec<(Hit, f64, usize)> = Vec::new();
     for (t, tier) in tiers.iter_mut().enumerate() {
         // Equal in score, word length and reading: the word's bytes (the `wix` order is the byte order inside the core's part only).
-        let order = |a: &(f64, Hit), b: &(f64, Hit)| {
-            b.0.partial_cmp(&a.0).unwrap_or(Ordering::Equal).then(a.1.0.wlen.cmp(&b.1.0.wlen)).then_with(|| idx.rk(a.1).cmp(&idx.rk(b.1))).then_with(|| {
-                if !a.1.1 && !b.1.1 { a.1.0.wix.cmp(&b.1.0.wix) } else { idx.hword(a.1).cmp(idx.hword(b.1)) }
+        let order = |a: &(f64, Pos), b: &(f64, Pos)| {
+            b.0.partial_cmp(&a.0).unwrap_or(Ordering::Equal).then_with(|| {
+                let (x, y) = (bucket.hit(a.1), bucket.hit(b.1));
+                x.0.wlen.cmp(&y.0.wlen).then_with(|| idx.rk(x).cmp(&idx.rk(y))).then_with(|| if !x.1 && !y.1 { x.0.wix.cmp(&y.0.wix) } else { idx.hword(x).cmp(idx.hword(y)) })
             })
         };
         if tier.len() > limit && limit > 0 {
@@ -1414,7 +1485,7 @@ fn tiered<'i>(
             tier.truncate(limit);
         }
         tier.sort_by(order);
-        out.extend(tier.iter().map(|&(s, h)| (h, s, t)));
+        out.extend(tier.iter().map(|&(s, p)| (bucket.hit(p), s, t)));
     }
     out.truncate(limit);
     out
@@ -1432,11 +1503,11 @@ impl Index {
 /// The words compatible (prefix reading) with `units`, one entry per word in bucket order: (word, score, model id). The first compatible
 /// entry of a word is its best, so the score is the word's best compatible lp (predict3.reference of the Python baseline).
 pub fn compat_words<'i>(idx: &'i Index, units: &[Unit]) -> Vec<(&'i str, f64, Option<u32>)> {
-    let Some(bucket) = units.first().and_then(|u| idx.bucket(u.chars.as_slice())) else { return Vec::new() };
+    let Some(mut bucket) = units.first().and_then(|u| idx.bucket(u.chars.as_slice())) else { return Vec::new() };
     let mut seen = HashSet::new();
     let mut out = Vec::new();
-    for h in bucket {
-        if compat_prefix(units, idx.hsyl_ids(h), |s| idx.syl(s)) && seen.insert(h.0.wix) {
+    while let Some(h) = bucket.next() {
+        if compat_prefix(units, bucket.syl_ids(&h), |s| idx.syl(s)) && seen.insert(h.0.wix) {
             out.push((idx.hword(h), h.0.lp, (h.0.wid != u32::MAX).then_some(h.0.wid)));
         }
     }
@@ -1612,7 +1683,8 @@ pub(crate) fn predict_digits_capped(
         });
         return known_row(rows, limit);
     }
-    let classify = |e: &Ent, word: &str| {
+    let classify = |h: Hit| {
+        let (e, word) = (h.0, idx.hword(h));
         let p = table.p_w_given_vd(word, v, lm.unigram_back(cfg, (e.wid != u32::MAX).then_some(e.wid), e.lp));
         (!table.is_successor(v, word) as usize, if p > 0.0 { cfg.lam * p.log10() + (1.0 - cfg.lam) * e.lp } else { f64::NEG_INFINITY })
     };
@@ -1657,7 +1729,8 @@ pub(crate) fn predict_english_capped(
         return known_row(rows, limit);
     }
     let (succ, ctx) = (lm.successor_ids(v), lm.context_of(v));
-    let classify = |e: &Ent, word: &str| {
+    let classify = |h: Hit| {
+        let (e, word) = (h.0, idx.hword(h));
         let wid = (e.wid != u32::MAX).then_some(e.wid);
         if f.contains(word) {
             (0, cfg.lam * f.p_w_given_e(word, lm.unigram_back(cfg, wid, e.lp)).log10() + (1.0 - cfg.lam) * e.lp)

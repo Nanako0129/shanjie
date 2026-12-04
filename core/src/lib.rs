@@ -262,6 +262,47 @@ fn partition(n: usize, pred: impl Fn(usize) -> bool) -> usize {
     lo
 }
 
+/// Reading `i` of the table `t` of the image `b`.
+#[inline]
+fn reading_at(b: &[u8], t: Tab, i: usize) -> Reading {
+    let at = t.off + i * 12;
+    Reading { key_off: le32(b, at), key_len: le32(b, at + 4), start: le32(b, at + 8) }
+}
+
+/// The key of `r`, read in place from the key pool of the image `b`; empty for a range outside the pool (a validated image has none).
+#[inline]
+fn key_at<'a>(b: &'a [u8], key_pool: Tab, r: &Reading) -> KeyIds<'a> {
+    let (off, len) = (r.key_off as usize, r.key_len as usize);
+    if off + len > key_pool.n {
+        return KeyIds(&[]);
+    }
+    KeyIds::of(b.get(key_pool.off + off * 4..key_pool.off + (off + len) * 4).unwrap_or(&[]))
+}
+
+/// The keys of a lexicon's readings (`Lexicon::keys`), with where they are (the image's bytes, the two tables, the layer) found once: a scan
+/// that reads a key per entry (`predict::tiered`) pays for the walk from the lexicon to its image once, not at every entry.
+#[derive(Clone, Copy)]
+pub(crate) struct Keys<'a> {
+    b: &'a [u8],
+    readings: Tab,
+    key_pool: Tab,
+    layer: Option<&'a Layer>,
+}
+
+impl<'a> Keys<'a> {
+    /// The key of reading `r` (`Lexicon::key_of`).
+    #[inline]
+    pub(crate) fn key_of(&self, r: usize) -> KeyIds<'a> {
+        if r < self.readings.n {
+            key_at(self.b, self.key_pool, &reading_at(self.b, self.readings, r))
+        } else {
+            let l = self.layer.expect("a layer reading index");
+            let x = &l.readings[r - self.readings.n];
+            KeyIds(&l.key_pool[x.key_off as usize..(x.key_off + x.key_len) as usize])
+        }
+    }
+}
+
 /// Little-endian reads; a range past the end reads as zeros (a validated image never asks for one).
 #[inline]
 fn le32(b: &[u8], at: usize) -> u32 {
@@ -938,8 +979,7 @@ impl Core {
     }
     #[inline]
     fn reading_in(&self, t: Tab, i: usize) -> Reading {
-        let (b, at) = (self.b(), t.off + i * 12);
-        Reading { key_off: le32(b, at), key_len: le32(b, at + 4), start: le32(b, at + 8) }
+        reading_at(self.b(), t, i)
     }
     #[inline]
     fn reading(&self, i: usize) -> Reading {
@@ -984,11 +1024,7 @@ impl Core {
     /// The key of `r`, read in place from the image's key pool; empty for a range outside the pool (a validated image has none).
     #[inline]
     fn key_of(&self, r: &Reading) -> KeyIds<'_> {
-        let (off, len) = (r.key_off as usize, r.key_len as usize);
-        if off + len > self.key_pool.n {
-            return KeyIds(&[]);
-        }
-        KeyIds::of(self.b().get(self.key_pool.off + off * 4..self.key_pool.off + (off + len) * 4).unwrap_or(&[]))
+        key_at(self.b(), self.key_pool, r)
     }
     fn ids(&self, syls: &[String]) -> Vec<u32> {
         syls.iter().map(|s| self.syl_ids.get(s).copied().unwrap_or(u32::MAX)).collect()
@@ -1451,15 +1487,14 @@ impl Lexicon {
     pub(crate) fn n_readings(&self) -> usize {
         self.core.n_readings() + self.layer.as_ref().map_or(0, |l| l.readings.len())
     }
+    #[inline]
     pub(crate) fn key_of(&self, r: usize) -> KeyIds<'_> {
-        let rc = self.core.n_readings();
-        if r < rc {
-            self.core.key_of(&self.core.reading(r))
-        } else {
-            let l = self.layer.as_ref().expect("a layer reading index");
-            let x = &l.readings[r - rc];
-            KeyIds(&l.key_pool[x.key_off as usize..(x.key_off + x.key_len) as usize])
-        }
+        self.keys().key_of(r)
+    }
+    /// The keys of this lexicon's readings, for a loop that reads many (`Keys`).
+    #[inline]
+    pub(crate) fn keys(&self) -> Keys<'_> {
+        Keys { b: self.core.b(), readings: self.core.readings, key_pool: self.core.key_pool, layer: self.layer.as_ref() }
     }
     pub(crate) fn syl_names(&self) -> &[String] {
         match &self.layer {
@@ -1579,6 +1614,7 @@ impl Lexicon {
             _ => c.word(c.by_word_at(wix) as usize),
         }
     }
+    #[inline]
     pub(crate) fn reading_syl_ids(&self, r: usize) -> KeyIds<'_> {
         self.key_of(r)
     }
