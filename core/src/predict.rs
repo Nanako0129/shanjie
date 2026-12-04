@@ -1557,7 +1557,17 @@ impl Index {
             }
             if !again.is_empty() {
                 let mut found: HashSet<&str> = HashSet::new();
-                for e in cpart.ents.iter().filter(|e| l.dead[e.rd as usize / 64] >> (e.rd % 64) & 1 == 0) {
+                // The words looked for, by number: `wix` is equal for equal words over both parts and each of these words is the core's
+                // (it has a core answer), so a core entry's word is one of them exactly when its number is. The walk over every core entry
+                // then compares numbers; the word is read only for a hit.
+                let mut wanted: Vec<u32> = again.values().map(|d| d.wix).collect();
+                wanted.sort_unstable();
+                let wanted = |e: &Ent| {
+                    let hit = wanted.binary_search(&e.wix).is_ok();
+                    debug_assert!(hit || !again.contains_key(cpart.word(e)), "a wanted word is found by its number");
+                    hit
+                };
+                for e in cpart.ents.iter().filter(|e| wanted(e) && l.dead[e.rd as usize / 64] >> (e.rd % 64) & 1 == 0) {
                     let w = cpart.word(&e);
                     if let (Some(mine), false) = (again.get(w), found.contains(w)) {
                         found.insert(w);
@@ -1754,6 +1764,29 @@ mod tests {
         check_reading_order(&idx);
         let left_out = idx.base.reading_count() - idx.rd_to_lex.len();
         assert_eq!(left_out, 4, "the four bare-tone readings");
+    }
+
+    /// A word whose best core entry is in a reading the layer replaces: `digit_words_shared` walks the core's entries for its next one, by
+    /// word number, and gives what `digit_words` gives over the same rows parsed as one text. In a build with debug assertions the walk also
+    /// checks that no entry it passes over by number is a word it looks for.
+    #[test]
+    fn the_digit_words_of_a_replaced_reading_are_found_by_word_number() {
+        let lm = lm();
+        let (base, pack) = ("ㄅㄚ 八 -3\nㄅㄚˊ 八 -3.5\nㄅㄚˊ 拔 -3\nㄇㄚ 媽 -3\n", "ㄅㄚ\t㐀\t-4\tacg\n");
+        let core = Arc::new(Lexicon::parse(base).unwrap());
+        let one = Arc::new(Lexicon::parse_with(base, Some(pack)).unwrap());
+        let layered = Arc::new(core.with_layer(pack).unwrap());
+        let cap = |l: &Arc<Lexicon>| CappedLexicon::with_packs(l.clone(), pack, "", &lm, None).unwrap();
+        let (ca, cb) = (cap(&one), cap(&layered));
+        let (ia, ib) = (ca.predict_index(&lm), cb.predict_index(&lm));
+        let l = ib.layer.as_ref().expect("premise: a layer");
+        let ba = ib.core.ents.iter().find(|e| ib.core.word(e) == "八" && e.wlen == 1).expect("premise: 八 in the core");
+        assert!(l.dead[ba.rd as usize / 64] >> (ba.rd % 64) & 1 == 1, "premise: the best core entry of 八 is in the replaced reading");
+        assert_eq!(ib.core.ents.iter().filter(|e| ib.core.word(e) == "八").count(), 2, "premise: the core has another entry of 八");
+        let set: HashSet<&str> = ["八", "拔", "媽", "㐀", "無"].into_iter().collect();
+        let (wa, wb) = (ia.digit_words(&set), ib.digit_words_shared(&set));
+        assert_eq!(wa.rows().len(), 4);
+        assert_eq!(wa.rows(), wb.rows());
     }
 
     /// The probe counts the entries `compat_words` walks. A pack layer that replaces a reading leaves the core's entries of that reading out and
