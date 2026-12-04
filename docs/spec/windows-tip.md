@@ -42,7 +42,7 @@
 
 ### 2.2 唯讀 mmap（n-gram 模型、伴生表與會意模型）
 
-`core/src/mmap.rs` 的 `Mapped::open_bounded` 是核心唯一的唯讀映射，有 Unix 與 Windows 兩個版本，語意相同。n-gram 各檔（通語／常談 `.sjlm`、辨類 `classes.sjc`、承接 `kn.sjkn`、兩張 trigram 表 `trigram*.sjt3`）經不設上限的 `Mapped::open`（由 `trigram.rs` 轉匯出，與共用列舉 `MappedBytes` 一起給 `lm.rs` 用），會意模型 `tinylm.sjtl` 以 `MAX_FILE` 為上限直接用 `open_bounded`：
+`core/src/mmap.rs` 的 `Mapped::open_bounded` 是核心唯一的唯讀映射，有 Unix 與 Windows 兩個版本，語意相同。n-gram 各檔（通語／常談 `.sjlm`、辨類 `classes.sjc`、承接 `kn.sjkn`、兩張 trigram 表 `trigram*.sjt3`）經不設上限的 `Mapped::open`（由 `trigram.rs` 轉匯出，與共用列舉 `MappedBytes` 一起給 `lm.rs` 用），會意模型 `tinylm.sjtl`、主詞庫預編譯檔 `lexicon-core.sjlx`（`docs/spec/lexicon-binary.md`）與預測索引主詞庫部分的預編譯檔 `predidx-core.sjpi`（`docs/spec/prediction-index-binary.md`）各以自己的 `MAX_FILE` 為上限直接用 `open_bounded`：
 
 - 開檔一次，在同一個 handle 上驗證「是一般檔（Windows 再驗 `FILE_TYPE_DISK`）」，長度以 64 位元判斷：0 位元組回 `Empty`、超過上限或超過 `isize::MAX` 回 `TooLarge`（32 位元的 i686 不會把長度截斷，`slice::from_raw_parts` 的前提成立），其餘失敗（缺檔、目錄、裝置、管線、對映失敗）回 `Io`；內容唯讀，錯誤不帶內容（R2）。`Mapped::open` 沒有上限，`TooLarge` 只可能是超過 `isize::MAX`。呼叫端依檔案各自保持原本的錯誤語意：`.sjlm` 與 `classes.sjc` 經 `map_or_empty` 把 `Empty` 轉為空緩衝交給解析器報 `LmError::Format`、`Io` 與 `TooLarge` 報 `LmError::Io`，`kn.sjkn` 依存在檢查後報 `LmError::KnSide`，trigram 表報 `LmError::TriTable`；會意把 `Io` 報成 `Io`、另兩種報成 `Format`。
 - Windows：用 std 的 `OpenOptions` 加 `share_mode(FILE_SHARE_READ)` 開檔（等於 `CreateFileW(GENERIC_READ, FILE_SHARE_READ)`），先以 `meta.is_file()` 與 `GetFileType == FILE_TYPE_DISK` 拒絕目錄、裝置、管線（避免 0 位元組特殊檔誤判為 `Empty`），長度檢查過後 `CreateFileMappingW(PAGE_READONLY)` 傳那個長度的高低 32 位元、`MapViewOfFile(FILE_MAP_READ)` 傳同一個長度；對映物件的 handle 立刻關掉，由 view 撐住 section，`Drop` 時 `UnmapViewOfFile`。

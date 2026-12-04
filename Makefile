@@ -1,7 +1,7 @@
 # Local entry point (docs/spec/release-and-ci.md §7), modeled on syrtis's Makefile. Run from the repo root.
 # Build order matters: the Rust staticlib must exist before the Swift package links it.
 
-.PHONY: rust build test test-rust test-golden test-python test-swift test-swift-timing bundle installer selftest-bundled clean-bundle
+.PHONY: rust build test test-rust test-rust-mapped test-golden test-python test-swift test-swift-timing bundle installer selftest-bundled clean-bundle
 
 SWIFT_OUT := macos/.build/out
 # The bundle folders (docs/spec/macos-shell.md §1.3, docs/spec/install-and-update.md §2.1, §2.6, §6.1): APP_NAME for the shipping bundle ID,
@@ -28,6 +28,10 @@ test: test-rust test-python test-swift
 
 test-rust:
 	cargo test --release --locked
+
+# docs/spec/prediction-index-binary.md §7: the engine tests once more with the lexicon and the prediction index mapped.
+test-rust-mapped:
+	sh scripts/test-predidx-mapped.sh
 
 # Only the golden comparisons (eval/golden/): enough for a change that only adds rows to eval/dev/.
 test-golden:

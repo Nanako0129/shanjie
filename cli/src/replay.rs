@@ -159,7 +159,10 @@ pub fn build_engine_packs(root: &Path, lm: &Path, tinylm: Option<&Path>, colloqu
     if no_english_next {
         e.set_english_next(None);
     }
-    e.load_lm(lm).map_err(fail("load_lm"))?;
+    // A refused `predidx-core.sjpi` is the one load failure the engine names (`Engine::predidx_error`): the message carries its kind.
+    if e.load_lm(lm).is_err() {
+        return Err(e.predidx_error().map_or("load_lm failed".to_string(), |why| format!("load_lm failed: {why}")));
+    }
     if let Some(t) = tinylm {
         e.load_tinylm(t).map_err(fail("load_tinylm"))?;
     }

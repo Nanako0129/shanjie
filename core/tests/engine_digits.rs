@@ -11,8 +11,22 @@ use core::Lexicon;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
+/// The checkout; or `SHANJIE_TEST_ROOT` (scripts/test-predidx-mapped.sh): a mirror of it whose data/lexicon also holds `lexicon-core.sjlx` and
+/// `predidx-core.sjpi`, so every engine of this file maps the lexicon and the core part of the prediction index (docs/spec/prediction-index-binary.md §7).
 fn root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf()
+    std::env::var_os("SHANJIE_TEST_ROOT").map_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf(), PathBuf::from)
+}
+
+/// With `SHANJIE_TEST_ROOT` (the mapped run) the engines of this file read a mapped index: a run that built its tables would prove nothing.
+#[test]
+fn the_mapped_run_maps_the_prediction_index() {
+    if std::env::var_os("SHANJIE_TEST_ROOT").is_none() {
+        return;
+    }
+    let mut e = Engine::new(&root().join("data/lexicon"), Layout::Standard).unwrap();
+    e.load_lm(&root().join("data/lm/bigram.sjlm")).unwrap();
+    assert_eq!((e.lexicon_source(), e.predidx_source()), ("mmap", "mmap"));
+    assert_eq!(eng().predidx_source(), "mmap");
 }
 
 struct Shared {
@@ -31,7 +45,16 @@ fn shared() -> &'static Shared {
         let dir = root().join("data/lexicon");
         let (lex, pack_text) = load_lexicon_packs(&dir, None).unwrap();
         let overlay = capping_overlay(&dir, &pack_text).unwrap();
-        let capped = Arc::new(CappedLexicon::new(lex.clone(), &overlay, &lm, None).unwrap());
+        // The mapped run (`root`): capped the engine's way, over the core with the mapped index, as `load_lm` does.
+        let capped = if dir.join(PREDIDX_BIN_FILE).exists() {
+            let core_lex = lex.core_view();
+            let core = capped_core_streamed(&core_lex, &dir, &lm, None).unwrap();
+            attach_predidx(&core_lex, &core, &dir, &lm).unwrap();
+            assert_eq!(core.index_source(), "mmap");
+            Arc::new(CappedLexicon::layered(lex.clone(), Arc::new(core), &lm, None).unwrap())
+        } else {
+            Arc::new(CappedLexicon::new(lex.clone(), &overlay, &lm, None).unwrap())
+        };
         let table = Arc::new(DigitTable::parse(&std::fs::read_to_string(dir.join("digits.tsv")).unwrap()).expect("data/lexicon/digits.tsv parses"));
         Shared { lex, lm: Arc::new(lm), capped, table }
     })

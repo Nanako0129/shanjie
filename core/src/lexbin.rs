@@ -390,7 +390,8 @@ pub(crate) fn decode(bytes: CoreBytes) -> R<Core> {
     let syl_ids: HashMap<String, u32> = syl_names.iter().enumerate().map(|(i, n)| (n.clone(), i as u32)).collect();
     let colloq_syls: HashMap<String, u32> = colloq_names.iter().enumerate().map(|(i, n)| (n.clone(), (syl_names.len() + i) as u32)).collect();
     // A repeated name leaves the map shorter than the list: `Core::validate` refuses it (invariants 5, 6).
-    let key_pool: Box<[u32]> = sec(SEG_KEY_POOL).chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    // The key pool is read in place (`Core::key_of`): nothing of it is copied to the heap.
+    let key_pool = tab(SEG_KEY_POOL);
     let readings = tab(SEG_READINGS);
     let max_len = (0..readings.n).map(|i| le32(b, readings.off + i * 12 + 4) as usize).max().unwrap_or(0);
     let manual_strs = strings(sec(SEG_MANUAL), LexbinError::Manual, 2 * MAX_MANUAL, usize::MAX)?;
@@ -492,12 +493,12 @@ impl Core {
                 if r.key_len == 0 || r.key_len as usize > MAX_KEY_LEN {
                     return Err(E::KeyLen);
                 }
-                if r.key_off as u64 != key_at || key_at + r.key_len as u64 > self.key_pool.len() as u64 {
+                if r.key_off as u64 != key_at || key_at + r.key_len as u64 > self.key_pool.n as u64 {
                     return Err(E::KeyPool);
                 }
                 key_at += r.key_len as u64;
                 let key = self.key_of(&r);
-                if key.iter().any(|&k| k as usize >= max_id) {
+                if key.iter().any(|k| k as usize >= max_id) {
                     return Err(E::KeyIds);
                 }
                 if prev.is_some_and(|p| self.key_of(&p) >= key) {
@@ -509,7 +510,7 @@ impl Core {
         };
         walk(self.readings.n, &|i| self.reading(i), s)?;
         walk(self.colloq.n, &|i| self.colloq_reading(i), s + c)?;
-        if key_at != self.key_pool.len() as u64 {
+        if key_at != self.key_pool.n as u64 {
             return Err(E::KeyPool);
         }
         let n = self.ents.n;
@@ -604,7 +605,7 @@ impl Core {
             return bad;
         }
         for (ri, row) in v {
-            if *ri >= self.readings.n || row.less == row.more || self.key_of(&self.reading(*ri)) != self.ids(&row.reading).as_slice() {
+            if *ri >= self.readings.n || row.less == row.more || self.key_of(&self.reading(*ri)).cmp_ids(&self.ids(&row.reading)).is_ne() {
                 return bad;
             }
         }
@@ -631,7 +632,7 @@ impl Core {
             max_len: self.max_len,
             syl_ids: self.syl_ids.clone(),
             syl_names: self.syl_names.clone(),
-            key_pool: self.key_pool.to_vec(),
+            key_pool: (0..self.key_pool.n).map(|i| le32(self.b(), self.key_pool.off + i * 4)).collect(),
             readings: (0..self.readings.n).map(|i| self.reading(i)).collect(),
             ents: (0..self.ents.n).map(|p| self.ent(p)).collect(),
             words,

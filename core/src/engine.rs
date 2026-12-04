@@ -1084,6 +1084,8 @@ pub struct Engine {
     lex: Arc<Lexicon>,
     /// Where `new` read the data from; `None` for `with_lexicon` engines (they cannot `load_lm`).
     data_dir: Option<PathBuf>,
+    /// Why the last `load_lm` refused the data folder's `predidx-core.sjpi` (`None`: it did not).
+    predidx_error: Option<crate::predidx::PredidxError>,
     lm: Option<LmState>,
     profile: Profile,
     /// Whether the table applies (default on; `set_demote`).
@@ -1516,6 +1518,36 @@ pub fn set_lexicon_bin(path: Option<PathBuf>) {
     *LEXICON_BIN.lock().unwrap_or_else(|e| e.into_inner()) = path;
 }
 
+/// The precompiled core part of the prediction index in the data directory (docs/spec/prediction-index-binary.md): optional; when it is there
+/// `load_lm` maps it instead of building the tables, and a file that fails any check is a load failure, never the build.
+pub const PREDIDX_BIN_FILE: &str = crate::predidx::FILE;
+
+/// Evaluation only (`shanjie-eval --pred-row-dump --predidx-bin`, `shanjie-replay --predidx-bin`): the `.sjpi` every `load_lm` of this process
+/// maps instead of looking in the data directory. `None`: the data directory decides again.
+static PREDIDX_BIN: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+/// Evaluation only: sets the file of `PREDIDX_BIN` (call it before `load_lm`), like `set_lexicon_bin`.
+pub fn set_predidx_bin(path: Option<PathBuf>) {
+    *PREDIDX_BIN.lock().unwrap_or_else(|e| e.into_inner()) = path;
+}
+
+/// Gives the freshly capped core `capped` (of the lexicon core `core`, with the model `lm`) its part of the prediction index from the data
+/// directory's `predidx-core.sjpi` (or the `set_predidx_bin` file), when there is one: the file is mapped and checked in full
+/// (`predidx::open`) before `predict_index` can build anything, so a refusal is an error here and never a panic or a silent build. No such
+/// file: `Ok`, and `predict_index` builds the tables as before. "No such file" is, as for the lexicon file, no directory entry at all: a
+/// dangling link is a file that fails to open. A lexicon built from the text with such a file there is refused (`LexiconNotMapped`).
+#[doc(hidden)]
+pub fn attach_predidx(core: &Lexicon, capped: &crate::lm::CappedCore, data_dir: &Path, lm: &Lm) -> Result<(), crate::predidx::PredidxError> {
+    let forced = PREDIDX_BIN.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let path = forced.clone().unwrap_or_else(|| data_dir.join(PREDIDX_BIN_FILE));
+    if forced.is_none() && matches!(std::fs::symlink_metadata(&path), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+        return Ok(());
+    }
+    let index = crate::predidx::open(&path, Arc::new(core.core_view()), lm, capped)?;
+    capped.set_index(index);
+    Ok(())
+}
+
 /// The always-on lexicon of `data_dir` (see `load_lexicon_core_text`): mapped from `LEXICON_BIN_FILE` when the data directory has one (or from
 /// the `set_lexicon_bin` file), held against this run's settings and the source files (`lexbin::open`); otherwise built from the text.
 fn load_lexicon_core(data_dir: &Path, names: bool) -> Result<Lexicon, LoadError> {
@@ -1803,6 +1835,19 @@ impl Engine {
         self.lex.core_source()
     }
 
+    /// Where the core part of this engine's prediction index came from (docs/spec/prediction-index-binary.md §5): `mmap` (a mapped
+    /// `predidx-core.sjpi`) or `text` (built by `load_lm`; also before any `load_lm`). An engine built from shared parts reports its source's.
+    /// The evaluation CLI, the replay and `pack_switch_bench` print it as `predidx: source=…`; the C ABI does not carry it.
+    pub fn predidx_source(&self) -> &'static str {
+        self.lm.as_ref().map_or("text", |st| st.capped.core().index_source())
+    }
+
+    /// Why the last `load_lm` (or the build from shared parts) refused `predidx-core.sjpi`; `None` when it did not fail for that. `load_lm`
+    /// itself answers `LoadFailed` as for every other file; this is for the tools' messages.
+    pub fn predidx_error(&self) -> Option<crate::predidx::PredidxError> {
+        self.predidx_error
+    }
+
     /// The parts of this engine a new engine can reuse (docs/spec/c-abi.md §5.4): only `Arc`s are copied, nothing is read. `None` without a data
     /// folder or an n-gram model (nothing to share). Owns no user input (no left context, composition, learner or candidates).
     pub fn share(&self) -> Option<Shared> {
@@ -1857,6 +1902,7 @@ impl Engine {
         Engine {
             lex,
             data_dir: None,
+            predidx_error: None,
             lm: None,
             profile: Profile::Chat,
             demote: true,
@@ -2742,9 +2788,20 @@ impl Engine {
         // The always-on part is capped once per model and shared (`Shared`); the packs' layer is capped here. Without a shared one the overlay words
         // are read from overlay-add.tsv and names-add.tsv line by line, as bits of the core's word index (`stream_capping_word_bits`): the text
         // is never held, and neither it nor the demote table is there when the reading table and the prediction index are built below.
+        // A shared capped core brings its part of the prediction index along (and where that came from); a new one gets the data folder's
+        // `predidx-core.sjpi` here, checked in full, before anything can build the tables (docs/spec/prediction-index-binary.md §5).
+        self.predidx_error = None;
         let core = match shared.filter(|s| s.lex_core.same_core(&self.lex)) {
             Some(s) => s.capped_core.clone(),
-            None => Arc::new(capped_core_streamed(&self.lex.core_view(), dir, &lm, Some(&demote))?),
+            None => {
+                let view = self.lex.core_view();
+                let core = capped_core_streamed(&view, dir, &lm, Some(&demote))?;
+                if let Err(e) = attach_predidx(&view, &core, dir, &lm) {
+                    self.predidx_error = Some(e);
+                    return Err(EngineError::LoadFailed);
+                }
+                Arc::new(core)
+            }
         };
         crate::lap!("capped_core");
         let capped = CappedLexicon::layered(self.lex.clone(), core, &lm, Some(&demote)).ok_or(EngineError::LoadFailed)?;
@@ -7664,7 +7721,7 @@ mod core_size {
             ("ents", c.ents.n * std::mem::size_of::<crate::Ent>(), "map"),
             ("colloq", c.colloq.n * std::mem::size_of::<crate::Reading>(), "map"),
             ("overlay_bits", c.overlay_bits.n * 8, "map"),
-            ("key_pool", c.key_pool.len() * 4, "heap"),
+            ("key_pool", c.key_pool.n * 4, if c.is_mapped() { "map" } else { "heap" }),
             ("syl_names", names(&c.syl_names), "heap"),
             ("syl_ids (estimate)", map_bytes(&c.syl_ids), "heap"),
             ("colloq_syls (estimate)", map_bytes(&c.colloq_syls), "heap"),
@@ -7678,11 +7735,56 @@ mod core_size {
         }
         let sum = |k: &str| rows.iter().filter(|r| r.2 == k).map(|r| r.1).sum::<usize>();
         println!("core-size: mappable {} B {:.2} MiB, heap {} B {:.2} MiB, all {:.2} MiB", sum("map"), mib(sum("map")), sum("heap"), mib(sum("heap")), mib(sum("map") + sum("heap")));
-        println!("core-size: counts readings {} ents {} main_ents {} by_word {} key_pool {} syl_names {} colloq {} colloq_syls {} words {} manual {} variants {} overlay_extra {} image {}", c.readings.n, c.ents.n, c.main_ents, c.by_word.n, c.key_pool.len(), c.syl_names.len(), c.colloq.n, c.colloq_syls.len(), c.words.n, c.manual.len(), c.variants.len(), c.overlay_extra.len(), c.image().len());
+        println!("core-size: counts readings {} ents {} main_ents {} by_word {} key_pool {} syl_names {} colloq {} colloq_syls {} words {} manual {} variants {} overlay_extra {} image {}", c.readings.n, c.ents.n, c.main_ents, c.by_word.n, c.key_pool.n, c.syl_names.len(), c.colloq.n, c.colloq_syls.len(), c.words.n, c.manual.len(), c.variants.len(), c.overlay_extra.len(), c.image().len());
         // Invariant 18's self-check: whether every main entry has one character per syllable (then the check holds them to it).
         let one_per = (0..c.n_readings()).all(|r| c.range(r).all(|p| c.word(p).chars().count() == c.reading(r).key_len as usize));
         let longest = (0..c.main_ents).map(|p| c.ent(p).len).max().unwrap_or(0);
         println!("core-size: every main entry one character per syllable {one_per}, longest main word {longest} B");
         println!("core-size: tol built on the memory path (mask 29) {}", e.lex.tol.get().is_some());
+    }
+
+    /// Step 0 of the predidx contract: the bytes of every field of the core's part of the prediction index on the shipped data, the `words`
+    /// cache after 20 typed sentences, and how many (reading, word) pairs the always-on lexicon holds more than once.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "loads the models")]
+    fn the_index_core_fields_of_the_shipped_data() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf();
+        let (dir, packs, lm) = (root.join("data/lexicon"), root.join("data/packs"), root.join("data/lm"));
+        let mut e = Engine::new_with_packs(&dir, Layout::Standard, Some((&packs, 29))).unwrap();
+        e.load_lm(&lm.join("bigram.sjlm")).unwrap();
+        let rows = std::fs::read_to_string(root.join("eval/dev/user-reported.txt")).unwrap();
+        let typable = |row: &&str| row.rsplit('|').next().unwrap().chars().all(|c| c == ' ' || Layout::Standard.key_of_symbol(c).is_some() || Layout::Standard.key_of_tone(c).is_some());
+        let rows: Vec<&str> = rows.lines().filter(typable).take(20).collect();
+        assert_eq!(rows.len(), 20);
+        for row in rows {
+            for syl in row.rsplit('|').next().unwrap().split(' ') {
+                let tone = syl.chars().find(|c| "ˊˇˋ˙".contains(*c));
+                for c in syl.chars().filter(|c| !"ˊˇˋ˙".contains(*c)) {
+                    e.key(Key::ch(Layout::Standard.key_of_symbol(c).unwrap(), 0)).unwrap();
+                }
+                e.key(tone.map_or(Key::new(KeyKind::Space), |t| Key::ch(Layout::Standard.key_of_tone(t).unwrap(), 0))).unwrap();
+            }
+            e.key(Key::new(KeyKind::Enter)).unwrap();
+        }
+        let st = e.lm.as_ref().unwrap();
+        let idx = st.capped.predict_index(&st.lm);
+        let mib = |b: usize| b as f64 / (1 << 20) as f64;
+        let fields = idx.field_bytes();
+        for (name, b, _) in &fields {
+            println!("index-core-size: {name} {b} B {:.2} MiB", mib(*b));
+        }
+        let mapped: usize = fields.iter().filter(|f| ["ents", "rd_to_lex", "by_prefix"].contains(&f.0)).map(|f| f.1).sum();
+        let (ents, rds, prefixes, bucket_len) = idx.field_counts();
+        println!("index-core-size: ents+rd_to_lex+by_prefix {mapped} B {:.2} MiB; counts ents {ents} rd_to_lex {rds} prefixes {prefixes} bucket positions {bucket_len}", mib(mapped));
+        let c = &*e.lex.core;
+        let mut dup = 0usize;
+        for r in 0..c.n_readings() {
+            let mut w: Vec<&str> = c.range(r).map(|p| c.word(p)).collect();
+            let n = w.len();
+            w.sort_unstable();
+            w.dedup();
+            dup += n - w.len();
+        }
+        println!("index-core-size: (reading, word) pairs listed more than once in the always-on lexicon {dup} (source {})", e.lexicon_source());
     }
 }
