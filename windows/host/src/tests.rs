@@ -498,7 +498,7 @@ fn window_keys_match_the_core() {
 /// With an unfinished syllable, a composition or a window open: 0 misses.
 #[test]
 fn may_eat_matches_the_core_in_both_schemes() {
-    use crate::keys::{map_key, may_eat, may_eat_either, Mods};
+    use crate::keys::{map_key, may_eat, may_eat_either, passthrough_ascii, Mods};
     use shanjie_win_proto::settings::{Settings, HALF_PUNCT_ALL_MASK, HALF_PUNCT_DEFAULT_MASK};
     let vks = all_vks();
     let mut configs = Vec::new();
@@ -561,9 +561,22 @@ fn may_eat_matches_the_core_in_both_schemes() {
                         s.key_scheme, s.layout, s.punct_layout, cfg.half_punct_mask, s.english, s.abbreviation
                     );
                     check(!core_takes || eat, &format!("{what}: the core takes the key, OnTestKeyDown must say TRUE"));
+                    if mods.caps {
+                        check(!eat && !core_takes, &format!("{what}: Rule 1 CapsLock must never be claimed in OnTestKeyDown or taken by the core"));
+                    }
                     if !composing && !window {
                         check(!eat || core_takes, &format!("{what}: OnTestKeyDown says TRUE, the core passes the key on (an IMM32 host would lose it)"));
                         check(may_eat_either(k) || !eat, &format!("{what}: may_eat_either is TRUE whenever any config eats"));
+                    } else if eat && !snap.handled && snap.preedit.is_empty() && snap.selected < 0 && !mods.ctrl && !mods.alt && !mods.win {
+                        let is_printable_vk = (0x41..=0x5A).contains(&vk)
+                            || (0x30..=0x39).contains(&vk)
+                            || matches!(vk, 0x20 | 0xBA | 0xBF | 0xC0 | 0xDB | 0xDC | 0xDD | 0xDE | 0xBB | 0xBD | 0xBC | 0xBE);
+                        if is_printable_vk {
+                            check(
+                                passthrough_ascii(vk, mods).is_some(),
+                                &format!("{what}: Rule 21 printable ASCII passthrough must be mapped by keys::passthrough_ascii"),
+                            );
+                        }
                     }
                 }
             }
