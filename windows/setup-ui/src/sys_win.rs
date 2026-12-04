@@ -37,8 +37,8 @@ use windows_sys::Win32::System::Registry::{
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows_sys::Win32::System::Threading::{
     CreateMutexW, CreateProcessW, GetCurrentProcess, OpenProcessToken,
-    CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS, PROCESS_INFORMATION,
-    STARTUPINFOW,
+    CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS, NORMAL_PRIORITY_CLASS,
+    PROCESS_INFORMATION, STARTUPINFOW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOWNORMAL,
@@ -519,7 +519,7 @@ pub fn launch_host_if_medium_user(facts: &TokenFacts) -> bool {
         ..unsafe { std::mem::zeroed() }
     };
     let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
-    let base_flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
+    let base_flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | NORMAL_PRIORITY_CLASS;
 
     // SAFETY: explicit lpApplicationName + writable command line + bInheritHandles = FALSE + System32 CWD.
     let ok = unsafe {

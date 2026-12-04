@@ -84,6 +84,18 @@ pub const EV_BUILD_MISMATCH: u32 = 78;
 /// 79: a TSF document edit failed (`doc::apply` or `doc::apply_snapshot` returned `Err(e)`). Both columns are numbers, not times:
 /// column 1 = caller site tag (`doc_apply_site`), column 2 = `HRESULT` (`e.code().0 as u32 as u64`), R2-safe (docs/spec/windows-tip.md §3.11, §5.8).
 pub const EV_DOC_APPLY_FAILED: u32 = 79;
+/// 80: written once by host on startup after priority normalization; two packed numeric columns (`pack_host_prio`),
+/// exempt from `start <= end`, R2 numeric-only (docs/spec/windows-tip.md §5.2, §5.8).
+pub const EV_HOST_PRIO: u32 = 80;
+
+/// Packs host startup priority readback into two R2-safe decimal columns for `EV_HOST_PRIO` (80):
+/// - `col1`: `prio_class` (bits 0..32) | `mem_prio & 0xFF` (bits 32..40) | `mem_ok` (bit 40)
+/// - `col2`: `eco_ctrl & 0xFF` (bits 0..8) | `eco_state & 0xFF` (bits 8..16) | `eco_err` (bits 16..48)
+pub const fn pack_host_prio(prio_class: u32, mem_prio: u32, mem_ok: bool, eco_ctrl: u32, eco_state: u32, eco_err: u32) -> (u64, u64) {
+    let col1 = (prio_class as u64) | (((mem_prio & 0xFF) as u64) << 32) | ((mem_ok as u64) << 40);
+    let col2 = ((eco_ctrl & 0xFF) as u64) | (((eco_state & 0xFF) as u64) << 8) | ((eco_err as u64) << 16);
+    (col1, col2)
+}
 
 /// The first column of event 79 (`EV_DOC_APPLY_FAILED`).
 pub mod doc_apply_site {
@@ -268,10 +280,36 @@ mod tests {
         assert!(l == "3\t12\t4000000000000\n");
         assert!(l.bytes().all(|b| b.is_ascii_digit() || b == b'\t' || b == b'\n'));
         assert!(l.matches('\t').count() == 2 && l.matches('\n').count() == 1 && l.ends_with('\n'));
-        for ev in [EV_ACTIVATE, EV_LOAD, EV_KEY, EV_WAIT, EV_LAUNCHED, EV_IO_FAILED, EV_PASS, EV_HOST_APPCONTAINER, EV_HOST_PEAK, EV_CAND_UPDATE, EV_CAND_FIRST, EV_CAND_POS, EV_WARM, EV_WARM_FAILED, EV_KEY_SCHEME, EV_POLL, EV_RERANK_SHOWN, EV_KEY_PENDING, EV_RERANK_RUN, EV_RERANK_SETTING, EV_LEFT_CTX, EV_BUILD_MISMATCH, EV_DOC_APPLY_FAILED] {
+        for ev in [EV_ACTIVATE, EV_LOAD, EV_KEY, EV_WAIT, EV_LAUNCHED, EV_IO_FAILED, EV_PASS, EV_HOST_APPCONTAINER, EV_HOST_PEAK, EV_CAND_UPDATE, EV_CAND_FIRST, EV_CAND_POS, EV_WARM, EV_WARM_FAILED, EV_KEY_SCHEME, EV_POLL, EV_RERANK_SHOWN, EV_KEY_PENDING, EV_RERANK_RUN, EV_RERANK_SETTING, EV_LEFT_CTX, EV_BUILD_MISMATCH, EV_DOC_APPLY_FAILED, EV_HOST_PRIO] {
             let l = format_line(ev, 0, u64::MAX);
             assert!(l.bytes().all(|b| b.is_ascii_digit() || b == b'\t' || b == b'\n'));
         }
+    }
+
+    #[test]
+    fn host_prio_event_and_packing_are_r2_numeric() {
+        assert_eq!(EV_HOST_PRIO, 80);
+        // Win11 readback: NORMAL_PRIORITY_CLASS (0x20), MEMORY_PRIORITY_NORMAL (5), eco_ctrl=1, eco_state=0, eco_err=0.
+        let (c1, c2) = pack_host_prio(0x20, 5, true, 1, 0, 0);
+        assert_eq!(c1 & 0xFFFF_FFFF, 0x20);
+        assert_eq!((c1 >> 32) & 0xFF, 5);
+        assert_eq!((c1 >> 40) & 1, 1);
+        assert_eq!(c2 & 0xFF, 1);
+        assert_eq!((c2 >> 8) & 0xFF, 0);
+        assert_eq!(c2 >> 16, 0);
+        let l1 = format_line(EV_HOST_PRIO, c1, c2);
+        assert!(l1.bytes().all(|b| b.is_ascii_digit() || b == b'\t' || b == b'\n'));
+        assert_eq!(l1.matches('\t').count(), 2);
+        assert_eq!(l1.matches('\n').count(), 1);
+        assert!(l1.ends_with('\n'));
+
+        // Win10 readback: ProcessPowerThrottling unsupported -> ERROR_INVALID_PARAMETER (87), mem_ok=false.
+        let (c1_w10, c2_w10) = pack_host_prio(0x20, 0, false, 0, 0, 87);
+        assert_eq!(c1_w10, 0x20);
+        assert_eq!(c2_w10 >> 16, 87);
+        let l2 = format_line(EV_HOST_PRIO, c1_w10, c2_w10);
+        assert!(l2.bytes().all(|b| b.is_ascii_digit() || b == b'\t' || b == b'\n'));
+        assert_eq!(l2, format!("80\t{c1_w10}\t{c2_w10}\n"));
     }
 
     #[test]

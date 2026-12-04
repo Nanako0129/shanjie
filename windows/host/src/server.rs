@@ -26,6 +26,8 @@ use shanjie_win_proto::settings;
 use shanjie_win_proto::{self as proto, Accept, ClientMsg, HostSession, MenuAction, ServerMsg};
 use std::collections::BTreeMap;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
@@ -34,19 +36,26 @@ use windows::core::{GUID, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, GetLastError, LocalFree, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, HANDLE, HLOCAL, INVALID_HANDLE_VALUE};
 use windows::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
 use windows::Win32::Security::{RevertToSelf, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_DUPLICATE, TOKEN_QUERY};
-use windows::Win32::Storage::FileSystem::{FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX};
+use windows::Win32::Storage::FileSystem::{
+    GetFileType, FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ, FILE_TYPE_DISK, PIPE_ACCESS_DUPLEX,
+};
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
 use windows::Win32::System::ErrorReporting::WerAddExcludedApplication;
 use windows::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, SetDefaultDllDirectories, LOAD_LIBRARY_SEARCH_SYSTEM32};
+use windows::Win32::System::Memory::{
+    CreateFileMappingW, MapViewOfFile, PrefetchVirtualMemory, UnmapViewOfFile, FILE_MAP_READ, PAGE_READONLY, WIN32_MEMORY_RANGE_ENTRY,
+};
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId, ImpersonateNamedPipeClient, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
     PIPE_WAIT,
 };
 use windows::Win32::System::Threading::{
-    CreateProcessW, GetCurrentProcess, GetCurrentThread, OpenProcess, OpenProcessToken, OpenThreadToken, QueryFullProcessImageNameW, ResetEvent, WaitForSingleObject, INFINITE,
-    PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, STARTUPINFOW,
+    CreateProcessW, GetCurrentProcess, GetCurrentThread, GetPriorityClass, GetProcessInformation, OpenProcess, OpenProcessToken, OpenThreadToken, ProcessMemoryPriority,
+    ProcessPowerThrottling, QueryFullProcessImageNameW, ResetEvent, SetPriorityClass, SetProcessInformation, WaitForSingleObject, INFINITE, MEMORY_PRIORITY_INFORMATION,
+    MEMORY_PRIORITY_NORMAL, NORMAL_PRIORITY_CLASS, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, PROCESS_NAME_WIN32, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+    PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE, PROCESS_QUERY_LIMITED_INFORMATION, STARTUPINFOW,
 };
 use windows::Win32::UI::TextServices::{CLSID_TF_InputProcessorProfiles, ITfInputProcessorProfiles};
 
@@ -236,6 +245,130 @@ fn spawn_settings_child(host_dir: &Path, literal_arg: Option<&'static str>) -> b
     started
 }
 
+struct HostPrioReadback {
+    prio_class: u32,
+    mem_prio: u32,
+    mem_ok: bool,
+    eco_ctrl: u32,
+    eco_state: u32,
+    eco_err: u32,
+}
+
+fn normalize_process_priority() -> HostPrioReadback {
+    // SAFETY: pseudo handle of current process and POD local structs with explicit byte sizes.
+    unsafe {
+        let h = GetCurrentProcess();
+        let _ = SetPriorityClass(h, NORMAL_PRIORITY_CLASS);
+        let power = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+            StateMask: 0,
+        };
+        let _ = SetProcessInformation(
+            h,
+            ProcessPowerThrottling,
+            (&power as *const PROCESS_POWER_THROTTLING_STATE).cast(),
+            std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        );
+        let mem_in = MEMORY_PRIORITY_INFORMATION {
+            MemoryPriority: MEMORY_PRIORITY_NORMAL,
+        };
+        let _ = SetProcessInformation(
+            h,
+            ProcessMemoryPriority,
+            (&mem_in as *const MEMORY_PRIORITY_INFORMATION).cast(),
+            std::mem::size_of::<MEMORY_PRIORITY_INFORMATION>() as u32,
+        );
+
+        let prio_class = GetPriorityClass(h);
+        let mut mem_out = MEMORY_PRIORITY_INFORMATION::default();
+        let mem_ok = GetProcessInformation(
+            h,
+            ProcessMemoryPriority,
+            (&mut mem_out as *mut MEMORY_PRIORITY_INFORMATION).cast(),
+            std::mem::size_of::<MEMORY_PRIORITY_INFORMATION>() as u32,
+        )
+        .is_ok();
+        let mem_prio = if mem_ok { mem_out.MemoryPriority.0 } else { 0 };
+
+        let mut power_out = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: 0,
+            StateMask: 0,
+        };
+        let (eco_ctrl, eco_state, eco_err) = if GetProcessInformation(
+            h,
+            ProcessPowerThrottling,
+            (&mut power_out as *mut PROCESS_POWER_THROTTLING_STATE).cast(),
+            std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        )
+        .is_ok()
+        {
+            (power_out.ControlMask, power_out.StateMask, 0)
+        } else {
+            (0, 0, GetLastError().0)
+        };
+        HostPrioReadback { prio_class, mem_prio, mem_ok, eco_ctrl, eco_state, eco_err }
+    }
+}
+
+const PREFETCH_MAX_BYTES: u64 = 256 * 1024 * 1024;
+const PREFETCH_FILES: [&str; 8] = [
+    r"lexicon\lexicon-core.sjlx",
+    r"lm\bigram.sjlm",
+    r"lm\classes.sjc",
+    r"lm\kn.sjkn",
+    r"lm\trigram.sjt3",
+    r"lm\trigram-chat.sjt3",
+    r"lm\tinylm.sjtl",
+    r"lm\colloquial.sjlm",
+];
+
+fn prefetch_models(dir: &Path) {
+    let data = dir.join("data");
+    for rel in PREFETCH_FILES {
+        let path = data.join(rel);
+        let Ok(f) = std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ.0).open(&path) else {
+            continue;
+        };
+        let Ok(meta) = f.metadata() else {
+            continue;
+        };
+        let len64 = meta.len();
+        if !meta.is_file() || len64 == 0 || len64 > PREFETCH_MAX_BYTES {
+            continue;
+        }
+        let Ok(len) = usize::try_from(len64) else {
+            continue;
+        };
+        let h = HANDLE(f.as_raw_handle());
+        // SAFETY: `h` is a live read-only handle owned by `f` for the duration of this block;
+        // `view` is unmapped before leaving the block and `map` is closed once.
+        unsafe {
+            if GetFileType(h) != FILE_TYPE_DISK {
+                continue;
+            }
+            let Ok(map) = CreateFileMappingW(h, None, PAGE_READONLY, (len64 >> 32) as u32, len64 as u32, PCWSTR::null()) else {
+                continue;
+            };
+            let view = MapViewOfFile(map, FILE_MAP_READ, 0, 0, len);
+            let _ = CloseHandle(map);
+            if view.Value.is_null() {
+                continue;
+            }
+            let entries = [WIN32_MEMORY_RANGE_ENTRY { VirtualAddress: view.Value, NumberOfBytes: len }];
+            let _ = PrefetchVirtualMemory(GetCurrentProcess(), &entries, 0);
+            let _ = UnmapViewOfFile(view);
+        }
+    }
+}
+
+fn spawn_prefetch_models(dir: PathBuf) {
+    let _ = std::thread::Builder::new().name("prefetch".into()).spawn(move || {
+        guard::run((), || prefetch_models(&dir));
+    });
+}
+
 pub fn run(launch: Launch) -> ! {
     guard::install_hook();
     let me = token::process_facts().filter(self_check).unwrap_or_else(|| exit(EXIT_SELF_CHECK));
@@ -249,6 +382,9 @@ pub fn run(launch: Launch) -> ! {
     // SAFETY: NUL-terminated.
     unsafe { WerAddExcludedApplication(PCWSTR(exe_name.as_ptr()), false) }.unwrap_or_else(|_| exit(EXIT_SETUP));
     timing::init("host");
+    let prio = normalize_process_priority();
+    let (c1, c2) = timing::pack_host_prio(prio.prio_class, prio.mem_prio, prio.mem_ok, prio.eco_ctrl, prio.eco_state, prio.eco_err);
+    timing::record(timing::EV_HOST_PRIO, c1, c2);
     let sid = token::sid_string(&me.user).unwrap_or_else(|| exit(EXIT_SETUP));
     let name = proto::pipe_name(&sid, me.session);
     let dir = exe.parent().map(PathBuf::from).unwrap_or_else(|| exit(EXIT_SETUP));
@@ -262,6 +398,7 @@ pub fn run(launch: Launch) -> ! {
     timing::record(timing::EV_KEY_SCHEME, u64::from(initial.settings.key_scheme), initial.key_scheme_source);
     timing::record(timing::EV_RERANK_SETTING, u64::from(initial.settings.rerank), initial.rerank_source);
     diag::init(initial.settings.diag_log);
+    diag::set_startup_priority(prio.prio_class, prio.mem_prio, prio.mem_ok, prio.eco_ctrl, prio.eco_state, prio.eco_err);
 
     let t0 = timing::now_us();
     let e = engine::load_with_settings(&dir, &initial.settings).unwrap_or_else(|| exit(EXIT_LOAD));
@@ -284,6 +421,7 @@ pub fn run(launch: Launch) -> ! {
     engine::install_with_learning(e, &initial.settings, learning_dir);
     let _ = engine::set_update_avail(initial_update_avail);
     timing::record(timing::EV_LOAD, t0, t1);
+    spawn_prefetch_models(dir.clone());
     crate::update_sched::spawn(dir.clone());
     settings_reg::spawn_watcher(dir, shared, initial.settings, initial_update_avail);
     loop {
@@ -501,11 +639,9 @@ fn check_client(p: &Pipe, me: &Facts) -> Option<Client> {
     })
 }
 
-/// Returns global `engine::client_config()` with this connection's OS-verified `app_chat_state` overlaid (WIN-W12 §1.3, S3).
+/// Returns global `ClientConfig` with this connection's OS-verified `app_chat_state` overlaid from `CONFIG_CACHE` (never locks `SHARED`; WIN-W12 §1.3, S3).
 fn client_config_for(client: &Client) -> proto::ClientConfig {
-    let mut cfg = engine::client_config();
-    cfg.app_chat_state = engine::app_chat_state_for(client.verified_app_chat);
-    cfg
+    engine::client_config_for(client.verified_app_chat)
 }
 
 /// Handles an authorized `ClientMsg::MenuAction` (WIN-W12 S1, S3, S4, S5, S7, S8).
@@ -673,10 +809,10 @@ fn serve(p: &Pipe, conn: u64, sctx: &ServerCtx) {
                 left_context.fill(0);
                 std::hint::black_box(&left_context);
                 drop(left_context);
+                timing::record(timing::EV_KEY, t0, timing::now_us());
                 if !send(p, seq, &m) {
                     return;
                 }
-                timing::record(timing::EV_KEY, t0, timing::now_us());
             }
             Accept::Msg(seq, ClientMsg::Poll { ctx, snap }) => {
                 if !send(p, seq, &ServerMsg::Polled(engine::poll(Owner { conn, ctx }, snap))) {
@@ -695,10 +831,10 @@ fn serve(p: &Pipe, conn: u64, sctx: &ServerCtx) {
                     Answer::Busy => ServerMsg::Busy,
                     Answer::NotReady => ServerMsg::NotReady,
                 };
+                timing::record(timing::EV_KEY, t0, timing::now_us());
                 if !send(p, seq, &m) {
                     return;
                 }
-                timing::record(timing::EV_KEY, t0, timing::now_us());
             }
             Accept::Msg(seq, ClientMsg::Page { ctx, delta }) => {
                 let auth = LearnAuth { write: may_learn_write, read: may_learn_read };
@@ -707,10 +843,10 @@ fn serve(p: &Pipe, conn: u64, sctx: &ServerCtx) {
                     Answer::Busy => ServerMsg::Busy,
                     Answer::NotReady => ServerMsg::NotReady,
                 };
+                timing::record(timing::EV_KEY, t0, timing::now_us());
                 if !send(p, seq, &m) {
                     return;
                 }
-                timing::record(timing::EV_KEY, t0, timing::now_us());
             }
             Accept::Msg(seq, ClientMsg::SetAscii { ctx, on }) => {
                 let auth = LearnAuth { write: may_learn_write, read: may_learn_read };

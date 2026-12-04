@@ -1965,3 +1965,59 @@ fn w3_set_ascii_with_auth_enforces_learning_gate_and_clears_left_context() {
     check(probe::owner().is_none(), "nobody owns the engine at the end");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn config_cache_reads_never_block_while_shared_is_held() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    installed();
+    quiet();
+    idle();
+    pred_idle();
+    restore_test_baseline();
+
+    let mut cfg = Settings::default();
+    cfg.key_scheme = 0;
+    cfg.rerank = true;
+    cfg.prediction = false;
+    cfg.profile_mode = 0;
+    cfg.app_profiles.insert("notepad.exe".to_owned(), 0);
+    engine::apply_settings_in_place(&cfg);
+
+    let want_cfg = engine::client_config();
+    let discord = AppIdentity::from_name("discord.exe");
+    let notepad = AppIdentity::from_name("notepad.exe");
+    let code = AppIdentity::from_name("code.exe");
+
+    {
+        let _held = probe::hold();
+        let (got_cfg, got_discord, got_notepad, got_code, got_none, got_cfg_discord, got_cfg_code) = back(
+            elsewhere(move || {
+                (
+                    engine::client_config(),
+                    engine::app_chat_state_for(Some(discord)),
+                    engine::app_chat_state_for(Some(notepad)),
+                    engine::app_chat_state_for(Some(code)),
+                    engine::app_chat_state_for(None),
+                    engine::client_config_for(Some(discord)),
+                    engine::client_config_for(Some(code)),
+                )
+            }),
+            "ConfigCache reads return without blocking while SHARED is held",
+        );
+        check(got_cfg == want_cfg, "client_config matches while SHARED is held");
+        check(got_discord == proto::APP_CHAT_CHAT, "discord.exe resolves to chat from ConfigCache");
+        check(got_notepad == proto::APP_CHAT_CHAT, "notepad.exe AppProfiles override resolves to chat from ConfigCache");
+        check(got_code == proto::APP_CHAT_FORMAL, "code.exe resolves to formal from ConfigCache");
+        check(got_none == proto::APP_CHAT_HIDDEN, "None identity resolves to hidden from ConfigCache");
+
+        let mut want_discord = want_cfg;
+        want_discord.app_chat_state = proto::APP_CHAT_CHAT;
+        check(got_cfg_discord == want_discord, "client_config_for overlays chat while SHARED is held");
+
+        let mut want_code = want_cfg;
+        want_code.app_chat_state = proto::APP_CHAT_FORMAL;
+        check(got_cfg_code == want_code, "client_config_for overlays formal while SHARED is held");
+    }
+
+    restore_test_baseline();
+}

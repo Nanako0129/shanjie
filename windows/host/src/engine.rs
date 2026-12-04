@@ -11,8 +11,8 @@
 //! - Old engines (`EngineBox`) are ALWAYS dropped AFTER releasing `SHARED`.
 //! - `catch_up()` and `key()` NEVER hold a raw `*mut ShanjieEngine` across `drop(g)`: after re-acquiring
 //!   `SHARED`, they check `g.eng_gen` and re-read `g.eng`.
-//! - Lock order is always `SHARED` -> `RR` and `SHARED` -> `PRED`; `SHARED` is never taken while
-//!   `RR` or `PRED` is held, and `RR` and `PRED` are never nested.
+//! - Lock order is always `SHARED` -> `RR`, `SHARED` -> `PRED`, and `SHARED` -> `CONFIG_CACHE`;
+//!   `SHARED` is never taken while `RR`, `PRED`, or `CONFIG_CACHE` is held, and `RR` and `PRED` are never nested.
 
 use crate::guard;
 use crate::pred::{self, PredJob};
@@ -44,7 +44,7 @@ use std::ffi::{CStr, CString};
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard, TryLockError};
+use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, RwLock, TryLockError};
 use std::time::{Duration, Instant};
 
 /// Owned engine handle; freed on drop (ALWAYS outside the `SHARED` lock).
@@ -269,6 +269,44 @@ static READY: AtomicBool = AtomicBool::new(false);
 /// Lock-free copy of the active `key_scheme` (0 or 1).
 static KEY_SCHEME: AtomicU8 = AtomicU8::new(1);
 
+/// Lock-free-from-`SHARED` config snapshot for `Welcome`, `T_GET_CONFIG`, and `T_MENU_ACTION` responses.
+/// Strict lock order: `SHARED -> CONFIG_CACHE` (never acquire `SHARED` while holding `CONFIG_CACHE`,
+/// and never hold `CONFIG_CACHE` write lock across core FFI calls).
+struct ConfigCache {
+    client_config: ClientConfig,
+    profile_mode: u8,
+    app_profiles_hashed: Option<HashMap<u64, u8>>,
+}
+
+static CONFIG_CACHE: OnceLock<RwLock<ConfigCache>> = OnceLock::new();
+
+fn config_cache() -> &'static RwLock<ConfigCache> {
+    CONFIG_CACHE.get_or_init(|| {
+        RwLock::new(ConfigCache {
+            client_config: DEFAULT_CLIENT_CONFIG,
+            profile_mode: 0,
+            app_profiles_hashed: None,
+        })
+    })
+}
+
+/// Refreshes `CONFIG_CACHE` from `Shared` (MUST be called strictly under `SHARED`).
+fn sync_config_cache(g: &Shared) {
+    let mut cache = config_cache().write().unwrap_or_else(|_| exit(EXIT_POISONED));
+    cache.client_config = g.client_config;
+    cache.profile_mode = g.settings.as_ref().map_or(0, |s| s.profile_mode);
+    cache.app_profiles_hashed = g.app_profiles_hashed.clone();
+}
+
+/// Refreshes `learning_status_flags` and `CONFIG_CACHE` iff the live core status changed (MUST be called under `SHARED`).
+fn sync_learning_flags_if_changed(g: &mut Shared) {
+    let flags = compute_learning_status_flags(g);
+    if flags != g.client_config.learning_status_flags {
+        g.client_config.learning_status_flags = flags;
+        sync_config_cache(g);
+    }
+}
+
 pub fn ready() -> bool {
     READY.load(Ordering::Acquire)
 }
@@ -317,12 +355,25 @@ fn compute_learning_status_flags(g: &Shared) -> u8 {
     out
 }
 
-/// Current wire `ClientConfig` snapshot with live `learning_status_flags` (for `Welcome` and `T_CONFIG`).
+fn resolve_app_chat_state(cache: &ConfigCache, identity: Option<profile::AppIdentity>) -> u8 {
+    let Some(id) = identity else {
+        return shanjie_win_proto::APP_CHAT_HIDDEN;
+    };
+    if id.app_id_hash.is_none() {
+        return shanjie_win_proto::APP_CHAT_HIDDEN;
+    }
+    let policy = ClientPolicy { allow_left_context: false, is_app_container: false, identity: id };
+    let resolved = profile::resolve_profile_opt(cache.profile_mode, cache.app_profiles_hashed.as_ref(), policy);
+    if resolved == profile::PROFILE_CHAT {
+        shanjie_win_proto::APP_CHAT_CHAT
+    } else {
+        shanjie_win_proto::APP_CHAT_FORMAL
+    }
+}
+
+/// Current wire `ClientConfig` snapshot read strictly from `CONFIG_CACHE` (never locks `SHARED`).
 pub fn client_config() -> ClientConfig {
-    let g = lock_wait();
-    let mut cfg = g.client_config;
-    cfg.learning_status_flags = compute_learning_status_flags(&g);
-    cfg
+    config_cache().read().unwrap_or_else(|_| exit(EXIT_POISONED)).client_config
 }
 
 /// Updates `ClientConfig.update_avail` under `SHARED` without touching any engine handle or setter (WIN-W12 §1.3, S5).
@@ -337,13 +388,14 @@ pub fn set_update_avail(avail: (u16, u16, u16)) -> bool {
     g.config_gen = g.config_gen.wrapping_add(1).max(1);
     g.client_config.config_gen = g.config_gen;
     CONFIG_GEN.store(g.config_gen, Ordering::Release);
+    sync_config_cache(&g);
     true
 }
 
-/// Computes the per-connection `ClientConfig.app_chat_state` overlay under `SHARED` (WIN-W12 §1.3, S3):
+/// Computes the per-connection `ClientConfig.app_chat_state` overlay strictly from `CONFIG_CACHE` (never locks `SHARED`; WIN-W12 §1.3, S3):
 /// returns `0` (`APP_CHAT_HIDDEN`) when `identity` is `None` or unhashed; otherwise resolves the effective
-/// profile for `identity` against `g.settings.profile_mode` + `g.app_profiles_hashed` (`1` formal / `2` chat).
-#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+/// profile for `identity` against cached `profile_mode` + `app_profiles_hashed` (`1` formal / `2` chat).
+#[cfg(test)]
 pub fn app_chat_state_for(identity: Option<profile::AppIdentity>) -> u8 {
     let Some(id) = identity else {
         return shanjie_win_proto::APP_CHAT_HIDDEN;
@@ -351,15 +403,18 @@ pub fn app_chat_state_for(identity: Option<profile::AppIdentity>) -> u8 {
     if id.app_id_hash.is_none() {
         return shanjie_win_proto::APP_CHAT_HIDDEN;
     }
-    let g = lock_wait();
-    let profile_mode = g.settings.as_ref().map_or(0, |s| s.profile_mode);
-    let policy = ClientPolicy { allow_left_context: false, is_app_container: false, identity: id };
-    let resolved = profile::resolve_profile_opt(profile_mode, g.app_profiles_hashed.as_ref(), policy);
-    if resolved == profile::PROFILE_CHAT {
-        shanjie_win_proto::APP_CHAT_CHAT
-    } else {
-        shanjie_win_proto::APP_CHAT_FORMAL
-    }
+    let cache = config_cache().read().unwrap_or_else(|_| exit(EXIT_POISONED));
+    resolve_app_chat_state(&cache, Some(id))
+}
+
+/// Returns a consistent `ClientConfig` snapshot with per-connection `app_chat_state` overlaid from ONE
+/// `CONFIG_CACHE` read guard (never locks `SHARED`).
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub fn client_config_for(identity: Option<profile::AppIdentity>) -> ClientConfig {
+    let cache = config_cache().read().unwrap_or_else(|_| exit(EXIT_POISONED));
+    let mut cfg = cache.client_config;
+    cfg.app_chat_state = resolve_app_chat_state(&cache, identity);
+    cfg
 }
 
 /// Applies an in-place single-field mutation to the live `Settings` without touching `SharedHandle` (WIN-W12 S7).
@@ -414,6 +469,7 @@ pub fn update_in_place_field(mutate: impl FnOnce(&mut Settings)) -> u64 {
         KEY_SCHEME.store(g.client_config.key_scheme, Ordering::Release);
         RERANK.store(updated.rerank, Ordering::Release);
     }
+    sync_config_cache(&g);
     g.config_gen
 }
 
@@ -428,6 +484,7 @@ pub fn update_app_profiles(app_profiles: BTreeMap<String, u8>) -> u64 {
         g.config_gen = g.config_gen.wrapping_add(1).max(1);
         g.client_config.config_gen = g.config_gen;
         CONFIG_GEN.store(g.config_gen, Ordering::Release);
+        sync_config_cache(&g);
     }
     g.config_gen
 }
@@ -459,6 +516,7 @@ pub fn clear_learning() -> bool {
     // SAFETY: live engine under `SHARED`.
     let ok = unsafe { core_ffi::shanjie_engine_learning_clear(e) == 0 };
     g.client_config.learning_status_flags = compute_learning_status_flags(&g);
+    sync_config_cache(&g);
     ok
 }
 
@@ -556,6 +614,7 @@ pub fn install_with_learning(e: *mut ShanjieEngine, settings: &Settings, learnin
         CONFIG_GEN.store(g.config_gen, Ordering::Release);
         KEY_SCHEME.store(g.client_config.key_scheme, Ordering::Release);
         RERANK.store(settings.rerank, Ordering::Release);
+        sync_config_cache(&g);
         (old, old_pending)
     };
     // Old engines (if any, e.g. in tests) dropped strictly OUTSIDE `SHARED`.
@@ -871,6 +930,7 @@ pub fn apply_settings_in_place(new: &Settings) -> u64 {
         KEY_SCHEME.store(g.client_config.key_scheme, Ordering::Release);
         RERANK.store(new.rerank, Ordering::Release);
     }
+    sync_config_cache(&g);
     g.config_gen
 }
 
@@ -962,6 +1022,7 @@ pub fn install_rebuilt(new_eng: EngineBox, settings: &Settings) -> u64 {
             CONFIG_GEN.store(g.config_gen, Ordering::Release);
             KEY_SCHEME.store(g.client_config.key_scheme, Ordering::Release);
             RERANK.store(settings.rerank, Ordering::Release);
+            sync_config_cache(&g);
             (g.config_gen, old_eng, old_pending)
         } else {
             // While active composition keeps `g.eng` live, sync any changed non-rebuild setters onto `g.eng`
@@ -999,6 +1060,7 @@ pub fn install_rebuilt(new_eng: EngineBox, settings: &Settings) -> u64 {
             }
             g.app_profiles_hashed = Some(hashed_profiles);
             g.settings = Some(strip_plaintext_profiles(settings));
+            sync_config_cache(&g);
             let old_pending = g.pending_eng.replace(PendingEngine { eng: new_eng, levels_mask }).map(|p| p.eng);
             (g.config_gen, old_pending, None)
         }
@@ -1049,25 +1111,14 @@ fn promote_pending(g: &mut Shared) -> Option<EngineBox> {
         KEY_SCHEME.store(g.client_config.key_scheme, Ordering::Release);
         RERANK.store(s.rerank, Ordering::Release);
     }
+    sync_config_cache(g);
     old
 }
 
 // ---- the rerank thread ----
 
-#[cfg(windows)]
-fn below_normal() {
-    use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
-    // SAFETY: the pseudo handle of this thread; a failure leaves the normal priority.
-    unsafe {
-        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-    }
-}
-#[cfg(not(windows))]
-fn below_normal() {}
-
-/// The one rerank thread: takes the waiting job, runs it with no lock held, and puts it back as finished, or frees it when unwanted.
+/// The one rerank thread: takes the waiting job, runs it with no lock held, and puts it back as finished, or frees it when unwanted. Runs at `THREAD_PRIORITY_NORMAL`.
 fn rerank_thread() -> ! {
-    below_normal();
     loop {
         let (token, job) = {
             let mut s = rr();
@@ -1719,6 +1770,7 @@ pub fn key_with_context_and_auth(
 
     // SAFETY: `e` is the live `g.eng` under `SHARED`.
     let out = unsafe { send(e, k) };
+    sync_learning_flags_if_changed(&mut g);
     let Some(o) = out else {
         // F4 & F11: core returned non-zero — immediately clear left context, learning write, owner, and residual rerank/pred jobs.
         // SAFETY: `e` is the live `g.eng` under `SHARED`.
@@ -1802,6 +1854,7 @@ pub fn pick_with_auth(me: Owner, index: u32, auth: LearnAuth) -> Answer {
     let rc = unsafe { core_ffi::shanjie_engine_pick(e, index, &mut o_ptr) };
     // SAFETY: output of the call above, copied and freed once.
     let out = unsafe { copy_out(o_ptr) };
+    sync_learning_flags_if_changed(&mut g);
     match rc {
         0 => {
             if let Some(o) = &out {
@@ -1902,6 +1955,7 @@ pub fn page_with_auth(me: Owner, delta: i8, auth: LearnAuth) -> Answer {
     let rc = unsafe { core_ffi::shanjie_engine_page(e, i32::from(delta), &mut o_ptr) };
     // SAFETY: output of the call above, copied and freed once.
     let out = unsafe { copy_out(o_ptr) };
+    sync_learning_flags_if_changed(&mut g);
     match rc {
         0 => {
             if let Some(o) = &out {
@@ -1993,6 +2047,7 @@ pub fn set_ascii_with_auth(me: Owner, on: bool, auth: LearnAuth) -> Answer {
     };
     // SAFETY: output of the call above.
     let out = unsafe { copy_out(o) }.filter(|_| rc == 0);
+    sync_learning_flags_if_changed(&mut g);
     let mut j: *mut ShanjieRerankJob = ptr::null_mut();
     // SAFETY: `e` is still the live `g.eng` under `SHARED`.
     let j_rc = unsafe { core_ffi::shanjie_engine_rerank_take(e, &mut j) };
@@ -2308,6 +2363,7 @@ pub mod probe {
         let mut g = lock_wait();
         g.rerank_levels_mask = mask & 0x07;
         g.client_config.rerank_levels_mask = g.rerank_levels_mask;
+        sync_config_cache(&g);
     }
     pub fn learning_unavailable() -> bool {
         lock_wait().learning_unavailable
@@ -2333,6 +2389,7 @@ pub mod probe {
         let mut g = lock_wait();
         g.client_config.layout = layout;
         g.client_config.abbreviation = abbreviation;
+        sync_config_cache(&g);
     }
 }
 
