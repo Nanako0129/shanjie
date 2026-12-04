@@ -3032,7 +3032,7 @@ mod tests {
         assert_eq!(abbr_b_rank(&toned, &["ㄓˊ".to_string(), "ㄠˋ".to_string()], "直到"), Some(1));
     }
 
-    /// `--abbr-tone`: ranks 1-9 give top1, top9 and MRR; the keys add up.
+    /// `--abbr-tone` A units: AT ends every unit with a tone key; AT0 leaves first-tone units open and saves their key.
     #[test]
     fn abbr_tone_a_units_and_keys_leave_first_tone_free_only_under_at0() {
         let reading: Vec<String> = ["ㄓㄨㄥ", "ㄨㄣˊ"].map(String::from).to_vec();
@@ -3046,6 +3046,7 @@ mod tests {
         assert_eq!(at0.iter().map(|u| (u.done, u.tone)).collect::<Vec<_>>(), [(false, None), (true, Some('ˊ'))]);
     }
 
+    /// `--abbr-tone`: ranks 1-9 give top1, top9 and MRR; the keys add up.
     #[test]
     fn abbr_tone_summary_counts() {
         let got = abbr_tone_summary(&[(Some(1), 4), (Some(3), 4), (Some(12), 6), (None, 2)]);
