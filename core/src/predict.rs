@@ -103,8 +103,9 @@ fn unit_ok(u: &Unit, s: &Syl) -> bool {
 }
 
 /// Whether `predict` in `mode` could return a word read `reading` for `units`: a cheap string test on the first
-/// syllable first, then the same compatibility test as the scan (the prefix reading, and in `PA` the abbreviation
-/// reading, `compat_prefix` / `compat_abbr`). Never false for a reading `predict` would return.
+/// syllable first, then the same compatibility test as the scan (the prefix reading, in `PA` also the abbreviation
+/// reading, `compat_prefix` / `compat_abbr`, and in `PT` the toned one-unit-per-syllable reading, `toned_ok` per unit as in `compat_toned`). Never false for a reading
+/// `predict` would return.
 pub fn reading_matches_in(units: &[Unit], reading: &[String], mode: Mode) -> bool {
     let Some(first) = units.first() else { return false };
     // Runs per learned record and start (up to 50,000 records): compare chars, allocate nothing.
@@ -1104,7 +1105,8 @@ pub(crate) fn predict_capped(
     tiered(idx, units, mode, limit, max_chars, classify).into_iter().map(|(h, s, t)| (idx.hword(h).to_string(), s, t == 0, idx.reading_names(h))).collect()
 }
 
-/// The words compatible with `units` (prefix reading, or also the abbreviation reading in `Mode::PA`), one entry per word in bucket order,
+/// The words compatible with `units` (prefix reading, also the abbreviation reading in `Mode::PA`, or in `Mode::PT` only the toned reading with
+/// one unit per syllable), one entry per word in bucket order,
 /// split into tiers by `classify` (tier, score), each tier ordered by (-score, word length, reading, word) and cut to `limit`, the tiers
 /// in order, at most `limit` in all: (entry, score, tier). When `max_chars` is `Some(mc)`, words longer than `mc` characters are skipped
 /// during the scan before `limit`. Shared by `predict`, `predict_digits` and `predict_english`.

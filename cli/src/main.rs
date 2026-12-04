@@ -1471,21 +1471,35 @@ fn abbr_b_unit(syl: &str, toned: bool) -> String {
 /// (the A unit) and then its tone key; `first_free`: a first-tone syllable gets no key (its unit stays unfinished and its tone filters nothing).
 /// On the engine's own index, model and scoring, with the history word of `left`. `None`: not in the list.
 fn abbr_tone_rank(e: &Engine, left: &str, word: &str, reading: &[String], first_free: bool) -> Result<Option<usize>, String> {
-    let units: Option<Vec<Unit>> = reading
-        .iter()
-        .map(|s| {
-            let tone = unit_of_syllable(s)?.tone;
-            let chars: Vec<char> = abbr_syllable(s, Abbr::A).chars().collect();
-            Some(Unit { chars, done: !(first_free && tone.is_none()), tone })
-        })
-        .collect();
-    let units = units.ok_or("a reading holds a syllable with no Zhuyin symbol")?;
+    let units = abbr_tone_units(reading, first_free).ok_or("a reading holds a syllable with no Zhuyin symbol")?;
     e.with_predict_parts(|idx, lm, cfg| {
         let key = context_key(left);
         let v = history(if key == SENTINEL { "" } else { &key }, lm);
         predict(idx, lm, cfg, v, &units, Mode::PT, usize::MAX).iter().position(|x| x.0 == word).map(|p| p + 1)
     })
     .ok_or_else(|| "the engine has no model".to_string())
+}
+
+/// The units `abbr_tone_rank` types: each syllable's A unit with its tone; with `first_free` a first-tone unit is left unfinished (no key
+/// ends it). `None`: a syllable with no Zhuyin symbol.
+fn abbr_tone_units(reading: &[String], first_free: bool) -> Option<Vec<Unit>> {
+    reading
+        .iter()
+        .map(|s| {
+            let tone = unit_of_syllable(s)?.tone;
+            let chars: Vec<char> = abbr_syllable(s, Abbr::A).chars().collect();
+            Some(Unit { chars, done: !(first_free && tone.is_none()), tone })
+        })
+        .collect()
+}
+
+/// Keys typed under AT and AT0 for `reading` with A units `units`: every unit's symbols plus one tone key per syllable that has one (`ˉ` for the
+/// first tone); AT0 leaves out the first-tone keys.
+fn abbr_tone_a_keys(units: &[String], reading: &[String]) -> (usize, usize) {
+    let keys: usize = units.iter().map(|u| u.chars().count()).sum();
+    let toned = reading.iter().filter(|s| abbr_tone_key(s).is_some()).count();
+    let first = reading.iter().filter(|s| unit_of_syllable(s).is_some_and(|u| u.tone.is_none())).count();
+    (keys + toned, keys + toned - first)
 }
 
 /// 1-based rank of `word` in the offline set of its B units; `None` when the set does not hold it.
@@ -2228,13 +2242,12 @@ fn run_abbr(args: &[String]) -> Result<(), String> {
                 }
                 let left = format!("{ctx}{}", text(0, i));
                 if tone {
-                    // A tone key ends its unit, so no composer merge: every word counted here, merged or not without tones.
-                    let toned = |s: &String| abbr_tone_key(s).is_some() as usize;
+                    // One unit per syllable for every word counted here, merged or not without tones: under AT and BT a tone key ends
+                    // each unit. Under AT0 a first-tone unit gets no key, so a real composer could merge it; the one-unit-per-syllable
+                    // cut is assumed (docs/spec/prediction.md).
                     item.tone = if style == Abbr::A {
-                        let keys: usize = units.iter().map(|u| u.chars().count()).sum();
-                        let first = reading.iter().filter(|s| unit_of_syllable(s).is_some_and(|u| u.tone.is_none())).count();
-                        let n: usize = reading.iter().map(toned).sum();
-                        vec![(abbr_tone_rank(&e, &left, &word, reading, false)?, keys + n), (abbr_tone_rank(&e, &left, &word, reading, true)?, keys + n - first)]
+                        let (at, at0) = abbr_tone_a_keys(&units, reading);
+                        vec![(abbr_tone_rank(&e, &left, &word, reading, false)?, at), (abbr_tone_rank(&e, &left, &word, reading, true)?, at0)]
                     } else {
                         let bt: Vec<String> = reading.iter().map(|s| abbr_b_unit(s, true)).collect();
                         vec![(abbr_b_rank(&tone_sets, &bt, &word), bt.iter().map(|u| u.chars().count()).sum())]
@@ -3020,6 +3033,19 @@ mod tests {
     }
 
     /// `--abbr-tone`: ranks 1-9 give top1, top9 and MRR; the keys add up.
+    #[test]
+    fn abbr_tone_a_units_and_keys_leave_first_tone_free_only_under_at0() {
+        let reading: Vec<String> = ["ㄓㄨㄥ", "ㄨㄣˊ"].map(String::from).to_vec();
+        let units: Vec<String> = reading.iter().map(|s| abbr_syllable(s, Abbr::A)).collect();
+        assert_eq!(units, ["ㄓ", "ㄨ"]);
+        // AT: ㄓ ˉ ㄨ ˊ; AT0: ㄓ ㄨ ˊ.
+        assert_eq!(abbr_tone_a_keys(&units, &reading), (4, 3));
+        let at = abbr_tone_units(&reading, false).unwrap();
+        assert!(at.iter().all(|u| u.done));
+        let at0 = abbr_tone_units(&reading, true).unwrap();
+        assert_eq!(at0.iter().map(|u| (u.done, u.tone)).collect::<Vec<_>>(), [(false, None), (true, Some('ˊ'))]);
+    }
+
     #[test]
     fn abbr_tone_summary_counts() {
         let got = abbr_tone_summary(&[(Some(1), 4), (Some(3), 4), (Some(12), 6), (None, 2)]);
