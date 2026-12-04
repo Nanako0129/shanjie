@@ -3016,3 +3016,77 @@ fn w12_menu_action_same_seq_config_preconditions_and_no_hello_spoof() {
     check(engine::app_chat_state_for(None) == proto::APP_CHAT_HIDDEN, "None identity gives app_chat_state == 0");
     check(crate::startup::is_app_chat_blocked("shanjie-settings.exe") && crate::startup::is_app_chat_blocked("shanjie-host.exe"), "settings/host blocked from app_chat");
 }
+
+/// WIN-FIX-A: `ConfigCache` refreshes `learning_status_flags` via `sync_learning_flags_if_changed`
+/// across `key_with_auth` and `set_ascii_with_auth` rewrites and clears back to 0 on `clear_learning()`.
+#[test]
+fn config_cache_refreshes_learning_status_flags_across_rewrites_and_clear() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    server_name();
+    quiet();
+
+    let dir = std::env::temp_dir().join(format!("shanjie-win-fix-a-cfg-flags-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let _shared = install_test_engine_with_learning(&dir);
+    check(engine::client_config().learning_status_flags == 0, "fresh store starts with flags == 0 in ConfigCache");
+
+    let owner = engine::Owner { conn: 9501, ctx: 1 };
+    let auth = engine::LearnAuth { write: true, read: true };
+    let obstacle = dir.join("learning.tsv.tmp");
+    let discord = Some(crate::profile::AppIdentity::from_name("discord.exe"));
+
+    // 1. key_with_auth rewrite failure sets LEARNING_STATUS_CANNOT_SAVE in ConfigCache.
+    std::fs::create_dir_all(&obstacle).expect("create obstacle dir");
+    let _ = teach_newword(owner, auth);
+    check(
+        engine::client_config().learning_status_flags == proto::LEARNING_STATUS_CANNOT_SAVE,
+        "key_with_auth rewrite failure updates ConfigCache learning_status_flags",
+    );
+    check(
+        engine::client_config_for(discord).learning_status_flags == proto::LEARNING_STATUS_CANNOT_SAVE,
+        "client_config_for observes updated ConfigCache learning_status_flags",
+    );
+
+    let _ = std::fs::remove_dir(&obstacle);
+    check(engine::clear_learning(), "clear_learning clears obstacle state");
+    check(engine::client_config().learning_status_flags == 0, "clear_learning resets ConfigCache learning_status_flags to 0");
+
+    // 2. set_ascii_with_auth 128-unit auto-commit rewrite failure also updates ConfigCache.
+    for k in parse_keys("q / 6 c j i 3 u 4") {
+        eng_key(owner, k, auth);
+    }
+    let w_open = eng_key(owner, kind(DOWN), auth);
+    check(w_open.candidate_selected >= 0 && w_open.candidates.len() >= 2, "window opens for pick_with_auth");
+    match engine::pick_with_auth(owner, 1, auth) {
+        engine::Answer::Out(o) => check(!o.core_error, "pick_with_auth succeeds"),
+        _ => fail("expected Out from pick_with_auth"),
+    }
+    let syl_keys = parse_keys("s u 3");
+    for _ in 0..124 {
+        for &k in &syl_keys {
+            eng_key(owner, k, auth);
+        }
+    }
+    match engine::set_ascii_with_auth(owner, true, auth) {
+        engine::Answer::Out(o) => check(!o.core_error, "set_ascii_with_auth(true) succeeds"),
+        _ => fail("expected Out from set_ascii_with_auth(true)"),
+    }
+    eng_key(owner, Key { kind: 1, ch: u32::from('z'), modifiers: 0 }, auth);
+    std::fs::create_dir_all(&obstacle).expect("create obstacle dir for set_ascii");
+    match engine::set_ascii_with_auth(owner, false, auth) {
+        engine::Answer::Out(o) => check(!o.core_error && !o.commit.is_empty(), "set_ascii_with_auth(false) auto-commits"),
+        _ => fail("expected Out from set_ascii_with_auth(false)"),
+    }
+    check(
+        engine::client_config().learning_status_flags == proto::LEARNING_STATUS_CANNOT_SAVE,
+        "set_ascii_with_auth rewrite failure updates ConfigCache learning_status_flags",
+    );
+
+    let _ = std::fs::remove_dir(&obstacle);
+    check(engine::clear_learning(), "second clear_learning succeeds");
+    check(engine::client_config().learning_status_flags == 0, "second clear_learning resets ConfigCache learning_status_flags to 0");
+
+    engine::release(owner);
+    restore_no_learning_test_engine();
+    let _ = std::fs::remove_dir_all(&dir);
+}

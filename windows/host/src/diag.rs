@@ -18,13 +18,14 @@ const BASENAME_MAX: usize = 128;
 struct DiagState {
     enabled: bool,
     clear_gen: u64,
+    startup_prio: Option<String>,
     ascii: VecDeque<String>,
     other: VecDeque<String>,
 }
 
 impl DiagState {
     const fn new() -> Self {
-        Self { enabled: true, clear_gen: 0, ascii: VecDeque::new(), other: VecDeque::new() }
+        Self { enabled: true, clear_gen: 0, startup_prio: None, ascii: VecDeque::new(), other: VecDeque::new() }
     }
 
     fn set_enabled(&mut self, on: bool) {
@@ -57,11 +58,15 @@ impl DiagState {
     }
 
     fn export(&self) -> (u64, bool, Vec<u16>) {
-        if !self.enabled || (self.ascii.is_empty() && self.other.is_empty()) {
+        if !self.enabled || (self.startup_prio.is_none() && self.ascii.is_empty() && self.other.is_empty()) {
             return (self.clear_gen, true, Vec::new());
         }
         let mut out = String::with_capacity(1024);
         out.push_str("shanjie-host diag\n");
+        if let Some(prio) = &self.startup_prio {
+            out.push_str(prio);
+            out.push('\n');
+        }
         for line in &self.other {
             out.push_str(line);
             out.push('\n');
@@ -183,6 +188,18 @@ pub fn record_ascii(tag: &str) {
     lock().push_ascii(format!("t={ms} event=ascii tag={clean}"));
 }
 
+fn format_startup_priority(prio_class: u32, mem_prio: u32, mem_ok: bool, eco_ctrl: u32, eco_state: u32, eco_err: u32) -> String {
+    let mem = if mem_ok { mem_prio.to_string() } else { "err".to_string() };
+    let eco = if eco_err == 0 { format!("{eco_ctrl}:{eco_state}") } else { format!("e{eco_err}") };
+    format!("prio pc=0x{prio_class:X} mem={mem} eco={eco}")
+}
+
+/// Records normalized startup CPU/memory/EcoQoS priority readback (static ASCII + numbers only, R2-safe).
+pub fn set_startup_priority(prio_class: u32, mem_prio: u32, mem_ok: bool, eco_ctrl: u32, eco_state: u32, eco_err: u32) {
+    let line = format_startup_priority(prio_class, mem_prio, mem_ok, eco_ctrl, eco_state, eco_err);
+    lock().startup_prio = Some(line);
+}
+
 /// Exports the current diagnostic snapshot (`(clear_gen, empty, text_utf16)`).
 pub fn export() -> (u64, bool, Vec<u16>) {
     lock().export()
@@ -255,5 +272,39 @@ mod tests {
         assert_eq!(s.ascii.front().unwrap(), "ascii-50");
         let (_, empty, text) = s.export();
         assert!(!empty && text.len() <= proto::DIAG_MAX_UTF16 && proto::diag_text_ok(&text));
+    }
+
+    #[test]
+    fn startup_prio_passes_diag_text_ok_and_respects_enabled() {
+        let mut s = DiagState::new();
+        s.startup_prio = Some(format_startup_priority(0x20, 5, true, 1, 0, 0));
+        s.push_other("t=1 event=app_switch app=notepad.exe".into());
+        let (g0, empty0, text0) = s.export();
+        assert_eq!(g0, 0);
+        assert!(!empty0);
+        assert!(proto::diag_text_ok(&text0));
+        let rendered = String::from_utf16_lossy(&text0);
+        assert!(rendered.starts_with("shanjie-host diag\nprio pc=0x20 mem=5 eco=1:0\nt=1 event=app_switch app=notepad.exe\n"));
+
+        // Disabled state hides startup_prio too without clearing it.
+        s.set_enabled(false);
+        let (g1, empty1, text1) = s.export();
+        assert_eq!(g1, 1);
+        assert!(empty1 && text1.is_empty());
+
+        // Re-enabling preserves startup_prio even though ring buffers were cleared.
+        s.set_enabled(true);
+        let (g2, empty2, text2) = s.export();
+        assert_eq!(g2, 2);
+        assert!(!empty2);
+        assert!(proto::diag_text_ok(&text2));
+        let rendered2 = String::from_utf16_lossy(&text2);
+        assert_eq!(rendered2, "shanjie-host diag\nprio pc=0x20 mem=5 eco=1:0\n");
+
+        // Win10 readback error formatting is also valid diag text.
+        s.startup_prio = Some(format_startup_priority(0x20, 0, false, 0, 0, 87));
+        let (_, empty3, text3) = s.export();
+        assert!(!empty3 && proto::diag_text_ok(&text3));
+        assert_eq!(String::from_utf16_lossy(&text3), "shanjie-host diag\nprio pc=0x20 mem=err eco=e87\n");
     }
 }
