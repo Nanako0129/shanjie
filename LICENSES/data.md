@@ -121,7 +121,7 @@ Windows 安裝程式裝在 `C:\Program Files\Shanjie\`。檔案本身和 macOS A
 | 根 | `shanjie_tip.dll`、`shanjie-host.exe`、`shanjie-settings.exe` | 程式碼 Apache-2.0；靜態連結進去的 Rust 標準函式庫與 `windows`、`windows-core`、`windows-sys` 等套件是 MIT 或 Apache-2.0，寫在署名檔（見下） |
 | 根 | `LICENSE` | Apache-2.0 |
 | `data\` | `models.tsv` | Apache-2.0（模型檔案名稱、雜湊與版本編號對照表，同 macOS App） |
-| `data\lexicon\` | `mcbpmf-data.txt`、`overlay-add.tsv`、`sandhi-add.tsv`、`names-add.tsv`、`lexicon-core.sjlx`、`demote.tsv`、`variant-order.tsv`、`std-exempt.tsv`、`rerank-protect.tsv`、`word-boost.tsv`、`digits.tsv`、`mixed-words.tsv` | 各檔的列在「詞庫與詞包」 |
+| `data\lexicon\` | `mcbpmf-data.txt`、`overlay-add.tsv`、`sandhi-add.tsv`、`names-add.tsv`、`lexicon-core.sjlx`、`predidx-core.sjpi`、`demote.tsv`、`variant-order.tsv`、`std-exempt.tsv`、`rerank-protect.tsv`、`word-boost.tsv`、`digits.tsv`、`mixed-words.tsv` | 各檔的列在「詞庫與詞包」 |
 | `data\packs\` | `acg-add.tsv`、`acg-sources.tsv`、`acg.json`、`quotes-add.tsv`、`quotes.json`、`it-add.tsv`、`it-sources.tsv`、`it.json`、`meme-add.tsv`、`meme-sources.tsv`、`meme.json`、`beauty-add.tsv`、`beauty-sources.tsv`、`beauty.json` | 各檔的列在「詞庫與詞包」 |
 | `data\lm\` | `bigram.sjlm`、`classes.sjc`、`kn.sjkn`、`trigram.sjt3`、`trigram-chat.sjt3`、`tinylm.sjtl`、`colloquial.sjlm` | 各檔的列在「模型檔」 |
 | `LICENSES\` | `McBopomofo-MIT.txt`、`data.md`（本檔，原樣）、`name-suggestion-index-BSD-3-Clause.txt`、`colloquial-attribution.tsv`、`MOE-dict-revised-terms.txt`、`MOE-dict-concised-terms.txt`、`CC-BY-SA-4.0-attribution.txt` | 同 macOS App 的 `Resources/LICENSES/` 裡同名的檔 |
