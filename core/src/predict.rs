@@ -26,6 +26,10 @@ pub enum Mode {
     P,
     /// Union of the prefix and the abbreviation reading.
     PA,
+    /// Evaluation only (`shanjie-eval --abbr A|B --abbr-tone`), never the engine: the abbreviation reading with tones, as the iOS built-in
+    /// Zhuyin takes an initial followed by a tone key (ㄅˋ). Exactly one syllable per unit; each unit's symbols are a prefix of its syllable,
+    /// and a finished unit (a tone key, first tone `None`) also needs that tone. No prefix reading (no longer words).
+    PT,
 }
 
 /// predict.py `units_of`: a tone key (space is the first tone) completes the open unit; the next character opens a new one.
@@ -109,6 +113,9 @@ pub fn reading_matches_in(units: &[Unit], reading: &[String], mode: Mode) -> boo
     {
         return false;
     }
+    if mode == Mode::PT {
+        return reading.len() == units.len() && units.iter().zip(reading).all(|(u, y)| parse_syl(y).is_some_and(|s| toned_ok(u, &s)));
+    }
     let Some((_, init)) = units.split_last() else { return false };
     let abbr = mode == Mode::PA && reading.len() == units.len() && units.iter().all(|u| !u.done);
     (abbr || init.iter().all(|u| u.done)) && units.iter().zip(reading).all(|(u, y)| parse_syl(y).is_some_and(|s| unit_ok(u, &s)))
@@ -127,6 +134,15 @@ fn compat_prefix<'a>(units: &[Unit], syls: &[u32], syl: impl Fn(u32) -> Option<&
 
 fn compat_abbr<'a>(units: &[Unit], syls: &[u32], syl: impl Fn(u32) -> Option<&'a Syl>) -> bool {
     !units.is_empty() && syls.len() == units.len() && units.iter().all(|u| !u.done) && units.iter().zip(syls).all(|(u, &s)| syl(s).is_some_and(|y| unit_ok(u, y)))
+}
+
+/// `Mode::PT`: one syllable per unit, the unit's symbols a prefix of it, and a finished unit's tone equal to the syllable's.
+fn toned_ok(u: &Unit, s: &Syl) -> bool {
+    s.chars.starts_with(&u.chars) && (!u.done || s.tone == u.tone)
+}
+
+fn compat_toned<'a>(units: &[Unit], syls: &[u32], syl: impl Fn(u32) -> Option<&'a Syl>) -> bool {
+    !units.is_empty() && syls.len() == units.len() && units.iter().zip(syls).all(|(u, &s)| syl(s).is_some_and(|y| toned_ok(u, y)))
 }
 
 /// One lexicon entry of the index, 24 bytes with no padding on 32-bit and 64-bit targets (all fields are full `f64`/`u32`, nothing is packed).
@@ -1110,7 +1126,12 @@ fn tiered<'i>(
             continue;
         }
         let syls = idx.hsyl_ids(h);
-        if (compat_prefix(units, syls, syl) || (mode == Mode::PA && compat_abbr(units, syls, syl))) && seen.insert(e.wix) {
+        let ok = if mode == Mode::PT {
+            compat_toned(units, syls, syl)
+        } else {
+            compat_prefix(units, syls, syl) || (mode == Mode::PA && compat_abbr(units, syls, syl))
+        };
+        if ok && seen.insert(e.wix) {
             let (t, s) = classify(e, idx.hword(h));
             tiers[t].push((s, h));
         }

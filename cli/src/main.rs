@@ -6,7 +6,7 @@ use core::learn::{context_key, SENTINEL};
 use core::fuzzy::FUZZY_ALL;
 use core::lm::{decode_from_fuzzy_scored, history, pool_order, rerank_pool, CappedLexicon, Demote, Lm, Profile, RecurGrams, WORD_BOOST};
 use core::tinylm::{manual_mask, KnPairing, RerankLevel, TinyLm, TinyLmError, BATCH, TOPK};
-use core::predict::{parse_units, predict, units_of, units_str, Index, Mode, Unit};
+use core::predict::{parse_units, predict, unit_of_syllable, units_of, units_str, Index, Mode, Unit};
 use core::{decode_beam, Error, Lexicon, NoLearning, Syls, BEAM_S1};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
@@ -1432,10 +1432,11 @@ fn abbr_segment(n: usize, has: impl Fn(usize, usize) -> bool) -> Vec<(usize, usi
 /// Style B's offline sets (no engine): every lexicon entry under the `-`-joined B rewriting of its reading, each list in the prediction
 /// index's order (-lp, word length, reading, word) with a word listed once, at its best compatible reading. `readings` is
 /// `CappedLexicon::readings`; a reading with a syllable that has no Zhuyin symbol is left out, as in the index.
-fn abbr_b_sets<'a>(readings: impl Iterator<Item = (Vec<&'a str>, Vec<(&'a str, f64)>)>) -> HashMap<String, Vec<&'a str>> {
+/// `toned` (`--abbr-tone` with B, IOS-W0 §2): each syllable's B rewriting is followed by its tone key (`abbr_tone_key`).
+fn abbr_b_sets<'a>(readings: impl Iterator<Item = (Vec<&'a str>, Vec<(&'a str, f64)>)>, toned: bool) -> HashMap<String, Vec<&'a str>> {
     let mut sets: HashMap<String, Vec<(f64, usize, String, &str)>> = HashMap::new();
     for (key, words) in readings {
-        let units: Vec<String> = key.iter().map(|s| abbr_syllable(s, Abbr::B)).collect();
+        let units: Vec<String> = key.iter().map(|s| abbr_b_unit(s, toned)).collect();
         if units.iter().any(String::is_empty) {
             continue;
         }
@@ -1449,6 +1450,42 @@ fn abbr_b_sets<'a>(readings: impl Iterator<Item = (Vec<&'a str>, Vec<(&'a str, f
             (k, v.into_iter().filter(|e| seen.insert(e.3)).map(|e| e.3).collect())
         })
         .collect()
+}
+
+/// The tone key typed after a syllable under `--abbr-tone`: its tone mark, `ˉ` (the space bar) for the first tone; `None` for a syllable with
+/// no Zhuyin symbol.
+fn abbr_tone_key(syl: &str) -> Option<char> {
+    unit_of_syllable(syl).map(|u| u.tone.unwrap_or('ˉ'))
+}
+
+/// One syllable's unit of style B, with its tone key when `toned`; empty when B types nothing for it.
+fn abbr_b_unit(syl: &str, toned: bool) -> String {
+    let b = abbr_syllable(syl, Abbr::B);
+    match abbr_tone_key(syl) {
+        Some(t) if toned && !b.is_empty() => format!("{b}{t}"),
+        _ => b,
+    }
+}
+
+/// `--abbr-tone` with A (IOS-W0 §2): the 1-based rank of `word` in the unlimited `Mode::PT` list when each syllable is typed as its initial
+/// (the A unit) and then its tone key; `first_free`: a first-tone syllable gets no key (its unit stays unfinished and its tone filters nothing).
+/// On the engine's own index, model and scoring, with the history word of `left`. `None`: not in the list.
+fn abbr_tone_rank(e: &Engine, left: &str, word: &str, reading: &[String], first_free: bool) -> Result<Option<usize>, String> {
+    let units: Option<Vec<Unit>> = reading
+        .iter()
+        .map(|s| {
+            let tone = unit_of_syllable(s)?.tone;
+            let chars: Vec<char> = abbr_syllable(s, Abbr::A).chars().collect();
+            Some(Unit { chars, done: !(first_free && tone.is_none()), tone })
+        })
+        .collect();
+    let units = units.ok_or("a reading holds a syllable with no Zhuyin symbol")?;
+    e.with_predict_parts(|idx, lm, cfg| {
+        let key = context_key(left);
+        let v = history(if key == SENTINEL { "" } else { &key }, lm);
+        predict(idx, lm, cfg, v, &units, Mode::PT, usize::MAX).iter().position(|x| x.0 == word).map(|p| p + 1)
+    })
+    .ok_or_else(|| "the engine has no model".to_string())
 }
 
 /// 1-based rank of `word` in the offline set of its B units; `None` when the set does not hold it.
@@ -1514,6 +1551,9 @@ struct AbbrItem {
     b_rank: Option<Option<usize>>,
     /// For a composer merge (`excl_merged`): `true` when every merge in the word is backward (`abbr_merge_kind`).
     merge_backward: Option<bool>,
+    /// `--abbr-tone`: (rank, keys) per toned style, A: AT then AT0, B: BT; empty when not looked up (no `--abbr-tone`, or excluded before the
+    /// composer: a Zhuyin-letter word, a stray character, over 10 units).
+    tone: Vec<(Option<usize>, usize)>,
 }
 
 /// Exclusion reasons in the order they are tested (the first that holds counts).
@@ -1555,6 +1595,15 @@ fn abbr_b_summary(items: &[&AbbrItem]) -> String {
     let (b, rr) = abbr_buckets(ranks.iter().copied());
     let mrr = if ranks.is_empty() { 0.0 } else { rr / ranks.len() as f64 };
     format!("{{'words': {}, 'missing': {}, 'top1': {}, 'top9': {}, 'mrr': {mrr:.4}, 'rank1': {}, 'rank2_9': {}, 'rank10plus': {}}}", ranks.len(), b[3], b[0], b[0] + b[1], b[0], b[1], b[2])
+}
+
+/// `--abbr-tone`'s line body for a subset: the words looked up, the ranks in the unlimited toned list (no engine row: the engine has no toned
+/// abbreviation; top1/top9/mrr read ranks 1-9 of that list) and the keys (Zhuyin and tone keys; AT0 types no key for a first tone).
+fn abbr_tone_summary(items: &[(Option<usize>, usize)]) -> String {
+    let (b, rr) = abbr_buckets(items.iter().map(|t| t.0));
+    let mrr = if items.is_empty() { 0.0 } else { rr / items.len() as f64 };
+    let keys: usize = items.iter().map(|t| t.1).sum();
+    format!("{{'words': {}, 'top1': {}, 'top9': {}, 'mrr': {mrr:.4}, 'rank1': {}, 'rank2_9': {}, 'rank10plus': {}, 'absent': {}, 'keys': {keys}}}", items.len(), b[0], b[0] + b[1], b[0], b[1], b[2], b[3])
 }
 
 /// One candidate as `predict` returns it: (word, score, is a successor of the history word, reading).
@@ -2028,11 +2077,18 @@ fn abbr_row_lengths_match(chars: usize, syllables: usize, file: &str, line: usiz
 /// after); `learn50k-capped`: of that pass, the keys of the words whose `abbr_cuts` list hit `ABBR_MIX_CUTS`. `--abbr-time-keys FILE` times
 /// `context|symbols` lines under the 50k learning store (standalone or after `--abbr C`).
 /// Without the options every output is what it was before them.
+/// `--abbr-tone` (A or B; IOS-W0 §2, the iOS built-in Zhuyin's initial-then-tone typing) adds lines after `## merges`, `## tone:<style>:<len>`
+/// (`abbr_tone_summary`), for every word that passes the first three exclusions (a tone key ends its unit, so the composer merges count too).
+/// A: `AT`, the rank in the unlimited `Mode::PT` list on the engine's index, model and history word, each syllable typed as its initial and
+/// its tone key (`abbr_tone_rank`); `AT0`, the same with no key and no tone filter for a first tone. B: `BT`, the rank in the offline set of
+/// the B rewriting with each unit's tone key (`abbr_b_sets` with `toned`). The run fails when a word is missing from its own toned list.
+/// `--abbr-tone-dump FILE` writes one line per such word: the word, its `-`-joined reading and its ranks (`-` for none).
 fn run_abbr(args: &[String]) -> Result<(), String> {
     let (mut style, mut files, mut lm_path, mut dump, mut mix) = (None, Vec::new(), None, None, false);
     let (mut betas, mut half): (Option<Vec<f64>>, Option<(usize, &str)>) = (None, None);
     let (mut mix_dump, mut engine_dump, mut lencap, mut time): (Option<String>, Option<String>, bool, bool) = (None, None, false, false);
     let mut time_keys: Option<String> = None;
+    let (mut tone, mut tone_dump): (bool, Option<String>) = (false, None);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let mut val = || it.next().cloned().ok_or_else(|| "missing option value".to_string());
@@ -2054,6 +2110,8 @@ fn run_abbr(args: &[String]) -> Result<(), String> {
             "--abbr-lencap" => lencap = true,
             "--abbr-time" => time = true,
             "--abbr-time-keys" => time_keys = Some(val()?),
+            "--abbr-tone" => tone = true,
+            "--abbr-tone-dump" => tone_dump = Some(val()?),
             "--abbr-beta" => {
                 let ok = |s: &str| s.parse::<f64>().ok().filter(|b| b.is_finite() && !b.is_sign_negative());
                 betas = Some(val()?.split(',').map(ok).collect::<Option<Vec<f64>>>().ok_or("--abbr-beta takes non-negative numbers separated by commas")?);
@@ -2083,6 +2141,12 @@ fn run_abbr(args: &[String]) -> Result<(), String> {
     }
     if time_keys.is_some() && style != Abbr::C {
         return Err("--abbr-time-keys with --abbr needs --abbr C".into());
+    }
+    if tone && style == Abbr::C {
+        return Err("--abbr-tone needs --abbr A or B".into());
+    }
+    if tone_dump.is_some() && !tone {
+        return Err("--abbr-tone-dump needs --abbr-tone".into());
     }
     // How each word's lists are mixed, a group of lines each: every β, and `abbr_mix` itself (`None`, last) when there is no β, one of them is
     // 0, or `--abbr-mix-dump` reads it (it prints no line of its own next to a β).
@@ -2119,7 +2183,9 @@ fn run_abbr(args: &[String]) -> Result<(), String> {
     let (lex, overlay) = load_with_packs(&root().join("data/lexicon"), packs, &pdir, None, true)?;
     let pack_rows = read_packs_detailed(&pdir, packs & PACK_OOV).map_err(|e| e.to_string())?;
     let capped = CappedLexicon::with_packs(lex, &overlay, &pack_rows, &lm, None).ok_or("cannot build the capped lexicon")?;
-    let sets = if style == Abbr::B { abbr_b_sets(capped.readings(&lm)) } else { HashMap::new() };
+    let sets = if style == Abbr::B { abbr_b_sets(capped.readings(&lm), false) } else { HashMap::new() };
+    let tone_sets = if tone && style == Abbr::B { abbr_b_sets(capped.readings(&lm), true) } else { HashMap::new() };
+    let mut tone_out = String::new();
     let mut e = abbr_engine(&lm_path, lencap)?;
     let (mut items, mut out, mut bad_rows, mut absent) = (Vec::new(), String::new(), Vec::new(), Vec::new());
     // `mixes[k]` is the words mixed as `variants[k]` says.
@@ -2145,6 +2211,7 @@ fn run_abbr(args: &[String]) -> Result<(), String> {
                 keys_abbr: units.iter().map(|u| u.chars().count()).sum(),
                 b_rank: None,
                 merge_backward: None,
+                tone: Vec::new(),
             };
             item.excluded = if found && word.chars().any(is_zhuyin) {
                 Some(0)
@@ -2160,6 +2227,21 @@ fn run_abbr(args: &[String]) -> Result<(), String> {
                     item.b_rank = Some(abbr_b_rank(&sets, &b_units, &word));
                 }
                 let left = format!("{ctx}{}", text(0, i));
+                if tone {
+                    // A tone key ends its unit, so no composer merge: every word counted here, merged or not without tones.
+                    let toned = |s: &String| abbr_tone_key(s).is_some() as usize;
+                    item.tone = if style == Abbr::A {
+                        let keys: usize = units.iter().map(|u| u.chars().count()).sum();
+                        let first = reading.iter().filter(|s| unit_of_syllable(s).is_some_and(|u| u.tone.is_none())).count();
+                        let n: usize = reading.iter().map(toned).sum();
+                        vec![(abbr_tone_rank(&e, &left, &word, reading, false)?, keys + n), (abbr_tone_rank(&e, &left, &word, reading, true)?, keys + n - first)]
+                    } else {
+                        let bt: Vec<String> = reading.iter().map(|s| abbr_b_unit(s, true)).collect();
+                        vec![(abbr_b_rank(&tone_sets, &bt, &word), bt.iter().map(|u| u.chars().count()).sum())]
+                    };
+                    let r = |x: Option<usize>| x.map_or("-".to_string(), |r| r.to_string());
+                    tone_out += &format!("{word}\t{}\t{}\n", reading.join("-"), item.tone.iter().map(|t| r(t.0)).collect::<Vec<_>>().join("\t"));
+                }
                 let symbols: Vec<char> = units.iter().flat_map(|u| u.chars()).collect();
                 let (eng_cuts, eng_capped) = e
                     .with_predict_parts(|idx, _, _| {
@@ -2265,6 +2347,13 @@ fn run_abbr(args: &[String]) -> Result<(), String> {
     if let Some(f) = engine_dump {
         fs::write(f, &eng_dump_out).map_err(|e| format!("cannot write the engine dump ({:?})", e.kind()))?;
     }
+    if let Some(f) = tone_dump {
+        fs::write(f, &tone_out).map_err(|e| format!("cannot write the tone dump ({:?})", e.kind()))?;
+    }
+    let tone_absent = items.iter().filter(|i| i.tone.iter().any(|t| t.0.is_none())).count();
+    if tone_absent > 0 {
+        return Err(format!("{tone_absent} words are missing from their own toned list"));
+    }
     // The stops (the rows are public development rows, so the offending queries are named).
     if !bad_rows.is_empty() {
         bad_rows.iter().for_each(|q| eprintln!("row differs from predict: {q}"));
@@ -2318,6 +2407,14 @@ fn run_abbr(args: &[String]) -> Result<(), String> {
     let merged: Vec<&AbbrItem> = items.iter().filter(|i| i.excluded == Some(3)).collect();
     let backward = merged.iter().filter(|i| i.merge_backward == Some(true)).count();
     println!("## merges  {tag}  {{'merged': {}, 'backward_only': {backward}, 'has_forward': {}}}", merged.len(), merged.len() - backward);
+    // IOS-W0 §2: the toned styles, added after the merges line (nothing above changes).
+    let names: &[&str] = if style == Abbr::A { &["AT", "AT0"] } else { &["BT"] };
+    for (k, name) in names.iter().enumerate().filter(|_| tone) {
+        for (l, in_len) in lens {
+            let sub: Vec<(Option<usize>, usize)> = items.iter().filter(|i| in_len(i)).filter_map(|i| i.tone.get(k).copied()).collect();
+            println!("## tone:{name}:{l}  {tag}  {}", abbr_tone_summary(&sub));
+        }
+    }
     mix_lines.iter().for_each(|l| println!("{l}"));
     if time {
         let words = timed.len();
@@ -2901,7 +2998,7 @@ mod tests {
             (vec!["ㄉㄜˊ"], vec![("得", -2.0), ("的", -9.0)]),
             (vec!["˙"], vec![("˙", -5.0)]),
         ];
-        let sets = abbr_b_sets(readings.into_iter());
+        let sets = abbr_b_sets(readings.into_iter(), false);
         let units = |s: &str| s.split(' ').map(String::from).collect::<Vec<_>>();
         assert_eq!(sets[&"ㄓ-ㄠ".to_string()], ["直到", "知道", "只好", "之道"], "之道 once, at -4.0");
         assert_eq!(abbr_b_rank(&sets, &units("ㄓ ㄠ"), "知道"), Some(2));
@@ -2912,12 +3009,27 @@ mod tests {
         assert_eq!(sets[&"ㄜ".to_string()], ["的", "得", "餓"], "one syllable; the neutral tone is dropped");
         assert_eq!(abbr_b_rank(&sets, &units("ㄜ"), "的"), Some(1));
         assert!(!sets.contains_key(""), "a reading without a Zhuyin symbol is left out");
+        // `--abbr-tone` with B: each unit carries its tone key, the first tone as ˉ; the neutral tone is a key too.
+        assert_eq!(abbr_b_unit("ㄓ", true), "ㄓˉ");
+        assert_eq!(abbr_b_unit("ㄉㄠˋ", true), "ㄠˋ");
+        assert_eq!(abbr_b_unit("˙ㄉㄜ", true), "ㄜ˙");
+        assert_eq!(abbr_b_unit("ㄉㄠˋ", false), abbr_syllable("ㄉㄠˋ", Abbr::B));
+        let toned = abbr_b_sets(vec![(vec!["ㄓ", "ㄉㄠˋ"], vec![("知道", -2.0)]), (vec!["ㄓˊ", "ㄉㄠˋ"], vec![("直到", -1.0)])].into_iter(), true);
+        assert_eq!(toned[&"ㄓˉ-ㄠˋ".to_string()], ["知道"], "the tone keys split what B alone merges");
+        assert_eq!(abbr_b_rank(&toned, &["ㄓˊ".to_string(), "ㄠˋ".to_string()], "直到"), Some(1));
+    }
+
+    /// `--abbr-tone`: ranks 1-9 give top1, top9 and MRR; the keys add up.
+    #[test]
+    fn abbr_tone_summary_counts() {
+        let got = abbr_tone_summary(&[(Some(1), 4), (Some(3), 4), (Some(12), 6), (None, 2)]);
+        assert_eq!(got, "{'words': 4, 'top1': 1, 'top9': 2, 'mrr': 0.3333, 'rank1': 1, 'rank2_9': 1, 'rank10plus': 1, 'absent': 1, 'keys': 16}");
     }
 
     /// `--abbr`: the four rank buckets add up to the measurable words; top1, top9 and MRR read the row; the reasons add up to the excluded.
     #[test]
     fn abbr_summary_counts() {
-        let item = |excluded, row_rank, full_rank| AbbrItem { len: 2, excluded, b_eq_c: false, row_rank, full_rank, keys_full: 7, keys_abbr: 2, b_rank: Some(full_rank), merge_backward: None };
+        let item = |excluded, row_rank, full_rank| AbbrItem { len: 2, excluded, b_eq_c: false, row_rank, full_rank, keys_full: 7, keys_abbr: 2, b_rank: Some(full_rank), merge_backward: None, tone: Vec::new() };
         let items = [item(None, Some(1), Some(1)), item(None, Some(4), Some(4)), item(None, None, Some(12)), item(None, None, None), item(Some(1), None, None), item(Some(3), None, None)];
         let refs: Vec<&AbbrItem> = items.iter().collect();
         assert_eq!(

@@ -2769,6 +2769,32 @@ fn reading_matches_follows_the_query_mode() {
     }
 }
 
+#[test]
+fn toned_abbreviation_mode_takes_one_syllable_per_unit_and_its_tone() {
+    let r = |s: &str| s.split(' ').map(String::from).collect::<Vec<_>>();
+    // (initial, finished, tone): finished with `None` is the first tone (the space bar); unfinished filters no tone (AT0).
+    let u = |ch: &[(&str, bool, Option<char>)]| -> Vec<Unit> { ch.iter().map(|&(c, done, tone)| Unit { chars: c.chars().collect(), done, tone }).collect() };
+    let cases = [
+        (u(&[("ㄋ", true, Some('ˇ')), ("ㄏ", true, Some('ˇ'))]), "ㄋㄧˇ ㄏㄠˇ", true),
+        (u(&[("ㄋ", true, Some('ˇ')), ("ㄏ", true, Some('ˋ'))]), "ㄋㄧˇ ㄏㄠˇ", false),
+        (u(&[("ㄋ", true, Some('ˇ'))]), "ㄋㄧˇ ㄏㄠˇ", false), // no prefix reading
+        (u(&[("ㄅ", true, None), ("ㄒ", true, Some('ˇ'))]), "ㄅㄧㄥ ㄒㄧㄤˇ", true),
+        (u(&[("ㄅ", true, None), ("ㄒ", true, Some('ˇ'))]), "ㄅㄧㄥˇ ㄒㄧㄤˇ", false),
+        (u(&[("ㄅ", false, None), ("ㄒ", true, Some('ˇ'))]), "ㄅㄧㄥˇ ㄒㄧㄤˇ", true),
+    ];
+    for (units, reading, pt) in cases {
+        assert_eq!(reading_matches_in(&units, &r(reading), Mode::PT), pt, "PT {reading}");
+    }
+    let s = shared();
+    let idx = s.capped.predict_index(&s.lm);
+    let units = u(&[("ㄋ", true, Some('ˇ')), ("ㄏ", true, Some('ˇ'))]);
+    let got = predict(idx, &s.lm, Profile::Chat.lambda(), "", &units, Mode::PT, 200);
+    assert!(got.iter().any(|x| x.0 == "你好"));
+    for (w, _, _, reading) in got {
+        assert!(reading_matches_in(&units, &reading, Mode::PT), "{w} {reading:?}");
+    }
+}
+
 // ---------- docs/spec/macos-shell.md §8.6.4: the prediction row follows the setting ----------
 
 #[test]
