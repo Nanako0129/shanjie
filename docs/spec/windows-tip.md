@@ -257,13 +257,13 @@ Linux `debug` job 在既有步驟之後加三步：
 ### 3.11 計時檔（量測用）
 
 - 只在開了 cargo feature `timing` 的建置裡有（CI 兩種都建）。每行三欄 `<事件代碼>\t<開始>\t<結束>\n`，**只有數字、tab、換行**；開始與結束是同一個時鐘（`QueryPerformanceCounter` 換成微秒）。格式函式 `format_line` 永遠編譯，檔案只在 `timing` 下存在。
-- 事件代碼：1 `ActivateEx`；2 引擎載入（只有常駐程序寫：`new_packs` 之前到 §3.4 最後一個呼叫回來）；3 每個送進常駐程序的按鍵（DLL：進入 `OnKeyDown` 到 edit session 改完文件、**候選窗更新完**、回傳之前（顯示、移動、重畫或隱藏都回來之後；沒有候選窗變化時照舊）；常駐程序：收到到送回）。60–65、69–79 見 §5.8；66–68 見 §3.15。
+- 事件代碼：1 `ActivateEx`；2 引擎載入（只有常駐程序寫：`new_packs` 之前到 §3.4 最後一個呼叫回來）；3 每個送進常駐程序的按鍵（DLL：進入 `OnKeyDown` 到 edit session 改完文件、**候選窗更新完**、回傳之前（顯示、移動、重畫或隱藏都回來之後；沒有候選窗變化時照舊）；常駐程序：收到到送回）。60–65、69–81 見 §5.8；66–68 見 §3.15。
 - 診斷事件（兩欄都是當下時間，除非另註）：40 `OnTestKeyDown` 回 TRUE（兩欄為 OS 執行緒 ID）；41–44 `OnTestKeyDown` 回 FALSE 的原因（實例未啟用、客戶端被擋住、鍵盤隔間關著、context 停用或為空）；45 `OnKeyDown` 的同步 edit session 沒拿到（兩欄為 HRESULT）；47 `ActivateEx` 註冊 sink 失敗；48 `ActivateEx` 在安全模式；49 `ActivateEx` 進來的執行緒（兩欄為執行緒 ID）；50 進入 `OnKeyDown`（兩欄為執行緒 ID）；51–55 `OnKeyDown` 在送出之前就回不吃的原因（實例未啟用、客戶端被擋住、鍵盤隔間關著、context 停用或為空、鍵沒有對應）；56 焦點換過來時鍵盤隔間讀到關、被 TIP 重新打開。都只有數字，不含任何按鍵或文字。
 - **只有完整性等級剛好是 Medium 的程序才寫**（程序 token 的 `TokenIntegrityLevel`，RID 0x2000）：High、Low 與 AppContainer 的程序一律不寫。理由：同一個使用者的一般程序改得了該使用者的資料夾（例如把中間的資料夾換成 junction），提升權限的程序照那條路徑建檔就是跨權限寫檔；限定 Medium 後寫入不跨權限。
 - 位置：目前使用者的 `%LOCALAPPDATA%\<計時資料夾>\timing\timing-<pid>.txt`（計時資料夾：開發版身分 `shanjie-dev`、正式版身分 `Shanjie`，§6.1；MSI 裝的建置不帶 `timing`，不會建它），資料夾路徑用 `SHGetKnownFolderPath(FOLDERID_LocalAppData, KF_FLAG_NO_PACKAGE_REDIRECTION)` 取，不讀環境變數。封裝的宿主（例如 MSIX 封裝的記事本）寫 AppData 可能被檔案系統虛擬化而導到 `%LOCALAPPDATA%\Packages\<套件>\LocalCache\Local\<計時資料夾>\timing\`，讀取時兩個位置都要看。
 - 資料夾由驅動腳本事先建立，TIP 不建；開檔用 `CREATE_NEW`（不開已存在的檔）。資料夾不存在、檔案已存在、開不了或程序不是 Medium 時，這個程序就不寫計時，`ActivateEx` 照常成功，不顯示、不記錄任何錯誤。
 - DLL 的檔案在第一次 `ActivateEx` 時開、常駐程序的在啟動時開（每個程序一次），每行寫完就 flush；DLL 寫入用 `try_lock`，鎖忙時那一行直接略過，常駐程序等鎖（§5.8）；寫入失敗則關閉該程序的計時。
-- 驗證：`timing::tests::a_line_has_three_numeric_columns`；VM 裡讀回每個計時檔，內容只有 `[0-9\t\n]`、每行三欄、事件代碼只有上面列出的、每行開始 ≤ 結束（事件 70、71、72、76、77、79 的兩欄不是時間，不套這一條）。
+- 驗證：`timing::tests::a_line_has_three_numeric_columns`；VM 裡讀回每個計時檔，內容只有 `[0-9\t\n]`、每行三欄、事件代碼只有上面列出的、每行開始 ≤ 結束（事件 70、71、72、76、77、79、80、81 的兩欄不是時間，不套這一條）。
 
 ### 3.12 R2（隱私）
 
@@ -649,8 +649,20 @@ Windows 版標點候選註記（`docs/spec/keys-and-composition.md` §8.3）：W
 - 閒置逾時只用在 `Hello` 之前（1 秒）。依客戶端的 AppContainer SID 或 PID 限制每個客戶端的連線數（4）：只拿來限流，不拿來授權。送出最後一則（`Refuse`、`NotReady`）之後等客戶端關閉最多 1 秒再 `DisconnectNamedPipe`，免得客戶端讀不到。
 - **每鍵同步**：`OnKeyDown` 在同步 edit session 裡送 `Key`、等 `Out`，拿到就照 §3.7 改文件；edit session 沒拿到時不送。
 - **逾時 500 ms**（寫入與讀取共用一個期限）。overlapped I/O，不做可警示的等待、不 pump 訊息；逾時就 `CancelIoEx`，再 `GetOverlappedResult(bWait = TRUE)` 等取消完成，才釋放 `OVERLAPPED` 與緩衝。
-- 寫入失敗：組字區是空的時候重連一次、重送一次；組字開著時照 §5.6 第一列。寫完之後讀取失敗或逾時不重送。
-- **斷路器**：連續兩次逾時，這個程序 10 秒內不再連線、直通。
+- 寫入失敗：組字區是空的時候重連一次、重送一次；組字開著時照 §5.6 關管線結束組字。寫完之後讀取失敗或逾時不重送（組字中 0 位元組逾時改走下方 `PendingKey` 收割）。
+- **斷路器**：連續兩次逾時，這個程序 10 秒內不再連線、直通。`TIMEOUTS` 計數器**只在收到 `ServerMsg::Out` 時歸零**（以及非逾時錯誤／伺服器明確拒絕時）；`connect()` 握手收到 `Welcome` 絕不歸零 `TIMEOUTS`，避免跨重連連續逾時逃過斷路器。
+- **組字中 0 位元組逾時恢復（`PendingKey` 狀態機，保留 R2 不留按鍵歷史）**：
+  - **進入條件**：僅當 `composing == true` 送出 `Key` 遇到 `ERR_TIMEOUT (1460)` 且 `read == 0`（0 位元組離管，串流仍在訊息邊界）：不關閉管線、不呼叫 `end_stale()`、不直通、**不計入 `TIMEOUTS` 斷路器**；吃掉該鍵，維持 `svc.comp`、候選窗與 `link.composing = true`（防 `idle_tick` 誤關），在 `Link` 記下單一在途鍵 `PendingKey { seq, deadline_ms: now + 5000, started_us }` 並在 `TextService` 存對應的 `PendingKeyMeta { vk, mods, composing_before, t_start_us }`（實作 `Drop` 以 `write_volatile`＋`compiler_fence(SeqCst)` 立即清零，絕不保留按鍵歷史或重播），並將 `Poller` 切入 `PendingKey` 專用模式（共用 30 ms `SetTimer` 至 5,000 ms 期限，**抑制 `ClientMsg::Poll`**、**忽略 `sel_open`**）。任何 `!composing`、`code != ERR_TIMEOUT`、`read > 0`、寫失敗、`Busy` 耗盡或 `NotReady` 一律照 §5.6 關管線。
+  - **九條狀態轉換**：
+    1. **30 ms timer 未滿幀**：以 4-byte `PeekNamedPipe`＋`proto::frame_len` 檢驗；`bytes_read < 4` 或 `total_avail < frame_len` 直接返回，零 edit session、零半幀截斷；無效 `frame_len` 或管線錯誤則於非同步 edit session 關閉連線並退回 `end_stale()`。
+    2. **30 ms timer 滿幀收割**：於非同步 `ASYNC_WRITE` edit session 透過 `answer_counted` 跳過先前 `Seq::Late`（若僅為 `Seq::Late` 緩衝而 `Out(N)` 尚未到達且未逾 5 秒則保持 `PendingKey` 等待），收到 `ServerMsg::Out(N)` 後以 `PendingKeyMeta` 套用 `doc::apply`（含 `commit`、規則 21 `passthrough_commit_char`、更新 `page_keys_open`/`sel_open`、經世代號保護 `schedule_poll_action` 在 edit session 外更新 UI）、歸零 `TIMEOUTS`、切回正常 `Poller::key_answered` 並清零 `PendingKeyMeta`；`doc::apply` 失敗記 `EV_DOC_APPLY_FAILED(PENDING_REAP=5, hr)` 並 `release`；收到 `Busy`/`NotReady`/異常型別或讀取錯誤則關連線並退回 `end_stale()`。
+    3. **下一鍵 `K+1` 抵達（5 秒窗口內）**：`key_down` 帶原始 `(vk, mods, ascii_mode)` 進 `SYNC_WRITE` edit session，先呼叫 `reap_pending_key(Some(500 ms))`（限 `min(500 ms, 剩餘 5 秒)`）：若失敗或 `Out(N)` `doc::apply` 錯則 `end_stale()` 並中止（不送 `K+1`）；若 `Out(N)` 仍未到且未逾 5 秒則吃掉 `K+1`、**不計入 `TIMEOUTS`**、不關管線、保留 UI 與 `PendingKey(N)`；若成功套用 `Out(N)` 則歸零 `TIMEOUTS` 並依 **post-`Out(N)` 最新狀態**重算 `(composing_after, page_keys_after, sel_after)`——若 `ascii_mode && !composing_after` 則不送 `ClientMsg::Key` 而於本機依 `passthrough_ascii`／`CjkSpacing` 直接處理 `K+1`；否則重跑 `map_key(vk, mods, page_keys_after)`、`translate_ascii_composing` 與 `left_context` 並以全新 500 ms 期限送出 `K+1`（若 `K+1` 接著進入 `PendingKey(K+1)`，仍須於 edit session 外提交 `Out(N)` 已更新之 UI）。
+    4. **`Esc` 按下**：`PendingKey` 期間按純 `Esc`（無 Alt/Win/Ctrl）走零 pipe I/O 本機逃生，直接關管線、清零 `PendingKeyMeta`、停 `Poller`，並在同步 edit session 清底線與組字文字並結束組字（不增減 `TIMEOUTS`）。
+    5. **5 秒期限屆滿或 `read > 0`／斷管**：關管線、執行 `end_stale()`、清零 `PendingKeyMeta`、停 `Poller`，並對 `ERR_TIMEOUT` 計入 `TIMEOUTS`（連續 2 次開 10 秒斷路器）。
+    6. **滑鼠點選／翻頁／展開（`Pick`／`Page`／`Expand`，不含 `Settings`）**：`PendingKey` 期間若 `PeekNamedPipe` 仍在等待則記 `EV_PENDING_KEY(PICK_DISCARD, 0)` 直接丟棄點擊；若已滿幀／逾時／斷管則於 `SYNC_WRITE` edit session 收割並套用 `Out(N)`（或失敗 `end_stale()`）並記 `EV_PENDING_KEY(PICK_DISCARD, 1)` 後**丟棄該過期點擊**，絕不送出 `Pick`/`Page`/`Expand`。
+    7. **`SetAscii`（`toggle_ascii_from_langbar`）**：於 `toggle_ascii_dim` 與 `poller.key()` 之前檢查 `client::has_pending_key()`，命中直接返回，絕不翻轉 `ascii_dims` 或送出 `T_SET_ASCII`。
+    8. **`MenuAction`**：`pending_key.is_some()` 期間直接略過回 `None`。
+    9. **焦點切換／組成結束／停用（`OnSetFocus`、`OnSetThreadFocus`、`OnCompositionTerminated`、`Deactivate`）**：清零 `PendingKeyMeta`，將 `pending_key.seq` 轉移進 `link.late.timed_out(seq, 0)`（使後續 `get_config()` 自動跳過遲到 `Out(N)`），依既有規則送 `Release` 與結束自有組字。
 - **Enter 的等待**：有重排工作還沒跑完時，常駐程序處理 Enter 最多多等 100 ms（§5.2），在 500 ms 的期限之內。
 - **問背景重排與預測結果**（`poll.rs` 是規則，`tip.rs` 接計時器與 edit session，`client::poll` 是一次交換）：
   - **計時器**：任何 `Key`、`Pick`、`Page` 或 `Expand` 的回應帶 `pending || pred_pending` 而且組字開著，DLL 就開這個 UI 執行緒的計時器（`SetTimer` 的執行緒計時器，30 ms 一次，從宿主的訊息迴圈觸發；已開就續用），並從這個回應起算 600 ms；每個帶旗標的這類回應重新起算，`Poll` 的回應不重新起算。停的時機：組字結束、焦點離開、任何回應兩個旗標都是 0、600 ms 到了、一次 `Poll` 逾時（停到下一個帶旗標的回應）。**下一個按鍵不取消**：不重新解碼的鍵讓重排工作維持有效（`shanjie.h`）。`Poller::tick` 以 `sel_open = (candidate_selected >= 0)` 判斷：候選窗開著或已進入預測列時不問，被動預測列期間（`sel_open == false`）仍正常輪詢。
@@ -697,7 +709,8 @@ Windows 版標點候選註記（`docs/spec/keys-and-composition.md` §8.3）：W
 
 | 情況 | DLL 看到什麼 | DLL 做什麼 | 使用者看到什麼 |
 |---|---|---|---|
-| **組字開著時任何讀寫錯誤**（斷線、逾時、重連得到 `ERROR_FILE_NOT_FOUND`），或收到 `NotReady`、`Refuse`、格式不對的回應，或 `Busy` 在 500 ms 期限內重試後仍未解除 | 讀寫失敗或不能用的回應 | 在同一個 edit session 裡結束組字（先清底線、字留著），**吃掉這一鍵**，關連線；之後的鍵照 §5.2 的條件連線或啟動常駐程序（不等） | 打到一半的字留在文件、沒有底線；之後的鍵依常駐程序的狀態直通或恢復 |
+| **組字開著時單鍵 0 位元組 `ERR_TIMEOUT`**（5 秒內） | 讀寫未斷線、0 位元組逾時（`read == 0`） | 進入 `PendingKey` 恢復模式（不斷管線、不呼叫 `end_stale()`、不計入 `TIMEOUTS`、吃掉該鍵並保持 `svc.comp` 與候選窗），以 30 ms `PeekNamedPipe` 或下一鍵自動收割遲到 `Out(N)`；純 `Esc` 可零 I/O 本機脫困（§5.4） | 畫面暫時維持上一鍵狀態等待最多 5 秒，遲到回應回來自動補畫、不掉字、不撕底線；按 `Esc` 可立刻取消組字 |
+| **組字開著時其餘讀寫錯誤**（寫失敗、`read > 0` 半幀截斷、斷線、5 秒恢復逾時、重連得到 `ERROR_FILE_NOT_FOUND`），或收到 `NotReady`、`Refuse`、格式不對的回應，或 `Busy` 在 500 ms 期限內重試後仍未解除 | 讀寫失敗、5 秒恢復期滿或不能用的回應 | 在同一個 edit session 裡結束組字（先清底線、字留著），**吃掉這一鍵**，關連線；之後的鍵照 §5.2 的條件連線或啟動常駐程序（不等） | 打到一半的字留在文件、沒有底線；之後的鍵依常駐程序的狀態直通或恢復 |
 | 常駐程序沒在跑（組字區是空的） | `ERROR_FILE_NOT_FOUND`（在 `OnTestKeyDown`） | 符合 §5.2 的條件就啟動（不等），`OnTestKeyDown` 回 FALSE，這一鍵直通 | 前幾個字母以英文出現，之後恢復 |
 | 常駐程序載入中 | `NotReady`（在 `OnTestKeyDown` 的 `Hello`） | `OnTestKeyDown` 回 FALSE，直通 | 同上 |
 | 引擎忙碌 | `Busy` | `Key`／`Pick`／`Page`／`SetAscii` 保持原連線在同一個 500 ms 期限內短退避重送（5→10→15→20→25 ms，醒來後須剩餘 ≥ 25 ms 才重送）；期限屆滿仍 `Busy` 才依上列結束組字（組字開著）或直通（無組字） | 短暫鎖競爭不掉鍵、不中斷組字；持續超過 500 ms 才退回英文／結束組字 |
@@ -726,7 +739,7 @@ Windows 版標點候選註記（`docs/spec/keys-and-composition.md` §8.3）：W
 - 常駐程序記 2（模型載入）、3（每鍵／選字／換頁：收到到核心回傳後送回前，在 `Key`、`Pick`、`Page` 均於 `send` 之前記錄，因此就算逾時斷線仍保留在 `host-<pid>.txt` 裡）、64（一個 AppContainer 客戶端連上，兩欄都是 1）、65（同時連線數創新高時的值，兩欄都是那個數）、80（`EV_HOST_PRIO`，啟動優先權正規化後記一筆，兩欄為 `pack_host_prio` 打包的純數字：`col1` 含處理程序優先權類別、記憶體優先權與成功旗標，`col2` 含 EcoQoS 控制／狀態與錯誤碼，不套「開始 ≤ 結束」，R2 純數字）。DLL 不再寫 2 與 46。
 - 常駐程序另記 69（預熱：開始＝第一鍵之前、結束＝`reset` 之後，單位 µs；沒預熱時不寫）、70（預熱的某一鍵被核心拒絕：兩欄都是數字，依序是那一鍵在按鍵串裡的位置（從 0 起）與核心的回傳碼；只有失敗時寫）、71（啟動時的按鍵習慣：兩欄都是數字，不是時間，依序是交給核心的值（0 或 1）與來源碼（0 沒有值、1 有效的值、2 無效的值而當 1）；70、71 都不套「開始 ≤ 結束」）。只有數字、不含任何按鍵或文字（R2）。
 - 語意校正的事件。DLL 記：72 一次 `Poll` 的往返，兩欄都是數字、不是時間：第一欄是長度（µs，開始＝送出 `Poll` 之前，結束＝讀完回應或逾時），第二欄是結果碼（0 快照、1 沒有變化、2 還在跑、3 逾時而連線留著、4 其他失敗而連線關閉）；73 重排上畫面（開始＝最近一個帶旗標的 `Key` 回應回來的時刻，結束＝非同步 session 寫完組字區，µs）；74 按鍵時重排未完（每個帶旗標的 `Key` 回應寫一筆，兩欄都是 1）。常駐程序記：75 重排執行緒跑一個工作（開始、結束，µs）；76 啟動時的語意校正開關（同 71：兩欄依序是交給核心的值（0 或 1）與來源碼（0 沒有值、1 有效的值、2 無效的值而當 1））；77 每次按鍵左文狀態（兩欄都是數字、不是時間：第一欄 `0` 無左文／`1` 已套用左文，第二欄 `0` 正常／`1` 權杖閘門阻擋）。72、76、77 不套「開始 ≤ 結束」。
-- DLL 記：60 等常駐程序回應（開始＝送出、結束＝收到）；61 `CreateProcessW` 成功的時刻（同一個 QPC 時鐘；冷啟動秒數＝常駐程序事件 2 的結束減這個時刻）；62 逾時或斷線（兩欄都是 Win32 錯誤碼）；63 不符條件而直通（兩欄都是原因碼：1 不准連線、2 不符啟動條件、3 退避中或另一條執行緒正在啟動、4 `CreateProcessW` 失敗（含 Job 不准脫離）、5 啟動後仍找不到、6 `ERROR_PIPE_BUSY`、7 `NotReady`、8 `Busy`、9 伺服器核對不過、10 `Refuse { 1 }`、11 `Refuse { 2 }`（含不認得的原因碼）、12 `Refuse { 3 }`、13 回應型別不對）；78 `Welcome.build_hash` 與 `proto::BUILD_HASH` 不符（每條不符連線記一筆，兩欄皆為 `now_us()`，僅數字、不含雜湊或路徑）；79 文件編輯失敗（`EV_DOC_APPLY_FAILED`，兩欄都是數字、不是時間，不套「開始 ≤ 結束」：第一欄為呼叫點 `1` `KEY_DOWN`／`2` `SET_ASCII`／`3` `CAND_ACTION`／`4` `POLL_REPLACE`，第二欄為 `HRESULT` 轉 `u32`，僅數字、不含文字或鍵碼，R2）。42 的意思是「被擋住」（斷路器、`Refuse { 1 }` 之後、`Refuse { 3 }` 的冷卻，或組字區空時連不上常駐程序，§5.4），52 是同樣的擋住出現在 `OnKeyDown`。
+- DLL 記：60 等常駐程序回應（開始＝送出、結束＝收到）；61 `CreateProcessW` 成功的時刻（同一個 QPC 時鐘；冷啟動秒數＝常駐程序事件 2 的結束減這個時刻）；62 逾時或斷線（兩欄都是 Win32 錯誤碼）；63 不符條件而直通（兩欄都是原因碼：1 不准連線、2 不符啟動條件、3 退避中或另一條執行緒正在啟動、4 `CreateProcessW` 失敗（含 Job 不准脫離）、5 啟動後仍找不到、6 `ERROR_PIPE_BUSY`、7 `NotReady`、8 `Busy`、9 伺服器核對不過、10 `Refuse { 1 }`、11 `Refuse { 2 }`（含不認得的原因碼）、12 `Refuse { 3 }`、13 回應型別不對）；78 `Welcome.build_hash` 與 `proto::BUILD_HASH` 不符（每條不符連線記一筆，兩欄皆為 `now_us()`，僅數字、不含雜湊或路徑）；79 文件編輯失敗（`EV_DOC_APPLY_FAILED`，兩欄都是數字、不是時間，不套「開始 ≤ 結束」：第一欄為呼叫點 `1` `KEY_DOWN`／`2` `SET_ASCII`／`3` `CAND_ACTION`／`4` `POLL_REPLACE`／`5` `PENDING_REAP`，第二欄為 `HRESULT` 轉 `u32`，僅數字、不含文字或鍵碼，R2）；81 `PendingKey` 恢復事件（`EV_PENDING_KEY`，兩欄都是數字、不是時間，不套「開始 ≤ 結束」，R2 純數字：第一欄為 `pending_key_ev` 標籤 `1` `ENTER`／`2` `REAP_TIMER`／`3` `REAP_NEXT_KEY`／`4` `STILL_PENDING_EAT`／`5` `ESC_ESCAPE`／`6` `TIMEOUT_5S`／`7` `BROKEN_OR_BAD`／`8` `PICK_DISCARD`／`9` `FOCUS_LATE`，第二欄為耗時毫秒、`BROKEN_OR_BAD` 的 Win32 錯誤碼或 `PICK_DISCARD` 的 `0` 等待丟棄／`1` 收割後丟棄）。42 的意思是「被擋住」（斷路器、`Refuse { 1 }` 之後、`Refuse { 3 }` 的冷卻，或組字區空時連不上常駐程序，§5.4），52 是同樣的擋住出現在 `OnKeyDown`。
 
 ### 5.9 介面的層級
 
