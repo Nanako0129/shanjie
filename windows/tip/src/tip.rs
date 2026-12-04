@@ -399,15 +399,18 @@ pub(crate) fn process_next_key_during_pending<S, P: PendingKeySessionPort<S>>(
     let composing_or_sel_after = composing_after || sel_after;
 
     if ascii_mode && !composing_after {
-        if let Some(ch) = keys::passthrough_ascii(vk, mods) {
-            let _ = port.insert_passthrough_ascii(ch, vk, mods);
-        }
+        let eaten = if let Some(ch) = keys::passthrough_ascii(vk, mods) {
+            port.insert_passthrough_ascii(ch, vk, mods)
+        } else {
+            port.note_unhandled_passthrough(vk, mods);
+            false
+        };
         return match outcome_n {
             Some(mut a) => {
-                a.eaten = true;
+                a.eaten = eaten;
                 NextKeyOutcome::Applied { applied: a, emit_ev_key: false }
             }
-            None => NextKeyOutcome::Aborted { eaten: true },
+            None => NextKeyOutcome::Aborted { eaten },
         };
     }
 
@@ -433,13 +436,18 @@ pub(crate) fn process_next_key_during_pending<S, P: PendingKeySessionPort<S>>(
         Vec::new()
     };
 
+    // OnTestKeyDown already claimed K+1 while the pre-Out(N) composition was open (`outcome_n.is_some()`),
+    // so if Out(N) ended composition and K+1 is an S0-unhandled printable ASCII key, Rule 21 must insert it
+    // instead of letting IMM32/CUAS swallow VK_PROCESSKEY.
+    let k1_claimed_composing = composing_or_sel_after || outcome_n.is_some();
+
     match port.send_key(k2, composing_after, allow_learning, left_context) {
         Reply::Out(out_k1) => {
             let t_out_k1 = port.now_us();
             let meta_k1 = PendingKeyMeta {
                 vk,
                 mods: mods_to_bits(mods),
-                composing_before: composing_or_sel_after,
+                composing_before: k1_claimed_composing,
                 t_start_us: t0_us,
             };
             match apply_key_out_port(port, meta_k1, &out_k1, t_out_k1, timing::doc_apply_site::KEY_DOWN) {
@@ -451,7 +459,7 @@ pub(crate) fn process_next_key_during_pending<S, P: PendingKeySessionPort<S>>(
             port.set_pending_meta(PendingKeyMeta {
                 vk,
                 mods: mods_to_bits(mods),
-                composing_before: composing_or_sel_after,
+                composing_before: k1_claimed_composing,
                 t_start_us: t0_us,
             });
             match outcome_n {
@@ -2249,6 +2257,11 @@ impl TextService_Impl {
                 self.poll_sync();
                 return Ok(true);
             }
+            if o.pass {
+                self.cand_closed();
+                self.poll_ended();
+                return Ok(o.eaten);
+            }
             if o.ran || o.eaten {
                 if o.eaten {
                     cand::prewarm();
@@ -2264,7 +2277,7 @@ impl TextService_Impl {
                 let comp_open = self.comp.borrow().is_some();
                 self.poller.borrow_mut().key_answered(o.pending && comp_open, o.pred_pending && comp_open, client::now_ms(), o.t_out, timing::record);
                 self.poll_sync();
-            } else if o.eaten || o.pass {
+            } else if o.eaten {
                 self.poll_ended();
             }
             return Ok(o.eaten);
@@ -2462,11 +2475,18 @@ impl TextService_Impl {
             timing::diag_value(timing::EV_KEY_SESSION_REFUSED, e.code().0 as u32 as u64);
         }
         let o = outcome.take();
-        if o.entered_pending && granted.is_ok() {
-            cand::prewarm();
-            self.poller.borrow_mut().enter_pending_key(client::now_ms());
-            self.poll_sync();
-            return Ok(true);
+        if o.entered_pending {
+            if granted.is_ok() {
+                cand::prewarm();
+                self.poller.borrow_mut().enter_pending_key(client::now_ms());
+                self.poll_sync();
+                return Ok(true);
+            }
+            self.clear_pending_key_meta();
+            client::transfer_pending_to_late();
+            self.cand_closed();
+            self.poll_ended();
+            return Ok(false);
         }
         // The candidate window / prediction bar follows the answer, outside the edit session.
         if o.ran || o.eaten {
@@ -2527,6 +2547,8 @@ impl TextService_Impl {
                             self.poller.borrow_mut().key();
                             self.invalidate_presentation();
                             let Some(ctx) = self.comp.borrow().as_ref().map(|c| c.ctx.clone()) else {
+                                self.clear_pending_key_meta();
+                                client::transfer_pending_to_late();
                                 self.cand_closed();
                                 self.poll_ended();
                                 timing::record(timing::EV_PENDING_KEY, timing::pending_key_ev::PICK_DISCARD, 1);
@@ -2743,9 +2765,16 @@ impl TextService_Impl {
                     Ok(())
                 });
                 let o = outcome.take();
-                if o.entered_pending && granted.is_ok() {
-                    self.poller.borrow_mut().enter_pending_key(client::now_ms());
-                    self.poll_sync();
+                if o.entered_pending {
+                    if granted.is_ok() {
+                        self.poller.borrow_mut().enter_pending_key(client::now_ms());
+                        self.poll_sync();
+                        return;
+                    }
+                    self.clear_pending_key_meta();
+                    client::transfer_pending_to_late();
+                    self.cand_closed();
+                    self.poll_ended();
                     return;
                 }
                 if o.ran || o.eaten {
@@ -3383,6 +3412,7 @@ mod tests {
         now_us: u64,
         timings: Vec<(u32, u64, u64)>,
         kind_reset_calls: u32,
+        unhandled_passthroughs: Vec<u32>,
         empty_escape_applied: bool,
     }
 
@@ -3410,6 +3440,7 @@ mod tests {
                 now_us: 1_800_000,
                 timings: Vec::new(),
                 kind_reset_calls: 0,
+                unhandled_passthroughs: Vec::new(),
                 empty_escape_applied: false,
             }
         }
@@ -3465,7 +3496,9 @@ mod tests {
             self.inserted_ascii.push(ch);
             true
         }
-        fn note_unhandled_passthrough(&mut self, _vk: u32, _mods: Mods) {}
+        fn note_unhandled_passthrough(&mut self, vk: u32, _mods: Mods) {
+            self.unhandled_passthroughs.push(vk);
+        }
         fn update_last_preedit(&mut self, _out: &Out) {}
         fn capture_ui_action(&mut self, out: &Out, _t_out: u64) -> RowAction<TestShow> {
             let show = (!out.candidates.is_empty()).then(|| TestShow { candidates: out.candidates.clone() });
@@ -3583,6 +3616,35 @@ mod tests {
         assert_eq!(p_zh.sent_keys.len(), 1);
         assert!(!p_zh.sent_keys[0].1, "composing_after == false");
         assert_eq!(p_zh.sent_keys[0].3, "前文".encode_utf16().collect::<Vec<u16>>());
+    }
+
+    #[test]
+    fn pending_key_row3_out_n_ends_comp_k1_s0_unhandled_printable_ascii_uses_rule21() {
+        // Out(N) commits/ends composition (composing_after == false); K+1 is '[' (0xDB), which OnTestKeyDown
+        // already claimed while composing. Core returns handled=false in S0 -> Rule 21 must insert '[' and eat it
+        // so IMM32/CUAS never swallows VK_PROCESSKEY.
+        let mut p = MockTipPort::new(PendingKeyMeta { vk: 0x0D, mods: 0, composing_before: true, t_start_us: 500_000 });
+        p.reap_result = ReapResult::Out(out_with("", "他", -1, 0, vec![]));
+        let mut s0_unhandled = out_with("", "", -1, 0, vec![]);
+        s0_unhandled.handled = false;
+        p.send_reply = Reply::Out(s0_unhandled);
+
+        let res = process_next_key_during_pending(&mut p, 0xDB /* '[' */, Mods::default(), false, 1_000_000);
+        assert!(matches!(res, NextKeyOutcome::Applied { ref applied, emit_ev_key: true } if applied.eaten));
+        assert_eq!(p.inserted_ascii, vec!['['], "Rule 21 inserts S0-unhandled printable ASCII claimed during PendingKey");
+    }
+
+    #[test]
+    fn pending_key_row3_ascii_mode_non_printable_passes_through_and_resets_last_char_kind() {
+        // ascii_mode == true, Out(N) ends composition, and K+1 is VK_RETURN (0x0D) -> must NOT swallow Enter
+        // and must notify unhandled passthrough so last_char_kind resets for CjkSpacing.
+        let mut p = MockTipPort::new(PendingKeyMeta { vk: 0x0D, mods: 0, composing_before: true, t_start_us: 500_000 });
+        p.reap_result = ReapResult::Out(out_with("", "他", -1, 0, vec![]));
+        let res = process_next_key_during_pending(&mut p, 0x0D /* Enter */, Mods::default(), true, 1_000_000);
+        assert!(matches!(res, NextKeyOutcome::Applied { ref applied, emit_ev_key: false } if applied.ran && !applied.eaten));
+        assert!(p.sent_keys.is_empty());
+        assert!(p.inserted_ascii.is_empty());
+        assert_eq!(p.unhandled_passthroughs, vec![0x0D]);
     }
 
     #[test]

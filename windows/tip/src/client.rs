@@ -217,7 +217,10 @@ pub enum ReapResult {
     NoPending,
     StillPending,
     Out(Out),
-    Failed { timed_out_5s: bool },
+    Failed {
+        #[cfg_attr(not(test), allow(dead_code))]
+        timed_out_5s: bool,
+    },
 }
 
 #[derive(Clone, PartialEq)]
@@ -233,7 +236,7 @@ pub enum Reply {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PeekFrameStatus {
     Waiting,
-    Ready(usize),
+    Ready(#[cfg_attr(not(test), allow(dead_code))] usize),
     Broken,
 }
 
@@ -739,7 +742,7 @@ pub(crate) fn menu_action_conn(core: &mut ConnState, port: &mut impl ClientPort,
 /// Caller MUST hold zero `TextService` / `LangBarButton` `RefCell` borrows (WIN-W12 §1.3, S2, S8).
 #[cfg(windows)]
 pub fn menu_action(action: proto::MenuAction) -> Option<ClientConfig> {
-    if blocked() || !may_menu_action() {
+    if blocked() || !may_menu_action() || has_pending_key() {
         return None;
     }
     if !ready() {
