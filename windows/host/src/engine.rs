@@ -2191,8 +2191,8 @@ pub fn release(me: Owner) {
 pub fn drop_connection(conn: u64) {
     let old = {
         let mut g = lock_wait();
-        g.snap = None;
         if g.owner.is_some_and(|o| o.conn == conn) {
+            g.snap = None;
             if let Some(e) = g.eng.as_ref().map(EngineBox::as_ptr) {
                 // SAFETY: live engine, lock held.
                 unsafe {

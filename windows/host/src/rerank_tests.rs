@@ -381,7 +381,7 @@ fn a_poll_never_waits_for_the_engine_and_a_non_owner_never_touches_it() {
 #[test]
 fn the_snapshot_is_gone_after_a_release_a_reset_a_closed_connection_or_a_new_owner() {
     let s = session();
-    for way in 0..5 {
+    for way in 0..4 {
         let (a, b) = (owner(7), owner(7));
         type_sentence(a);
         finished(a);
@@ -393,12 +393,11 @@ fn the_snapshot_is_gone_after_a_release_a_reset_a_closed_connection_or_a_new_own
             2 => {
                 type_keys(b, "s");
             }
-            // Someone else's Release or closed connection: the snapshot is cleared whoever sent it; A still owns the engine.
-            3 => engine::release(b),
-            _ => engine::drop_connection(b.conn),
+            // Someone else's Release: the snapshot is cleared whoever sent it; A still owns the engine.
+            _ => engine::release(b),
         }
         check(engine::poll(a, 0) == not_yours(), "A, asking with its old ctx, gets `idle` and no snapshot");
-        if way >= 3 {
+        if way == 3 {
             // The engine still holds A's reranked composition, and the next key's answer carries it.
             check(key(a, kind(ENTER)).commit == texts().1, "A's composition itself is untouched by B's Release");
         }
@@ -406,6 +405,27 @@ fn the_snapshot_is_gone_after_a_release_a_reset_a_closed_connection_or_a_new_own
         engine::release(b);
     }
     s.end(&[]);
+}
+
+#[test]
+fn non_owner_drop_connection_preserves_pending_snapshot_and_owner_drop_clears_it() {
+    let s = session();
+    let (a, b) = (owner(7), owner(7));
+    type_sentence(a);
+    finished(a);
+    let (id, out) = snapshot(a, 0);
+    // A non-owner idle connection disconnecting must NOT clear the active owner's pending `g.snap`.
+    engine::drop_connection(b.conn);
+    check(probe::owner() == Some(a), "A still owns the engine after B's drop_connection");
+    let (id_after, out_after) = snapshot(a, 0);
+    check(id_after == id && out_after == out, "A still receives PollResult::Snapshot after non-owner B's drop_connection");
+    // The active owner disconnecting MUST clear `g.snap` and reset the owner and engine.
+    engine::drop_connection(a.conn);
+    check(engine::poll(a, 0) == not_yours(), "owner drop_connection clears g.snap");
+    check(probe::owner().is_none(), "owner drop_connection clears the owner");
+    let after = key(a, kind(ENTER));
+    check(after.commit.is_empty() && after.preedit.is_empty(), "owner drop_connection reset the engine");
+    s.end(&[a, b]);
 }
 
 #[test]

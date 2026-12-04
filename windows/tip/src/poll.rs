@@ -18,7 +18,7 @@ pub const TICK_MS: u32 = 30;
 pub const WINDOW_MS: u64 = 600;
 /// How long an already-shown passive prediction row stays inert (`waiting = true`) when an output has 0 candidates and `pred_pending = true`.
 pub const INERTIA_MS: u64 = 100;
-/// The deadline of one poll, write and read together (the key's is 200 ms): it runs on the UI thread outside any key.
+/// The deadline of one poll, write and read together (the key's is 500 ms): it runs on the UI thread outside any key.
 pub const POLL_MS: u64 = 40;
 
 /// Host process executable basenames covered by `BrowserFirstSyllable` (WIN-W2 §1.3, case-insensitive).

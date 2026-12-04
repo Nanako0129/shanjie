@@ -323,7 +323,8 @@ impl poll::Port for PollSession<'_> {
         if !changed {
             return WriteOutcome::Unchanged;
         }
-        if doc::apply_snapshot(self.ec, &c, self.svc.atoms(), out).is_err() {
+        if let Err(e) = doc::apply_snapshot(self.ec, &c, self.svc.atoms(), out) {
+            timing::record(timing::EV_DOC_APPLY_FAILED, timing::doc_apply_site::POLL_REPLACE, e.code().0 as u32 as u64);
             return WriteOutcome::Failed;
         }
         *self.svc.last_preedit.borrow_mut() = (out.preedit.clone(), out.cursor_utf16, hl);
@@ -618,16 +619,22 @@ impl SetAsciiSessionPort for RealSetAsciiPort<'_> {
     }
     fn apply_out(&mut self, out: &Out) -> bool {
         let mut kind = self.svc.last_char_kind.get();
-        let ok = doc::apply(self.ec, self.ctx, &self.svc.comp, self.sink, self.atoms, out, self.spacing_on, &mut kind).is_ok();
-        self.svc.last_char_kind.set(if ok { kind } else { LastCharKind::Unknown });
-        if ok {
-            if out.preedit.is_empty() && out.candidate_selected < 0 {
-                *self.svc.last_preedit.borrow_mut() = (Vec::new(), 0, None);
-            } else {
-                *self.svc.last_preedit.borrow_mut() = (out.preedit.clone(), out.cursor_utf16, doc::highlight_span(out));
+        match doc::apply(self.ec, self.ctx, &self.svc.comp, self.sink, self.atoms, out, self.spacing_on, &mut kind) {
+            Ok(()) => {
+                self.svc.last_char_kind.set(kind);
+                if out.preedit.is_empty() && out.candidate_selected < 0 {
+                    *self.svc.last_preedit.borrow_mut() = (Vec::new(), 0, None);
+                } else {
+                    *self.svc.last_preedit.borrow_mut() = (out.preedit.clone(), out.cursor_utf16, doc::highlight_span(out));
+                }
+                true
+            }
+            Err(e) => {
+                timing::record(timing::EV_DOC_APPLY_FAILED, timing::doc_apply_site::SET_ASCII, e.code().0 as u32 as u64);
+                self.svc.last_char_kind.set(LastCharKind::Unknown);
+                false
             }
         }
-        ok
     }
     fn capture_cand(&mut self, out: &Out, t_out: u64) -> Option<cand::Show> {
         let comp = self.svc.comp.borrow().clone()?;
@@ -1620,8 +1627,9 @@ impl TextService_Impl {
                         ..Default::default()
                     });
                 }
-                Err(_) => {
+                Err(e) => {
                     // The document and the engine disagree now: drop both sides.
+                    timing::record(timing::EV_DOC_APPLY_FAILED, timing::doc_apply_site::KEY_DOWN, e.code().0 as u32 as u64);
                     svc.last_char_kind.set(LastCharKind::Unknown);
                     let open = svc.comp.borrow_mut().take();
                     *svc.last_preedit.borrow_mut() = (Vec::new(), 0, None);
@@ -1800,7 +1808,8 @@ impl TextService_Impl {
                                 ..Default::default()
                             });
                         }
-                        Err(_) => {
+                        Err(e) => {
+                            timing::record(timing::EV_DOC_APPLY_FAILED, timing::doc_apply_site::CAND_ACTION, e.code().0 as u32 as u64);
                             svc.last_char_kind.set(LastCharKind::Unknown);
                             let open = svc.comp.borrow_mut().take();
                             *svc.last_preedit.borrow_mut() = (Vec::new(), 0, None);
