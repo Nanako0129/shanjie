@@ -25,14 +25,16 @@ use crate::leftctx;
 #[cfg(windows)]
 use crate::pipeio::{self, Pipe, ERR_BAD_DATA, ERR_TIMEOUT};
 #[cfg(windows)]
-use crate::poll::{Asked, Late, Seq, POLL_MS};
+use crate::poll::Asked;
+use crate::poll::{Late, Seq, PENDING_KEY_WINDOW_MS, POLL_MS};
+use crate::timing::{self, pending_key_ev};
 #[cfg(windows)]
-use crate::timing::{self, pass};
+use crate::timing::pass;
 #[cfg(windows)]
 use crate::token::{self, Facts};
+use shanjie_win_proto::{self as proto, ClientConfig, ClientMsg, Key, Out, ServerMsg};
 #[cfg(windows)]
-use shanjie_win_proto::{self as proto, ClientMsg, Key, PollResult, ServerMsg};
-use shanjie_win_proto::{ClientConfig, Out};
+use shanjie_win_proto::PollResult;
 #[cfg(windows)]
 use std::cell::RefCell;
 #[cfg(windows)]
@@ -43,8 +45,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 #[cfg(windows)]
 use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 #[cfg(windows)]
-use std::time::{Duration, Instant};
+use std::time::Instant;
 #[cfg(windows)]
 use windows::core::{PCSTR, PCWSTR, PWSTR};
 #[cfg(windows)]
@@ -150,8 +153,23 @@ fn emit_build_mismatch_diag() {
 }
 
 /// §5.4's 500 ms deadline. The in-DLL engine measured a per-key p95 of 5.5 ms and a maximum of 12.5 ms (§3.13); 500 ms is far above both.
+pub const REPLY_MS: u64 = 500;
+/// 5,000 ms maximum recovery window for an in-flight composing key whose first 500 ms wait timed out with 0 bytes read.
+pub const PENDING_KEY_TIMEOUT_MS: u64 = PENDING_KEY_WINDOW_MS;
+pub const ERR_TIMEOUT_CODE: u32 = 1460;
+pub const ERR_BAD_DATA_CODE: u32 = 13;
+#[allow(dead_code)]
+pub const ERR_BROKEN_PIPE_CODE: u32 = 109;
+
 #[cfg(windows)]
-const REPLY: Duration = Duration::from_millis(500);
+const _: () = {
+    assert!(ERR_TIMEOUT_CODE == ERR_TIMEOUT);
+    assert!(ERR_BAD_DATA_CODE == ERR_BAD_DATA);
+    assert!(ERR_BROKEN_PIPE_CODE == windows::Win32::Foundation::ERROR_BROKEN_PIPE.0);
+};
+
+#[cfg(windows)]
+pub(crate) const REPLY: Duration = Duration::from_millis(REPLY_MS);
 #[cfg(windows)]
 const IDLE: Duration = Duration::from_secs(60);
 /// How often the idle check runs (the connection closes between 60 and 75 s idle).
@@ -178,12 +196,65 @@ const HOST_EXE: &str = "shanjie-host.exe";
 #[cfg(windows)]
 const HOST_FLAG: &str = "--resident";
 
-#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PendingKey {
+    pub seq: u64,
+    pub deadline_ms: u64,
+    pub started_us: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PeekPending {
+    None,
+    Waiting,
+    Ready,
+    Expired,
+    Broken,
+}
+
+#[derive(Clone, PartialEq)]
+pub enum ReapResult {
+    NoPending,
+    StillPending,
+    Out(Out),
+    Failed {
+        #[cfg_attr(not(test), allow(dead_code))]
+        timed_out_5s: bool,
+    },
+}
+
+#[derive(Clone, PartialEq)]
 pub enum Reply {
     /// The host's answer (checked: seq, caret, the candidate window's fields, no control characters; `proto::out_ok`).
     Out(Out),
+    /// Composing key timed out with 0 bytes read; connection stays open in `PendingKey` recovery mode.
+    Pending,
     /// No answer to use: pass the key through (or, with a composition open, end it; §5.6). The connection is closed.
     Pass,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PeekFrameStatus {
+    Waiting,
+    Ready(#[cfg_attr(not(test), allow(dead_code))] usize),
+    Broken,
+}
+
+/// Classifies a non-blocking 4-byte `PeekNamedPipe` read against `proto::frame_len` so half-frames never block the UI thread.
+pub fn classify_peek_bytes(bytes_read: usize, total_avail: usize, hdr4: [u8; 4]) -> PeekFrameStatus {
+    if bytes_read < 4 {
+        return PeekFrameStatus::Waiting;
+    }
+    match proto::frame_len(hdr4) {
+        None => PeekFrameStatus::Broken,
+        Some(want) => {
+            if total_avail < want {
+                PeekFrameStatus::Waiting
+            } else {
+                PeekFrameStatus::Ready(want)
+            }
+        }
+    }
 }
 
 // ---- this process ----
@@ -335,21 +406,57 @@ fn refused(m: &ServerMsg) {
 
 // ---- the connection of this thread ----
 
+/// Portable per-connection protocol state shared between the Win32 `Link` and cross-platform state-machine tests.
+pub(crate) struct ConnState {
+    pub(crate) seq: u64,
+    /// The last answer had a composition (non-empty preedit), or `PendingKey` recovery is active: no idle close then.
+    pub(crate) composing: bool,
+    /// The host's latest `ClientConfig` snapshot (from `Welcome` or `T_CONFIG`; WIN-W1 §1.2, W1-05).
+    pub(crate) config: ClientConfig,
+    /// The polls, config refreshes, and focus-abandoned `PendingKey` answers of this connection whose answers are still to come; gone with the connection.
+    pub(crate) late: Late,
+    /// True when `Welcome.build_hash != proto::BUILD_HASH` (old DLL talking to upgraded host, or vice versa).
+    pub(crate) version_mismatch: bool,
+    /// In-flight composing key awaiting late `Out(seq)` after a 0-byte `ERR_TIMEOUT`.
+    pub(crate) pending_key: Option<PendingKey>,
+}
+
+impl ConnState {
+    pub(crate) fn new() -> Self {
+        Self {
+            seq: 0,
+            composing: false,
+            config: ClientConfig::default(),
+            late: Late::default(),
+            version_mismatch: false,
+            pending_key: None,
+        }
+    }
+}
+
+pub(crate) trait ClientPort {
+    fn now_ms(&self) -> u64;
+    fn now_us(&self) -> u64;
+    fn write_frame(&mut self, frame: &[u8], deadline_ms: u64) -> Result<(), u32>;
+    fn read_frame_counted(&mut self, deadline_ms: u64) -> Result<Vec<u8>, (u32, usize)>;
+    fn peek_pipe(&mut self) -> Result<PeekFrameStatus, u32>;
+    fn sleep_ms(&mut self, ms: u64);
+    fn mark_active(&mut self);
+    fn record_timing(&mut self, event: u32, a: u64, b: u64);
+    fn diag_value(&mut self, event: u32, value: u64);
+    fn on_timeouts_reset(&mut self);
+    fn on_failed(&mut self, code: u32);
+    fn on_refused(&mut self, m: &ServerMsg);
+    fn on_config_updated(&mut self, cfg: ClientConfig);
+}
+
 #[cfg(windows)]
 struct Link {
     pipe: Pipe,
-    seq: u64,
+    core: ConnState,
     last: Instant,
-    /// The last answer had a composition (non-empty preedit): no idle close then.
-    composing: bool,
     /// The thread timer of the idle check (0: none).
     timer: usize,
-    /// The host's latest `ClientConfig` snapshot (from `Welcome` or `T_CONFIG`; WIN-W1 §1.2, W1-05).
-    config: ClientConfig,
-    /// The polls and config refreshes of this connection whose answers are still to come after a timeout; gone with the connection.
-    late: Late,
-    /// True when `Welcome.build_hash != proto::BUILD_HASH` (old DLL talking to upgraded host, or vice versa).
-    version_mismatch: bool,
 }
 
 #[cfg(windows)]
@@ -361,6 +468,78 @@ impl Drop for Link {
                 let _ = KillTimer(None, self.timer);
             }
         }
+    }
+}
+
+#[cfg(windows)]
+struct WinPort<'a> {
+    pipe: &'a Pipe,
+    last: &'a mut Instant,
+}
+
+#[cfg(windows)]
+impl WinPort<'_> {
+    fn deadline_from_ms(&self, deadline_ms: u64) -> Instant {
+        let rem = deadline_ms.saturating_sub(now_ms());
+        Instant::now() + Duration::from_millis(rem)
+    }
+}
+
+#[cfg(windows)]
+impl ClientPort for WinPort<'_> {
+    fn now_ms(&self) -> u64 {
+        now_ms()
+    }
+    fn now_us(&self) -> u64 {
+        timing::now_us()
+    }
+    fn write_frame(&mut self, frame: &[u8], deadline_ms: u64) -> Result<(), u32> {
+        self.pipe.write_all(frame, Some(self.deadline_from_ms(deadline_ms)))
+    }
+    fn read_frame_counted(&mut self, deadline_ms: u64) -> Result<Vec<u8>, (u32, usize)> {
+        self.pipe.read_frame_counted(Some(self.deadline_from_ms(deadline_ms)))
+    }
+    fn peek_pipe(&mut self) -> Result<PeekFrameStatus, u32> {
+        let mut hdr4 = [0u8; 4];
+        let mut bytes_read = 0u32;
+        let mut total_avail = 0u32;
+        // SAFETY: `self.pipe.handle()` is owned by `Link`; pointers and 4-byte buffer are valid for this call.
+        unsafe {
+            PeekNamedPipe(
+                self.pipe.handle(),
+                Some(hdr4.as_mut_ptr().cast()),
+                4,
+                Some(&mut bytes_read),
+                Some(&mut total_avail),
+                None,
+            )
+        }
+        .map_err(|e| pipeio::win32(&e))?;
+        Ok(classify_peek_bytes(bytes_read as usize, total_avail as usize, hdr4))
+    }
+    fn sleep_ms(&mut self, ms: u64) {
+        std::thread::sleep(Duration::from_millis(ms));
+    }
+    fn mark_active(&mut self) {
+        *self.last = Instant::now();
+    }
+    fn record_timing(&mut self, event: u32, a: u64, b: u64) {
+        timing::record(event, a, b);
+    }
+    fn diag_value(&mut self, event: u32, value: u64) {
+        timing::diag_value(event, value);
+    }
+    fn on_timeouts_reset(&mut self) {
+        TIMEOUTS.store(0, Ordering::Release);
+    }
+    fn on_failed(&mut self, code: u32) {
+        failed(code);
+    }
+    fn on_refused(&mut self, m: &ServerMsg) {
+        refused(m);
+    }
+    fn on_config_updated(&mut self, cfg: ClientConfig) {
+        cache_last_config(cfg);
     }
 }
 
@@ -379,30 +558,24 @@ fn cache_last_config(cfg: ClientConfig) {
     });
 }
 
-#[cfg(windows)]
-impl Link {
-    fn send(&mut self, m: &ClientMsg, deadline: Instant) -> Result<u64, u32> {
+impl ConnState {
+    fn send(&mut self, port: &mut impl ClientPort, m: &ClientMsg, deadline_ms: u64) -> Result<u64, u32> {
         self.seq += 1;
-        let mut f = proto::encode_client(self.seq, m).ok_or(ERR_BAD_DATA)?;
-        let res = self.pipe.write_all(&f, Some(deadline));
+        let mut f = proto::encode_client(self.seq, m).ok_or(ERR_BAD_DATA_CODE)?;
+        let res = port.write_frame(&f, deadline_ms);
         f.fill(0);
         std::hint::black_box(&f);
         res?;
         Ok(self.seq)
     }
 
-    /// The answer to the message `seq`.
-    fn answer(&mut self, seq: u64, deadline: Instant) -> Result<ServerMsg, u32> {
-        self.answer_counted(seq, deadline).map_err(|(code, _)| code)
-    }
-
     /// The answer to the message `seq`. The late answer of a poll that timed out is dropped in front of it (`Late`); any other seq, a type this direction does
     /// not have (`T_PUSHED` among them) and an `Out` that fails the client's checks are malformed. A failure also says how many bytes of the message it
     /// stopped in had been read: 0 means the stream still stands at a message boundary.
-    fn answer_counted(&mut self, seq: u64, deadline: Instant) -> Result<ServerMsg, (u32, usize)> {
+    fn answer_counted(&mut self, port: &mut impl ClientPort, seq: u64, deadline_ms: u64) -> Result<ServerMsg, (u32, usize)> {
         loop {
-            let f = self.pipe.read_frame_counted(Some(deadline))?;
-            let bad = (ERR_BAD_DATA, f.len());
+            let f = port.read_frame_counted(deadline_ms)?;
+            let bad = (ERR_BAD_DATA_CODE, f.len());
             let (s, m) = proto::decode_server(&f).ok_or(bad)?;
             match self.late.judge(s, seq) {
                 Seq::Mine => {}
@@ -417,16 +590,102 @@ impl Link {
             return Ok(m);
         }
     }
+
+    fn get_config_on(&mut self, port: &mut impl ClientPort) -> bool {
+        let deadline_ms = port.now_ms().saturating_add(POLL_MS);
+        let seq = match self.send(port, &ClientMsg::GetConfig, deadline_ms) {
+            Ok(seq) => seq,
+            Err(e) => {
+                port.diag_value(timing::EV_IO_FAILED, u64::from(e));
+                return false;
+            }
+        };
+        match self.answer_counted(port, seq, deadline_ms) {
+            Ok(ServerMsg::Config(cfg)) => {
+                let sanitized = if self.version_mismatch { sanitize_mismatched_config(cfg) } else { cfg };
+                self.config = sanitized;
+                port.on_config_updated(sanitized);
+                port.mark_active();
+                true
+            }
+            Ok(m) => {
+                port.on_refused(&m);
+                false
+            }
+            Err((code, read)) => {
+                port.diag_value(timing::EV_IO_FAILED, u64::from(code));
+                code == ERR_TIMEOUT_CODE && self.late.timed_out(seq, read)
+            }
+        }
+    }
+
+    fn finish_out(&mut self, port: &mut impl ClientPort, mut o: Out, t0: u64, pending_ev: Option<u64>) -> (Out, bool) {
+        let now_us = port.now_us();
+        port.record_timing(timing::EV_WAIT, t0, now_us);
+        if let Some(ev) = pending_ev {
+            let elapsed_ms = now_us.saturating_sub(t0) / 1000;
+            port.record_timing(timing::EV_PENDING_KEY, ev, elapsed_ms);
+        }
+        port.on_timeouts_reset();
+        port.mark_active();
+        if self.version_mismatch {
+            sanitize_mismatched_out(&mut o);
+        }
+        self.composing = !o.preedit.is_empty();
+        let keep = if o.config_gen != self.config.config_gen { self.get_config_on(port) } else { true };
+        (o, keep)
+    }
+
+    fn call_msg(&mut self, port: &mut impl ClientPort, m: ClientMsg) -> Result<(Out, bool), Step> {
+        let m = ZeroClientMsg(m);
+        let deadline_ms = port.now_ms().saturating_add(REPLY_MS);
+        let t0 = port.now_us();
+        let mut attempt: u32 = 0;
+        loop {
+            let seq = self.send(port, &m.0, deadline_ms).map_err(Step::Write)?;
+            match self.answer_counted(port, seq, deadline_ms) {
+                Ok(ServerMsg::Out(o)) => return Ok(self.finish_out(port, o, t0, None)),
+                Ok(ServerMsg::Busy) => {
+                    let remaining = Duration::from_millis(deadline_ms.saturating_sub(port.now_ms()));
+                    if let Some(wait) = busy_retry_delay(attempt, remaining) {
+                        port.sleep_ms(wait.as_millis() as u64);
+                        let after_sleep = Duration::from_millis(deadline_ms.saturating_sub(port.now_ms()));
+                        if has_retry_roundtrip_budget(after_sleep) {
+                            attempt = attempt.saturating_add(1);
+                            continue;
+                        }
+                    }
+                    return Err(Step::Answer(ServerMsg::Busy));
+                }
+                Ok(other) => return Err(Step::Answer(other)),
+                Err((code, read)) => return Err(Step::Read { code, read, seq, started_us: t0 }),
+            }
+        }
+    }
 }
 
 /// How a key exchange ended without an `Out`.
-#[cfg(windows)]
-enum Step {
+pub(crate) enum Step {
     /// The host did not get the key (§5.4: reconnect once, send once more).
     Write(u32),
     /// Sent; the answer failed or was malformed: never sent again (the host may have acted on it).
-    Read(u32),
+    Read { code: u32, read: usize, seq: u64, started_us: u64 },
     Answer(ServerMsg),
+}
+
+#[cfg(windows)]
+impl Link {
+    fn send(&mut self, m: &ClientMsg, deadline: Instant) -> Result<u64, u32> {
+        let deadline_ms = now_ms().saturating_add(deadline.saturating_duration_since(Instant::now()).as_millis() as u64);
+        let mut port = WinPort { pipe: &self.pipe, last: &mut self.last };
+        self.core.send(&mut port, m, deadline_ms)
+    }
+
+    fn answer(&mut self, seq: u64, deadline: Instant) -> Result<ServerMsg, u32> {
+        let deadline_ms = now_ms().saturating_add(deadline.saturating_duration_since(Instant::now()).as_millis() as u64);
+        let mut port = WinPort { pipe: &self.pipe, last: &mut self.last };
+        self.core.answer_counted(&mut port, seq, deadline_ms).map_err(|(code, _)| code)
+    }
 }
 
 /// Sends `T_GET_CONFIG` on `link` with a 40 ms deadline (`POLL_MS`). Never trips the key circuit breaker.
@@ -434,32 +693,8 @@ enum Step {
 /// or `false` if the stream was cut / malformed / broken and the connection must close.
 #[cfg(windows)]
 fn get_config_on(link: &mut Link) -> bool {
-    let deadline = Instant::now() + Duration::from_millis(POLL_MS);
-    let note = |code: u32| timing::diag_value(timing::EV_IO_FAILED, u64::from(code));
-    let seq = match link.send(&ClientMsg::GetConfig, deadline) {
-        Ok(seq) => seq,
-        Err(e) => {
-            note(e);
-            return false;
-        }
-    };
-    match link.answer_counted(seq, deadline) {
-        Ok(ServerMsg::Config(cfg)) => {
-            let sanitized = if link.version_mismatch { sanitize_mismatched_config(cfg) } else { cfg };
-            link.config = sanitized;
-            cache_last_config(sanitized);
-            link.last = Instant::now();
-            true
-        }
-        Ok(m) => {
-            refused(&m);
-            false
-        }
-        Err((code, read)) => {
-            note(code);
-            code == ERR_TIMEOUT && link.late.timed_out(seq, read)
-        }
-    }
+    let mut port = WinPort { pipe: &link.pipe, last: &mut link.last };
+    link.core.get_config_on(&mut port)
 }
 
 /// Sends `T_MENU_ACTION` on `link` with a 40 ms deadline (`POLL_MS`), following `get_config_on` semantics:
@@ -467,30 +702,37 @@ fn get_config_on(link: &mut Link) -> bool {
 /// malformed answer closes the connection; `ServerMsg::Config` updates `link.config` and `LAST_CONFIG` (WIN-W12 §1.3).
 #[cfg(windows)]
 fn menu_action_on(link: &mut Link, action: proto::MenuAction) -> (Option<ClientConfig>, bool) {
-    let deadline = Instant::now() + Duration::from_millis(POLL_MS);
-    let note = |code: u32| timing::diag_value(timing::EV_IO_FAILED, u64::from(code));
-    let seq = match link.send(&ClientMsg::MenuAction { action: action as u8 }, deadline) {
+    let mut port = WinPort { pipe: &link.pipe, last: &mut link.last };
+    menu_action_conn(&mut link.core, &mut port, action)
+}
+
+pub(crate) fn menu_action_conn(core: &mut ConnState, port: &mut impl ClientPort, action: proto::MenuAction) -> (Option<ClientConfig>, bool) {
+    if core.pending_key.is_some() {
+        return (None, true);
+    }
+    let deadline_ms = port.now_ms().saturating_add(POLL_MS);
+    let seq = match core.send(port, &ClientMsg::MenuAction { action: action as u8 }, deadline_ms) {
         Ok(seq) => seq,
         Err(e) => {
-            note(e);
+            port.diag_value(timing::EV_IO_FAILED, u64::from(e));
             return (None, false);
         }
     };
-    match link.answer_counted(seq, deadline) {
+    match core.answer_counted(port, seq, deadline_ms) {
         Ok(ServerMsg::Config(cfg)) => {
-            let effective = if link.version_mismatch { sanitize_mismatched_config(cfg) } else { cfg };
-            link.config = effective;
-            cache_last_config(effective);
-            link.last = Instant::now();
+            let effective = if core.version_mismatch { sanitize_mismatched_config(cfg) } else { cfg };
+            core.config = effective;
+            port.on_config_updated(effective);
+            port.mark_active();
             (Some(effective), true)
         }
         Ok(m) => {
-            refused(&m);
+            port.on_refused(&m);
             (None, false)
         }
         Err((code, read)) => {
-            note(code);
-            let keep = code == ERR_TIMEOUT && link.late.timed_out(seq, read);
+            port.diag_value(timing::EV_IO_FAILED, u64::from(code));
+            let keep = code == ERR_TIMEOUT_CODE && core.late.timed_out(seq, read);
             (None, keep)
         }
     }
@@ -500,7 +742,7 @@ fn menu_action_on(link: &mut Link, action: proto::MenuAction) -> (Option<ClientC
 /// Caller MUST hold zero `TextService` / `LangBarButton` `RefCell` borrows (WIN-W12 §1.3, S2, S8).
 #[cfg(windows)]
 pub fn menu_action(action: proto::MenuAction) -> Option<ClientConfig> {
-    if blocked() || !may_menu_action() {
+    if blocked() || !may_menu_action() || has_pending_key() {
         return None;
     }
     if !ready() {
@@ -509,6 +751,9 @@ pub fn menu_action(action: proto::MenuAction) -> Option<ClientConfig> {
     LINK.try_with(|cell| {
         let Ok(mut slot) = cell.try_borrow_mut() else { return None };
         let link = slot.as_mut()?;
+        if link.core.pending_key.is_some() {
+            return None;
+        }
         let (cfg, keep) = menu_action_on(link, action);
         if !keep {
             *slot = None;
@@ -561,10 +806,8 @@ fn has_retry_roundtrip_budget(remaining: std::time::Duration) -> bool {
 }
 
 /// Zeroes a temporary UTF-16 left-context buffer inside `ClientMsg::Key` on every exit path (R2 / F5 defense-in-depth).
-#[cfg(windows)]
 struct ZeroClientMsg(ClientMsg);
 
-#[cfg(windows)]
 impl Drop for ZeroClientMsg {
     fn drop(&mut self) {
         if let ClientMsg::Key { ref mut left_context, .. } = self.0 {
@@ -574,45 +817,211 @@ impl Drop for ZeroClientMsg {
     }
 }
 
-#[cfg(windows)]
-fn call_msg(link: &mut Link, m: ClientMsg) -> Result<(Out, bool), Step> {
-    let m = ZeroClientMsg(m);
-    let deadline = Instant::now() + REPLY;
-    let t0 = timing::now_us();
-    let mut attempt: u32 = 0;
-    loop {
-        let seq = link.send(&m.0, deadline).map_err(Step::Write)?;
-        match link.answer(seq, deadline) {
-            Ok(ServerMsg::Out(mut o)) => {
-                timing::record(timing::EV_WAIT, t0, timing::now_us());
-                TIMEOUTS.store(0, Ordering::Release);
-                link.last = Instant::now();
-                if link.version_mismatch {
-                    sanitize_mismatched_out(&mut o);
-                }
-                link.composing = !o.preedit.is_empty();
-                let keep = if o.config_gen != link.config.config_gen { get_config_on(link) } else { true };
-                return Ok((o, keep));
+pub(crate) fn peek_pending_key_conn(core: &ConnState, port: &mut impl ClientPort) -> PeekPending {
+    let Some(pk) = core.pending_key else {
+        return PeekPending::None;
+    };
+    match port.peek_pipe() {
+        Err(_) | Ok(PeekFrameStatus::Broken) => PeekPending::Broken,
+        Ok(PeekFrameStatus::Ready(_)) => PeekPending::Ready,
+        Ok(PeekFrameStatus::Waiting) => {
+            if port.now_ms() >= pk.deadline_ms {
+                PeekPending::Expired
+            } else {
+                PeekPending::Waiting
             }
-            Ok(ServerMsg::Busy) => {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if let Some(wait) = busy_retry_delay(attempt, remaining) {
-                    std::thread::sleep(wait);
-                    let after_sleep = deadline.saturating_duration_since(Instant::now());
-                    if has_retry_roundtrip_budget(after_sleep) {
-                        attempt = attempt.saturating_add(1);
-                        continue;
+        }
+    }
+}
+
+pub(crate) fn reap_pending_key_conn(core: &mut ConnState, port: &mut impl ClientPort, wait_up_to_ms: Option<u64>) -> (ReapResult, bool) {
+    let Some(pk) = core.pending_key else {
+        return (ReapResult::NoPending, false);
+    };
+    let now_ms = port.now_ms();
+    let elapsed_ms = port.now_us().saturating_sub(pk.started_us) / 1000;
+
+    let Some(max_wait_ms) = wait_up_to_ms else {
+        // Non-blocking timer / click reap: inspect with 4-byte PeekNamedPipe first.
+        match port.peek_pipe() {
+            Err(code) => {
+                core.pending_key = None;
+                port.on_failed(code);
+                port.record_timing(timing::EV_PENDING_KEY, pending_key_ev::BROKEN_OR_BAD, u64::from(code));
+                return (ReapResult::Failed { timed_out_5s: false }, true);
+            }
+            Ok(PeekFrameStatus::Broken) => {
+                core.pending_key = None;
+                port.on_failed(ERR_BAD_DATA_CODE);
+                port.record_timing(timing::EV_PENDING_KEY, pending_key_ev::BROKEN_OR_BAD, u64::from(ERR_BAD_DATA_CODE));
+                return (ReapResult::Failed { timed_out_5s: false }, true);
+            }
+            Ok(PeekFrameStatus::Waiting) => {
+                if now_ms >= pk.deadline_ms {
+                    core.pending_key = None;
+                    port.on_failed(ERR_TIMEOUT_CODE);
+                    port.record_timing(timing::EV_PENDING_KEY, pending_key_ev::TIMEOUT_5S, elapsed_ms);
+                    return (ReapResult::Failed { timed_out_5s: true }, true);
+                }
+                return (ReapResult::StillPending, false);
+            }
+            Ok(PeekFrameStatus::Ready(_)) => {
+                // Full frame ready (could be a prior `Seq::Late` ahead of `Out(N)`).
+                let read_deadline = now_ms.saturating_add(50);
+                return match core.answer_counted(port, pk.seq, read_deadline) {
+                    Ok(ServerMsg::Out(o)) => {
+                        core.pending_key = None;
+                        let (out, keep) = core.finish_out(port, o, pk.started_us, Some(pending_key_ev::REAP_TIMER));
+                        (ReapResult::Out(out), !keep)
                     }
-                }
-                return Err(Step::Answer(ServerMsg::Busy));
+                    Err((ERR_TIMEOUT_CODE, 0)) => {
+                        let now2 = port.now_ms();
+                        let elapsed2 = port.now_us().saturating_sub(pk.started_us) / 1000;
+                        if now2 < pk.deadline_ms {
+                            (ReapResult::StillPending, false)
+                        } else {
+                            core.pending_key = None;
+                            port.on_failed(ERR_TIMEOUT_CODE);
+                            port.record_timing(timing::EV_PENDING_KEY, pending_key_ev::TIMEOUT_5S, elapsed2);
+                            (ReapResult::Failed { timed_out_5s: true }, true)
+                        }
+                    }
+                    Ok(other) => {
+                        core.pending_key = None;
+                        port.on_refused(&other);
+                        port.record_timing(timing::EV_PENDING_KEY, pending_key_ev::BROKEN_OR_BAD, u64::from(ERR_BAD_DATA_CODE));
+                        (ReapResult::Failed { timed_out_5s: false }, true)
+                    }
+                    Err((code, _read)) => {
+                        core.pending_key = None;
+                        port.on_failed(code);
+                        port.record_timing(timing::EV_PENDING_KEY, pending_key_ev::BROKEN_OR_BAD, u64::from(code));
+                        (ReapResult::Failed { timed_out_5s: false }, true)
+                    }
+                };
             }
-            Ok(other) => return Err(Step::Answer(other)),
-            Err(e) => return Err(Step::Read(e)),
+        }
+    };
+
+    // Blocking next-key K+1 reap (bounded by `min(max_wait_ms, remaining_until_5s)`).
+    if now_ms >= pk.deadline_ms {
+        core.pending_key = None;
+        port.on_failed(ERR_TIMEOUT_CODE);
+        port.record_timing(timing::EV_PENDING_KEY, pending_key_ev::TIMEOUT_5S, elapsed_ms);
+        return (ReapResult::Failed { timed_out_5s: true }, true);
+    }
+    let remaining_ms = pk.deadline_ms.saturating_sub(now_ms);
+    let budget_ms = max_wait_ms.min(remaining_ms);
+    match core.answer_counted(port, pk.seq, now_ms.saturating_add(budget_ms)) {
+        Ok(ServerMsg::Out(o)) => {
+            core.pending_key = None;
+            let (out, keep) = core.finish_out(port, o, pk.started_us, Some(pending_key_ev::REAP_NEXT_KEY));
+            (ReapResult::Out(out), !keep)
+        }
+        Err((ERR_TIMEOUT_CODE, 0)) => {
+            let now2 = port.now_ms();
+            let elapsed2 = port.now_us().saturating_sub(pk.started_us) / 1000;
+            if now2 >= pk.deadline_ms {
+                core.pending_key = None;
+                port.on_failed(ERR_TIMEOUT_CODE);
+                port.record_timing(timing::EV_PENDING_KEY, pending_key_ev::TIMEOUT_5S, elapsed2);
+                (ReapResult::Failed { timed_out_5s: true }, true)
+            } else {
+                port.record_timing(timing::EV_PENDING_KEY, pending_key_ev::STILL_PENDING_EAT, elapsed2);
+                (ReapResult::StillPending, false)
+            }
+        }
+        Ok(other) => {
+            core.pending_key = None;
+            port.on_refused(&other);
+            port.record_timing(timing::EV_PENDING_KEY, pending_key_ev::BROKEN_OR_BAD, u64::from(ERR_BAD_DATA_CODE));
+            (ReapResult::Failed { timed_out_5s: false }, true)
+        }
+        Err((code, _read)) => {
+            core.pending_key = None;
+            port.on_failed(code);
+            port.record_timing(timing::EV_PENDING_KEY, pending_key_ev::BROKEN_OR_BAD, u64::from(code));
+            (ReapResult::Failed { timed_out_5s: false }, true)
+        }
+    }
+}
+
+pub(crate) fn escape_pending_key_conn(core: &mut ConnState, port: &mut impl ClientPort) -> bool {
+    if let Some(pk) = core.pending_key.take() {
+        let elapsed_ms = port.now_us().saturating_sub(pk.started_us) / 1000;
+        port.record_timing(timing::EV_PENDING_KEY, pending_key_ev::ESC_ESCAPE, elapsed_ms);
+        true
+    } else {
+        false
+    }
+}
+
+pub(crate) fn transfer_pending_to_late_conn(core: &mut ConnState, port: &mut impl ClientPort) -> bool {
+    if let Some(pk) = core.pending_key.take() {
+        let ok = core.late.timed_out(pk.seq, 0);
+        let elapsed_ms = port.now_us().saturating_sub(pk.started_us) / 1000;
+        port.record_timing(timing::EV_PENDING_KEY, pending_key_ev::FOCUS_LATE, elapsed_ms);
+        !ok
+    } else {
+        false
+    }
+}
+
+pub(crate) enum KeyAttempt {
+    Done(Reply),
+    RetryReconnect,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn key_attempt_conn(
+    core: &mut ConnState,
+    port: &mut impl ClientPort,
+    ctx: u64,
+    k: Key,
+    composing: bool,
+    allow_learning: bool,
+    left_context: &[u16],
+    again: bool,
+) -> (KeyAttempt, bool) {
+    let msg = ClientMsg::Key { ctx, key: k, allow_learning, left_context: left_context.to_vec() };
+    match core.call_msg(port, msg) {
+        Ok((o, keep)) => (KeyAttempt::Done(Reply::Out(o)), !keep),
+        Err(Step::Write(e)) => {
+            port.on_failed(e);
+            let done = composing || again;
+            (if done { KeyAttempt::Done(Reply::Pass) } else { KeyAttempt::RetryReconnect }, true)
+        }
+        Err(Step::Read { code, read, seq, started_us }) => {
+            if composing && code == ERR_TIMEOUT_CODE && read == 0 {
+                core.composing = true;
+                core.pending_key = Some(PendingKey {
+                    seq,
+                    deadline_ms: port.now_ms().saturating_add(PENDING_KEY_TIMEOUT_MS),
+                    started_us,
+                });
+                port.diag_value(timing::EV_IO_FAILED, u64::from(ERR_TIMEOUT_CODE));
+                port.record_timing(timing::EV_PENDING_KEY, pending_key_ev::ENTER, 0);
+                (KeyAttempt::Done(Reply::Pending), false)
+            } else {
+                port.on_failed(code);
+                (KeyAttempt::Done(Reply::Pass), true)
+            }
+        }
+        Err(Step::Answer(m)) => {
+            port.on_refused(&m);
+            (KeyAttempt::Done(Reply::Pass), true)
         }
     }
 }
 
 #[cfg(windows)]
+fn call_msg(link: &mut Link, m: ClientMsg) -> Result<(Out, bool), Step> {
+    let mut port = WinPort { pipe: &link.pipe, last: &mut link.last };
+    link.core.call_msg(&mut port, m)
+}
+
+#[cfg(windows)]
+#[cfg_attr(not(test), allow(dead_code))]
 fn call(link: &mut Link, ctx: u64, k: Key, allow_learning: bool, left_context: &[u16]) -> Result<(Out, bool), Step> {
     call_msg(link, ClientMsg::Key { ctx, key: k, allow_learning, left_context: left_context.to_vec() })
 }
@@ -638,7 +1047,7 @@ pub fn pick(ctx: u64, index: u32) -> Reply {
             Err(step) => {
                 *slot = None;
                 match step {
-                    Step::Write(e) | Step::Read(e) => failed(e),
+                    Step::Write(e) | Step::Read { code: e, .. } => failed(e),
                     Step::Answer(m) => refused(&m),
                 }
                 Reply::Pass
@@ -669,7 +1078,7 @@ pub fn page(ctx: u64, delta: i8) -> Reply {
             Err(step) => {
                 *slot = None;
                 match step {
-                    Step::Write(e) | Step::Read(e) => failed(e),
+                    Step::Write(e) | Step::Read { code: e, .. } => failed(e),
                     Step::Answer(m) => refused(&m),
                 }
                 Reply::Pass
@@ -698,37 +1107,95 @@ pub fn key(ctx: u64, k: Key, composing: bool, allow_learning: bool, left_context
                 *slot = connect(me);
             }
             let Some(link) = slot.as_mut() else { return Reply::Pass };
-            match call(link, ctx, k, effective_allow, &left_context.0) {
-                Ok((o, keep)) => {
-                    if !keep {
-                        *slot = None;
-                    }
-                    return Reply::Out(o);
-                }
-                Err(step) => {
-                    *slot = None;
-                    match step {
-                        Step::Write(e) => {
-                            failed(e);
-                            if composing || again {
-                                return Reply::Pass;
-                            }
-                        }
-                        Step::Read(e) => {
-                            failed(e);
-                            return Reply::Pass;
-                        }
-                        Step::Answer(m) => {
-                            refused(&m);
-                            return Reply::Pass;
-                        }
-                    }
-                }
+            let (attempt, close) = {
+                let mut port = WinPort { pipe: &link.pipe, last: &mut link.last };
+                key_attempt_conn(&mut link.core, &mut port, ctx, k, composing, effective_allow, &left_context.0, again)
+            };
+            if close {
+                *slot = None;
+            }
+            match attempt {
+                KeyAttempt::Done(reply) => return reply,
+                KeyAttempt::RetryReconnect => continue,
             }
         }
         Reply::Pass
     })
     .unwrap_or(Reply::Pass)
+}
+
+/// Non-blocking check of an in-flight `PendingKey` via 4-byte `PeekNamedPipe`.
+#[cfg(windows)]
+pub fn peek_pending_key() -> PeekPending {
+    LINK.try_with(|cell| {
+        let Ok(slot) = cell.try_borrow() else { return PeekPending::None };
+        let Some(link) = slot.as_ref() else { return PeekPending::None };
+        let mut last_scratch = link.last;
+        let mut port = WinPort { pipe: &link.pipe, last: &mut last_scratch };
+        peek_pending_key_conn(&link.core, &mut port)
+    })
+    .unwrap_or(PeekPending::None)
+}
+
+/// Reaps an in-flight `PendingKey`: `wait_up_to = None` for non-blocking timer/click reap,
+/// `Some(REPLY)` for synchronous next-key `K+1` reap.
+#[cfg(windows)]
+pub fn reap_pending_key(wait_up_to: Option<Duration>) -> ReapResult {
+    let wait_ms = wait_up_to.map(|d| d.as_millis() as u64);
+    LINK.try_with(|cell| {
+        let Ok(mut slot) = cell.try_borrow_mut() else { return ReapResult::NoPending };
+        let Some(link) = slot.as_mut() else { return ReapResult::NoPending };
+        let (res, close) = {
+            let mut port = WinPort { pipe: &link.pipe, last: &mut link.last };
+            reap_pending_key_conn(&mut link.core, &mut port, wait_ms)
+        };
+        if close {
+            *slot = None;
+        }
+        res
+    })
+    .unwrap_or(ReapResult::NoPending)
+}
+
+/// Zero-I/O local `Esc` escape while `PendingKey` is active: drops the pipe immediately without incrementing `TIMEOUTS`.
+#[cfg(windows)]
+pub fn escape_pending_key() {
+    let _ = LINK.try_with(|cell| {
+        let Ok(mut slot) = cell.try_borrow_mut() else { return };
+        let Some(link) = slot.as_mut() else { return };
+        let close = {
+            let mut port = WinPort { pipe: &link.pipe, last: &mut link.last };
+            escape_pending_key_conn(&mut link.core, &mut port)
+        };
+        if close {
+            *slot = None;
+        }
+    });
+}
+
+/// True iff this thread's live connection currently holds an active `PendingKey`.
+#[cfg(windows)]
+pub fn has_pending_key() -> bool {
+    LINK.try_with(|cell| {
+        cell.try_borrow().ok().is_some_and(|slot| slot.as_ref().is_some_and(|l| l.core.pending_key.is_some()))
+    })
+    .unwrap_or(false)
+}
+
+/// Transfers any active `PendingKey` sequence into `link.late` on focus change or release so `GetConfig` skips late `Out(N)`.
+#[cfg(windows)]
+pub fn transfer_pending_to_late() {
+    let _ = LINK.try_with(|cell| {
+        let Ok(mut slot) = cell.try_borrow_mut() else { return };
+        let Some(link) = slot.as_mut() else { return };
+        let close = {
+            let mut port = WinPort { pipe: &link.pipe, last: &mut link.last };
+            transfer_pending_to_late_conn(&mut link.core, &mut port)
+        };
+        if close {
+            *slot = None;
+        }
+    });
 }
 
 /// Switches engine ASCII mode (`T_SET_ASCII`) for an open composition in `ctx` (WIN-W3 §1.2).
@@ -752,7 +1219,7 @@ pub fn set_ascii(ctx: u64, on: bool) -> Reply {
             Err(step) => {
                 *slot = None;
                 match step {
-                    Step::Write(e) | Step::Read(e) => failed(e),
+                    Step::Write(e) | Step::Read { code: e, .. } => failed(e),
                     Step::Answer(m) => refused(&m),
                 }
                 Reply::Pass
@@ -804,35 +1271,35 @@ pub fn poll(ctx: u64, acked: u64) -> Asked {
 
 #[cfg(windows)]
 fn poll_on(link: &mut Link, ctx: u64, acked: u64) -> Asked {
-    let deadline = Instant::now() + Duration::from_millis(POLL_MS);
+    let mut port = WinPort { pipe: &link.pipe, last: &mut link.last };
+    let deadline_ms = port.now_ms().saturating_add(POLL_MS);
     // A poll's failures are noted (event 62) but never counted by the circuit breaker: that is for keys.
-    let note = |code: u32| timing::diag_value(timing::EV_IO_FAILED, u64::from(code));
-    let seq = match link.send(&ClientMsg::Poll { ctx, snap: acked }, deadline) {
+    let seq = match link.core.send(&mut port, &ClientMsg::Poll { ctx, snap: acked }, deadline_ms) {
         Ok(seq) => seq,
         Err(e) => {
-            note(e);
+            port.diag_value(timing::EV_IO_FAILED, u64::from(e));
             return Asked::Failed;
         }
     };
-    match link.answer_counted(seq, deadline) {
+    match link.core.answer_counted(&mut port, seq, deadline_ms) {
         Ok(ServerMsg::Polled(p)) => {
-            if p.config_gen != link.config.config_gen && !get_config_on(link) {
+            if p.config_gen != link.core.config.config_gen && !link.core.get_config_on(&mut port) {
                 return Asked::Failed;
             }
-            let pred_pending = !link.version_mismatch && p.pred_pending;
+            let pred_pending = !link.core.version_mismatch && p.pred_pending;
             match p.what {
                 PollResult::Snapshot { snap, mut out } => {
                     if !proto::snapshot_ok(&out) {
                         return Asked::Failed;
                     }
-                    if link.version_mismatch {
+                    if link.core.version_mismatch {
                         sanitize_mismatched_out(&mut out);
                     }
                     Asked::Snapshot { snap, out, pending: p.pending, pred_pending }
                 }
                 PollResult::Idle => Asked::Idle { pending: p.pending, pred_pending },
                 PollResult::Running => {
-                    if link.version_mismatch && !p.pending {
+                    if link.core.version_mismatch && !p.pending {
                         Asked::Idle { pending: false, pred_pending: false }
                     } else {
                         Asked::Running
@@ -845,8 +1312,8 @@ fn poll_on(link: &mut Link, ctx: u64, acked: u64) -> Asked {
             Asked::Failed
         }
         Err((code, read)) => {
-            note(code);
-            if code == ERR_TIMEOUT && link.late.timed_out(seq, read) {
+            port.diag_value(timing::EV_IO_FAILED, u64::from(code));
+            if code == ERR_TIMEOUT && link.core.late.timed_out(seq, read) {
                 Asked::TimedOut
             } else {
                 Asked::Failed
@@ -885,13 +1352,13 @@ pub fn ready() -> bool {
 #[cfg(windows)]
 #[allow(dead_code)]
 pub fn scheme() -> Option<u8> {
-    LINK.try_with(|cell| cell.try_borrow().ok().and_then(|slot| slot.as_ref().map(|l| l.config.key_scheme))).ok().flatten()
+    LINK.try_with(|cell| cell.try_borrow().ok().and_then(|slot| slot.as_ref().map(|l| l.core.config.key_scheme))).ok().flatten()
 }
 
 /// The latest `ClientConfig` cached on this thread's live connection (for W2–W8 consumers).
 #[cfg(windows)]
 pub fn config() -> Option<ClientConfig> {
-    LINK.try_with(|cell| cell.try_borrow().ok().and_then(|slot| slot.as_ref().map(|l| l.config))).ok().flatten()
+    LINK.try_with(|cell| cell.try_borrow().ok().and_then(|slot| slot.as_ref().map(|l| l.core.config))).ok().flatten()
 }
 
 /// The live connection's `ClientConfig` if connected, else the most recent sanitized `ClientConfig` observed on this thread
@@ -909,7 +1376,7 @@ fn tell(m: ClientMsg) {
         let ok = match slot.as_mut() {
             Some(link) => {
                 let sent = link.send(&m, Instant::now() + REPLY).is_ok();
-                link.composing = false;
+                link.core.composing = false;
                 link.last = Instant::now();
                 sent
             }
@@ -922,9 +1389,10 @@ fn tell(m: ClientMsg) {
 }
 
 /// This instance's composition in `ctx` ended (focus moved, `Deactivate`, the app ended it, a failed edit): the host drops it if this
-/// connection and `ctx` still own its engine.
+/// connection and `ctx` still own its engine. Any active `PendingKey` seq is transferred to `Late` first so subsequent `GetConfig` skips it.
 #[cfg(windows)]
 pub fn release(ctx: u64) {
+    transfer_pending_to_late();
     tell(ClientMsg::Release { ctx });
 }
 
@@ -957,7 +1425,7 @@ unsafe extern "system" fn idle_tick(_hwnd: HWND, _msg: u32, id: usize, _time: u3
                 let Ok(mut slot) = cell.try_borrow_mut() else { return };
                 match slot.as_ref() {
                     Some(l) if l.timer == id => {
-                        if !l.composing && l.last.elapsed() >= IDLE {
+                        if !l.core.composing && l.last.elapsed() >= IDLE {
                             *slot = None;
                         }
                     }
@@ -992,8 +1460,8 @@ fn handshake(link: &mut Link, pid: u32, tid: u32) -> bool {
     match link.send(&hello, deadline).and_then(|seq| link.answer(seq, deadline)) {
         Ok(ServerMsg::Welcome { build_hash, config }) => {
             let (cfg, mismatch) = apply_welcome(build_hash, config);
-            link.version_mismatch = mismatch;
-            link.config = cfg;
+            link.core.version_mismatch = mismatch;
+            link.core.config = cfg;
             cache_last_config(cfg);
             if mismatch {
                 emit_build_mismatch_diag();
@@ -1037,13 +1505,12 @@ fn connect(me: &Me) -> Option<Link> {
         passed(pass::SERVER_CHECK);
         return None;
     }
-    let mut link = Link { pipe, seq: 0, last: Instant::now(), composing: false, timer: 0, config: ClientConfig::default(), late: Late::default(), version_mismatch: false };
+    let mut link = Link { pipe, core: ConnState::new(), last: Instant::now(), timer: 0 };
     // SAFETY: plain queries.
     let (pid, tid) = unsafe { (GetCurrentProcessId(), GetCurrentThreadId()) };
     if !handshake(&mut link, pid, tid) {
         return None;
     }
-    TIMEOUTS.store(0, Ordering::Release);
     ATTEMPTED.store(true, Ordering::Release);
     // SAFETY: a thread timer; its procedure is guarded and this DLL never unloads once `attempted`.
     link.timer = unsafe { SetTimer(None, 0, IDLE_TICK_MS, Some(idle_tick)) };
@@ -1369,8 +1836,20 @@ mod tests {
         }
     }
 
+    static TIMEOUTS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct ResetBreakerGuard;
+    impl Drop for ResetBreakerGuard {
+        fn drop(&mut self) {
+            super::TIMEOUTS.store(0, std::sync::atomic::Ordering::Release);
+            super::BREAKER_UNTIL.store(0, std::sync::atomic::Ordering::Release);
+        }
+    }
+
     fn link(pipe: Pipe) -> super::Link {
-        super::Link { pipe, seq: 0, last: Instant::now(), composing: true, timer: 0, config: super::ClientConfig::default(), late: super::Late::default(), version_mismatch: false }
+        let mut core = super::ConnState::new();
+        core.composing = true;
+        super::Link { pipe, core, last: Instant::now(), timer: 0 }
     }
 
     /// docs/spec/windows-tip.md §5.6: a poll whose answer has not begun to arrive in 40 ms keeps the connection and is not counted by the circuit breaker; its late answer is
@@ -1378,6 +1857,8 @@ mod tests {
     #[test]
     fn a_poll_that_times_out_with_nothing_read_keeps_the_connection_and_its_late_answer_is_dropped() {
         use super::{proto, Asked, ClientMsg, Key, PollResult, ServerMsg};
+        let _lock = TIMEOUTS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = ResetBreakerGuard;
         let (server, client) = pair("late");
         let mut l = link(client);
         let before = super::TIMEOUTS.load(std::sync::atomic::Ordering::Acquire);
@@ -1398,7 +1879,7 @@ mod tests {
         server.write_all(&late, soon()).expect("written");
         assert!(l.answer(seq, Instant::now() + Duration::from_secs(1)).is_err(), "an old seq with nothing owed is malformed");
         let (_server2, client2) = pair("late2");
-        assert!(matches!(link(client2).late.judge(1, 2), super::Seq::Bad), "the record of late answers does not outlive its connection");
+        assert!(matches!(link(client2).core.late.judge(1, 2), super::Seq::Bad), "the record of late answers does not outlive its connection");
     }
 
     #[test]
@@ -1439,9 +1920,11 @@ mod tests {
     #[test]
     fn config_gen_mismatch_refreshes_config_and_timeout_does_not_trip_breaker() {
         use super::{proto, ClientConfig, Key, ServerMsg};
+        let _lock = TIMEOUTS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = ResetBreakerGuard;
         let (server, client) = pair("cfg");
         let mut l = link(client);
-        assert!(l.config.config_gen == 0 && l.config.key_scheme == 1);
+        assert!(l.core.config.config_gen == 0 && l.core.config.key_scheme == 1);
         // 1. Key answer (seq 1) announces config_gen=2, followed by Config (seq 2) switching key_scheme to 0.
         let mut out_v2 = composition("你", false);
         out_v2.config_gen = 2;
@@ -1450,7 +1933,7 @@ mod tests {
         server.write_all(&proto::encode_server(2, &ServerMsg::Config(cfg_v2)).unwrap(), soon()).expect("cfg written");
         let Ok((o, keep)) = super::call(&mut l, 7, Key { kind: 1, ch: 's' as u32, modifiers: 0 }, true, &[]) else { panic!("key call") };
         assert!(keep && o.config_gen == 2);
-        assert!(l.config == cfg_v2 && l.config.key_scheme == 0, "ClientConfig updated on config_gen mismatch");
+        assert!(l.core.config == cfg_v2 && l.core.config.key_scheme == 0, "ClientConfig updated on config_gen mismatch");
 
         // 2. Explicit get_config timeout with 0 bytes read keeps connection and leaves TIMEOUTS untouched.
         let before = super::TIMEOUTS.load(std::sync::atomic::Ordering::Acquire);
@@ -1461,6 +1944,8 @@ mod tests {
     #[test]
     fn handshake_with_mismatched_build_hash_marks_mismatch_and_sanitizes() {
         use super::{proto, Asked, ClientConfig, Key, PollResult, ServerMsg};
+        let _lock = TIMEOUTS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = ResetBreakerGuard;
         let (server, client) = pair("mismatch");
         let mut l = link(client);
         let mismatched_hash = proto::BUILD_HASH ^ 0xDEAD_BEEF_CAFE_BABEu64;
@@ -1475,9 +1960,9 @@ mod tests {
         };
         server.write_all(&proto::encode_server(1, &ServerMsg::Welcome { build_hash: mismatched_hash, config: raw_cfg }).unwrap(), soon()).expect("welcome written");
         assert!(super::handshake(&mut l, 100, 200));
-        assert!(l.version_mismatch, "mismatched build_hash must mark version_mismatch");
-        assert!(l.config.candidate_vertical && !l.config.prediction && !l.config.english);
-        assert!(l.config.key_scheme == 0 && l.config.layout == 1 && l.config.config_gen == 7);
+        assert!(l.core.version_mismatch, "mismatched build_hash must mark version_mismatch");
+        assert!(l.core.config.candidate_vertical && !l.core.config.prediction && !l.core.config.english);
+        assert!(l.core.config.key_scheme == 0 && l.core.config.layout == 1 && l.core.config.config_gen == 7);
 
         let mut expanded = composition("你", false);
         expanded.config_gen = 7;
@@ -1514,9 +1999,9 @@ mod tests {
         };
         server.write_all(&proto::encode_server(3, &ServerMsg::Config(raw_cfg_v2)).unwrap(), soon()).expect("config written");
         assert!(super::get_config_on(&mut l));
-        assert!(l.config.candidate_vertical && !l.config.prediction && !l.config.english);
-        assert!(!l.config.browser_first_syllable && !l.config.abbreviation && !l.config.cjk_spacing);
-        assert!(l.config.key_scheme == 0 && l.config.layout == 1 && l.config.config_gen == 8);
+        assert!(l.core.config.candidate_vertical && !l.core.config.prediction && !l.core.config.english);
+        assert!(!l.core.config.browser_first_syllable && !l.core.config.abbreviation && !l.core.config.cjk_spacing);
+        assert!(l.core.config.key_scheme == 0 && l.core.config.layout == 1 && l.core.config.config_gen == 8);
 
         // PollResult::Snapshot with passive prediction row sanitizes and remains snapshot_ok.
         let mut snap_out = composition("你", true);
@@ -1620,11 +2105,13 @@ mod tests {
     #[test]
     fn menu_action_updates_config_and_zero_byte_timeout_preserves_link() {
         use shanjie_win_proto::{self as proto, ClientConfig, ClientMsg, MenuAction, ServerMsg};
+        let _lock = TIMEOUTS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = ResetBreakerGuard;
         let (server, client) = pair("menu-action");
         let soon = || Some(Instant::now() + Duration::from_secs(5));
         let mut l = link(client);
 
-        // 1. Normal reply updates `l.config` and keeps the link.
+        // 1. Normal reply updates `l.core.config` and keeps the link.
         let updated = ClientConfig {
             config_gen: 12,
             prediction: false,
@@ -1637,9 +2124,9 @@ mod tests {
             .expect("config reply written");
         let (ok, keep) = super::menu_action_on(&mut l, MenuAction::TogglePrediction);
         assert!(ok.is_some() && keep, "normal Config reply succeeds and keeps link");
-        assert_eq!(l.config.config_gen, 12);
-        assert!(!l.config.prediction && !l.config.rerank);
-        assert_eq!(l.config.app_chat_state, proto::APP_CHAT_CHAT);
+        assert_eq!(l.core.config.config_gen, 12);
+        assert!(!l.core.config.prediction && !l.core.config.rerank);
+        assert_eq!(l.core.config.app_chat_state, proto::APP_CHAT_CHAT);
 
         let req_frame = server.read_frame(soon()).expect("server reads T_MENU_ACTION request");
         assert!(matches!(
@@ -1661,6 +2148,8 @@ mod tests {
     #[test]
     fn busy_retries_on_same_live_pipe_and_preserves_composition() {
         use super::{proto, ClientMsg, Key, ServerMsg};
+        let _lock = TIMEOUTS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = ResetBreakerGuard;
         let (server, client) = pair("busyok");
         let mut l = link(client);
         let left_ctx: Vec<u16> = "前文".encode_utf16().collect();
@@ -1672,7 +2161,7 @@ mod tests {
         match super::call(&mut l, 7, Key { kind: 1, ch: '8' as u32, modifiers: 0 }, true, &left_ctx) {
             Ok((o, true)) => {
                 assert_eq!(o.preedit, "ㄊㄚ".encode_utf16().collect::<Vec<u16>>());
-                assert_eq!(l.seq, 3, "retried on the same live pipe without tearing it down");
+                assert_eq!(l.core.seq, 3, "retried on the same live pipe without tearing it down");
             }
             _ => panic!("expected retry after transient Busy to succeed"),
         }
@@ -1696,6 +2185,8 @@ mod tests {
     #[test]
     fn persistent_busy_exhausts_within_reply_deadline() {
         use super::{proto, Key, ServerMsg, Step};
+        let _lock = TIMEOUTS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = ResetBreakerGuard;
         let (server, client) = pair("busyfail");
         let mut l = link(client);
         let before_timeouts = super::TIMEOUTS.load(std::sync::atomic::Ordering::Acquire);
@@ -1720,6 +2211,193 @@ mod tests {
             super::TIMEOUTS.load(std::sync::atomic::Ordering::Acquire),
             before_timeouts,
             "persistent Busy must never increment TIMEOUTS circuit breaker"
+        );
+    }
+
+    struct ClearWinLink;
+    impl Drop for ClearWinLink {
+        fn drop(&mut self) {
+            super::LINK.with(|cell| *cell.borrow_mut() = None);
+        }
+    }
+
+    fn enter_pending_key_on_link(l: &mut super::Link, seq_ctx: u64, ch: char) -> super::Reply {
+        let mut port = super::WinPort { pipe: &l.pipe, last: &mut l.last };
+        let (attempt, close) = super::key_attempt_conn(
+            &mut l.core,
+            &mut port,
+            seq_ctx,
+            super::Key { kind: 1, ch: ch as u32, modifiers: 0 },
+            true,
+            true,
+            &[],
+            false,
+        );
+        assert!(!close, "composing 0-byte timeout must keep pipe open");
+        match attempt {
+            super::KeyAttempt::Done(r) => r,
+            super::KeyAttempt::RetryReconnect => panic!("composing key never reconnects"),
+        }
+    }
+
+    #[test]
+    fn win_peek_named_pipe_partial_vs_full_frame() {
+        use super::{proto, ClientPort, PeekFrameStatus, ServerMsg};
+        let (server, client) = pair("win-peek");
+        let mut l = link(client);
+        let frame = proto::encode_server(1, &ServerMsg::Out(composition("你好", false))).unwrap();
+        // 1. 0 bytes -> Waiting.
+        {
+            let mut port = super::WinPort { pipe: &l.pipe, last: &mut l.last };
+            assert_eq!(port.peek_pipe().unwrap(), PeekFrameStatus::Waiting);
+        }
+        // 2. Partial 2-byte header -> Waiting.
+        server.write_all(&frame[..2], soon()).expect("write 2 bytes");
+        std::thread::sleep(Duration::from_millis(10));
+        {
+            let mut port = super::WinPort { pipe: &l.pipe, last: &mut l.last };
+            assert_eq!(port.peek_pipe().unwrap(), PeekFrameStatus::Waiting);
+        }
+        // 3. Half-frame (4-byte length + partial body) -> Waiting.
+        server.write_all(&frame[2..10], soon()).expect("write up to 10 bytes");
+        std::thread::sleep(Duration::from_millis(10));
+        {
+            let mut port = super::WinPort { pipe: &l.pipe, last: &mut l.last };
+            assert_eq!(port.peek_pipe().unwrap(), PeekFrameStatus::Waiting);
+        }
+        // 4. Remainder arrives -> Ready(frame.len()).
+        server.write_all(&frame[10..], soon()).expect("write remainder");
+        std::thread::sleep(Duration::from_millis(10));
+        {
+            let mut port = super::WinPort { pipe: &l.pipe, last: &mut l.last };
+            assert_eq!(port.peek_pipe().unwrap(), PeekFrameStatus::Ready(frame.len()));
+        }
+        // Drain frame, then send invalid length header -> Broken.
+        let _ = l.pipe.read_frame(soon()).expect("drain");
+        server.write_all(&[1, 0, 0, 0], soon()).expect("write invalid len");
+        std::thread::sleep(Duration::from_millis(10));
+        {
+            let mut port = super::WinPort { pipe: &l.pipe, last: &mut l.last };
+            assert_eq!(port.peek_pipe().unwrap(), PeekFrameStatus::Broken);
+        }
+    }
+
+    #[test]
+    fn win_pending_key_reaps_delayed_796ms_reply_over_pipe() {
+        use super::{proto, PeekPending, ReapResult, Reply, ServerMsg, LINK};
+        let _lock = TIMEOUTS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = ResetBreakerGuard;
+        let _clear = ClearWinLink;
+        let (server, client) = pair("win-reap-796");
+        let mut l = link(client);
+        let reply = enter_pending_key_on_link(&mut l, 7, 'a');
+        assert!(matches!(reply, Reply::Pending));
+        assert_eq!(super::TIMEOUTS.load(std::sync::atomic::Ordering::Acquire), 0, "PendingKey entry does not touch TIMEOUTS");
+        LINK.with(|cell| *cell.borrow_mut() = Some(l));
+        assert!(super::has_pending_key());
+        assert_eq!(super::peek_pending_key(), PeekPending::Waiting);
+        assert!(matches!(super::reap_pending_key(None), ReapResult::StillPending));
+
+        // Host finishes after ~796ms total (already spent ~500ms waiting on initial call, sleep ~300ms more).
+        std::thread::sleep(Duration::from_millis(300));
+        let delayed = proto::encode_server(1, &ServerMsg::Out(composition("他ㄗ", true))).unwrap();
+        server.write_all(&delayed, soon()).expect("delayed out written");
+        std::thread::sleep(Duration::from_millis(10));
+        assert_eq!(super::peek_pending_key(), PeekPending::Ready);
+        match super::reap_pending_key(None) {
+            ReapResult::Out(o) => assert_eq!(o.preedit, "他ㄗ".encode_utf16().collect::<Vec<u16>>()),
+            _ => panic!("expected ReapResult::Out"),
+        }
+        assert!(!super::has_pending_key());
+        assert_eq!(super::TIMEOUTS.load(std::sync::atomic::Ordering::Acquire), 0);
+        assert!(LINK.with(|cell| cell.borrow().is_some()), "pipe remains open after reap");
+    }
+
+    #[test]
+    fn win_pending_key_escape_closes_pipe_with_zero_io_and_preserves_timeouts() {
+        use super::{Reply, LINK};
+        let _lock = TIMEOUTS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = ResetBreakerGuard;
+        let _clear = ClearWinLink;
+        let (_server, client) = pair("win-esc");
+        let mut l = link(client);
+        assert!(matches!(enter_pending_key_on_link(&mut l, 7, 'a'), Reply::Pending));
+        LINK.with(|cell| *cell.borrow_mut() = Some(l));
+        super::TIMEOUTS.store(1, std::sync::atomic::Ordering::Release);
+        super::escape_pending_key();
+        assert!(!super::has_pending_key());
+        assert!(LINK.with(|cell| cell.borrow().is_none()), "Esc closes pipe immediately");
+        assert_eq!(super::TIMEOUTS.load(std::sync::atomic::Ordering::Acquire), 1, "Esc does not alter TIMEOUTS");
+    }
+
+    #[test]
+    fn win_pending_key_5s_expiry_closes_pipe_and_increments_timeouts() {
+        use super::{PeekPending, ReapResult, Reply, LINK};
+        let _lock = TIMEOUTS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = ResetBreakerGuard;
+        let _clear = ClearWinLink;
+        let (_server, client) = pair("win-5s");
+        let mut l = link(client);
+        assert!(matches!(enter_pending_key_on_link(&mut l, 7, 'a'), Reply::Pending));
+        // Force deadline expired right now so the real pipe test runs in ~500ms without sleeping 5s.
+        l.core.pending_key.as_mut().unwrap().deadline_ms = super::now_ms();
+        LINK.with(|cell| *cell.borrow_mut() = Some(l));
+        assert_eq!(super::peek_pending_key(), PeekPending::Expired);
+        assert!(matches!(super::reap_pending_key(None), ReapResult::Failed { timed_out_5s: true }));
+        assert!(LINK.with(|cell| cell.borrow().is_none()), "5s expiry closes pipe");
+        assert_eq!(super::TIMEOUTS.load(std::sync::atomic::Ordering::Acquire), 1, "5s expiry increments TIMEOUTS");
+    }
+
+    #[test]
+    fn win_pending_key_transfer_to_late_allows_get_config_to_skip_late_out() {
+        use super::{proto, ClientConfig, Reply, ServerMsg, LINK};
+        let _lock = TIMEOUTS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = ResetBreakerGuard;
+        let _clear = ClearWinLink;
+        let (server, client) = pair("win-late-xfer");
+        let mut l = link(client);
+        assert!(matches!(enter_pending_key_on_link(&mut l, 7, 'a'), Reply::Pending));
+        LINK.with(|cell| *cell.borrow_mut() = Some(l));
+        super::transfer_pending_to_late();
+        assert!(!super::has_pending_key());
+        assert!(LINK.with(|cell| cell.borrow().is_some()), "pipe stays open after transfer");
+
+        // Host sends late Out(1) followed by Config(2) for GetConfig.
+        let cfg_v5 = ClientConfig { config_gen: 5, ..ClientConfig::default() };
+        server.write_all(&proto::encode_server(1, &ServerMsg::Out(composition("他", true))).unwrap(), soon()).expect("late out");
+        server.write_all(&proto::encode_server(2, &ServerMsg::Config(cfg_v5)).unwrap(), soon()).expect("cfg");
+        super::get_config();
+        assert_eq!(super::config().unwrap().config_gen, 5, "GetConfig skipped late Out(1) and applied Config(2)");
+    }
+
+    #[test]
+    fn win_handshake_preserves_timeouts_while_server_out_resets_it() {
+        use super::{proto, ClientConfig, Key, ServerMsg};
+        let _lock = TIMEOUTS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = ResetBreakerGuard;
+        let (server, client) = pair("win-timeouts-handshake");
+        let mut l = link(client);
+        super::TIMEOUTS.store(1, std::sync::atomic::Ordering::Release);
+        server
+            .write_all(
+                &proto::encode_server(1, &ServerMsg::Welcome { build_hash: proto::BUILD_HASH, config: ClientConfig::default() }).unwrap(),
+                soon(),
+            )
+            .expect("welcome");
+        assert!(super::handshake(&mut l, 100, 200));
+        assert_eq!(
+            super::TIMEOUTS.load(std::sync::atomic::Ordering::Acquire),
+            1,
+            "Welcome handshake must preserve TIMEOUTS"
+        );
+        server
+            .write_all(&proto::encode_server(2, &ServerMsg::Out(composition("你", true))).unwrap(), soon())
+            .expect("out");
+        assert!(super::call(&mut l, 7, Key { kind: 1, ch: 's' as u32, modifiers: 0 }, true, &[]).is_ok());
+        assert_eq!(
+            super::TIMEOUTS.load(std::sync::atomic::Ordering::Acquire),
+            0,
+            "ServerMsg::Out must reset TIMEOUTS to 0"
         );
     }
 }
@@ -1958,5 +2636,501 @@ mod guard_tests {
         assert!(has_retry_roundtrip_budget(Duration::from_millis(25)));
         assert!(!has_retry_roundtrip_budget(Duration::from_millis(24)));
         assert!(!has_retry_roundtrip_budget(Duration::from_millis(0)));
+    }
+}
+
+#[cfg(test)]
+mod pending_key_tests {
+    use super::*;
+    use shanjie_win_proto::{self as proto, ClientConfig, Key, MenuAction, Out, PollResult, ServerMsg};
+    use std::collections::VecDeque;
+
+    fn w(s: &str) -> Vec<u16> {
+        s.encode_utf16().collect()
+    }
+
+    fn out_pre(text: &str, pending: bool) -> Out {
+        let preedit = w(text);
+        Out {
+            config_gen: 0,
+            ran: true,
+            core_error: false,
+            took_over: false,
+            handled: true,
+            pending,
+            pred_pending: false,
+            commit: vec![],
+            cursor_utf16: preedit.len() as u32,
+            preedit,
+            candidate_selected: -1,
+            candidate_first: 0,
+            candidate_total: 0,
+            candidate_vertical: 0,
+            candidate_columns: 0,
+            english_run_utf16_start: 0,
+            english_run_utf16_len: 0,
+            active_span_utf16_start: 0,
+            active_span_utf16_len: 0,
+            candidates: vec![],
+        }
+    }
+
+    enum MockRead {
+        Frame(Vec<u8>),
+        Err(u32, usize, u64),
+        DelayThenFrame { wait_ms: u64, frame: Vec<u8> },
+    }
+
+    struct MockPipe {
+        now_ms: u64,
+        timeouts: u32,
+        breaker_until_ms: u64,
+        reads: VecDeque<MockRead>,
+        peek_override: Option<Result<PeekFrameStatus, u32>>,
+        write_err: Option<u32>,
+        written: Vec<Vec<u8>>,
+        timings: Vec<(u32, u64, u64)>,
+        diags: Vec<(u32, u64)>,
+        last_cfg: Option<ClientConfig>,
+        connect_count: u32,
+    }
+
+    impl MockPipe {
+        fn new(now_ms: u64) -> Self {
+            Self {
+                now_ms,
+                timeouts: 0,
+                breaker_until_ms: 0,
+                reads: VecDeque::new(),
+                peek_override: None,
+                write_err: None,
+                written: Vec::new(),
+                timings: Vec::new(),
+                diags: Vec::new(),
+                last_cfg: None,
+                connect_count: 0,
+            }
+        }
+
+        fn blocked(&self) -> bool {
+            self.now_ms < self.breaker_until_ms
+        }
+
+        fn connect_preserve_timeouts(&mut self, slot: &mut Option<ConnState>) {
+            self.connect_count += 1;
+            // Models connect(): Welcome handshake does NOT reset `timeouts`.
+            *slot = Some(ConnState::new());
+        }
+
+        fn send_key(&mut self, slot: &mut Option<ConnState>, ctx: u64, k: Key, composing: bool) -> Reply {
+            if self.blocked() {
+                return Reply::Pass;
+            }
+            for again in [false, true] {
+                if slot.is_none() {
+                    self.connect_preserve_timeouts(slot);
+                }
+                let Some(core) = slot.as_mut() else { return Reply::Pass };
+                let (attempt, close) = key_attempt_conn(core, self, ctx, k, composing, true, &[], again);
+                if close {
+                    *slot = None;
+                }
+                match attempt {
+                    KeyAttempt::Done(r) => return r,
+                    KeyAttempt::RetryReconnect => continue,
+                }
+            }
+            Reply::Pass
+        }
+
+        fn peek(&mut self, slot: &Option<ConnState>) -> PeekPending {
+            let Some(core) = slot.as_ref() else { return PeekPending::None };
+            peek_pending_key_conn(core, self)
+        }
+
+        fn reap(&mut self, slot: &mut Option<ConnState>, wait_up_to_ms: Option<u64>) -> ReapResult {
+            let Some(core) = slot.as_mut() else { return ReapResult::NoPending };
+            let (res, close) = reap_pending_key_conn(core, self, wait_up_to_ms);
+            if close {
+                *slot = None;
+            }
+            res
+        }
+
+        fn escape(&mut self, slot: &mut Option<ConnState>) {
+            if let Some(core) = slot.as_mut() {
+                if escape_pending_key_conn(core, self) {
+                    *slot = None;
+                }
+            }
+        }
+
+        fn transfer_to_late(&mut self, slot: &mut Option<ConnState>) {
+            if let Some(core) = slot.as_mut() {
+                if transfer_pending_to_late_conn(core, self) {
+                    *slot = None;
+                }
+            }
+        }
+
+        fn get_config(&mut self, slot: &mut Option<ConnState>) -> bool {
+            let Some(core) = slot.as_mut() else { return false };
+            let keep = core.get_config_on(self);
+            if !keep {
+                *slot = None;
+            }
+            keep
+        }
+
+        fn menu_action(&mut self, slot: &mut Option<ConnState>, action: MenuAction) -> Option<ClientConfig> {
+            let core = slot.as_mut()?;
+            if core.pending_key.is_some() {
+                return None;
+            }
+            let (cfg, keep) = menu_action_conn(core, self, action);
+            if !keep {
+                *slot = None;
+            }
+            cfg
+        }
+    }
+
+    impl ClientPort for MockPipe {
+        fn now_ms(&self) -> u64 {
+            self.now_ms
+        }
+        fn now_us(&self) -> u64 {
+            self.now_ms * 1000
+        }
+        fn write_frame(&mut self, frame: &[u8], _deadline_ms: u64) -> Result<(), u32> {
+            if let Some(e) = self.write_err.take() {
+                return Err(e);
+            }
+            self.written.push(frame.to_vec());
+            Ok(())
+        }
+        fn read_frame_counted(&mut self, deadline_ms: u64) -> Result<Vec<u8>, (u32, usize)> {
+            match self.reads.pop_front() {
+                Some(MockRead::Frame(f)) => Ok(f),
+                Some(MockRead::Err(code, read, advance_ms)) => {
+                    self.now_ms += advance_ms;
+                    Err((code, read))
+                }
+                Some(MockRead::DelayThenFrame { wait_ms, frame }) => {
+                    let budget = deadline_ms.saturating_sub(self.now_ms);
+                    if wait_ms <= budget {
+                        self.now_ms += wait_ms;
+                        Ok(frame)
+                    } else {
+                        self.now_ms = deadline_ms;
+                        self.reads.push_front(MockRead::DelayThenFrame { wait_ms: wait_ms - budget, frame });
+                        Err((ERR_TIMEOUT_CODE, 0))
+                    }
+                }
+                None => {
+                    self.now_ms = deadline_ms.max(self.now_ms);
+                    Err((ERR_TIMEOUT_CODE, 0))
+                }
+            }
+        }
+        fn peek_pipe(&mut self) -> Result<PeekFrameStatus, u32> {
+            if let Some(over) = self.peek_override.take() {
+                return over;
+            }
+            match self.reads.front() {
+                Some(MockRead::Frame(f)) => Ok(classify_peek_bytes(4, f.len(), [f[0], f[1], f[2], f[3]])),
+                Some(MockRead::DelayThenFrame { wait_ms: 0, frame }) => Ok(classify_peek_bytes(4, frame.len(), [frame[0], frame[1], frame[2], frame[3]])),
+                Some(MockRead::Err(code, 0, _)) if *code == ERR_BROKEN_PIPE_CODE => Err(ERR_BROKEN_PIPE_CODE),
+                _ => Ok(PeekFrameStatus::Waiting),
+            }
+        }
+        fn sleep_ms(&mut self, ms: u64) {
+            self.now_ms += ms;
+        }
+        fn mark_active(&mut self) {}
+        fn record_timing(&mut self, event: u32, a: u64, b: u64) {
+            self.timings.push((event, a, b));
+        }
+        fn diag_value(&mut self, event: u32, value: u64) {
+            self.diags.push((event, value));
+        }
+        fn on_timeouts_reset(&mut self) {
+            self.timeouts = 0;
+        }
+        fn on_failed(&mut self, code: u32) {
+            self.diag_value(timing::EV_IO_FAILED, u64::from(code));
+            if code == ERR_TIMEOUT_CODE {
+                self.timeouts += 1;
+                if self.timeouts >= 2 {
+                    self.breaker_until_ms = self.now_ms + 10_000;
+                    self.timeouts = 0;
+                }
+            } else {
+                self.timeouts = 0;
+            }
+        }
+        fn on_refused(&mut self, _m: &ServerMsg) {
+            self.timeouts = 0;
+        }
+        fn on_config_updated(&mut self, cfg: ClientConfig) {
+            self.last_cfg = Some(cfg);
+        }
+    }
+
+    #[test]
+    fn pending_key_classify_peek_bytes_handles_partial_header_invalid_len_and_half_frame() {
+        assert_eq!(classify_peek_bytes(0, 0, [0; 4]), PeekFrameStatus::Waiting);
+        assert_eq!(classify_peek_bytes(3, 3, [20, 0, 0, 0]), PeekFrameStatus::Waiting);
+        // Invalid frame length (< HEADER_LEN = 16 or > MAX_LEN = 65536).
+        assert_eq!(classify_peek_bytes(4, 16, 15u32.to_le_bytes()), PeekFrameStatus::Broken);
+        assert_eq!(classify_peek_bytes(4, 70_000, ((proto::MAX_LEN as u32) + 1).to_le_bytes()), PeekFrameStatus::Broken);
+        // Valid length 32, but only 16 bytes currently in pipe -> Waiting (half-frame guard).
+        assert_eq!(classify_peek_bytes(4, 16, 32u32.to_le_bytes()), PeekFrameStatus::Waiting);
+        // Full 32 bytes available -> Ready(32).
+        assert_eq!(classify_peek_bytes(4, 32, 32u32.to_le_bytes()), PeekFrameStatus::Ready(32));
+    }
+
+    #[test]
+    fn pending_key_row1_row2_enters_on_composing_0byte_timeout_and_reaps_via_timer() {
+        let mut p = MockPipe::new(1_000);
+        let mut slot = Some(ConnState::new());
+        slot.as_mut().unwrap().composing = true;
+        // Prior Poll timed out on seq 1 before key on seq 2.
+        slot.as_mut().unwrap().late.timed_out(1, 0);
+        slot.as_mut().unwrap().seq = 1;
+
+        // Key seq 2 times out at 500ms with 0 bytes read -> enters PendingKey without incrementing timeouts.
+        p.reads.push_back(MockRead::Err(ERR_TIMEOUT_CODE, 0, 500));
+        let r = p.send_key(&mut slot, 7, Key { kind: 1, ch: 'a' as u32, modifiers: 0 }, true);
+        assert!(matches!(r, Reply::Pending));
+        assert!(slot.as_ref().unwrap().composing);
+        let pk = slot.as_ref().unwrap().pending_key.expect("pending_key set");
+        assert_eq!(pk.seq, 2);
+        assert_eq!(pk.deadline_ms, 6_500);
+        assert_eq!(p.timeouts, 0);
+        assert!(p.diags.contains(&(timing::EV_IO_FAILED, u64::from(ERR_TIMEOUT_CODE))));
+        assert!(p.timings.contains(&(timing::EV_PENDING_KEY, timing::pending_key_ev::ENTER, 0)));
+
+        // Half-frame in pipe -> PeekPending::Waiting -> ReapResult::StillPending.
+        p.peek_override = Some(Ok(PeekFrameStatus::Waiting));
+        assert_eq!(p.peek(&slot), PeekPending::Waiting);
+        p.peek_override = Some(Ok(PeekFrameStatus::Waiting));
+        assert!(matches!(p.reap(&mut slot, None), ReapResult::StillPending));
+
+        // Prior Seq::Late (seq 1) arrives ahead of Out(seq 2): answer_counted drains Late and hits 0-byte timeout -> StillPending!
+        let late_polled = proto::encode_server(1, &ServerMsg::Polled(proto::Polled {
+            config_gen: 0,
+            pending: false,
+            pred_pending: false,
+            what: PollResult::Idle,
+        }))
+        .unwrap();
+        p.reads.push_back(MockRead::Frame(late_polled));
+        p.reads.push_back(MockRead::Err(ERR_TIMEOUT_CODE, 0, 50));
+        assert_eq!(p.peek(&slot), PeekPending::Ready);
+        assert!(matches!(p.reap(&mut slot, None), ReapResult::StillPending));
+        assert!(slot.as_ref().unwrap().pending_key.is_some(), "PendingKey kept when Late frame preceded Out(N)");
+
+        // At +796ms total (1000 -> 1796ms), Out(seq 2) with config_gen=2 arrives -> reaped via timer + config refreshed!
+        p.now_ms = 1_796;
+        let mut out_n = out_pre("他ㄗ", true);
+        out_n.config_gen = 2;
+        let cfg_v2 = ClientConfig { config_gen: 2, ..ClientConfig::default() };
+        p.reads.push_back(MockRead::Frame(proto::encode_server(2, &ServerMsg::Out(out_n)).unwrap()));
+        p.reads.push_back(MockRead::Frame(proto::encode_server(3, &ServerMsg::Config(cfg_v2)).unwrap()));
+        p.timeouts = 1; // verify ServerMsg::Out reap resets timeouts to 0
+        assert_eq!(p.peek(&slot), PeekPending::Ready);
+        match p.reap(&mut slot, None) {
+            ReapResult::Out(o) => assert_eq!(o.preedit, w("他ㄗ")),
+            _ => panic!("expected Out(N) from timer reap"),
+        }
+        assert!(slot.as_ref().unwrap().pending_key.is_none());
+        assert_eq!(p.timeouts, 0);
+        assert_eq!(slot.as_ref().unwrap().config.config_gen, 2);
+        assert!(p.timings.contains(&(timing::EV_WAIT, 1_000_000, 1_796_000)));
+        assert!(p.timings.contains(&(timing::EV_PENDING_KEY, timing::pending_key_ev::REAP_TIMER, 796)));
+    }
+
+    #[test]
+    fn pending_key_non_composing_or_read_gt_zero_or_broken_never_enters_pending_key() {
+        // 1. !composing 0-byte timeout -> closes pipe, increments timeouts, returns Pass.
+        let mut p = MockPipe::new(100);
+        let mut slot = Some(ConnState::new());
+        p.reads.push_back(MockRead::Err(ERR_TIMEOUT_CODE, 0, 500));
+        assert!(matches!(p.send_key(&mut slot, 7, Key { kind: 1, ch: 'a' as u32, modifiers: 0 }, false), Reply::Pass));
+        assert!(slot.is_none());
+        assert_eq!(p.timeouts, 1);
+
+        // 2. composing == true, ERR_TIMEOUT with read > 0 (half-frame cut) -> closes pipe, returns Pass.
+        let mut p = MockPipe::new(100);
+        let mut slot = Some(ConnState::new());
+        slot.as_mut().unwrap().composing = true;
+        p.reads.push_back(MockRead::Err(ERR_TIMEOUT_CODE, 7, 500));
+        assert!(matches!(p.send_key(&mut slot, 7, Key { kind: 1, ch: 'a' as u32, modifiers: 0 }, true), Reply::Pass));
+        assert!(slot.is_none());
+
+        // 3. composing == true, ERROR_BROKEN_PIPE -> closes pipe, returns Pass.
+        let mut p = MockPipe::new(100);
+        let mut slot = Some(ConnState::new());
+        slot.as_mut().unwrap().composing = true;
+        p.reads.push_back(MockRead::Err(ERR_BROKEN_PIPE_CODE, 0, 1));
+        assert!(matches!(p.send_key(&mut slot, 7, Key { kind: 1, ch: 'a' as u32, modifiers: 0 }, true), Reply::Pass));
+        assert!(slot.is_none());
+
+        // 4. composing == true, write error -> closes pipe, returns Pass.
+        let mut p = MockPipe::new(100);
+        let mut slot = Some(ConnState::new());
+        slot.as_mut().unwrap().composing = true;
+        p.write_err = Some(ERR_BROKEN_PIPE_CODE);
+        assert!(matches!(p.send_key(&mut slot, 7, Key { kind: 1, ch: 'a' as u32, modifiers: 0 }, true), Reply::Pass));
+        assert!(slot.is_none());
+    }
+
+    #[test]
+    fn pending_key_row3_next_key_reaps_796ms_and_still_pending_eats_without_breaker() {
+        let mut p = MockPipe::new(1_000);
+        let mut slot = Some(ConnState::new());
+        slot.as_mut().unwrap().composing = true;
+        // Key 1 enters PendingKey at 1500ms (deadline = 6500ms).
+        p.reads.push_back(MockRead::Err(ERR_TIMEOUT_CODE, 0, 500));
+        assert!(matches!(p.send_key(&mut slot, 7, Key { kind: 1, ch: 'a' as u32, modifiers: 0 }, true), Reply::Pending));
+
+        // K+1 arrives at 1550ms; Out(N) takes another 700ms so K+1's 500ms reap hits StillPending!
+        p.now_ms = 1_550;
+        p.reads.push_back(MockRead::DelayThenFrame {
+            wait_ms: 700,
+            frame: proto::encode_server(1, &ServerMsg::Out(out_pre("他ㄗ", true))).unwrap(),
+        });
+        assert!(matches!(p.reap(&mut slot, Some(REPLY_MS)), ReapResult::StillPending));
+        assert_eq!(p.now_ms, 2_050);
+        assert_eq!(p.timeouts, 0, "StillPending on K+1 must NEVER increment TIMEOUTS");
+        assert!(slot.is_some() && slot.as_ref().unwrap().pending_key.is_some());
+        assert!(p.timings.contains(&(timing::EV_PENDING_KEY, timing::pending_key_ev::STILL_PENDING_EAT, 1_050)));
+
+        // K+2 arrives at 2100ms; remaining 200ms arrives inside budget -> ReapResult::Out!
+        p.now_ms = 2_100;
+        match p.reap(&mut slot, Some(REPLY_MS)) {
+            ReapResult::Out(o) => assert_eq!(o.preedit, w("他ㄗ")),
+            _ => panic!("expected ReapResult::Out on K+2"),
+        }
+        assert_eq!(p.now_ms, 2_300);
+        assert_eq!(p.timeouts, 0);
+        assert!(slot.as_ref().unwrap().pending_key.is_none());
+        assert!(p.timings.contains(&(timing::EV_PENDING_KEY, timing::pending_key_ev::REAP_NEXT_KEY, 1_300)));
+    }
+
+    #[test]
+    fn pending_key_row4_esc_zero_io_closes_pipe_without_incrementing_timeouts() {
+        let mut p = MockPipe::new(1_000);
+        let mut slot = Some(ConnState::new());
+        slot.as_mut().unwrap().composing = true;
+        p.reads.push_back(MockRead::Err(ERR_TIMEOUT_CODE, 0, 500));
+        assert!(matches!(p.send_key(&mut slot, 7, Key { kind: 1, ch: 'a' as u32, modifiers: 0 }, true), Reply::Pending));
+        let writes_before = p.written.len();
+        p.timeouts = 1;
+        p.now_ms = 1_800;
+        p.escape(&mut slot);
+        assert!(slot.is_none(), "Esc closes pipe immediately");
+        assert_eq!(p.written.len(), writes_before, "Esc performs ZERO pipe writes");
+        assert_eq!(p.timeouts, 1, "Esc does not increment or reset TIMEOUTS");
+        assert!(p.timings.contains(&(timing::EV_PENDING_KEY, timing::pending_key_ev::ESC_ESCAPE, 800)));
+    }
+
+    #[test]
+    fn pending_key_row5_5s_expiry_and_broken_pipe_open_breaker_on_second_timeout() {
+        let mut p = MockPipe::new(1_000);
+        let mut slot = Some(ConnState::new());
+        slot.as_mut().unwrap().composing = true;
+        p.reads.push_back(MockRead::Err(ERR_TIMEOUT_CODE, 0, 500));
+        assert!(matches!(p.send_key(&mut slot, 7, Key { kind: 1, ch: 'a' as u32, modifiers: 0 }, true), Reply::Pending));
+
+        // 5s deadline expires at 6500ms -> closes pipe, increments timeouts to 1.
+        p.now_ms = 6_500;
+        assert_eq!(p.peek(&slot), PeekPending::Expired);
+        assert!(matches!(p.reap(&mut slot, None), ReapResult::Failed { timed_out_5s: true }));
+        assert!(slot.is_none());
+        assert_eq!(p.timeouts, 1);
+        assert!(!p.blocked());
+        assert!(p.timings.contains(&(timing::EV_PENDING_KEY, timing::pending_key_ev::TIMEOUT_5S, 5_500)));
+
+        // Reconnect on next key (connect preserves timeouts == 1!), then another timeout opens 10s breaker!
+        p.reads.push_back(MockRead::Err(ERR_TIMEOUT_CODE, 0, 500));
+        assert!(matches!(p.send_key(&mut slot, 7, Key { kind: 1, ch: 'a' as u32, modifiers: 0 }, false), Reply::Pass));
+        assert!(p.blocked(), "2nd timeout after reconnect must open 10s circuit breaker");
+
+        // Invalid header during PendingKey -> PeekPending::Broken -> ReapResult::Failed { timed_out_5s: false }.
+        let mut p2 = MockPipe::new(1_000);
+        let mut slot2 = Some(ConnState::new());
+        slot2.as_mut().unwrap().composing = true;
+        p2.reads.push_back(MockRead::Err(ERR_TIMEOUT_CODE, 0, 500));
+        assert!(matches!(p2.send_key(&mut slot2, 7, Key { kind: 1, ch: 'a' as u32, modifiers: 0 }, true), Reply::Pending));
+        p2.peek_override = Some(Ok(PeekFrameStatus::Broken));
+        assert_eq!(p2.peek(&slot2), PeekPending::Broken);
+        p2.peek_override = Some(Ok(PeekFrameStatus::Broken));
+        assert!(matches!(p2.reap(&mut slot2, None), ReapResult::Failed { timed_out_5s: false }));
+        assert!(slot2.is_none());
+        assert!(p2.timings.contains(&(timing::EV_PENDING_KEY, timing::pending_key_ev::BROKEN_OR_BAD, u64::from(ERR_BAD_DATA_CODE))));
+    }
+
+    #[test]
+    fn pending_key_row8_menu_action_ignored_during_pending_key() {
+        let mut p = MockPipe::new(1_000);
+        let mut slot = Some(ConnState::new());
+        slot.as_mut().unwrap().composing = true;
+        p.reads.push_back(MockRead::Err(ERR_TIMEOUT_CODE, 0, 500));
+        assert!(matches!(p.send_key(&mut slot, 7, Key { kind: 1, ch: 'a' as u32, modifiers: 0 }, true), Reply::Pending));
+        let writes_before = p.written.len();
+        assert!(p.menu_action(&mut slot, MenuAction::TogglePrediction).is_none());
+        assert_eq!(p.written.len(), writes_before, "MenuAction sends nothing while PendingKey is active");
+        assert!(slot.is_some());
+    }
+
+    #[test]
+    fn pending_key_row9_transfer_to_late_lets_get_config_skip_late_out() {
+        let mut p = MockPipe::new(1_000);
+        let mut slot = Some(ConnState::new());
+        slot.as_mut().unwrap().composing = true;
+        p.reads.push_back(MockRead::Err(ERR_TIMEOUT_CODE, 0, 500));
+        assert!(matches!(p.send_key(&mut slot, 7, Key { kind: 1, ch: 'a' as u32, modifiers: 0 }, true), Reply::Pending));
+        assert_eq!(slot.as_ref().unwrap().pending_key.unwrap().seq, 1);
+
+        p.now_ms = 1_700;
+        p.transfer_to_late(&mut slot);
+        assert!(slot.is_some() && slot.as_ref().unwrap().pending_key.is_none());
+        assert!(p.timings.contains(&(timing::EV_PENDING_KEY, timing::pending_key_ev::FOCUS_LATE, 700)));
+
+        // Late Out(seq 1) arrives before Config(seq 2) for GetConfig -> skipped cleanly!
+        let cfg_v3 = ClientConfig { config_gen: 3, ..ClientConfig::default() };
+        p.reads.push_back(MockRead::Frame(proto::encode_server(1, &ServerMsg::Out(out_pre("他", true))).unwrap()));
+        p.reads.push_back(MockRead::Frame(proto::encode_server(2, &ServerMsg::Config(cfg_v3)).unwrap()));
+        assert!(p.get_config(&mut slot));
+        assert_eq!(slot.as_ref().unwrap().config.config_gen, 3);
+    }
+
+    #[test]
+    fn connect_preserves_timeouts_and_second_timeout_opens_breaker_while_out_resets_it() {
+        // Case A: timeout 1 -> reconnect -> timeout 2 => opens breaker (client.rs:1046 fix).
+        let mut p = MockPipe::new(1_000);
+        let mut slot = None;
+        p.reads.push_back(MockRead::Err(ERR_TIMEOUT_CODE, 0, 500));
+        assert!(matches!(p.send_key(&mut slot, 7, Key { kind: 1, ch: 'a' as u32, modifiers: 0 }, false), Reply::Pass));
+        assert_eq!(p.timeouts, 1);
+        assert!(!p.blocked());
+
+        p.reads.push_back(MockRead::Err(ERR_TIMEOUT_CODE, 0, 500));
+        assert!(matches!(p.send_key(&mut slot, 7, Key { kind: 1, ch: 'b' as u32, modifiers: 0 }, false), Reply::Pass));
+        assert_eq!(p.connect_count, 2, "reconnected before second timeout");
+        assert!(p.blocked(), "connect() must NOT reset TIMEOUTS; second timeout opens breaker");
+
+        // Case B: timeout 1 -> reconnect -> ServerMsg::Out resets TIMEOUTS to 0 -> another single timeout does not trip breaker.
+        let mut p2 = MockPipe::new(1_000);
+        let mut slot2 = None;
+        p2.reads.push_back(MockRead::Err(ERR_TIMEOUT_CODE, 0, 500));
+        assert!(matches!(p2.send_key(&mut slot2, 7, Key { kind: 1, ch: 'a' as u32, modifiers: 0 }, false), Reply::Pass));
+        assert_eq!(p2.timeouts, 1);
+
+        p2.reads.push_back(MockRead::Frame(proto::encode_server(1, &ServerMsg::Out(out_pre("ㄊ", true))).unwrap()));
+        assert!(matches!(p2.send_key(&mut slot2, 7, Key { kind: 1, ch: 'w' as u32, modifiers: 0 }, false), Reply::Out(_)));
+        assert_eq!(p2.timeouts, 0, "ServerMsg::Out resets TIMEOUTS to 0");
     }
 }

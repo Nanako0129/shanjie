@@ -11,8 +11,7 @@ use crate::appinfo;
 use crate::cand;
 #[cfg(windows)]
 use crate::cjk_spacing::{self, LastCharKind};
-#[cfg(windows)]
-use crate::client::{self, Reply};
+use crate::client::{self, PeekPending, ReapResult, Reply};
 #[cfg(windows)]
 use crate::display::{DisplayEnum, DisplayInfo};
 #[cfg(windows)]
@@ -21,9 +20,9 @@ use crate::doc::{self, Comp, CompSlot};
 use crate::guard;
 #[cfg(windows)]
 use crate::guids::{CLSID_SHANJIE, DISPLAY_ATTR_ACTIVE, DISPLAY_ATTR_COMPOSING, LANGID_ZH_TW, PROFILE_SHANJIE};
-use crate::keys::{self, Mods};
+use crate::keys::{self, Key, Mods};
 #[cfg(windows)]
-use crate::keys::{map_key, may_eat, may_eat_either, Key};
+use crate::keys::{map_key, may_eat, may_eat_either};
 #[cfg(windows)]
 use crate::langbar::{self, LangBarButton, LearningPause};
 #[cfg(windows)]
@@ -31,8 +30,8 @@ use crate::leftctx;
 #[cfg(windows)]
 use crate::modehint;
 #[cfg(windows)]
-use crate::poll::{self, ApplyEffect, Asked, Poller, Presentation, RowAction, WriteOutcome};
-#[cfg(windows)]
+use crate::poll::{self, ApplyEffect, Asked, Poller, Presentation, WriteOutcome};
+use crate::poll::RowAction;
 use crate::timing;
 #[cfg(windows)]
 use crate::token;
@@ -137,6 +136,378 @@ pub(crate) fn passthrough_commit_char(composing_before: bool, out: &Out, vk: u32
     }
 }
 
+/// Single in-flight key metadata held while `PendingKey` recovery waits for `Out(N)` (R2: zeroed on drop; never copied or stored as history).
+#[derive(PartialEq, Eq)]
+pub(crate) struct PendingKeyMeta {
+    pub vk: u32,
+    pub mods: u32,
+    pub composing_before: bool,
+    pub t_start_us: u64,
+}
+
+impl Drop for PendingKeyMeta {
+    fn drop(&mut self) {
+        // SAFETY: aligned mutable references to own fields; volatile writes + SeqCst compiler fence prevent dead-store elimination (R2).
+        unsafe {
+            std::ptr::write_volatile(&mut self.vk, 0);
+            std::ptr::write_volatile(&mut self.mods, 0);
+            std::ptr::write_volatile(&mut self.composing_before, false);
+            std::ptr::write_volatile(&mut self.t_start_us, 0);
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+pub(crate) fn mods_to_bits(m: Mods) -> u32 {
+    u32::from(m.shift)
+        | (u32::from(m.ctrl) << 1)
+        | (u32::from(m.alt) << 2)
+        | (u32::from(m.win) << 3)
+        | (u32::from(m.caps) << 4)
+}
+
+pub(crate) fn bits_to_mods(bits: u32) -> Mods {
+    Mods {
+        shift: bits & (1 << 0) != 0,
+        ctrl: bits & (1 << 1) != 0,
+        alt: bits & (1 << 2) != 0,
+        win: bits & (1 << 3) != 0,
+        caps: bits & (1 << 4) != 0,
+    }
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn empty_out() -> Out {
+    Out {
+        config_gen: 0,
+        ran: true,
+        core_error: false,
+        took_over: false,
+        handled: true,
+        pending: false,
+        pred_pending: false,
+        commit: Vec::new(),
+        preedit: Vec::new(),
+        cursor_utf16: 0,
+        candidate_selected: -1,
+        candidate_first: 0,
+        candidate_total: 0,
+        candidate_vertical: 0,
+        candidate_columns: 0,
+        english_run_utf16_start: 0,
+        english_run_utf16_len: 0,
+        active_span_utf16_start: 0,
+        active_span_utf16_len: 0,
+        candidates: Vec::new(),
+    }
+}
+
+pub(crate) struct KeyApplied<S> {
+    pub ran: bool,
+    pub eaten: bool,
+    pub page_keys_open: bool,
+    pub sel_open: bool,
+    pub action: RowAction<S>,
+    pub pending: bool,
+    pub pred_pending: bool,
+    pub t_out: u64,
+}
+
+pub(crate) trait PendingKeySessionPort<S> {
+    fn take_pending_meta(&mut self) -> Option<PendingKeyMeta>;
+    fn set_pending_meta(&mut self, meta: PendingKeyMeta);
+    fn has_comp(&self) -> bool;
+    fn live_page_keys_open(&self) -> bool;
+    fn live_sel_open(&self) -> bool;
+    fn reset_last_char_kind(&mut self);
+    fn end_stale_comp(&mut self);
+    fn end_comp_on_apply_err(&mut self);
+    fn release_host(&mut self);
+    fn doc_apply(&mut self, out: &Out) -> std::result::Result<(), u32>;
+    fn doc_apply_empty_escape(&mut self) -> bool;
+    fn insert_passthrough_ascii(&mut self, ch: char, vk: u32, mods: Mods) -> bool;
+    fn note_unhandled_passthrough(&mut self, vk: u32, mods: Mods);
+    fn update_last_preedit(&mut self, out: &Out);
+    fn capture_ui_action(&mut self, out: &Out, t_out: u64) -> RowAction<S>;
+    fn now_us(&self) -> u64;
+    fn record_timing(&mut self, event: u32, a: u64, b: u64);
+    fn reap_pending_key(&mut self, wait_ms: Option<u64>) -> ReapResult;
+    fn escape_pending_key(&mut self);
+    fn ascii_on_cfg(&self) -> bool;
+    fn allows_left_context_for(&self, k: Key) -> bool;
+    fn sample_allow_learning(&mut self) -> bool;
+    fn read_left_context(&mut self) -> Vec<u16>;
+    fn send_key(&mut self, k: Key, composing: bool, allow_learning: bool, left_context: Vec<u16>) -> Reply;
+}
+
+pub(crate) fn apply_key_out_port<S, P: PendingKeySessionPort<S>>(
+    port: &mut P,
+    meta: PendingKeyMeta,
+    out: &Out,
+    t_out: u64,
+    apply_site: u64,
+) -> std::result::Result<KeyApplied<S>, ()> {
+    if out.took_over {
+        port.reset_last_char_kind();
+        port.end_stale_comp();
+    }
+    if out.core_error {
+        return Ok(KeyApplied {
+            ran: true,
+            eaten: false,
+            page_keys_open: false,
+            sel_open: false,
+            action: RowAction::Hide,
+            pending: false,
+            pred_pending: false,
+            t_out,
+        });
+    }
+    if let Err(hr) = port.doc_apply(out) {
+        port.record_timing(timing::EV_DOC_APPLY_FAILED, apply_site, u64::from(hr));
+        port.reset_last_char_kind();
+        port.end_comp_on_apply_err();
+        port.release_host();
+        return Err(());
+    }
+    let mods = bits_to_mods(meta.mods);
+    let eaten = if let Some(ch) = passthrough_commit_char(meta.composing_before, out, meta.vk, mods) {
+        port.insert_passthrough_ascii(ch, meta.vk, mods)
+    } else {
+        if !out.handled {
+            port.note_unhandled_passthrough(meta.vk, mods);
+        }
+        out.handled
+    };
+    port.update_last_preedit(out);
+    let page_keys_open = keys::page_keys_open(out);
+    let sel_open = out.candidate_selected >= 0;
+    let action = port.capture_ui_action(out, t_out);
+    Ok(KeyApplied {
+        ran: true,
+        eaten,
+        page_keys_open,
+        sel_open,
+        action,
+        pending: out.pending,
+        pred_pending: out.pred_pending,
+        t_out,
+    })
+}
+
+pub(crate) enum TimerReapOutcome<S> {
+    Applied(KeyApplied<S>),
+    StillPending,
+    Failed,
+    ApplyFailed,
+    NoPending,
+}
+
+pub(crate) fn process_pending_timer_reap<S, P: PendingKeySessionPort<S>>(port: &mut P) -> TimerReapOutcome<S> {
+    match port.reap_pending_key(None) {
+        ReapResult::NoPending => {
+            let _ = port.take_pending_meta();
+            TimerReapOutcome::NoPending
+        }
+        ReapResult::StillPending => TimerReapOutcome::StillPending,
+        ReapResult::Failed { .. } => {
+            let _ = port.take_pending_meta();
+            port.reset_last_char_kind();
+            port.end_stale_comp();
+            TimerReapOutcome::Failed
+        }
+        ReapResult::Out(out_n) => {
+            let t_out = port.now_us();
+            let meta = port.take_pending_meta().unwrap_or(PendingKeyMeta {
+                vk: 0,
+                mods: 0,
+                composing_before: true,
+                t_start_us: t_out,
+            });
+            let t_start_us = meta.t_start_us;
+            match apply_key_out_port(port, meta, &out_n, t_out, timing::doc_apply_site::PENDING_REAP) {
+                Ok(applied) => {
+                    port.record_timing(timing::EV_KEY, t_start_us, port.now_us());
+                    TimerReapOutcome::Applied(applied)
+                }
+                Err(()) => TimerReapOutcome::ApplyFailed,
+            }
+        }
+    }
+}
+
+pub(crate) fn process_pending_escape<S, P: PendingKeySessionPort<S>>(port: &mut P) -> bool {
+    port.escape_pending_key();
+    let _ = port.take_pending_meta();
+    let ok = port.doc_apply_empty_escape();
+    port.reset_last_char_kind();
+    ok
+}
+
+pub(crate) enum NextKeyOutcome<S> {
+    Applied { applied: KeyApplied<S>, emit_ev_key: bool },
+    EnteredPendingWithUi(KeyApplied<S>),
+    EnteredPendingKeepUi,
+    KeepStillPending,
+    Aborted { eaten: bool },
+    Passthrough,
+}
+
+pub(crate) fn process_next_key_during_pending<S, P: PendingKeySessionPort<S>>(
+    port: &mut P,
+    vk: u32,
+    mods: Mods,
+    ascii_mode: bool,
+    t0_us: u64,
+) -> NextKeyOutcome<S> {
+    let outcome_n = match port.reap_pending_key(Some(client::REPLY_MS)) {
+        ReapResult::Failed { .. } => {
+            let _ = port.take_pending_meta();
+            port.reset_last_char_kind();
+            port.end_stale_comp();
+            return NextKeyOutcome::Aborted { eaten: true };
+        }
+        ReapResult::StillPending => return NextKeyOutcome::KeepStillPending,
+        ReapResult::NoPending => {
+            let _ = port.take_pending_meta();
+            None
+        }
+        ReapResult::Out(out_n) => {
+            let t_out_n = port.now_us();
+            let meta_n = port.take_pending_meta().unwrap_or(PendingKeyMeta {
+                vk: 0,
+                mods: 0,
+                composing_before: true,
+                t_start_us: t_out_n,
+            });
+            let t_start_us = meta_n.t_start_us;
+            match apply_key_out_port(port, meta_n, &out_n, t_out_n, timing::doc_apply_site::PENDING_REAP) {
+                Ok(applied_n) => {
+                    port.record_timing(timing::EV_KEY, t_start_us, t_out_n);
+                    Some(applied_n)
+                }
+                Err(()) => return NextKeyOutcome::Aborted { eaten: true },
+            }
+        }
+    };
+
+    let composing_after = port.has_comp();
+    let (page_keys_after, sel_after) = match &outcome_n {
+        Some(a) => (a.page_keys_open, a.sel_open),
+        None => (port.live_page_keys_open(), port.live_sel_open()),
+    };
+    let composing_or_sel_after = composing_after || sel_after;
+
+    if ascii_mode && !composing_after {
+        let eaten = if let Some(ch) = keys::passthrough_ascii(vk, mods) {
+            port.insert_passthrough_ascii(ch, vk, mods)
+        } else {
+            port.note_unhandled_passthrough(vk, mods);
+            false
+        };
+        return match outcome_n {
+            Some(mut a) => {
+                a.eaten = eaten;
+                NextKeyOutcome::Applied { applied: a, emit_ev_key: false }
+            }
+            None => NextKeyOutcome::Aborted { eaten },
+        };
+    }
+
+    let Some(raw_k2) = keys::map_key(vk, mods, page_keys_after) else {
+        return match outcome_n {
+            Some(mut a) => {
+                a.eaten = true;
+                NextKeyOutcome::Applied { applied: a, emit_ev_key: false }
+            }
+            None => NextKeyOutcome::Passthrough,
+        };
+    };
+
+    let k2 = if ascii_mode && composing_or_sel_after && port.ascii_on_cfg() {
+        keys::translate_ascii_composing(raw_k2)
+    } else {
+        raw_k2
+    };
+    let allow_learning = port.sample_allow_learning();
+    let left_context = if !composing_after && !sel_after && port.allows_left_context_for(k2) {
+        port.read_left_context()
+    } else {
+        Vec::new()
+    };
+
+    // OnTestKeyDown already claimed K+1 while the pre-Out(N) composition was open (`outcome_n.is_some()`),
+    // so if Out(N) ended composition and K+1 is an S0-unhandled printable ASCII key, Rule 21 must insert it
+    // instead of letting IMM32/CUAS swallow VK_PROCESSKEY.
+    let k1_claimed_composing = composing_or_sel_after || outcome_n.is_some();
+
+    match port.send_key(k2, composing_after, allow_learning, left_context) {
+        Reply::Out(out_k1) => {
+            let t_out_k1 = port.now_us();
+            let meta_k1 = PendingKeyMeta {
+                vk,
+                mods: mods_to_bits(mods),
+                composing_before: k1_claimed_composing,
+                t_start_us: t0_us,
+            };
+            match apply_key_out_port(port, meta_k1, &out_k1, t_out_k1, timing::doc_apply_site::KEY_DOWN) {
+                Ok(applied_k1) => NextKeyOutcome::Applied { applied: applied_k1, emit_ev_key: true },
+                Err(()) => NextKeyOutcome::Aborted { eaten: false },
+            }
+        }
+        Reply::Pending => {
+            port.set_pending_meta(PendingKeyMeta {
+                vk,
+                mods: mods_to_bits(mods),
+                composing_before: k1_claimed_composing,
+                t_start_us: t0_us,
+            });
+            match outcome_n {
+                Some(a) => NextKeyOutcome::EnteredPendingWithUi(a),
+                None => NextKeyOutcome::EnteredPendingKeepUi,
+            }
+        }
+        Reply::Pass => {
+            port.reset_last_char_kind();
+            port.end_stale_comp();
+            NextKeyOutcome::Aborted { eaten: composing_or_sel_after }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CandPendingAction {
+    WaitingDiscard,
+    NeedReapSession,
+    Proceed,
+}
+
+pub(crate) fn classify_cand_action_pending(peek: PeekPending) -> CandPendingAction {
+    match peek {
+        PeekPending::None => CandPendingAction::Proceed,
+        PeekPending::Waiting => CandPendingAction::WaitingDiscard,
+        PeekPending::Ready | PeekPending::Expired | PeekPending::Broken => CandPendingAction::NeedReapSession,
+    }
+}
+
+pub(crate) fn should_ignore_langbar_ascii_toggle(active: bool, blocked: bool, keyboard_open: bool, has_pending_key: bool) -> bool {
+    !active || blocked || !keyboard_open || has_pending_key
+}
+
+pub(crate) trait FocusTransferPort {
+    fn clear_pending_meta(&mut self);
+    fn transfer_pending_to_late(&mut self);
+    fn release_host(&mut self, ctx: u64);
+}
+
+pub(crate) fn process_focus_transfer<P: FocusTransferPort>(port: &mut P, release_ctx: Option<u64>) {
+    port.clear_pending_meta();
+    port.transfer_pending_to_late();
+    if let Some(ctx) = release_ctx {
+        port.release_host(ctx);
+    }
+}
+
 /// `PROCESS_CREATION_DESKTOP_APP_BREAKAWAY_OVERRIDE` (`WinBase.h`): breaks a packaged Medium caller's child out of the MSIX container.
 #[cfg(windows)]
 const PROCESS_CREATION_DESKTOP_APP_BREAKAWAY_OVERRIDE: u32 = 4;
@@ -195,6 +566,8 @@ pub struct TextService {
     poller: RefCell<Poller>,
     /// Generation-guarded UI presentation queue + 100 ms inertia state (WIN-W2 §1.3, WIN-W3 §1.3).
     presentation: RefCell<Presentation<PopupShow>>,
+    /// Single in-flight key metadata while `PendingKey` waits for late `Out(N)` (zeroed on drop; never stores keystroke history).
+    pending_key_meta: RefCell<Option<PendingKeyMeta>>,
 }
 
 #[cfg(windows)]
@@ -392,6 +765,7 @@ impl TextService {
             last_char_kind: Cell::new(LastCharKind::Unknown),
             poller: RefCell::new(Poller::default()),
             presentation: RefCell::new(Presentation::default()),
+            pending_key_meta: RefCell::new(None),
         }
     }
 }
@@ -486,6 +860,12 @@ struct Outcome {
     pred_pending: bool,
     /// `core_error && !took_over` (`rc == 2`): leave document, flags and open UI unchanged while keeping poll alive.
     keep_ui: bool,
+    /// Entered `PendingKey` recovery mode on 0-byte `ERR_TIMEOUT` while composing.
+    entered_pending: bool,
+    /// `K+1` arrived during `PendingKey` and was eaten while `Out(N)` is still in flight (< 5s).
+    still_pending: bool,
+    /// Emit `EV_KEY` for this key's own host exchange after UI update.
+    emit_ev_key: bool,
     t_out: u64,
 }
 
@@ -503,8 +883,185 @@ impl Default for Outcome {
             pending: false,
             pred_pending: false,
             keep_ui: false,
+            entered_pending: false,
+            still_pending: false,
+            emit_ev_key: false,
             t_out: 0,
         }
+    }
+}
+
+#[cfg(windows)]
+struct RealPendingKeyPort<'a> {
+    svc: &'a TextService,
+    ec: u32,
+    ctx: &'a ITfContext,
+    tid: u32,
+    me: u64,
+    atoms: doc::Atoms,
+    sink: &'a ITfCompositionSink,
+    spacing_on: bool,
+    suppress_cand: Cell<bool>,
+    privacy_sampled: Cell<bool>,
+}
+
+#[cfg(windows)]
+impl<'a> RealPendingKeyPort<'a> {
+    fn new(svc: &'a TextService, ec: u32, ctx: &'a ITfContext, tid: u32, me: u64, atoms: doc::Atoms, sink: &'a ITfCompositionSink, spacing_on: bool) -> Self {
+        Self {
+            svc,
+            ec,
+            ctx,
+            tid,
+            me,
+            atoms,
+            sink,
+            spacing_on,
+            suppress_cand: Cell::new(false),
+            privacy_sampled: Cell::new(false),
+        }
+    }
+
+    fn sample_privacy_once(&self) -> crate::privacy_gate::ScopeVerdict {
+        let comp_range = self.svc.comp.borrow().as_ref().and_then(|c| {
+            if c.ctx.as_raw() != self.ctx.as_raw() {
+                return None;
+            }
+            // SAFETY: live composition verified to belong to `self.ctx` in `self.ec`.
+            unsafe { c.composition.GetRange().ok() }
+        });
+        // SAFETY: `self.ec` is the active edit session cookie for `self.ctx`.
+        let privacy = unsafe { crate::privacy_gate::sample_context(self.ec, self.ctx, comp_range.as_ref()) };
+        self.svc.last_field_sensitive.set(!privacy.allow_learning);
+        self.suppress_cand.set(privacy.suppress_cand);
+        self.privacy_sampled.set(true);
+        privacy
+    }
+}
+
+#[cfg(windows)]
+impl PendingKeySessionPort<PopupShow> for RealPendingKeyPort<'_> {
+    fn take_pending_meta(&mut self) -> Option<PendingKeyMeta> {
+        self.svc.pending_key_meta.try_borrow_mut().ok().and_then(|mut s| s.take())
+    }
+    fn set_pending_meta(&mut self, meta: PendingKeyMeta) {
+        if let Ok(mut s) = self.svc.pending_key_meta.try_borrow_mut() {
+            *s = Some(meta);
+        }
+    }
+    fn has_comp(&self) -> bool {
+        self.svc.comp.borrow().is_some()
+    }
+    fn live_page_keys_open(&self) -> bool {
+        self.svc.page_keys_open.get()
+    }
+    fn live_sel_open(&self) -> bool {
+        self.svc.sel_open.get()
+    }
+    fn reset_last_char_kind(&mut self) {
+        self.svc.last_char_kind.set(LastCharKind::Unknown);
+    }
+    fn end_stale_comp(&mut self) {
+        let stale = self.svc.comp.borrow_mut().take();
+        *self.svc.last_preedit.borrow_mut() = (Vec::new(), 0, None);
+        if let Some(s) = stale {
+            end_stale(self.ec, self.ctx, self.tid, s);
+        }
+    }
+    fn end_comp_on_apply_err(&mut self) {
+        let open = self.svc.comp.borrow_mut().take();
+        *self.svc.last_preedit.borrow_mut() = (Vec::new(), 0, None);
+        if let Some(c) = open {
+            let _ = doc::end_composition(self.ec, &c);
+        }
+    }
+    fn release_host(&mut self) {
+        client::release(self.me);
+    }
+    fn doc_apply(&mut self, out: &Out) -> std::result::Result<(), u32> {
+        let mut kind = self.svc.last_char_kind.get();
+        match doc::apply(self.ec, self.ctx, &self.svc.comp, self.sink, self.atoms, out, self.spacing_on, &mut kind) {
+            Ok(()) => {
+                self.svc.last_char_kind.set(kind);
+                Ok(())
+            }
+            Err(e) => Err(e.code().0 as u32),
+        }
+    }
+    fn doc_apply_empty_escape(&mut self) -> bool {
+        let mut kind = self.svc.last_char_kind.get();
+        let ok = doc::apply(self.ec, self.ctx, &self.svc.comp, self.sink, self.atoms, &empty_out(), false, &mut kind).is_ok();
+        if !ok {
+            self.end_stale_comp();
+        }
+        *self.svc.last_preedit.borrow_mut() = (Vec::new(), 0, None);
+        ok
+    }
+    fn insert_passthrough_ascii(&mut self, ch: char, vk: u32, mods: Mods) -> bool {
+        let mut kind = self.svc.last_char_kind.get();
+        let res = if self.spacing_on && kind == LastCharKind::Han && cjk_spacing::strict_ascii_alnum(vk, mods).is_some() {
+            doc::insert_spaced_ascii(self.ec, self.ctx, ch, &mut kind)
+        } else {
+            let r = doc::insert_plain_ascii(self.ec, self.ctx, ch);
+            if r.is_ok() {
+                kind = cjk_spacing::passthrough_next_kind(vk, mods);
+            }
+            r
+        };
+        if res.is_ok() {
+            self.svc.last_char_kind.set(kind);
+            true
+        } else {
+            self.svc.last_char_kind.set(LastCharKind::Unknown);
+            false
+        }
+    }
+    fn note_unhandled_passthrough(&mut self, vk: u32, mods: Mods) {
+        self.svc.last_char_kind.set(cjk_spacing::passthrough_next_kind(vk, mods));
+    }
+    fn update_last_preedit(&mut self, out: &Out) {
+        if out.preedit.is_empty() && out.candidate_selected < 0 {
+            *self.svc.last_preedit.borrow_mut() = (Vec::new(), 0, None);
+        } else {
+            *self.svc.last_preedit.borrow_mut() = (out.preedit.clone(), out.cursor_utf16, doc::highlight_span(out));
+        }
+    }
+    fn capture_ui_action(&mut self, out: &Out, t_out: u64) -> RowAction<PopupShow> {
+        if !self.privacy_sampled.get() {
+            let _ = self.sample_privacy_once();
+        }
+        capture_action(self.ec, self.ctx, &self.svc.comp, out, t_out, self.suppress_cand.get())
+    }
+    fn now_us(&self) -> u64 {
+        timing::now_us()
+    }
+    fn record_timing(&mut self, event: u32, a: u64, b: u64) {
+        timing::record(event, a, b);
+    }
+    fn reap_pending_key(&mut self, wait_ms: Option<u64>) -> ReapResult {
+        client::reap_pending_key(wait_ms.map(Duration::from_millis))
+    }
+    fn escape_pending_key(&mut self) {
+        client::escape_pending_key();
+    }
+    fn ascii_on_cfg(&self) -> bool {
+        client::last_config().is_none_or(|c| c.layout == 0 && !c.abbreviation)
+    }
+    fn allows_left_context_for(&self, k: Key) -> bool {
+        self.svc.active.get() && leftctx::should_read_for_key(k) && client::allows_left_context()
+    }
+    fn sample_allow_learning(&mut self) -> bool {
+        let privacy = self.sample_privacy_once();
+        self.svc.active.get() && privacy.allow_learning
+    }
+    fn read_left_context(&mut self) -> Vec<u16> {
+        match appinfo::process_info() {
+            Some(info) if !info.privacy_blocked => doc::read_left_context(self.ec, self.ctx, info.is_terminal),
+            _ => Vec::new(),
+        }
+    }
+    fn send_key(&mut self, k: Key, composing: bool, allow_learning: bool, left_context: Vec<u16>) -> Reply {
+        client::key(self.me, k, composing, allow_learning, left_context)
     }
 }
 
@@ -535,6 +1092,24 @@ fn capture_action(ec: u32, ctx: &ITfContext, comp_slot: &CompSlot, out: &Out, t_
 }
 
 #[cfg(windows)]
+struct WinFocusPort<'a>(&'a TextService);
+
+#[cfg(windows)]
+impl FocusTransferPort for WinFocusPort<'_> {
+    fn clear_pending_meta(&mut self) {
+        if let Ok(mut s) = self.0.pending_key_meta.try_borrow_mut() {
+            drop(s.take());
+        }
+    }
+    fn transfer_pending_to_late(&mut self) {
+        client::transfer_pending_to_late();
+    }
+    fn release_host(&mut self, ctx: u64) {
+        client::release(ctx);
+    }
+}
+
+#[cfg(windows)]
 trait SetAsciiSessionPort {
     fn end_stale_comp(&mut self);
     fn reset_last_char_kind(&mut self);
@@ -550,7 +1125,7 @@ trait SetAsciiSessionPort {
 fn process_set_ascii_reply<P: SetAsciiSessionPort>(port: &mut P, reply: Reply, t_out: u64) -> Outcome {
     let out = match reply {
         Reply::Out(o) => o,
-        Reply::Pass => {
+        Reply::Pass | Reply::Pending => {
             port.end_stale_comp();
             port.reset_last_char_kind();
             return Outcome { pass: true, ..Default::default() };
@@ -715,9 +1290,16 @@ impl SetAsciiOuterPort for TextService_Impl {
 
 #[cfg(windows)]
 impl TextService_Impl {
+    fn clear_pending_key_meta(&self) {
+        if let Ok(mut s) = self.pending_key_meta.try_borrow_mut() {
+            drop(s.take());
+        }
+    }
+
     /// A COM method body: panics become a bare failure code, the host is told to reset and the composition object dropped (docs/spec/windows-tip.md §3.9).
     fn guarded<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
         guard::com_with(f, || {
+            self.clear_pending_key_meta();
             drop(self.comp.try_borrow_mut().map(|mut c| c.take()));
             let _ = self.last_preedit.try_borrow_mut().map(|mut p| *p = (Vec::new(), 0, None));
             self.last_char_kind.set(LastCharKind::Unknown);
@@ -730,6 +1312,7 @@ impl TextService_Impl {
     /// A key method: on a panic or any error the answer is "not eaten", never an error code (the out parameter would stay unset).
     fn guarded_key(&self, f: impl FnOnce() -> Result<bool>) -> Result<BOOL> {
         let eaten = guard::run(false, || f().unwrap_or(false), || {
+            self.clear_pending_key_meta();
             client::reset_after_panic();
             drop(self.comp.try_borrow_mut().map(|mut c| c.take()));
             let _ = self.last_preedit.try_borrow_mut().map(|mut p| *p = (Vec::new(), 0, None));
@@ -893,6 +1476,41 @@ impl TextService_Impl {
     /// The poll timer fired: when the poller says so, ask for an asynchronous edit session on the context the composition lives in; the poll and the write
     /// happen inside it (`poll_session`), now if the app grants it at once, else when it runs it.
     fn poll_tick(&self) {
+        if self.poller.borrow().in_pending_key() {
+            match client::peek_pending_key() {
+                PeekPending::None => {
+                    self.clear_pending_key_meta();
+                    if let Ok(mut p) = self.poller.try_borrow_mut() {
+                        p.clear_pending_key();
+                    }
+                    self.poll_sync();
+                    return;
+                }
+                PeekPending::Waiting => return,
+                PeekPending::Ready | PeekPending::Expired | PeekPending::Broken => {
+                    let comp = self.comp.borrow().clone();
+                    let req = match self.poller.try_borrow_mut() {
+                        Ok(mut p) => p.tick_pending_key(client::now_ms(), comp.as_ref().map(|c| c.composition.as_raw() as usize)),
+                        Err(_) => None,
+                    };
+                    if let (Some(req), Some(c)) = (req, comp) {
+                        let expected_ui_gen = self.presentation.borrow().generation();
+                        let svc = self.to_object();
+                        let asked = doc::request(&c.ctx, self.tid.get(), doc::ASYNC_WRITE, move |ec| {
+                            svc.pending_key_session(ec, req, expected_ui_gen);
+                            Ok(())
+                        });
+                        if asked.is_err() {
+                            if let Ok(mut p) = self.poller.try_borrow_mut() {
+                                p.refused();
+                            }
+                        }
+                    }
+                    self.poll_sync();
+                    return;
+                }
+            }
+        }
         let comp = self.comp.borrow().clone();
         let req = match self.poller.try_borrow_mut() {
             Ok(mut p) => p.tick(client::now_ms(), comp.as_ref().map(|c| c.composition.as_raw() as usize), self.sel_open.get()),
@@ -913,6 +1531,66 @@ impl TextService_Impl {
             }
         }
         self.poll_sync();
+    }
+
+    fn pending_key_session(&self, ec: u32, req: poll::Req, expected_ui_gen: u64) {
+        let comp = self.comp.borrow().clone();
+        let comp_id = comp.as_ref().map(|c| c.composition.as_raw() as usize);
+        let ok = self.poller.try_borrow_mut().is_ok_and(|mut p| p.begin_pending_key_session(&req, comp_id));
+        if !ok {
+            return;
+        }
+        let Some(c) = comp else {
+            self.clear_pending_key_meta();
+            if let Ok(mut p) = self.poller.try_borrow_mut() {
+                p.clear_pending_key();
+            }
+            self.poll_sync();
+            return;
+        };
+        let sink: ITfCompositionSink = self.to_interface();
+        let mut port = RealPendingKeyPort::new(
+            self,
+            ec,
+            &c.ctx,
+            self.tid.get(),
+            ctx_id(&c.ctx),
+            self.atoms(),
+            &sink,
+            self.cjk_spacing_active(),
+        );
+        match process_pending_timer_reap(&mut port) {
+            TimerReapOutcome::Applied(applied) => {
+                self.page_keys_open.set(applied.page_keys_open);
+                self.sel_open.set(applied.sel_open);
+                self.schedule_poll_action(expected_ui_gen, applied.action);
+                let comp_open = self.comp.borrow().is_some();
+                if let Ok(mut p) = self.poller.try_borrow_mut() {
+                    p.key_answered(applied.pending && comp_open, applied.pred_pending && comp_open, client::now_ms(), applied.t_out, timing::record);
+                }
+                self.poll_sync();
+            }
+            TimerReapOutcome::StillPending => {
+                self.poll_sync();
+            }
+            TimerReapOutcome::Failed | TimerReapOutcome::ApplyFailed => {
+                self.page_keys_open.set(false);
+                self.sel_open.set(false);
+                self.invalidate_presentation();
+                self.kill_inertia_timer();
+                if let Ok(mut pr) = self.presentation.try_borrow_mut() {
+                    pr.clear_inertia();
+                }
+                cand::hide_later();
+                self.poll_ended();
+            }
+            TimerReapOutcome::NoPending => {
+                if let Ok(mut p) = self.poller.try_borrow_mut() {
+                    p.clear_pending_key();
+                }
+                self.poll_sync();
+            }
+        }
     }
 
     fn poll_session(&self, ec: u32, req: poll::Req, expected_ui_gen: u64) {
@@ -1046,7 +1724,7 @@ impl TextService_Impl {
     /// Left-click handler from `LangBarButton::OnClick` (WIN-W12 §1.1, S10).
     /// Toggles Chinese/English for the focused document across Win32/MSIX/Elevated/AppContainer apps.
     pub(crate) fn toggle_ascii_from_langbar(&self) {
-        if !self.active.get() || client::blocked() || !self.keyboard_open() {
+        if should_ignore_langbar_ascii_toggle(self.active.get(), client::blocked(), self.keyboard_open(), client::has_pending_key()) {
             return;
         }
         let Some(dim) = self.focused_dim() else {
@@ -1298,8 +1976,8 @@ impl TextService_Impl {
     fn end_own_composition(&self) {
         let open = self.comp.borrow_mut().take();
         *self.last_preedit.borrow_mut() = (Vec::new(), 0, None);
+        process_focus_transfer(&mut WinFocusPort(self), open.as_ref().map(|c| ctx_id(&c.ctx)));
         if let Some(c) = open {
-            client::release(ctx_id(&c.ctx));
             doc::end_composition_later(self.tid.get(), c);
         }
         self.cand_closed();
@@ -1375,6 +2053,11 @@ impl TextService_Impl {
             return Ok(false);
         }
         let mods = read_mods();
+        if client::has_pending_key() && vk == 0x1B && !mods.alt && !mods.win && !mods.ctrl {
+            // SAFETY: no preconditions.
+            timing::diag_value(timing::EV_TEST_TRUE_THREAD, unsafe { GetCurrentThreadId() } as u64);
+            return Ok(true);
+        }
         let window = self.sel_open.get();
         let composing = self.comp.borrow().is_some() || window;
         let ascii_mode = self.is_ascii_mode(ctx);
@@ -1388,7 +2071,7 @@ impl TextService_Impl {
             return Ok(false);
         }
 
-        let Some(k) = map_key(vk, mods, self.page_keys_open.get()) else {
+        let Some(k) = map_key(vk, mods, self.page_keys_open.get() || client::has_pending_key()) else {
             if !composing {
                 self.last_char_kind.set(cjk_spacing::passthrough_next_kind(vk, mods));
             }
@@ -1467,6 +2150,138 @@ impl TextService_Impl {
         }
         let mods = read_mods();
         let ascii_mode = self.is_ascii_mode(&ctx);
+        if client::has_pending_key() && vk == 0x1B && !mods.alt && !mods.win && !mods.ctrl {
+            let me = ctx_id(&ctx);
+            let tid = self.tid.get();
+            let atoms = self.atoms();
+            let sink: ITfCompositionSink = self.to_interface();
+            let svc = self.to_object();
+            let spacing_on = self.cjk_spacing_active();
+            let ctx2 = ctx.clone();
+            let granted = doc::request(&ctx, tid, doc::SYNC_WRITE, move |ec| {
+                let svc = svc.get();
+                let mut port = RealPendingKeyPort::new(svc, ec, &ctx2, tid, me, atoms, &sink, spacing_on);
+                let _ = process_pending_escape(&mut port);
+                Ok(())
+            });
+            if granted.is_err() {
+                client::escape_pending_key();
+                self.clear_pending_key_meta();
+                self.end_own_composition();
+                if let Err(e) = &granted {
+                    timing::diag_value(timing::EV_KEY_SESSION_REFUSED, e.code().0 as u32 as u64);
+                }
+                return Ok(false);
+            }
+            self.cand_closed();
+            self.poll_ended();
+            return Ok(true);
+        }
+        if client::has_pending_key() {
+            let me = ctx_id(&ctx);
+            let tid = self.tid.get();
+            let atoms = self.atoms();
+            let sink: ITfCompositionSink = self.to_interface();
+            let svc = self.to_object();
+            let spacing_on = self.cjk_spacing_active();
+            let outcome = Rc::new(Cell::new(Outcome::default()));
+            let (o2, ctx2) = (outcome.clone(), ctx.clone());
+            let granted = doc::request(&ctx, tid, doc::SYNC_WRITE, move |ec| {
+                let svc = svc.get();
+                let mut port = RealPendingKeyPort::new(svc, ec, &ctx2, tid, me, atoms, &sink, spacing_on);
+                let res = process_next_key_during_pending(&mut port, vk, mods, ascii_mode, t0);
+                let out = match res {
+                    NextKeyOutcome::Applied { applied, emit_ev_key } => Outcome {
+                        ran: applied.ran,
+                        eaten: applied.eaten,
+                        page_keys_open: applied.page_keys_open,
+                        sel_open: applied.sel_open,
+                        action: applied.action,
+                        pending: applied.pending,
+                        pred_pending: applied.pred_pending,
+                        emit_ev_key,
+                        t_out: applied.t_out,
+                        ..Default::default()
+                    },
+                    NextKeyOutcome::EnteredPendingWithUi(applied_n) => Outcome {
+                        ran: false,
+                        eaten: true,
+                        page_keys_open: applied_n.page_keys_open,
+                        sel_open: applied_n.sel_open,
+                        action: applied_n.action,
+                        keep_ui: false,
+                        entered_pending: true,
+                        ..Default::default()
+                    },
+                    NextKeyOutcome::EnteredPendingKeepUi => Outcome {
+                        eaten: true,
+                        keep_ui: true,
+                        entered_pending: true,
+                        ..Default::default()
+                    },
+                    NextKeyOutcome::KeepStillPending => Outcome {
+                        eaten: true,
+                        keep_ui: true,
+                        still_pending: true,
+                        ..Default::default()
+                    },
+                    NextKeyOutcome::Aborted { eaten } => Outcome {
+                        eaten,
+                        pass: true,
+                        ..Default::default()
+                    },
+                    NextKeyOutcome::Passthrough => Outcome::default(),
+                };
+                o2.set(out);
+                Ok(())
+            });
+            if let Err(e) = &granted {
+                timing::diag_value(timing::EV_KEY_SESSION_REFUSED, e.code().0 as u32 as u64);
+                self.poll_sync();
+                return Ok(false);
+            }
+            let o = outcome.take();
+            if o.still_pending {
+                cand::prewarm();
+                self.poll_sync();
+                return Ok(true);
+            }
+            if o.entered_pending {
+                cand::prewarm();
+                if !o.keep_ui {
+                    self.page_keys_open.set(o.page_keys_open);
+                    self.sel_open.set(o.sel_open);
+                    self.apply_row_action(o.action);
+                }
+                self.poller.borrow_mut().enter_pending_key(client::now_ms());
+                self.poll_sync();
+                return Ok(true);
+            }
+            if o.pass {
+                self.cand_closed();
+                self.poll_ended();
+                return Ok(o.eaten);
+            }
+            if o.ran || o.eaten {
+                if o.eaten {
+                    cand::prewarm();
+                }
+                self.page_keys_open.set(o.page_keys_open);
+                self.sel_open.set(o.sel_open);
+                self.apply_row_action(o.action);
+            }
+            if o.ran {
+                if o.emit_ev_key {
+                    timing::record(timing::EV_KEY, t0, timing::now_us());
+                }
+                let comp_open = self.comp.borrow().is_some();
+                self.poller.borrow_mut().key_answered(o.pending && comp_open, o.pred_pending && comp_open, client::now_ms(), o.t_out, timing::record);
+                self.poll_sync();
+            } else if o.eaten {
+                self.poll_ended();
+            }
+            return Ok(o.eaten);
+        }
         let window = self.sel_open.get();
         let composing_now = self.comp.borrow().is_some() || window;
         if ascii_mode && !composing_now {
@@ -1552,6 +2367,21 @@ impl TextService_Impl {
             let t_out = timing::now_us();
             let out = match reply {
                 Reply::Out(o) => o,
+                Reply::Pending => {
+                    *svc.pending_key_meta.borrow_mut() = Some(PendingKeyMeta {
+                        vk,
+                        mods: mods_to_bits(mods),
+                        composing_before,
+                        t_start_us: t0,
+                    });
+                    o2.set(Outcome {
+                        eaten: true,
+                        keep_ui: true,
+                        entered_pending: true,
+                        ..Default::default()
+                    });
+                    return Ok(());
+                }
                 Reply::Pass => {
                     // docs/spec/windows-tip.md §5.6, first row: with a composition open, the host's state for it is gone or out of reach.
                     // The composition ends here (underline off, the text stays) and the key is eaten. Without one the key goes to the app.
@@ -1645,6 +2475,19 @@ impl TextService_Impl {
             timing::diag_value(timing::EV_KEY_SESSION_REFUSED, e.code().0 as u32 as u64);
         }
         let o = outcome.take();
+        if o.entered_pending {
+            if granted.is_ok() {
+                cand::prewarm();
+                self.poller.borrow_mut().enter_pending_key(client::now_ms());
+                self.poll_sync();
+                return Ok(true);
+            }
+            self.clear_pending_key_meta();
+            client::transfer_pending_to_late();
+            self.cand_closed();
+            self.poll_ended();
+            return Ok(false);
+        }
         // The candidate window / prediction bar follows the answer, outside the edit session.
         if o.ran || o.eaten {
             if o.eaten {
@@ -1694,6 +2537,86 @@ impl TextService_Impl {
                 if client::blocked() {
                     return;
                 }
+                if client::has_pending_key() {
+                    match classify_cand_action_pending(client::peek_pending_key()) {
+                        CandPendingAction::WaitingDiscard => {
+                            timing::record(timing::EV_PENDING_KEY, timing::pending_key_ev::PICK_DISCARD, 0);
+                            return;
+                        }
+                        CandPendingAction::NeedReapSession => {
+                            self.poller.borrow_mut().key();
+                            self.invalidate_presentation();
+                            let Some(ctx) = self.comp.borrow().as_ref().map(|c| c.ctx.clone()) else {
+                                self.clear_pending_key_meta();
+                                client::transfer_pending_to_late();
+                                self.cand_closed();
+                                self.poll_ended();
+                                timing::record(timing::EV_PENDING_KEY, timing::pending_key_ev::PICK_DISCARD, 1);
+                                return;
+                            };
+                            let me = ctx_id(&ctx);
+                            let tid = self.tid.get();
+                            let atoms = self.atoms();
+                            let sink: ITfCompositionSink = self.to_interface();
+                            let svc = self.to_object();
+                            let spacing_on = self.cjk_spacing_active();
+                            let outcome = Rc::new(Cell::new(Outcome::default()));
+                            let (o2, ctx2) = (outcome.clone(), ctx.clone());
+                            let granted = doc::request(&ctx, tid, doc::SYNC_WRITE, move |ec| {
+                                let svc = svc.get();
+                                let mut port = RealPendingKeyPort::new(svc, ec, &ctx2, tid, me, atoms, &sink, spacing_on);
+                                match process_pending_timer_reap(&mut port) {
+                                    TimerReapOutcome::Applied(applied) => o2.set(Outcome {
+                                        ran: applied.ran,
+                                        eaten: applied.eaten,
+                                        page_keys_open: applied.page_keys_open,
+                                        sel_open: applied.sel_open,
+                                        action: applied.action,
+                                        pending: applied.pending,
+                                        pred_pending: applied.pred_pending,
+                                        t_out: applied.t_out,
+                                        ..Default::default()
+                                    }),
+                                    TimerReapOutcome::StillPending => o2.set(Outcome {
+                                        still_pending: true,
+                                        keep_ui: true,
+                                        ..Default::default()
+                                    }),
+                                    TimerReapOutcome::Failed | TimerReapOutcome::ApplyFailed => o2.set(Outcome {
+                                        pass: true,
+                                        ..Default::default()
+                                    }),
+                                    TimerReapOutcome::NoPending => {}
+                                }
+                                Ok(())
+                            });
+                            timing::record(timing::EV_PENDING_KEY, timing::pending_key_ev::PICK_DISCARD, 1);
+                            if granted.is_ok() {
+                                let o = outcome.take();
+                                if o.still_pending {
+                                    self.poll_sync();
+                                } else if o.ran {
+                                    self.page_keys_open.set(o.page_keys_open);
+                                    self.sel_open.set(o.sel_open);
+                                    self.apply_row_action(o.action);
+                                    let comp_open = self.comp.borrow().is_some();
+                                    self.poller.borrow_mut().key_answered(o.pending && comp_open, o.pred_pending && comp_open, client::now_ms(), o.t_out, timing::record);
+                                    self.poll_sync();
+                                } else if o.pass {
+                                    self.cand_closed();
+                                    self.poll_ended();
+                                } else {
+                                    if let Ok(mut p) = self.poller.try_borrow_mut() {
+                                        p.clear_pending_key();
+                                    }
+                                    self.poll_sync();
+                                }
+                            }
+                            return;
+                        }
+                        CandPendingAction::Proceed => {}
+                    }
+                }
                 if let cand::CandAction::Expand { vertical: true } = action {
                     // Strict §1.2 safety guard: NEVER send Tab to expand vertical window under key_scheme != 1.
                     if client::config().is_none_or(|c| c.key_scheme != 1) {
@@ -1741,6 +2664,26 @@ impl TextService_Impl {
                     let t_out = timing::now_us();
                     let out = match reply {
                         Reply::Out(o) => o,
+                        Reply::Pending => {
+                            let vk = match action {
+                                cand::CandAction::Expand { vertical: true } => 0x09,
+                                cand::CandAction::Expand { vertical: false } => 0x28,
+                                _ => 0,
+                            };
+                            *svc.pending_key_meta.borrow_mut() = Some(PendingKeyMeta {
+                                vk,
+                                mods: 0,
+                                composing_before: true,
+                                t_start_us: t_out,
+                            });
+                            o2.set(Outcome {
+                                eaten: true,
+                                keep_ui: true,
+                                entered_pending: true,
+                                ..Default::default()
+                            });
+                            return Ok(());
+                        }
                         Reply::Pass => {
                             svc.last_char_kind.set(LastCharKind::Unknown);
                             let open = svc.comp.borrow_mut().take();
@@ -1822,6 +2765,18 @@ impl TextService_Impl {
                     Ok(())
                 });
                 let o = outcome.take();
+                if o.entered_pending {
+                    if granted.is_ok() {
+                        self.poller.borrow_mut().enter_pending_key(client::now_ms());
+                        self.poll_sync();
+                        return;
+                    }
+                    self.clear_pending_key_meta();
+                    client::transfer_pending_to_late();
+                    self.cand_closed();
+                    self.poll_ended();
+                    return;
+                }
                 if o.ran || o.eaten {
                     if granted.is_ok() {
                         if !o.keep_ui {
@@ -1848,6 +2803,7 @@ impl TextService_Impl {
                 }
             },
             || {
+                self.clear_pending_key_meta();
                 client::reset_after_panic();
                 drop(self.comp.try_borrow_mut().map(|mut c| c.take()));
                 let _ = self.last_preedit.try_borrow_mut().map(|mut p| *p = (Vec::new(), 0, None));
@@ -1891,7 +2847,7 @@ impl TextService_Impl {
                         let _ = p.Clear(ecwrite, &range);
                     }
                 }
-                client::release(ctx_id(&c.ctx));
+                process_focus_transfer(&mut WinFocusPort(self), Some(ctx_id(&c.ctx)));
             }
             Ok(())
         })
@@ -1986,6 +2942,7 @@ impl ITfThreadMgrEventSink_Impl for TextService_Impl {
                 self.open_if_new(Some(d));
             }
             if self.active.get() && self.comp.borrow().is_none() {
+                process_focus_transfer(&mut WinFocusPort(self), None);
                 client::get_config();
             }
             self.sync_langbar_icon(false);
@@ -2014,6 +2971,7 @@ impl ITfThreadFocusSink_Impl for TextService_Impl {
             }
             self.open_if_new(None);
             if self.active.get() && self.comp.borrow().is_none() {
+                process_focus_transfer(&mut WinFocusPort(self), None);
                 client::get_config();
             }
             self.sync_langbar_icon(false);
@@ -2406,6 +3364,397 @@ mod tests {
         for vk in [0x0D, 0x1B, 0x25, 0x09, 0x08, 0x2E, 0x21, 0x70] {
             assert_eq!(passthrough_commit_char(true, &out, vk, plain), None, "vk {vk:#x}");
         }
+    }
+
+    #[test]
+    fn pending_key_meta_drop_zeroes_all_fields() {
+        let mut slot = std::mem::MaybeUninit::<PendingKeyMeta>::new(PendingKeyMeta {
+            vk: 0x41,
+            mods: 0b1011,
+            composing_before: true,
+            t_start_us: 0xDEAD_BEEF_CAFE_1234,
+        });
+        let p = slot.as_mut_ptr();
+        // SAFETY: `p` points to initialized `PendingKeyMeta` inside `slot`, whose stack allocation stays live across read_volatile.
+        unsafe {
+            std::ptr::drop_in_place(p);
+            assert_eq!(std::ptr::read_volatile(std::ptr::addr_of!((*p).vk)), 0);
+            assert_eq!(std::ptr::read_volatile(std::ptr::addr_of!((*p).mods)), 0);
+            assert!(!std::ptr::read_volatile(std::ptr::addr_of!((*p).composing_before)));
+            assert_eq!(std::ptr::read_volatile(std::ptr::addr_of!((*p).t_start_us)), 0);
+        }
+    }
+
+    #[derive(Clone, PartialEq, Eq)]
+    struct TestShow {
+        candidates: Vec<Vec<u16>>,
+    }
+
+    struct MockTipPort {
+        meta: Option<PendingKeyMeta>,
+        has_comp: bool,
+        live_page_keys_open: bool,
+        live_sel_open: bool,
+        preedit: Vec<u16>,
+        inserted_ascii: Vec<char>,
+        end_stale_calls: u32,
+        end_apply_err_calls: u32,
+        release_calls: u32,
+        escape_calls: u32,
+        transfer_late_calls: u32,
+        doc_apply_err: Option<u32>,
+        reap_result: ReapResult,
+        send_reply: Reply,
+        sent_keys: Vec<(Key, bool, bool, Vec<u16>)>,
+        read_left_calls: u32,
+        left_context_value: Vec<u16>,
+        ascii_on_cfg: bool,
+        now_us: u64,
+        timings: Vec<(u32, u64, u64)>,
+        kind_reset_calls: u32,
+        unhandled_passthroughs: Vec<u32>,
+        empty_escape_applied: bool,
+    }
+
+    impl MockTipPort {
+        fn new(meta: PendingKeyMeta) -> Self {
+            Self {
+                meta: Some(meta),
+                has_comp: true,
+                live_page_keys_open: false,
+                live_sel_open: false,
+                preedit: "他".encode_utf16().collect(),
+                inserted_ascii: Vec::new(),
+                end_stale_calls: 0,
+                end_apply_err_calls: 0,
+                release_calls: 0,
+                escape_calls: 0,
+                transfer_late_calls: 0,
+                doc_apply_err: None,
+                reap_result: ReapResult::NoPending,
+                send_reply: Reply::Pass,
+                sent_keys: Vec::new(),
+                read_left_calls: 0,
+                left_context_value: "前文".encode_utf16().collect(),
+                ascii_on_cfg: true,
+                now_us: 1_800_000,
+                timings: Vec::new(),
+                kind_reset_calls: 0,
+                unhandled_passthroughs: Vec::new(),
+                empty_escape_applied: false,
+            }
+        }
+    }
+
+    impl PendingKeySessionPort<TestShow> for MockTipPort {
+        fn take_pending_meta(&mut self) -> Option<PendingKeyMeta> {
+            self.meta.take()
+        }
+        fn set_pending_meta(&mut self, meta: PendingKeyMeta) {
+            self.meta = Some(meta);
+        }
+        fn has_comp(&self) -> bool {
+            self.has_comp
+        }
+        fn live_page_keys_open(&self) -> bool {
+            self.live_page_keys_open
+        }
+        fn live_sel_open(&self) -> bool {
+            self.live_sel_open
+        }
+        fn reset_last_char_kind(&mut self) {
+            self.kind_reset_calls += 1;
+        }
+        fn end_stale_comp(&mut self) {
+            self.end_stale_calls += 1;
+            self.has_comp = false;
+            self.preedit.clear();
+        }
+        fn end_comp_on_apply_err(&mut self) {
+            self.end_apply_err_calls += 1;
+            self.has_comp = false;
+            self.preedit.clear();
+        }
+        fn release_host(&mut self) {
+            self.release_calls += 1;
+        }
+        fn doc_apply(&mut self, out: &Out) -> std::result::Result<(), u32> {
+            if let Some(hr) = self.doc_apply_err {
+                return Err(hr);
+            }
+            self.has_comp = !out.preedit.is_empty();
+            self.preedit = out.preedit.clone();
+            Ok(())
+        }
+        fn doc_apply_empty_escape(&mut self) -> bool {
+            self.empty_escape_applied = true;
+            self.has_comp = false;
+            self.preedit.clear();
+            true
+        }
+        fn insert_passthrough_ascii(&mut self, ch: char, _vk: u32, _mods: Mods) -> bool {
+            self.inserted_ascii.push(ch);
+            true
+        }
+        fn note_unhandled_passthrough(&mut self, vk: u32, _mods: Mods) {
+            self.unhandled_passthroughs.push(vk);
+        }
+        fn update_last_preedit(&mut self, _out: &Out) {}
+        fn capture_ui_action(&mut self, out: &Out, _t_out: u64) -> RowAction<TestShow> {
+            let show = (!out.candidates.is_empty()).then(|| TestShow { candidates: out.candidates.clone() });
+            crate::poll::row_action_for(out, show)
+        }
+        fn now_us(&self) -> u64 {
+            self.now_us
+        }
+        fn record_timing(&mut self, event: u32, a: u64, b: u64) {
+            self.timings.push((event, a, b));
+        }
+        fn reap_pending_key(&mut self, _wait_ms: Option<u64>) -> ReapResult {
+            self.reap_result.clone()
+        }
+        fn escape_pending_key(&mut self) {
+            self.escape_calls += 1;
+        }
+        fn ascii_on_cfg(&self) -> bool {
+            self.ascii_on_cfg
+        }
+        fn allows_left_context_for(&self, k: Key) -> bool {
+            crate::leftctx::should_read_for_key(k)
+        }
+        fn sample_allow_learning(&mut self) -> bool {
+            true
+        }
+        fn read_left_context(&mut self) -> Vec<u16> {
+            self.read_left_calls += 1;
+            self.left_context_value.clone()
+        }
+        fn send_key(&mut self, k: Key, composing: bool, allow_learning: bool, left_context: Vec<u16>) -> Reply {
+            self.sent_keys.push((k, composing, allow_learning, left_context));
+            self.send_reply.clone()
+        }
+    }
+
+    fn out_with(pre: &str, commit: &str, cand_sel: i32, cand_vert: u8, cands: Vec<&str>) -> Out {
+        let preedit: Vec<u16> = pre.encode_utf16().collect();
+        let commit_u16: Vec<u16> = commit.encode_utf16().collect();
+        let candidates: Vec<Vec<u16>> = cands.into_iter().map(|s| s.encode_utf16().collect()).collect();
+        let len = candidates.len() as u32;
+        Out {
+            config_gen: 1,
+            ran: true,
+            core_error: false,
+            took_over: false,
+            handled: true,
+            pending: false,
+            pred_pending: false,
+            commit: commit_u16,
+            cursor_utf16: preedit.len() as u32,
+            preedit,
+            candidate_selected: cand_sel,
+            candidate_first: 0,
+            candidate_total: len,
+            candidate_vertical: cand_vert,
+            candidate_columns: 0,
+            english_run_utf16_start: 0,
+            english_run_utf16_len: 0,
+            active_span_utf16_start: 0,
+            active_span_utf16_len: 0,
+            candidates,
+        }
+    }
+
+    #[test]
+    fn pending_key_row3_out_n_flips_page_keys_open_before_k1_rederivation() {
+        let mut port = MockTipPort::new(PendingKeyMeta {
+            vk: 0x28, // VK_DOWN
+            mods: 0,
+            composing_before: true,
+            t_start_us: 1_000_000,
+        });
+        port.live_page_keys_open = false;
+        // Out(N) opens vertical candidate window (page_keys_open == true).
+        port.reap_result = ReapResult::Out(out_with("他", "", 0, 1, vec!["他", "她"]));
+        let k1_out = out_with("他", "", 1, 1, vec!["它", "塔"]);
+        port.send_reply = Reply::Out(k1_out);
+
+        // K+1 is VK_NEXT (0x22): unmapped when page_keys_open == false, mapped to KIND_PAGE_DOWN (15) after Out(N)!
+        let res = process_next_key_during_pending(&mut port, 0x22, Mods::default(), false, 1_900_000);
+        assert!(matches!(res, NextKeyOutcome::Applied { emit_ev_key: true, .. }));
+        assert_eq!(port.sent_keys.len(), 1);
+        assert_eq!(port.sent_keys[0].0.kind, 15, "PageDown re-derived from post-Out(N) page_keys_open=true");
+        assert!(port.sent_keys[0].1, "composing_after == true");
+    }
+
+    #[test]
+    fn pending_key_row3_out_n_ends_comp_with_ascii_mode_true_and_false_rule21_and_left_ctx() {
+        // 1. ascii_mode = true and Out(N) ends composition -> local ASCII insert, zero ClientMsg::Key!
+        let mut p_ascii = MockTipPort::new(PendingKeyMeta { vk: 0x0D, mods: 0, composing_before: true, t_start_us: 500_000 });
+        p_ascii.reap_result = ReapResult::Out(out_with("", "他", -1, 0, vec![]));
+        let res = process_next_key_during_pending(&mut p_ascii, 0x41, Mods::default(), true, 1_000_000);
+        assert!(matches!(res, NextKeyOutcome::Applied { ref applied, emit_ev_key: false } if applied.eaten));
+        assert!(p_ascii.sent_keys.is_empty(), "ascii_mode && !composing_after must NOT send ClientMsg::Key");
+        assert_eq!(p_ascii.inserted_ascii, vec!['a']);
+
+        // 2. ascii_mode = false and Out(N) ends composition -> K+1 reads left_context at new comp start;
+        //    also verify Out(N) Rule 21 passthrough uses N's PendingKeyMeta!
+        let mut p_zh = MockTipPort::new(PendingKeyMeta {
+            vk: 0x32,
+            mods: mods_to_bits(Mods { shift: true, ..Mods::default() }),
+            composing_before: true,
+            t_start_us: 500_000,
+        });
+        let mut out_n_rule21 = out_with("", "他", -1, 0, vec![]);
+        out_n_rule21.handled = false;
+        p_zh.reap_result = ReapResult::Out(out_n_rule21);
+        p_zh.send_reply = Reply::Out(out_with("ㄊ", "", -1, 0, vec![]));
+
+        let res2 = process_next_key_during_pending(&mut p_zh, 0x57 /* 'w' */, Mods::default(), false, 1_000_000);
+        assert!(matches!(res2, NextKeyOutcome::Applied { emit_ev_key: true, .. }));
+        assert_eq!(p_zh.inserted_ascii, vec!['@'], "Out(N) Rule 21 inserted '@' via N's PendingKeyMeta");
+        assert_eq!(p_zh.read_left_calls, 1, "K+1 read left_context at new composition start");
+        assert_eq!(p_zh.sent_keys.len(), 1);
+        assert!(!p_zh.sent_keys[0].1, "composing_after == false");
+        assert_eq!(p_zh.sent_keys[0].3, "前文".encode_utf16().collect::<Vec<u16>>());
+    }
+
+    #[test]
+    fn pending_key_row3_out_n_ends_comp_k1_s0_unhandled_printable_ascii_uses_rule21() {
+        // Out(N) commits/ends composition (composing_after == false); K+1 is '[' (0xDB), which OnTestKeyDown
+        // already claimed while composing. Core returns handled=false in S0 -> Rule 21 must insert '[' and eat it
+        // so IMM32/CUAS never swallows VK_PROCESSKEY.
+        let mut p = MockTipPort::new(PendingKeyMeta { vk: 0x0D, mods: 0, composing_before: true, t_start_us: 500_000 });
+        p.reap_result = ReapResult::Out(out_with("", "他", -1, 0, vec![]));
+        let mut s0_unhandled = out_with("", "", -1, 0, vec![]);
+        s0_unhandled.handled = false;
+        p.send_reply = Reply::Out(s0_unhandled);
+
+        let res = process_next_key_during_pending(&mut p, 0xDB /* '[' */, Mods::default(), false, 1_000_000);
+        assert!(matches!(res, NextKeyOutcome::Applied { ref applied, emit_ev_key: true } if applied.eaten));
+        assert_eq!(p.inserted_ascii, vec!['['], "Rule 21 inserts S0-unhandled printable ASCII claimed during PendingKey");
+    }
+
+    #[test]
+    fn pending_key_row3_ascii_mode_non_printable_passes_through_and_resets_last_char_kind() {
+        // ascii_mode == true, Out(N) ends composition, and K+1 is VK_RETURN (0x0D) -> must NOT swallow Enter
+        // and must notify unhandled passthrough so last_char_kind resets for CjkSpacing.
+        let mut p = MockTipPort::new(PendingKeyMeta { vk: 0x0D, mods: 0, composing_before: true, t_start_us: 500_000 });
+        p.reap_result = ReapResult::Out(out_with("", "他", -1, 0, vec![]));
+        let res = process_next_key_during_pending(&mut p, 0x0D /* Enter */, Mods::default(), true, 1_000_000);
+        assert!(matches!(res, NextKeyOutcome::Applied { ref applied, emit_ev_key: false } if applied.ran && !applied.eaten));
+        assert!(p.sent_keys.is_empty());
+        assert!(p.inserted_ascii.is_empty());
+        assert_eq!(p.unhandled_passthroughs, vec![0x0D]);
+    }
+
+    #[test]
+    fn pending_key_row3_out_n_failure_aborts_k1_without_sending() {
+        // Case A: reap_pending_key fails (5s timeout or broken pipe).
+        let mut p1 = MockTipPort::new(PendingKeyMeta { vk: 0x41, mods: 0, composing_before: true, t_start_us: 100 });
+        p1.reap_result = ReapResult::Failed { timed_out_5s: true };
+        let res1 = process_next_key_during_pending(&mut p1, 0x42, Mods::default(), false, 200);
+        assert!(matches!(res1, NextKeyOutcome::Aborted { eaten: true }));
+        assert!(p1.sent_keys.is_empty(), "K+1 must NOT be sent when Out(N) fails");
+        assert_eq!(p1.end_stale_calls, 1);
+        assert!(p1.meta.is_none());
+
+        // Case B: Out(N) arrives, doc::apply fails -> abort without sending K+1.
+        let mut p2 = MockTipPort::new(PendingKeyMeta { vk: 0x41, mods: 0, composing_before: true, t_start_us: 100 });
+        p2.reap_result = ReapResult::Out(out_with("他", "", -1, 0, vec![]));
+        p2.doc_apply_err = Some(0x8000_4005);
+        let res2 = process_next_key_during_pending(&mut p2, 0x42, Mods::default(), false, 200);
+        assert!(matches!(res2, NextKeyOutcome::Aborted { eaten: true }));
+        assert!(p2.sent_keys.is_empty(), "K+1 must NOT be sent when Out(N) doc::apply fails");
+        assert_eq!(p2.end_apply_err_calls, 1);
+        assert_eq!(p2.release_calls, 1);
+        assert!(p2.timings.contains(&(timing::EV_DOC_APPLY_FAILED, timing::doc_apply_site::PENDING_REAP, 0x8000_4005)));
+    }
+
+    #[test]
+    fn pending_key_row3_out_n_succeeds_while_k1_times_out_still_publishes_out_n_ui() {
+        let mut port = MockTipPort::new(PendingKeyMeta { vk: 0x28, mods: 0, composing_before: true, t_start_us: 1_000 });
+        port.reap_result = ReapResult::Out(out_with("他", "", 0, 1, vec!["他", "她"]));
+        port.send_reply = Reply::Pending;
+
+        let res = process_next_key_during_pending(&mut port, 0x32, Mods::default(), false, 2_000);
+        match res {
+            NextKeyOutcome::EnteredPendingWithUi(applied_n) => {
+                assert!(applied_n.page_keys_open && applied_n.sel_open);
+                assert!(matches!(applied_n.action, RowAction::Replace(Some(ref s)) if s.candidates.len() == 2));
+            }
+            _ => panic!("expected EnteredPendingWithUi with Out(N)'s UI"),
+        }
+        assert!(port.meta.as_ref().is_some_and(|m| m.vk == 0x32 && m.composing_before), "new PendingKeyMeta stored for K+1");
+    }
+
+    #[test]
+    fn pending_key_row6_cand_action_discards_stale_click_waiting_and_ready_reap() {
+        assert_eq!(classify_cand_action_pending(PeekPending::None), CandPendingAction::Proceed);
+        assert_eq!(classify_cand_action_pending(PeekPending::Waiting), CandPendingAction::WaitingDiscard);
+        assert_eq!(classify_cand_action_pending(PeekPending::Ready), CandPendingAction::NeedReapSession);
+        assert_eq!(classify_cand_action_pending(PeekPending::Expired), CandPendingAction::NeedReapSession);
+        assert_eq!(classify_cand_action_pending(PeekPending::Broken), CandPendingAction::NeedReapSession);
+
+        // Ready-reap-then-discard applies Out(N) and never dispatches Pick/Page/Expand.
+        let mut port = MockTipPort::new(PendingKeyMeta { vk: 0x31, mods: 0, composing_before: true, t_start_us: 1_000 });
+        port.reap_result = ReapResult::Out(out_with("她", "", 0, 1, vec!["她"]));
+        match process_pending_timer_reap(&mut port) {
+            TimerReapOutcome::Applied(a) => assert!(a.sel_open && a.page_keys_open),
+            _ => panic!("expected Applied"),
+        }
+        assert!(port.sent_keys.is_empty());
+        assert!(port.meta.is_none());
+    }
+
+    #[test]
+    fn pending_key_row7_langbar_set_ascii_guard_blocks_before_flipping_ascii_dims() {
+        assert!(!should_ignore_langbar_ascii_toggle(true, false, true, false));
+        assert!(should_ignore_langbar_ascii_toggle(true, false, true, true), "PendingKey blocks SetAscii before toggle_ascii_dim");
+        assert!(should_ignore_langbar_ascii_toggle(false, false, true, false));
+        assert!(should_ignore_langbar_ascii_toggle(true, true, true, false));
+        assert!(should_ignore_langbar_ascii_toggle(true, false, false, false));
+    }
+
+    #[test]
+    fn pending_key_row4_esc_zero_io_local_escape_clears_preedit_and_underline() {
+        let mut port = MockTipPort::new(PendingKeyMeta { vk: 0x41, mods: 0, composing_before: true, t_start_us: 1_000 });
+        assert!(process_pending_escape(&mut port));
+        assert_eq!(port.escape_calls, 1);
+        assert!(port.empty_escape_applied);
+        assert!(!port.has_comp && port.preedit.is_empty());
+        assert!(port.meta.is_none());
+        assert_eq!(port.kind_reset_calls, 1);
+    }
+
+    #[test]
+    fn pending_key_row5_5s_expiry_calls_end_stale() {
+        let mut port = MockTipPort::new(PendingKeyMeta { vk: 0x41, mods: 0, composing_before: true, t_start_us: 1_000 });
+        port.reap_result = ReapResult::Failed { timed_out_5s: true };
+        assert!(matches!(process_pending_timer_reap(&mut port), TimerReapOutcome::Failed));
+        assert_eq!(port.end_stale_calls, 1);
+        assert!(!port.has_comp && port.preedit.is_empty());
+        assert!(port.meta.is_none());
+    }
+
+    impl FocusTransferPort for MockTipPort {
+        fn clear_pending_meta(&mut self) {
+            self.meta = None;
+        }
+        fn transfer_pending_to_late(&mut self) {
+            self.transfer_late_calls += 1;
+        }
+        fn release_host(&mut self, _ctx: u64) {
+            self.release_calls += 1;
+        }
+    }
+
+    #[test]
+    fn pending_key_row9_focus_transfer_moves_seq_to_late_and_clears_meta() {
+        let mut port = MockTipPort::new(PendingKeyMeta { vk: 0x41, mods: 0, composing_before: true, t_start_us: 1_000 });
+        process_focus_transfer(&mut port, Some(7));
+        assert!(port.meta.is_none());
+        assert_eq!(port.transfer_late_calls, 1);
+        assert_eq!(port.release_calls, 1);
     }
 
     #[cfg(windows)]
