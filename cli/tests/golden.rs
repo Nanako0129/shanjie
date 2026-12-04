@@ -488,7 +488,7 @@ fn predict_no_kn_scores_differently_from_the_golden() {
 /// Rows 123-130 (2026-12-04) are the manual words added from the typo reports (lex-1204; rows 1, 25, 120, 172, 175 and 187 of
 /// eval/dev/user-reported.txt), one row each alone, in the order of overlay-manual.tsv: 幀數 under ㄓㄣ ㄕㄨˋ and ㄓㄥˋ ㄕㄨˋ, 拭鏡布, 過膝襪, 一鍵部署 under
 /// ㄅㄨˋ ㄕㄨˇ and ㄅㄨˋ ㄕㄨˋ, and the reading refills 偽造 (ㄨㄟˇ) and 哇靠 (ㄨㄚ˙). Measured with the command above on the final files; rows 1-122 are unchanged.
-/// Not first, pinned as misses: row 123 幀數 under ㄓㄣ (first: 真樹) and row 124 under ㄓㄥˋ (first: 正數, the common word of that reading) at all nine settings,
+/// Not first, pinned as misses: row 123 幀數 under ㄓㄣ (first: 真樹, or 真數 in chat with --colloquial-core at the standard and aggressive strengths) and row 124 under ㄓㄥˋ (first: 正數, the common word of that reading) at all nine settings,
 /// row 125 拭鏡布 in formal at all three strengths (first: 試鏡布 or 試鏡不). In their typo-report sentences all six words are first in both profiles.
 #[test]
 fn manual_words_come_first_in_the_shipping_setting() {

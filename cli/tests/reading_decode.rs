@@ -46,7 +46,8 @@ fn tmp(name: &str) -> Dir {
 // The two rerank-on dev302 rows moved with the rerank-protect list (data/lexicon/rerank-protect.tsv, 2026-11-10), not with the reading term: the mask keeps
 // 祭出 (row 156, both profiles) and 改期 (row 138, formal), so chat 266 -> 267 and formal 278 -> 280; `--no-reading-decode` and the default still print the same line.
 // The four dev302 rows moved again on 2026-12-04 with the lex-1204 manual words (拭鏡布 is now in the pool of rows 275 and 300, oracle@64 300 -> 302, and first at
-// both rows except formal without the small model, whose n-gram keeps 試鏡布 first at row 300, 拭鏡布 second): chat 249 -> 251 and 268 -> 270, formal 260 -> 261 and 289 -> 291.
+// both rows except formal without the small model, whose n-gram keeps 試鏡布 first at row 300, 拭鏡布 second): chat 249 -> 251 and 268 -> 270, formal 260 -> 261 and 289 -> 291
+// (old top1_sha256 `3f8a405f…`, `f0b64d70…`, `3c6f177c…`, `f509beec…`; oracle@64 was 300 in all four).
 const BEFORE: [(&str, bool, &str, usize, usize, usize, &str); 8] = [
     ("chat", false, "dev302", 302, 251, 302, "c28146c23c603af6a1d02cba1493ef9e5dde51050f6db101e1c72c1d7c7605be"),
     ("chat", false, "typing76", 76, 70, 75, "0b9e970b7ed1c0897711257c45ceb0e6dc7c9d8458fc3747a46d96ee752deed9"),
