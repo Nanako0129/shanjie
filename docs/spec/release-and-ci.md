@@ -245,7 +245,7 @@
 - 先核對兩個 macOS zip（輸入法與安裝程式）的 `.sha256`，並於獨立目錄（`$RUNNER_TEMP/windows-release`）驗證 `build-windows` 的 `WIN_VERSION == VERSION`、恰好 6 個一般非符號連結檔（`bopomola-<版本>-x64.msi`、`bopomola-<版本>-x64-setup.exe`、`bopomola-<版本>-arm64.msi` 與各自純 ASCII LF-only `.sha256`）、`shasum -a 256 -c` 與零檔名衝突後再複製進暫存區。
 - Release 已存在（重跑這個 job）：5 個安裝檔（兩個 macOS zip、Windows 的 x64 MSI、x64 setup.exe 與 ARM64 MSI）與各自 `.sha256` 都必須已是附件且每個 `.sha256` 與本次的逐位元組相同，否則失敗（cask 與發版雜湊不得分歧）；通過就不重建，並比對 Release 本文與說明檔，不同時印 `::warning::`，不失敗。
 - Release 不存在：`gh release create $GITHUB_REF_NAME <兩個 macOS zip、Windows 的 x64 MSI、x64 setup.exe 與 ARM64 MSI，與各自 .sha256，共 10 檔> --title "善解 $VERSION" --notes-file "$GITHUB_WORKSPACE/docs/releases/$GITHUB_REF_NAME.md" --latest=<true|false>`。
-- **Latest**：只有版本號最大的 `v*` Release 標成 Latest。取 `gh release list --limit 200` 的 tag 加上本次的 tag，只留 `v` 開頭，`sort -V | tail -n 1`，等於本次 tag 才 `--latest=true`，否則 `--latest=false`；替舊版本線補發的修正版不搶 Latest。tag 是單純的 `X.Y.Z`，沒有預發版。清單用單純賦值取得，讓列舉失敗時 `errexit` 讓步驟失敗（放在管線的命令替換裡不會，tag 就會被預設標成 Latest）。
+- **Latest**：只有版本號最大的 `v*` Release 標成 Latest。取 `gh release list --limit 200` 的 tag 加上本次的 tag，只留 `v` 後面接數字的 tag（`^v[0-9]`；資料類 Release 的 tag 如 `vchewing-dict-N` 也是 `v` 開頭，`sort -V` 會把它排在版本號之後，必須排除），`sort -V | tail -n 1`，等於本次 tag 才 `--latest=true`，否則 `--latest=false`；替舊版本線補發的修正版不搶 Latest。tag 是單純的 `X.Y.Z`，沒有預發版。清單用單純賦值取得，讓列舉失敗時 `errexit` 讓步驟失敗（放在管線的命令替換裡不會，tag 就會被預設標成 Latest）。
 - 版本字串必須符合 `^[0-9]+\.[0-9]+\.[0-9]+$`，否則 `build` 失敗；乾跑的版本是 `0.0.0`。
 
 ### 5.6 資料類 Release
