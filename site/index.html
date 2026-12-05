@@ -4,9 +4,9 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>善解輸入法（BopoMola）｜開源 macOS 注音輸入法，打完一整句不用回頭改同音字</title>
-<meta name="description" content="善解輸入法（BopoMola，原名 shanjie）是開源（Apache-2.0）的 macOS 注音輸入法，需要 macOS 26 與 Apple 晶片。看游標前文整句解碼（MacBook Air M1 每鍵 p95 3.7 ms），停頓時本機小模型重排前 8 名；除了檢查更新，善解不連網。">
+<meta name="description" content="善解輸入法（BopoMola，原名 shanjie）是開源（Apache-2.0）的注音輸入法，支援 macOS 26（Apple 晶片）與 Windows 10 22H2、Windows 11（x64，安裝檔未簽章）。看游標前文整句解碼（MacBook Air M1 每鍵 p95 3.8 ms），停頓時本機小模型重排前 8 名；除了檢查更新，善解不連網。">
 <meta property="og:title" content="善解輸入法（BopoMola）｜開源 macOS 注音輸入法，打完一整句不用回頭改同音字">
-<meta property="og:description" content="善解輸入法（BopoMola，原名 shanjie）：看游標前文整句解碼，停頓時本機小模型重排。開源 Apache-2.0，支援 macOS 26 以上與 Apple 晶片。">
+<meta property="og:description" content="善解輸入法（BopoMola，原名 shanjie）：看游標前文整句解碼，停頓時本機小模型重排。開源 Apache-2.0，支援 macOS 26 以上（Apple 晶片）與 Windows 10 22H2、Windows 11（x64，安裝檔未簽章）。">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://bopomola.dev/">
 <meta property="og:site_name" content="善解輸入法（BopoMola）">
@@ -17,7 +17,7 @@
 <meta property="og:image:alt" content="善解輸入法（BopoMola）：朱紅「解」字印章與海藍曼波魚副識別，標語「善解，所以選對。」">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="善解輸入法（BopoMola）｜開源 macOS 注音輸入法，打完一整句不用回頭改同音字">
-<meta name="twitter:description" content="善解輸入法（BopoMola，原名 shanjie）：看游標前文整句解碼，停頓時本機小模型重排。開源 Apache-2.0，支援 macOS 26 以上與 Apple 晶片。">
+<meta name="twitter:description" content="善解輸入法（BopoMola，原名 shanjie）：看游標前文整句解碼，停頓時本機小模型重排。開源 Apache-2.0，支援 macOS 26 以上（Apple 晶片）與 Windows 10 22H2、Windows 11（x64，安裝檔未簽章）。">
 <meta name="twitter:image" content="https://bopomola.dev/og.png?v=3">
 <link rel="canonical" href="https://bopomola.dev/">
 <meta name="theme-color" content="#F6F1E7" media="(prefers-color-scheme: light)">
@@ -79,9 +79,9 @@
         "url": "https://bopomola.dev/"
       },
       "applicationCategory": "UtilitiesApplication",
-      "operatingSystem": "macOS 26 以上（Apple 晶片）",
+      "operatingSystem": "macOS 26 以上（Apple 晶片）、Windows 10 22H2、Windows 11（x64）",
       "softwareVersion": "1.0.0",
-      "datePublished": "2026-12-01",
+      "datePublished": "2026-12-05",
       "downloadUrl": "https://github.com/Nanako0129/BopoMola/releases/latest",
       "license": "https://www.apache.org/licenses/LICENSE-2.0",
       "offers": {
@@ -167,7 +167,7 @@
           </button>
         </div>
 
-        <p class="hero-req">macOS 26 以上・Apple 晶片・開源 Apache-2.0・Windows 版開發中・<a class="hero-sponsor-link" href="https://www.patreon.com/cw/Nanako0129/membership" target="_blank" rel="noopener noreferrer">Patreon 贊助開發</a></p>
+        <p class="hero-req">macOS 26 以上・Apple 晶片・Windows 10 22H2／11（x64）・開源 Apache-2.0・<a class="hero-sponsor-link" href="https://www.patreon.com/cw/Nanako0129/membership" target="_blank" rel="noopener noreferrer">Patreon 贊助開發</a></p>
 
         <dl class="hero-metrics" aria-label="v1.0.0 實測關鍵指標">
           <div class="metric">
@@ -180,7 +180,7 @@
           </div>
           <div class="metric">
             <dt>每鍵 p95（MBA M1）</dt>
-            <dd>3.7 ms</dd>
+            <dd>3.8 ms</dd>
           </div>
         </dl>
       </div>
@@ -403,7 +403,7 @@
             <div class="macos-stage">
               <div class="macos-chrome">
                 <span class="traffic-lights" aria-hidden="true"><i></i><i></i><i></i></span>
-                <span class="chrome-title" data-stage-chrome-title>步驟 1・每一鍵 3.7 ms 整句解碼</span>
+                <span class="chrome-title" data-stage-chrome-title>步驟 1・每一鍵 3.8 ms 整句解碼</span>
                 <span class="chrome-pill">BopoMola 1.0.0</span>
               </div>
 
@@ -436,7 +436,7 @@
                 </div>
                 <div class="stage-telemetry">
                   <span>模型：<code>SJ-LM-7-9.7M</code>（9,709,510 組搭配）</span>
-                  <span class="tel-badge">p95 3.7 ms／鍵（M1）・前 64 名候選</span>
+                  <span class="tel-badge">p95 3.8 ms／鍵（M1）・前 64 名候選</span>
                 </div>
               </div>
 
@@ -498,15 +498,15 @@
         <!-- Right Editorial Story Chapters -->
         <div class="story-steps">
           <article class="story-step is-active" data-step="1" id="step-1">
-            <h3><span class="step-index">01</span>每一鍵：3.7 ms 整句解碼</h3>
+            <h3><span class="step-index">01</span>每一鍵：3.8 ms 整句解碼</h3>
             <p class="step-lead">詞庫列出每一段可能的詞，語言模型「通語」<code>SJ-LM-7-9.7M</code> 依 9,709,510 組搭配算出整句分數，先挑出前 64 名候選。</p>
             <ul class="step-specs">
               <li>同一行游標前最多讀 64 個已送出的字；前面出現過的詞，後文再打同音詞時會優先沿用同一個寫法。</li>
-              <li>每個字同時算讀成這個音的機率，語意校正關著也有效。在 MacBook Air M1 重播開發集 8,336 鍵，聊天每鍵 p95 3.65 ms、書面 3.69 ms。</li>
+              <li>每個字同時算讀成這個音的機率，語意校正關著也有效。在 MacBook Air M1 重播開發集 8,336 鍵，聊天與書面每鍵 p95 都是 3.83 ms。</li>
             </ul>
             <div class="step-mini-diagram" aria-hidden="true">
               <div class="mini-line"><span>輸入</span><code>我在路上，下次 ㄗㄞˋ ㄌㄞˊ ㄔ</code></div>
-              <div class="mini-line is-ok"><span>第 1 名</span><strong>我在路上，下次再來吃</strong>（3.7 ms）</div>
+              <div class="mini-line is-ok"><span>第 1 名</span><strong>我在路上，下次再來吃</strong>（3.8 ms）</div>
             </div>
           </article>
 
@@ -557,9 +557,9 @@
           <p class="monument-detail">開發時不看內容、僅於發版前量一次。口語（聊天）135／150 句、新聞（書面，v1.0.0 換用新份）131／150 句。</p>
         </div>
         <div class="monument">
-          <div class="monument-num">3.7 ms</div>
+          <div class="monument-num">3.8 ms</div>
           <div class="monument-label">每個按鍵處理時間（p95，MacBook Air M1）</div>
-          <p class="monument-detail">在 MacBook Air M1 重播 8,336 鍵實測聊天 3.65 ms、書面 3.69 ms；引擎記憶體（RSS）約 374 MB（較同場 v0.9.1 少約 121 MB）。</p>
+          <p class="monument-detail">在 MacBook Air M1 重播 8,336 鍵實測聊天與書面都是 3.83 ms；引擎記憶體（RSS）約 380 MB（較同場 v0.9.1 少約 115 MB）。</p>
         </div>
       </div>
 
@@ -629,7 +629,7 @@
     <div class="container">
       <div class="section-head">
         <h2 id="install-heading">兩種安裝方式</h2>
-        <p class="section-sub">需要 macOS 26（Tahoe）以上與 Apple 晶片。兩種方式擇一，升級不會動到選字記憶。</p>
+        <p class="section-sub">需要 macOS 26（Tahoe）以上與 Apple 晶片。兩種方式擇一，升級不會動到選字記憶。Windows 10 22H2 與 Windows 11（x64）的安裝見<a href="/install#windows">安裝頁</a>。</p>
       </div>
 
       <div class="install-grid">
@@ -678,7 +678,7 @@
           <a class="text-link" href="/updates">完整更新紀錄 →</a>
         </div>
         <ul class="recent-list">
-          <li><a href="/updates#v1.0.0">v1.0.0</a>・<time datetime="2026-12-01">2026-12-01</time>：英文介面與專案更名 BopoMola；詞庫與模型改記憶體映射、引擎常駐記憶體降約 25%（MacBook Air M1 約 374 MB）；新增小麥注音標點排列、自訂半形符號、單側 Shift、預測可省略韻母與單一注音打錯；常見專有名詞層擴充至 8,516 詞。</li>
+          <li><a href="/updates#v1.0.0">v1.0.0</a>・<time datetime="2026-12-05">2026-12-05</time>：英文介面與專案更名 BopoMola；詞庫與模型改記憶體映射、引擎常駐記憶體降約 23%（MacBook Air M1 約 380 MB）；新增小麥注音標點排列、自訂半形符號、單側 Shift、預測可省略韻母與單一注音打錯；常見專有名詞層擴充至 8,516 詞。</li>
           <li>唯音辭典：給唯音輸入法（vChewing）用的辭典檔，條目全部從善解的詞庫與模型轉出來（CC BY-SA 4.0）；第二版 <a href="https://github.com/Nanako0129/BopoMola/releases/tag/vchewing-dict-2">vchewing-dict-2</a> 繁體、簡體模式都能用（需要唯音 5.1.2 以上、建議 5.1.3）；合作經過見 <a href="https://github.com/Nanako0129/BopoMola/issues/143">issue #143</a>。</li>
           <li><a href="/updates#v0.9.1">v0.9.1</a>・<time datetime="2026-11-25">2026-11-25</time>：電腦很忙時語意校正不再跟不上打字；口語的輕聲與疊字讀法照唸的打也會出對的詞；英文字母接中文的詞（K書、T恤、CP值）直接打得出來；在 Orca 裡打字的前文改成和其他終端機一樣。</li>
           <li><a href="/updates#v0.9.0">v0.9.0</a>・<time datetime="2026-11-23">2026-11-23</time>：語意校正換成讀得到較長前文的新模型；照實際唸法打的三聲變調也會出對的詞；預設設定下也打得出常見的英文；Option 加符號鍵照蘋果注音打出全形字與中文標點；修正照平常唸法打卻選出罕用字的錯（例如「他啦」）。</li>
@@ -802,7 +802,7 @@
         <span>善解輸入法（BopoMola）・台灣東岸曼波魚 <em>Mola mola</em></span>
       </span>
       <span aria-hidden="true">・</span>
-      <span>v1.0.0・Apache-2.0・最後更新：<time datetime="2026-12-02">2026-12-02</time></span>
+      <span>v1.0.0・Apache-2.0・最後更新：<time datetime="2026-12-05">2026-12-05</time></span>
     </p>
   </div>
 </footer>

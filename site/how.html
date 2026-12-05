@@ -80,7 +80,7 @@
 <h2 id="measure">實測</h2>
 <p class="sub">「整句正確」是輸入法實際送出的整句和正解完全相同（「她／他」「臺／台」這類寫法視為相同），錯一個字整句就算錯。都是出貨設定。</p>
 
-<h3>開發與回歸用的集合（v1.0.0，2026-12-01）</h3>
+<h3>開發與回歸用的集合（v1.0.0，2026-12-03）</h3>
 <div class="table">
 <table>
 <thead><tr><th>集合</th><th class="num">句數</th><th class="num">聊天設定</th><th class="num">書面設定</th></tr></thead>
@@ -107,19 +107,19 @@
 </div>
 <p class="note">口語半邊從公開語料切出、放在 repo 裡；新聞半邊是不公開的新聞句子，只在本機驗證。v0.9.1 → v1.0.0：口語半邊改對 0 句、改壞 0 句（p 1.0），新聞半邊換用新的一份，改對 1 句、改壞 0 句（p 1.0）。v0.9.0 → v0.9.1 兩個半邊都是改對 0 句、改壞 0 句。v0.8.0 → v0.9.0 口語改對 6 句、改壞 3 句（p 0.51），新聞改對 4 句、改壞 0 句（p 0.13），都不顯著；v0.7.0 → v0.8.0 口語改對 2 句、改壞 0 句（p 0.50），新聞改對 1 句、改壞 0 句（p 1.0），都不顯著。口語半邊在 v0.7.0 之後換成新的一份，v0.7.0 在新的一份是 130 句，和舊的一份的 127 句不能互相比；新聞半邊的舊份量到 v0.9.1 用滿 8 次，v1.0.0 起換成新的一份，v0.9.1 在新的一份是 130 句，和舊的一份的 131 句不能互相比。舊的一份與新聞半邊的 150 句是 2026-10-29 換的，不能和更早的保留集數字比。</p>
 
-<h3>速度與記憶體（v1.0.0，2026-12-01，MacBook Air M1）</h3>
+<h3>速度與記憶體（v1.0.0，2026-12-03，MacBook Air M1）</h3>
 <div class="table">
 <table>
 <thead><tr><th>項目</th><th class="num">聊天設定</th><th class="num">書面設定</th></tr></thead>
 <tbody>
-<tr><td>每個按鍵的處理時間（p95）</td><td class="num">3.65 ms</td><td class="num">3.69 ms</td></tr>
-<tr><td>引擎載入</td><td class="num">1,650 ms</td><td class="num">1,615 ms</td></tr>
-<tr><td>記憶體（RSS）</td><td class="num">374 MB</td><td class="num">371 MB</td></tr>
-<tr><td>語意校正每列（p50／p95，背景執行）</td><td class="num">19.60／25.04 ms</td><td class="num">—</td></tr>
+<tr><td>每個按鍵的處理時間（p95）</td><td class="num">3.83 ms</td><td class="num">3.83 ms</td></tr>
+<tr><td>引擎載入</td><td class="num">2,084 ms</td><td class="num">1,673 ms</td></tr>
+<tr><td>記憶體（RSS）</td><td class="num">380 MB</td><td class="num">376 MB</td></tr>
+<tr><td>語意校正每列（p50／p95，背景執行）</td><td class="num">19.65／25.07 ms</td><td class="num">—</td></tr>
 </tbody>
 </table>
 </div>
-<p class="note">重播開發集 dev302 共 8,336 個按鍵，不載詞包、沒有前文；v1.0.0 起改在獨立量測機 MacBook Air M1（macOS 27.0）和 v0.9.1 同場輪流量，三輪取中位數（不與舊版在另一台 Mac 上量的數字互比；同場的 v0.9.1：聊天每鍵 p95 2.93 ms、書面 2.98 ms、載入 1,626／1,478 ms、記憶體 495 MB、語意校正每列 p50／p95 18.27／27.96 ms）。速度這一段開始與結束時負載 1.01、1.12，量測前後都沒有在備份、零降頻與熱警告，低於門檻（5.0），這次的速度算有效。同場的 v1.0.0 記憶體比 v0.9.1 少約 121–124 MB（約 25%）；語意校正略過把握度高的句子（302 列中略過 66 列，只跑 236 列，上表是實際跑重排的 236 列的耗時），在背景執行、不算在每個按鍵的時間裡。</p>
+<p class="note">重播開發集 dev302 共 8,336 個按鍵，不載詞包、沒有前文；v1.0.0 起改在獨立量測機 MacBook Air M1（macOS 27.0）和 v0.9.1 同場輪流量，三輪取中位數、記憶體取三輪最大值（不與舊版在另一台 Mac 上量的數字互比；同場的 v0.9.1：聊天每鍵 p95 2.91 ms、書面 2.97 ms、載入 1,436／1,441 ms、記憶體 495 MB、語意校正每列 p50／p95 18.23／28.34 ms）。速度這一段開始與結束時負載 2.28、1.37，量測前後都沒有在備份、零降頻與熱警告，低於門檻（5.0），這次的速度算有效。v1.0.0 聊天設定的載入三輪是 2,084、2,635、1,675 ms，起伏比其他項目大。同場的 v1.0.0 記憶體比 v0.9.1 少約 115–119 MB（約 23–24%）；語意校正略過把握度高的句子（302 列中略過 66 列，只跑 236 列，上表是實際跑重排的 236 列的耗時），在背景執行、不算在每個按鍵的時間裡。</p>
 <p>每一版、每個公開集合的數字在<a href="/benchmark">基準測試</a>；每一版的使用者指標在<a href="/kpi">每版 KPI</a>。每條公式、評測方法與沒過標準的做法，完整寫在<a href="/paper">論文</a>。</p>
 
 <h2 id="honest">怎麼避免背題目</h2>
@@ -181,7 +181,7 @@
       </ul>
     </nav>
   </div>
-  <div class="footer-meta"><span class="foot-colophon"><svg class="mola-mark" viewBox="0 0 64 64" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M51 30 C49 21.5 40 17.5 31 17.5 C29.5 11.5 26.5 6 22 6 C19.5 6 18.5 12 18.5 18.5 C14 20.5 13.5 24 16.5 26 C12.5 28 12.5 32 16.5 34 C13.5 36 14 39.5 18.5 41.5 C18.5 48 19.5 53.5 22 53.5 C26.5 53.5 29.5 48 31 42.5 C40 42.5 49 38.5 51 30 Z"/><path d="M34 28.5 C38 28 38.5 33.5 33.5 34"/><circle cx="43.5" cy="27" r="1.5" fill="currentColor" stroke="none"/><path d="M12 57.5 Q19 55.2 26 57.5 T40 57.5 T52 57.5"/><path d="M18 61.5 Q24.5 59.5 31 61.5 T44 61.5"/></svg><span>善解輸入法（BopoMola）・台灣東岸曼波魚 <em>Mola mola</em>・最後更新：<time datetime="2026-12-02">2026-12-02</time></span></span></div>
+  <div class="footer-meta"><span class="foot-colophon"><svg class="mola-mark" viewBox="0 0 64 64" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M51 30 C49 21.5 40 17.5 31 17.5 C29.5 11.5 26.5 6 22 6 C19.5 6 18.5 12 18.5 18.5 C14 20.5 13.5 24 16.5 26 C12.5 28 12.5 32 16.5 34 C13.5 36 14 39.5 18.5 41.5 C18.5 48 19.5 53.5 22 53.5 C26.5 53.5 29.5 48 31 42.5 C40 42.5 49 38.5 51 30 Z"/><path d="M34 28.5 C38 28 38.5 33.5 33.5 34"/><circle cx="43.5" cy="27" r="1.5" fill="currentColor" stroke="none"/><path d="M12 57.5 Q19 55.2 26 57.5 T40 57.5 T52 57.5"/><path d="M18 61.5 Q24.5 59.5 31 61.5 T44 61.5"/></svg><span>善解輸入法（BopoMola）・台灣東岸曼波魚 <em>Mola mola</em>・最後更新：<time datetime="2026-12-05">2026-12-05</time></span></span></div>
 </div></footer>
 </body>
 </html>
