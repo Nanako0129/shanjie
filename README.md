@@ -29,7 +29,7 @@ brew install --cask nanako0129/tap/bopomola
 
 裝好後在選單列的輸入法選單選「善解輸入法」；選單裡的「善解設定…」打開設定視窗。v0.4.7 起可以在設定的「關於」頁直接更新。
 
-**Windows 10 22H2、Windows 11（x64）**：從 [Releases 的 Latest](https://github.com/Nanako0129/BopoMola/releases/latest) 下載 `bopomola-<版本>-x64-setup.exe` 執行（要系統管理員授權）。安裝檔沒有數位簽章，SmartScreen 攔下時按「其他資訊」→「仍要執行」；裝好後按 `Win`＋空白鍵選「善解輸入法」。大量部署用同一頁的 `bopomola-<版本>-x64.msi`（`msiexec /i … /qn`）。完整步驟見 https://bopomola.dev/install#windows 。
+**Windows 10 22H2、Windows 11（x64、ARM64）**：x64 的電腦從 [Releases 的 Latest](https://github.com/Nanako0129/BopoMola/releases/latest) 下載 `bopomola-<版本>-x64-setup.exe` 執行（要系統管理員授權）。安裝檔沒有數位簽章，SmartScreen 攔下時按「其他資訊」→「仍要執行」；裝好後按 `Win`＋空白鍵選「善解輸入法」。大量部署用同一頁的 `bopomola-<版本>-x64.msi`（`msiexec /i … /qn`）。ARM64 的電腦沒有 setup.exe，下載同一頁的 `bopomola-<版本>-arm64.msi` 執行（或 `msiexec /i … /qn`）。完整步驟見 https://bopomola.dev/install#windows 。
 
 **官方版本只從這裡發佈**：這個 repo 的 Releases、Homebrew 的 `nanako0129/tap/bopomola` 與 https://bopomola.dev 。
 

@@ -1322,7 +1322,7 @@ mod tests {
             "bopomola-1.0.0-x64-setup.exe.sha256"
         );
 
-        // Future ARM64 naming helper remains ready even though v1.0.0 ships x64 only.
+        // ARM64 ships the MSI only (no setup.exe, windows-tip.md §8); the setup.exe name stays defined for the helper.
         assert_eq!(
             release_asset_name(WinArch::Arm64, WinInstallerKind::Msi, ver),
             "bopomola-1.0.0-arm64.msi"
@@ -1341,12 +1341,13 @@ mod tests {
             "https://github.com/Nanako0129/BopoMola/releases/tag/v1.0.0"
         );
 
-        // Verify .github/workflows/release.yml defines the exact x64-only asset env templates and omits ARM64.
+        // Verify .github/workflows/release.yml declares the x64 MSI, x64 setup.exe and ARM64 MSI templates, and no ARM64 setup.exe.
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let release_yml = std::fs::read_to_string(root.join(".github/workflows/release.yml")).expect("read release.yml");
         for template in [
             "bopomola-${{ needs.build.outputs.version }}-x64.msi",
             "bopomola-${{ needs.build.outputs.version }}-x64-setup.exe",
+            "bopomola-${{ needs.build.outputs.version }}-arm64.msi",
         ] {
             assert!(
                 release_yml.contains(template),
@@ -1354,8 +1355,8 @@ mod tests {
             );
         }
         assert!(
-            !release_yml.contains("-arm64.msi") && !release_yml.contains("-arm64-setup.exe"),
-            ".github/workflows/release.yml must not ship ARM64 assets in v1.0.0"
+            !release_yml.contains("-arm64-setup.exe"),
+            ".github/workflows/release.yml must not ship an ARM64 setup.exe (windows-tip.md §8)"
         );
     }
 

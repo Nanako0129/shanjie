@@ -519,7 +519,7 @@ sign 工作不 checkout、不跑任何 repo 的程式：只用 Apple 的工具�
 
 ### 7.5 乾跑
 
-只能從 main 觸發（`workflow_dispatch`）：版本寫死 `0.0.0`（關於頁顯示「開發版」）；跑完 gate、build、sign、公證、`verify()`、`verify_sparkle()`、金鑰成對檢查；不簽 macOS 的 feed、不發佈任何東西。簽章、公證後的兩個 zip 以 `actions/upload-artifact` 保留一天（`signed`），給虛擬機與實機驗收 Developer ID 版用。Windows 那條也跑：`build-windows` 的 `0.0.0` 安裝檔（`windows-release`），以及 `sign-windows-feed` 用正式金鑰簽的一份版本為字面值 `0.0.0` 的 `windows-update.txt`（`windows-feed`，保留一天、不寫 main），由 `verify-windows-feed` 用用戶端的程式驗過。`0.0.0` 不會讓任何已安裝的 Windows 版跳出通知（用戶端只認嚴格較新的版本）；最壞是有人拿它重放、讓使用者看到「已是最新」，這個風險接受。`0.0.0` 的安裝程式遇到已裝的 0.4.x 只啟用、不複製（不降版），所以驗收這個版本用解出的 zip 加 `install-ime.sh`（它不比版本）。
+只能從 main 觸發（`workflow_dispatch`）：版本寫死 `0.0.0`（關於頁顯示「開發版」）；跑完 gate、build、sign、公證、`verify()`、`verify_sparkle()`、金鑰成對檢查；不簽 macOS 的 feed、不發佈任何東西。簽章、公證後的兩個 zip 以 `actions/upload-artifact` 保留一天（`signed`），給虛擬機與實機驗收 Developer ID 版用。Windows 那條也跑：`build-windows` 的 `0.0.0` 安裝檔（x64 與 ARM64，`windows-release`），以及 `sign-windows-feed` 用正式金鑰簽的一份版本為字面值 `0.0.0` 的 `windows-update.txt`（`windows-feed`，保留一天、不寫 main），由 `verify-windows-feed` 用用戶端的程式驗過。`0.0.0` 不會讓任何已安裝的 Windows 版跳出通知（用戶端只認嚴格較新的版本）；最壞是有人拿它重放、讓使用者看到「已是最新」，這個風險接受。`0.0.0` 的安裝程式遇到已裝的 0.4.x 只啟用、不複製（不降版），所以驗收這個版本用解出的 zip 加 `install-ime.sh`（它不比版本）。
 
 ### 7.6 金鑰輪換與外洩
 
