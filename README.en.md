@@ -43,7 +43,7 @@ Try it in your browser at [bopomola.dev/try](https://bopomola.dev/try), or visit
 
 ## Real-Machine Demos
 
-Each clip below was recorded unedited inside a macOS virtual machine by sending the exact same keystroke sequence into Apple's built-in Bopomofo IME and BopoMola side by side.
+Each clip below was recorded unedited (BopoMola v0.9.1) inside a macOS virtual machine by sending the exact same keystroke sequence into Apple's built-in Bopomofo IME and BopoMola side by side.
 
 <table>
   <tr>
