@@ -795,50 +795,33 @@ pub fn wheel_step(accum: i32, delta_raw: i16) -> (i32, Option<i8>) {
     }
 }
 
-/// Returns the UTF-16 `(start, len)` sub-range of the single Unicode scalar (`len` is `1` or `2` UTF-16 code units)
-/// at the start of the candidate's target word/span so `GetTextExt` aligns the popup's left edge with the
-/// active span without wrapping across lines or splitting a UTF-16 surrogate pair.
+fn first_scalar_at(pre: &[u16], start: usize, max_end: usize) -> Option<(u32, u32)> {
+    if start >= max_end || max_end > pre.len() {
+        return None;
+    }
+    let is_high = (0xD800..=0xDBFF).contains(&pre[start]);
+    let len = if is_high && start + 1 < max_end && (0xDC00..=0xDFFF).contains(&pre[start + 1]) {
+        2
+    } else {
+        1
+    };
+    Some((u32::try_from(start).ok()?, len))
+}
+
+/// Returns the UTF-16 `(start, len)` of the Unicode scalar at or immediately before `cursor_utf16`.
 ///
-/// Priority:
-/// 1. First scalar of `active_span_utf16_*` when non-empty and within `preedit`.
-/// 2. First scalar of `english_run_utf16_*` when non-empty and within `preedit`.
-/// 3. Pre-cursor scalar (`cursor_utf16` clamped to `preedit.len()`), or the first scalar at index `0` when `cursor_utf16 == 0`.
-/// Returns `None` when `preedit` is empty.
-pub fn anchor_span(out: &shanjie_win_proto::Out) -> Option<(u32, u32)> {
-    let pre = out.preedit.as_slice();
+/// - When `cur < pre.len()` (sentence start or mid-composition): returns the scalar starting at `cur`.
+/// - When `cur == pre.len()` and `pre` is non-empty (end of composition / while typing): returns the
+///   scalar immediately before `cur` without splitting a UTF-16 surrogate pair.
+/// - Returns `None` when `pre` is empty.
+fn cursor_scalar(pre: &[u16], cursor_utf16: u32) -> Option<(u32, u32)> {
     if pre.is_empty() {
         return None;
     }
-    let first_scalar_at = |start: usize, max_end: usize| -> Option<(u32, u32)> {
-        if start >= max_end || max_end > pre.len() {
-            return None;
-        }
-        let is_high = (0xD800..=0xDBFF).contains(&pre[start]);
-        let len = if is_high && start + 1 < max_end && (0xDC00..=0xDFFF).contains(&pre[start + 1]) {
-            2
-        } else {
-            1
-        };
-        Some((u32::try_from(start).ok()?, len))
-    };
-    let valid_span_first = |start: u32, len: u32| -> Option<(u32, u32)> {
-        if len == 0 {
-            return None;
-        }
-        let end = u64::from(start) + u64::from(len);
-        if end > pre.len() as u64 {
-            return None;
-        }
-        first_scalar_at(start as usize, end as usize)
-    };
-    if let Some(span) = valid_span_first(out.active_span_utf16_start, out.active_span_utf16_len) {
-        return Some(span);
-    }
-    if let Some(span) = valid_span_first(out.english_run_utf16_start, out.english_run_utf16_len) {
-        return Some(span);
-    }
-    let cur = (out.cursor_utf16 as usize).min(pre.len());
-    if cur > 0 {
+    let cur = (cursor_utf16 as usize).min(pre.len());
+    if cur < pre.len() {
+        first_scalar_at(pre, cur, pre.len())
+    } else {
         let mut s = cur - 1;
         let len = if s > 0 && (0xDC00..=0xDFFF).contains(&pre[s]) && (0xD800..=0xDBFF).contains(&pre[s - 1]) {
             s -= 1;
@@ -847,9 +830,49 @@ pub fn anchor_span(out: &shanjie_win_proto::Out) -> Option<(u32, u32)> {
             1
         };
         Some((u32::try_from(s).ok()?, len))
-    } else {
-        first_scalar_at(0, pre.len())
     }
+}
+
+/// Returns the UTF-16 `(start, len)` sub-range of the single Unicode scalar (`len` is `1` or `2` UTF-16 code units)
+/// at the anchor position so `GetTextExt` aligns the popup's left edge without wrapping across lines or
+/// splitting a UTF-16 surrogate pair.
+///
+/// For passive prediction strips (`candidate_selected < 0`) and entered vertical prediction rows
+/// (`candidate_vertical == 2`), returns `cursor_scalar(preedit, cursor_utf16)` directly so the left edge
+/// tracks the cursor without jumping back to `active_span_utf16_*` or `english_run_utf16_*` and entering
+/// `VerticalPred` on `Tab` produces zero horizontal jump.
+///
+/// For regular candidate windows (`candidate_selected >= 0 && candidate_vertical != 2`), priority is:
+/// 1. First scalar of `active_span_utf16_*` when non-empty and within `preedit`.
+/// 2. First scalar of `english_run_utf16_*` when non-empty and within `preedit`.
+/// 3. `cursor_scalar(preedit, cursor_utf16)`.
+///
+/// Returns `None` when `preedit` is empty.
+pub fn anchor_span(out: &shanjie_win_proto::Out) -> Option<(u32, u32)> {
+    let pre = out.preedit.as_slice();
+    if pre.is_empty() {
+        return None;
+    }
+    if out.candidate_selected < 0 || out.candidate_vertical == 2 {
+        return cursor_scalar(pre, out.cursor_utf16);
+    }
+    let valid_span_first = |start: u32, len: u32| -> Option<(u32, u32)> {
+        if len == 0 {
+            return None;
+        }
+        let end = u64::from(start) + u64::from(len);
+        if end > pre.len() as u64 {
+            return None;
+        }
+        first_scalar_at(pre, start as usize, end as usize)
+    };
+    if let Some(span) = valid_span_first(out.active_span_utf16_start, out.active_span_utf16_len) {
+        return Some(span);
+    }
+    if let Some(span) = valid_span_first(out.english_run_utf16_start, out.english_run_utf16_len) {
+        return Some(span);
+    }
+    cursor_scalar(pre, out.cursor_utf16)
 }
 
 /// Returns `true` when a `GetTextExt` anchor rectangle has non-degenerate vertical extent (`bottom > top`).
@@ -1229,22 +1252,97 @@ mod tests {
         om.english_run_utf16_len = 5;
         assert_eq!(anchor_span(&om), Some((1, 1)));
 
-        // Fallback to pre-cursor scalar when both active_span and english_run are empty or out-of-bounds.
+        // Fallback to cursor_scalar when both active_span and english_run are empty or out-of-bounds.
+        // At mid-composition cursor_utf16 = 3 in "他很喜歡" (len 4), cursor_scalar returns index 3 ('歡').
         let mut ofb = test_out(&pre, 3);
-        assert_eq!(anchor_span(&ofb), Some((2, 1)));
+        assert_eq!(anchor_span(&ofb), Some((3, 1)));
         ofb.active_span_utf16_start = u32::MAX;
         ofb.active_span_utf16_len = 2;
         ofb.english_run_utf16_start = 2;
         ofb.english_run_utf16_len = 10;
+        assert_eq!(anchor_span(&ofb), Some((3, 1)));
+
+        // Mid-composition cursor_utf16 = 2 -> scalar at index 2 ('喜').
+        ofb.cursor_utf16 = 2;
         assert_eq!(anchor_span(&ofb), Some((2, 1)));
 
-        // Out-of-bounds cursor_utf16 clamps to preedit.len() -> last scalar.
+        // End-of-preedit cursor_utf16 = 4 or out-of-bounds clamps to preedit.len() -> last scalar (3, 1).
+        ofb.cursor_utf16 = 4;
+        assert_eq!(anchor_span(&ofb), Some((3, 1)));
         ofb.cursor_utf16 = 999;
         assert_eq!(anchor_span(&ofb), Some((3, 1)));
 
         // cursor_utf16 == 0 fallback -> char 0.
         ofb.cursor_utf16 = 0;
         assert_eq!(anchor_span(&ofb), Some((0, 1)));
+
+        // Horizontal candidate window (candidate_selected == 0, candidate_vertical == 0) still prioritizes active_span.
+        let mut oh = test_out(&pre, 4);
+        oh.candidate_vertical = 0;
+        oh.active_span_utf16_start = 1;
+        oh.active_span_utf16_len = 3;
+        assert_eq!(anchor_span(&oh), Some((1, 1)));
+    }
+
+    #[test]
+    fn anchor_span_passive_and_vertical_prediction_follow_cursor_without_jump() {
+        // Empty preedit -> None even in passive / vertical prediction mode.
+        let mut empty = test_out(&[], 0);
+        empty.candidate_selected = -1;
+        assert_eq!(anchor_span(&empty), None);
+        empty.candidate_selected = 0;
+        empty.candidate_vertical = 2;
+        assert_eq!(anchor_span(&empty), None);
+
+        // Helper asserting both passive pred (selected == -1, vertical 0 or 2) and entered VerticalPred
+        // (vertical == 2, selected == 0) anchor identically to `expected`.
+        let assert_pred_anchor = |pre: &[u16], cur: u32, active: (u32, u32), english: (u32, u32), expected: (u32, u32)| {
+            let mut passive_h = test_out(pre, cur);
+            passive_h.candidate_selected = -1;
+            passive_h.candidate_vertical = 0;
+            passive_h.active_span_utf16_start = active.0;
+            passive_h.active_span_utf16_len = active.1;
+            passive_h.english_run_utf16_start = english.0;
+            passive_h.english_run_utf16_len = english.1;
+
+            let mut passive_v = passive_h.clone();
+            passive_v.candidate_vertical = 2;
+
+            let mut entered_v = passive_v.clone();
+            entered_v.candidate_selected = 0;
+
+            let mut entered_v_next = passive_v.clone();
+            entered_v_next.candidate_selected = 1;
+
+            assert_eq!(anchor_span(&passive_h), Some(expected));
+            assert_eq!(anchor_span(&passive_v), Some(expected));
+            assert_eq!(anchor_span(&entered_v), Some(expected), "Tab into VerticalPred must not jump");
+            assert_eq!(anchor_span(&entered_v_next), Some(expected));
+        };
+
+        // 1. Completed word at end: "他很喜歡", cur=4, active_span=(1, 3) -> '歡' (3, 1), NOT '很' (1, 1).
+        let completed: Vec<u16> = "他很喜歡".encode_utf16().collect();
+        assert_pred_anchor(&completed, 4, (1, 3), (0, 2), (3, 1));
+
+        // 2. Unfinished Zhuyin at end: "他在家裡在ㄗㄞ", cur=7, active_span=(5, 2) -> 'ㄞ' (6, 1), NOT 'ㄗ' (5, 1).
+        let zhuyin: Vec<u16> = "他在家裡在ㄗㄞ".encode_utf16().collect();
+        assert_eq!(zhuyin.len(), 7);
+        assert_pred_anchor(&zhuyin, 7, (5, 2), (0, 0), (6, 1));
+
+        // 3. Mid-composition cursor: "他很喜歡", cur=2, active_span=(1, 3) -> '喜' (2, 1).
+        assert_pred_anchor(&completed, 2, (1, 3), (0, 0), (2, 1));
+
+        // 4. Sentence start cursor: "他很喜歡", cur=0, active_span=(0, 1) -> '他' (0, 1).
+        assert_pred_anchor(&completed, 0, (0, 1), (0, 0), (0, 1));
+
+        // 5. Surrogate pair (4-byte emoji) at cur < len and cur == len: never splits surrogate pair.
+        let emoji_mid: Vec<u16> = "他\u{1F600}好".encode_utf16().collect();
+        assert_eq!(emoji_mid.len(), 4);
+        assert_pred_anchor(&emoji_mid, 1, (0, 4), (0, 0), (1, 2));
+
+        let emoji_end: Vec<u16> = "他好\u{1F600}".encode_utf16().collect();
+        assert_eq!(emoji_end.len(), 4);
+        assert_pred_anchor(&emoji_end, 4, (0, 4), (0, 0), (2, 2));
     }
 
     #[test]
@@ -1263,17 +1361,15 @@ mod tests {
         o.active_span_utf16_len = 2; // covers U+1F600
         assert_eq!(anchor_span(&o), Some((3, 2)));
 
-        // Surrogate pair at cursor == 0 fallback -> (0, 2).
+        // Surrogate pairs in cursor_scalar fallback (cur < len and cur == len) -> never splits!
         let mut o0 = test_out(&pre, 0);
-        assert_eq!(anchor_span(&o0), Some((0, 2)));
-
-        // Surrogate pair immediately before cursor > 0 -> steps back 2 units, never splits!
-        o0.cursor_utf16 = 5;
-        assert_eq!(anchor_span(&o0), Some((3, 2)));
+        assert_eq!(anchor_span(&o0), Some((0, 2))); // U+20000 at cur=0 < 5
         o0.cursor_utf16 = 2;
-        assert_eq!(anchor_span(&o0), Some((0, 2)));
+        assert_eq!(anchor_span(&o0), Some((2, 1))); // BMP '好' at cur=2 < 5
         o0.cursor_utf16 = 3;
-        assert_eq!(anchor_span(&o0), Some((2, 1))); // BMP '好'
+        assert_eq!(anchor_span(&o0), Some((3, 2))); // U+1F600 at cur=3 < 5
+        o0.cursor_utf16 = 5;
+        assert_eq!(anchor_span(&o0), Some((3, 2))); // U+1F600 immediately before cur=5 == pre.len()
 
         // Unpaired surrogates degrade safely to len == 1 without panic.
         let unpaired = [0xD800u16, 0x0041, 0xDC00u16];
