@@ -2,12 +2,12 @@ name: Release
 
 # docs/spec/release-and-ci.md, modeled on syrtis's release.yml.
 #   push of a v* tag   gate, build + sign (macOS: sign + notarize + verify + Sparkle key pair + EdDSA feed)
-#                      and build-windows (unsigned Windows x64 MSI + setup.exe and ARM64 MSI, each with its
-#                      .sha256, verified by check-msi.ps1 (+ check-setup.ps1 for the x64 setup.exe)),
+#                      and build-windows (unsigned Windows x64 and ARM64 MSI + setup.exe, each with its
+#                      .sha256, verified by check-msi.ps1 and check-setup.ps1),
 #                      sign-windows-feed + verify-windows-feed (windows-update.txt, the Windows update manifest,
 #                      signed with the Sparkle key and checked with the Windows client's own parser),
-#                      publish (GitHub release with macOS signed zips and the unsigned Windows installers (x64 MSI +
-#                      setup.exe, ARM64 MSI),
+#                      publish (GitHub release with macOS signed zips and the unsigned Windows installers (x64 and
+#                      ARM64, MSI + setup.exe each),
 #                      appcast.xml on main, windows-update.txt on main, then the Homebrew cask in Nanako0129/homebrew-tap)
 #   workflow_dispatch  dry run on main: gate, build, sign (no macOS feed signed), build-windows (version 0.0.0), and
 #                      sign-windows-feed + verify-windows-feed (a windows-update.txt for the literal version 0.0.0);
@@ -33,9 +33,9 @@ permissions: {}
 # the Sparkle key (with zero `actions/checkout` and zero repository code), and `publish` only the tap key.
 # `build`, `build-windows`, and `verify-windows-feed` run the toolchains with zero secrets.
 # `publish` depends on `[build, sign, build-windows, sign-windows-feed, verify-windows-feed]` so the GitHub
-# release atomically attaches both macOS signed zips and the unsigned Windows installers (x64 MSI + setup.exe,
-# ARM64 MSI; the self-made setup.exe is x64 only, docs/spec/windows-tip.md §8), and windows-update.txt names
-# exactly the x64 setup.exe published (its manifest carries sha256_x64 only; the client's sha256_arm64 is optional).
+# release atomically attaches both macOS signed zips and the unsigned Windows installers (x64 and ARM64, MSI +
+# self-made setup.exe each, docs/spec/windows-tip.md §8), and windows-update.txt names exactly the x64 setup.exe
+# published (its manifest carries sha256_x64 only; the client's sha256_arm64 is optional and not filled yet).
 # The SignPath Windows signing pipeline has been removed; it is to be added back once signing is available.
 # The login keychain of any machine is never involved.
 #
@@ -845,6 +845,7 @@ jobs:
       WIN_X64_MSI: bopomola-${{ needs.build.outputs.version }}-x64.msi
       WIN_X64_SETUP: bopomola-${{ needs.build.outputs.version }}-x64-setup.exe
       WIN_ARM64_MSI: bopomola-${{ needs.build.outputs.version }}-arm64.msi
+      WIN_ARM64_SETUP: bopomola-${{ needs.build.outputs.version }}-arm64-setup.exe
     steps:
       - name: Require a release tag
         run: |
@@ -954,7 +955,7 @@ jobs:
           echo "tagged=$TAGGED" >> "$GITHUB_OUTPUT"
 
       # A rerun of this job (same artifacts) finds the release already there: creation is skipped
-      # when all macOS zips and unsigned Windows installers (x64 MSI + setup.exe, ARM64 MSI) are attached and every .sha256 asset is
+      # when all macOS zips and unsigned Windows installers (x64 and ARM64, MSI + setup.exe each) are attached and every .sha256 asset is
       # identical; anything else fails, so the cask and release checksums never diverge.
       - name: Create the GitHub release
         env:
@@ -965,13 +966,13 @@ jobs:
           [ "$WIN_VERSION" = "$VERSION" ] \
             || { echo "error: version mismatch between build ($VERSION) and build-windows ($WIN_VERSION)" >&2; exit 1; }
           MAC_ASSETS=("$ZIP" "$IZIP")
-          WIN_ASSETS=("$WIN_X64_MSI" "$WIN_X64_SETUP" "$WIN_ARM64_MSI")
-          ASSETS=("$ZIP" "$IZIP" "$WIN_X64_MSI" "$WIN_X64_SETUP" "$WIN_ARM64_MSI")
+          WIN_ASSETS=("$WIN_X64_MSI" "$WIN_X64_SETUP" "$WIN_ARM64_MSI" "$WIN_ARM64_SETUP")
+          ASSETS=("${MAC_ASSETS[@]}" "${WIN_ASSETS[@]}")
 
           for a in "${MAC_ASSETS[@]}"; do shasum -a 256 -c "$a.sha256"; done
 
           # Validate the unprivileged windows-release artifact in isolation before staging into
-          # $RUNNER_TEMP/signed: exact 6 expected regular files, strict ASCII LF-only .sha256 format,
+          # $RUNNER_TEMP/signed: exact 8 expected regular files, strict ASCII LF-only .sha256 format,
           # verified SHA-256 digests, and zero filename overlap with signed macOS files or appcast.xml.
           WIN_DIR="$RUNNER_TEMP/windows-release"
           EXPECTED_WIN=()
@@ -1147,8 +1148,8 @@ jobs:
           git push -q origin HEAD
 
   # ---- Windows unsigned release build ----
-  # `build-windows` builds and checks unsigned x64 MSI + setup.exe and ARM64 MSI installers (uploaded as `windows-release`
-  # for `publish`; the self-made setup.exe is x64 only, docs/spec/windows-tip.md §8) with ZERO secrets, NO
+  # `build-windows` builds and checks unsigned x64 and ARM64 MSI + setup.exe installers (uploaded as `windows-release`
+  # for `publish`, docs/spec/windows-tip.md §8) with ZERO secrets, NO
   # `environment: release`, and `permissions: contents: read`. Only `outputs.version` is consumed downstream
   # (`sign-windows-feed`, `publish`); the other outputs and the `windows-unsigned-binaries` artifact are kept
   # as the hand-off for a signing pipeline to be added back later.
@@ -1297,7 +1298,7 @@ jobs:
             Copy-Item -LiteralPath (Join-Path $x64Bin $pe) -Destination (Join-Path $peOut $pe) -Force
           }
 
-      # The ARM64 MSI, built the way ci.yml's windows-msi shard (arch arm64) builds it: the MSVC ARM64 static CRT must be on
+      # The ARM64 MSI and setup.exe, built the way ci.yml's windows-msi shard (arch arm64) builds them: the MSVC ARM64 static CRT must be on
       # the runner, then the aarch64 target. Its own stage dir keeps the cargo target dir apart from the x64 one.
       - name: Preflight and target for arm64
         run: |
@@ -1310,10 +1311,10 @@ jobs:
           rustup target add aarch64-pc-windows-msvc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      # Same binaries -> msi -> check-msi.ps1 chain as x64 (-Arch arm64, Variant A, same version and identity), no setup.exe.
-      # check-msi.ps1 -Arch arm64 also rejects a timing, update-test or test-fail build (SjMark* exports), so the
-      # marker rule of the pre-sign gate holds for these PEs too. Adds the MSI and its .sha256 to build/win/release.
-      - name: Build unsigned Windows ARM64 MSI
+      # Same binaries -> msi -> check-msi.ps1 -> setup -> check-setup.ps1 chain as x64 (-Arch arm64, Variant A, same version and
+      # identity). check-msi.ps1 -Arch arm64 also rejects a timing, update-test or test-fail build (SjMark* exports), so the
+      # marker rule of the pre-sign gate holds for these PEs too. Adds the MSI, the setup.exe and their .sha256 to build/win/release.
+      - name: Build unsigned Windows ARM64 installers
         id: build-arm64
         env:
           SHANJIE_VERSION: ${{ steps.version.outputs.version }}
@@ -1339,28 +1340,42 @@ jobs:
           ./scripts/windows/check-msi.ps1 -Arch arm64 -Msi $msiStage
           if ($LASTEXITCODE -ne 0) { throw "check-msi.ps1 (arm64) exited with $LASTEXITCODE" }
 
-          if ($msiName -cnotmatch '^[A-Za-z0-9._-]+$') {
-            throw "error: installer filename '$msiName' contains disallowed characters"
+          $setupName = "bopomola-$($env:SHANJIE_VERSION)-arm64-setup.exe"
+          $setupStage = Join-Path $stageDir $setupName
+          $global:LASTEXITCODE = 0
+          ./scripts/windows/build-msi.ps1 setup -Arch arm64 -Msi $msiStage -Out $setupStage
+          if ($LASTEXITCODE -ne 0) { throw "build-msi.ps1 setup (arm64) exited with $LASTEXITCODE" }
+
+          $global:LASTEXITCODE = 0
+          ./scripts/windows/check-setup.ps1 -Arch arm64 -Setup $setupStage -Msi $msiStage -ExpectedVersion $env:SHANJIE_VERSION
+          if ($LASTEXITCODE -ne 0) { throw "check-setup.ps1 (arm64) exited with $LASTEXITCODE" }
+
+          foreach ($item in @(@($msiStage, $msiName), @($setupStage, $setupName))) {
+            $src = $item[0]
+            $name = $item[1]
+            if ($name -cnotmatch '^[A-Za-z0-9._-]+$') {
+              throw "error: installer filename '$name' contains disallowed characters"
+            }
+            $dst = Join-Path $releaseDir $name
+            Copy-Item -LiteralPath $src -Destination $dst -Force
+            if ((Get-Item -LiteralPath $dst).Length -le 0) {
+              throw "error: installer '$name' is empty"
+            }
+            $sha = (Get-FileHash -Algorithm SHA256 -LiteralPath $dst).Hash.ToLowerInvariant()
+            if ($sha -cnotmatch '^[0-9a-f]{64}$') {
+              throw "error: invalid SHA-256 '$sha' for '$name'"
+            }
+            # Strictly ASCII-only, no BOM, LF-only (`shasum -a 256 -c` compatible on ubuntu-latest), as for the x64 files.
+            $line = "$sha  $name`n"
+            $shaDst = [IO.Path]::GetFullPath("$dst.sha256", (Get-Location).Path)
+            [IO.File]::WriteAllBytes($shaDst, [Text.Encoding]::ASCII.GetBytes($line))
+            Write-Host "$sha  $name"
           }
-          $dst = Join-Path $releaseDir $msiName
-          Copy-Item -LiteralPath $msiStage -Destination $dst -Force
-          if ((Get-Item -LiteralPath $dst).Length -le 0) {
-            throw "error: installer '$msiName' is empty"
-          }
-          $sha = (Get-FileHash -Algorithm SHA256 -LiteralPath $dst).Hash.ToLowerInvariant()
-          if ($sha -cnotmatch '^[0-9a-f]{64}$') {
-            throw "error: invalid SHA-256 '$sha' for '$msiName'"
-          }
-          # Strictly ASCII-only, no BOM, LF-only (`shasum -a 256 -c` compatible on ubuntu-latest), as for the x64 files.
-          $line = "$sha  $msiName`n"
-          $shaDst = [IO.Path]::GetFullPath("$dst.sha256", (Get-Location).Path)
-          [IO.File]::WriteAllBytes($shaDst, [Text.Encoding]::ASCII.GetBytes($line))
-          Write-Host "$sha  $msiName"
 
           $v = $env:SHANJIE_VERSION
-          $wantReleaseFiles = @("bopomola-$v-x64.msi", "bopomola-$v-x64.msi.sha256", "bopomola-$v-x64-setup.exe", "bopomola-$v-x64-setup.exe.sha256", $msiName, "$msiName.sha256") | Sort-Object
+          $wantReleaseFiles = @("bopomola-$v-x64.msi", "bopomola-$v-x64.msi.sha256", "bopomola-$v-x64-setup.exe", "bopomola-$v-x64-setup.exe.sha256", "bopomola-$v-arm64.msi", "bopomola-$v-arm64.msi.sha256", "bopomola-$v-arm64-setup.exe", "bopomola-$v-arm64-setup.exe.sha256") | Sort-Object
           $actualReleaseFiles = @(Get-ChildItem -LiteralPath $releaseDir -Recurse | ForEach-Object { $_.Name } | Sort-Object)
-          if ($actualReleaseFiles.Count -ne 6 -or ($actualReleaseFiles -join ',') -cne ($wantReleaseFiles -join ',')) {
+          if ($actualReleaseFiles.Count -ne 8 -or ($actualReleaseFiles -join ',') -cne ($wantReleaseFiles -join ',')) {
             throw "error: unexpected build/win/release contents: $($actualReleaseFiles -join ', ')"
           }
 

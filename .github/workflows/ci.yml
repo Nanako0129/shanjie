@@ -980,7 +980,8 @@ jobs:
           exit 0
 
       # WIN-W11 (windows-setup): fail-closed build.rs, custom setup.exe build + check-setup.ps1, and negative mutation tests.
-      - name: Custom setup.exe build, check-setup.ps1, and negative tests (windows-setup)
+      # The x64 shard also runs the setup tests (the runner is x64); the arm64 shard only builds and checks (next step).
+      - name: Custom setup.exe build, check-setup.ps1, and negative tests (windows-setup, x64)
         if: matrix.arch == 'x64'
         run: |
           Set-StrictMode -Version Latest
@@ -1054,6 +1055,41 @@ jobs:
             throw "check-setup did not fail [Manifest] on shanjie-host.exe: $($rMan.Lines -join '; ')"
           }
 
+          # 4f. -Arch arm64 on the x64 setup.exe -> FAIL [Headers] (machine 8664, not AA64) and FAIL [EmbeddedMsi] (platform x64, not Arm64).
+          $outArm = pwsh -NoProfile -File scripts/windows/check-setup.ps1 -Arch arm64 -Setup $setupExe -Msi $msi -ExpectedVersion $ver -Work 'build/msi/setup-neg/chk-arch' 2>&1 | Out-String
+          $rcArm = $LASTEXITCODE
+          $linesArm = @($outArm -split "`r?`n" | Where-Object { $_.StartsWith('FAIL [') })
+          if ($rcArm -eq 0 -or -not ($linesArm | Where-Object { $_.StartsWith('FAIL [Headers]') }) -or -not ($linesArm | Where-Object { $_.StartsWith('FAIL [EmbeddedMsi]') -and $_.Contains('expected') })) {
+            throw "check-setup -Arch arm64 did not fail [Headers] and [EmbeddedMsi] on the x64 setup: $($linesArm -join '; ')"
+          }
+
+          # 4g. build-msi.ps1 setup -Arch arm64 on the x64 MSI stops before cargo: the MSI's platform is x64.
+          $outWrong = pwsh -NoProfile -File scripts/windows/build-msi.ps1 setup -Arch arm64 -Msi $msi -Out 'build/msi/setup-neg/wrong-arch-setup.exe' 2>&1 | Out-String
+          $rcWrong = $LASTEXITCODE
+          if ($rcWrong -eq 0 -or -not $outWrong.Contains("needs 'Arm64'") -or (Test-Path -LiteralPath 'build/msi/setup-neg/wrong-arch-setup.exe')) {
+            throw "build-msi.ps1 setup -Arch arm64 did not refuse the x64 MSI: $outWrong"
+          }
+
+          $setupName = [IO.Path]::GetFileName($setupExe)
+          $setupLine = '{0}  {1}' -f (Get-FileHash -Algorithm SHA256 $setupExe).Hash.ToLowerInvariant(), $setupName
+          Write-Host $setupLine
+          [IO.File]::WriteAllText("build/msi/out/$setupName.sha256", "$setupLine`n", [Text.UTF8Encoding]::new($false))
+          exit 0
+
+      # ARM64 setup.exe: built with --target aarch64-pc-windows-msvc around the ARM64 MSI A and checked statically (machine AA64, imports,
+      # manifest, version, embedded MSI hash and platform). It cannot run on this x64 runner, so it has no tests; it goes to build/msi/out
+      # like the x64 one.
+      - name: ARM64 setup.exe build and check-setup.ps1 (windows-setup, arm64)
+        if: matrix.arch == 'arm64'
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $ver = "0.0.$env:RUN"
+          $msi = "build/msi/out/bopomola-$ver-arm64.msi"
+          $setupExe = "build/msi/out/bopomola-$ver-arm64-setup.exe"
+          $env:SHANJIE_VERSION = $ver
+          ./scripts/windows/build-msi.ps1 setup -Arch arm64 -Msi $msi -Out $setupExe
+          ./scripts/windows/check-setup.ps1 -Arch arm64 -Setup $setupExe -Msi $msi -ExpectedVersion $ver
           $setupName = [IO.Path]::GetFileName($setupExe)
           $setupLine = '{0}  {1}' -f (Get-FileHash -Algorithm SHA256 $setupExe).Hash.ToLowerInvariant(), $setupName
           Write-Host $setupLine
