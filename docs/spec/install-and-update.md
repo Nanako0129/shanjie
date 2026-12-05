@@ -552,7 +552,7 @@ sign 工作不 checkout、不跑任何 repo 的程式：只用 Apple 的工具�
 ### 9.2 退回
 
 - 降回沒有沙盒的版本（0.4.x 以前）時，舊版只看原位置，所以看到的是空的學習資料與預設設定；退回期間學到的留在原位置。再升級成沙盒版時 container 已經存在，系統不再搬，那些資料就看起來不見了。
-- Sparkle 不降版（關於頁的「更新到 X」只往新版走），安裝程式也不降版。所以退回要用舊版的 zip（Release 的 `bopomola-<版本>-macos.zip`（v0.9.1 及以前為 `shanjie-<版本>.zip`））解開後以 `scripts/install-ime.sh` 安裝，或先刪掉已安裝的那一份再用舊版的安裝程式。
+- Sparkle 不降版（關於頁的「更新到 X」只往新版走），安裝程式也不降版。所以退回要用舊版的 zip（Release 的 `bopomola-<版本>-macos.zip`（v1.0.0 為 `bopomola-<版本>.zip`，v0.9.1 及以前為 `shanjie-<版本>.zip`））解開後以 `scripts/install-ime.sh` 安裝，或先刪掉已安裝的那一份再用舊版的安裝程式。
 - 裝在 `/Library` 的那份刪除要管理員：`sudo rm -rf "/Library/Input Methods/善解輸入法.app" "/Library/Input Methods/.shanjie-previous"`（完整加引號）。刪掉之後才能用 `install-ime.sh` 或安裝程式的「只有我的帳號」裝回帳號層。container 每個帳號各一份，各自在自己的帳號刪。
 - 不做自動搬回。這個說明寫在 `install-ime.sh` 的失敗訊息與安裝程式歡迎頁的詳細資訊裡。
 

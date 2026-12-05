@@ -122,7 +122,7 @@ On v1.0.0 measured on a MacBook Air M1, replaying `dev302` gives **3.83 ms** per
 
 Requires **macOS 26 (Tahoe) or later** on **Apple Silicon**. Choose one installation method below and do not mix them. Full installation, switching, and uninstall steps are at [bopomola.dev/install](https://bopomola.dev/install).
 
-**Installer (recommended)**: Download `bopomola-installer-<version>.zip` (`shanjie-installer-<version>.zip` for v0.9.1 and earlier) from [GitHub Releases](https://github.com/Nanako0129/BopoMola/releases/latest), unzip it, and open **安裝善解輸入法** (BopoMola Installer). The welcome screen offers two installation scopes:
+**Installer (recommended)**: Download `bopomola-<version>-macos-installer.zip` (`bopomola-installer-<version>.zip` for v1.0.0, `shanjie-installer-<version>.zip` for v0.9.1 and earlier) from [GitHub Releases](https://github.com/Nanako0129/BopoMola/releases/latest), unzip it, and open **安裝善解輸入法** (BopoMola Installer). The welcome screen offers two installation scopes:
 
 - **This Mac** (`/Library/Input Methods`): available to every account on the Mac and stays active when an app enables Secure Input (password managers, Terminal secure keyboard entry); prompts for an administrator password on install and update.
 - **Only my account** (`~/Library/Input Methods`): installs without a password and updates in one click; macOS pauses user-scoped input methods while Secure Input is active.
@@ -136,7 +136,7 @@ brew install --cask nanako0129/tap/bopomola
 
 The second command registers and enables BopoMola if macOS has not registered it yet. If it exits with code `3`, open **System Settings → Keyboard → Input Sources**, click **+**, select **善解輸入法** under **Traditional Chinese**, and click **Add**.
 
-**Manual** (current user account only): Download `bopomola-<version>.zip` (`shanjie-<version>.zip` for v0.9.1 and earlier) from Releases, unzip it in Finder, and run `scripts/install-ime.sh <path to extracted 善解輸入法.app>` from the repository root.
+**Manual** (current user account only): Download `bopomola-<version>-macos.zip` (`bopomola-<version>.zip` for v1.0.0, `shanjie-<version>.zip` for v0.9.1 and earlier) from Releases, unzip it in Finder, and run `scripts/install-ime.sh <path to extracted 善解輸入法.app>` from the repository root.
 
 After installing, select **善解輸入法** from the menu bar input menu and open **善解設定…** (Settings) from the same menu. Built-in Sparkle updates are available under **Settings → About** and the input menu; when enabled, BopoMola checks GitHub at most once per day and verifies the EdDSA signature before installing.
 
