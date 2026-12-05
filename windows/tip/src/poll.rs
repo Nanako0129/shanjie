@@ -631,17 +631,25 @@ mod tests {
         }
     }
 
+    /// The tick lengths every simulated test runs at: the old one and the new one. The tests state time in ms and counts as `ms / tick`, never as a number of ticks
+    /// fixed to one length, so they hold at both and do not read `TICK_MS`.
+    const TICKS: [u64; 2] = [30, 10];
+
     /// The text service around the poller, as `tip.rs` drives it: keys, the timer, the sessions (run at once, or held back as a host app may).
-    #[derive(Default)]
     struct Sim {
         p: Poller,
         w: World,
         now_ms: u64,
+        /// How often the simulated timer fires while the poller is armed.
+        tick: u64,
         /// Requests whose edit session the app has not run yet.
         held: VecDeque<Req>,
     }
 
     impl Sim {
+        fn new(tick: u64) -> Self {
+            Sim { p: Poller::default(), w: World::default(), now_ms: 0, tick, held: VecDeque::new() }
+        }
         /// A key that decodes again: the screen shows the n-gram's `text`, the host has a new job that will make `reranked` of it.
         fn key(&mut self, text: &str, reranked: &str) {
             self.p.key();
@@ -670,7 +678,7 @@ mod tests {
         fn job_done(&mut self) {
             self.w.job = Some(true);
         }
-        /// `ms` pass; the timer fires every `TICK_MS` while it is armed, and each session it asks for runs at once.
+        /// `ms` pass; the timer fires every `self.tick` ms while it is armed, and each session it asks for runs at once.
         fn run(&mut self, ms: u64) {
             self.advance(ms, false);
         }
@@ -680,9 +688,9 @@ mod tests {
         }
         fn advance(&mut self, ms: u64, hold: bool) {
             let end = self.now_ms + ms;
-            while self.p.armed() && self.now_ms + u64::from(TICK_MS) <= end {
-                self.now_ms += u64::from(TICK_MS);
-                self.w.clock_us += u64::from(TICK_MS) * 1000;
+            while self.p.armed() && self.now_ms + self.tick <= end {
+                self.now_ms += self.tick;
+                self.w.clock_us += self.tick * 1000;
                 let comp = self.w.comp();
                 if let Some(req) = self.p.tick(self.now_ms, comp, false) {
                     if hold {
@@ -708,139 +716,161 @@ mod tests {
 
     #[test]
     fn the_flag_arms_the_timer_and_the_session_asks_and_writes() {
-        let mut s = Sim::default();
-        s.key("我在", "我再");
-        assert!(s.p.armed());
-        s.run(60);
-        assert!(s.asks() == 2 && s.w.writes.is_empty(), "two ticks, two polls, the job still runs");
-        s.job_done();
-        s.run(30);
-        assert!(s.w.text() == Some(&w("我再")[..]) && s.w.writes == [w("我再")], "the snapshot is written");
-        assert!(s.p.armed(), "the snapshot is not confirmed yet: the flag is still set");
-        // The next poll hands the snapshot's number back; the host then has nothing pending and the timer stops.
-        s.run(30);
-        assert!(s.w.asks == [0, 0, 0, 1] && !s.p.armed() && s.w.writes.len() == 1 && s.w.snapshot.is_none());
-        s.run(300);
-        assert!(s.asks() == 4, "no polls once the timer stopped");
-        assert!(s.w.gave_up == 0);
+        for tick in TICKS {
+            let n = (60 / tick) as usize;
+            let mut s = Sim::new(tick);
+            s.key("我在", "我再");
+            assert!(s.p.armed());
+            s.run(60);
+            assert!(s.asks() == n && s.w.writes.is_empty(), "one poll per tick for 60 ms, the job still runs");
+            s.job_done();
+            s.run(tick);
+            assert!(s.w.text() == Some(&w("我再")[..]) && s.w.writes == [w("我再")], "the snapshot is written");
+            assert!(s.p.armed(), "the snapshot is not confirmed yet: the flag is still set");
+            // The next poll hands the snapshot's number back; the host then has nothing pending and the timer stops.
+            s.run(tick);
+            let mut want = vec![0; n + 1];
+            want.push(1);
+            assert!(s.w.asks == want && !s.p.armed() && s.w.writes.len() == 1 && s.w.snapshot.is_none());
+            s.run(300);
+            assert!(s.asks() == n + 2, "no polls once the timer stopped");
+            assert!(s.w.gave_up == 0);
+        }
     }
 
     #[test]
     fn a_key_that_does_not_decode_again_keeps_the_polls_and_the_snapshot_still_lands() {
-        let mut s = Sim::default();
-        s.key("我在", "我再");
-        s.run(30);
-        // An unfinished symbol while the job runs: the timer is not cancelled, the span starts again.
-        s.symbol("我在ㄋ");
-        assert!(s.p.armed());
-        s.w.reranked = w("我再ㄋ");
-        s.job_done();
-        s.run(30);
-        assert!(s.w.text() == Some(&w("我再ㄋ")[..]), "the poll after the symbol still writes the reranked composition");
+        for tick in TICKS {
+            let mut s = Sim::new(tick);
+            s.key("我在", "我再");
+            s.run(tick);
+            // An unfinished symbol while the job runs: the timer is not cancelled, the span starts again.
+            s.symbol("我在ㄋ");
+            assert!(s.p.armed());
+            s.w.reranked = w("我再ㄋ");
+            s.job_done();
+            s.run(tick);
+            assert!(s.w.text() == Some(&w("我再ㄋ")[..]), "the poll after the symbol still writes the reranked composition");
+        }
     }
 
     #[test]
     fn a_session_asked_for_before_a_key_does_not_ask_and_the_next_tick_writes() {
-        let mut s = Sim::default();
-        s.key("我在", "我再");
-        s.job_done();
-        s.run_holding(30);
-        assert!(s.held.len() == 1 && s.asks() == 0);
-        // A key gets in before the app runs the session: the generation moved.
-        s.symbol("我在ㄋ");
-        s.w.reranked = w("我再ㄋ");
-        s.release_held();
-        assert!(s.asks() == 0 && s.w.writes.is_empty(), "the old session sends no poll and writes nothing");
-        s.run(30);
-        assert!(s.asks() == 1 && s.w.text() == Some(&w("我再ㄋ")[..]), "the next tick's session writes the reranked text");
+        for tick in TICKS {
+            let mut s = Sim::new(tick);
+            s.key("我在", "我再");
+            s.job_done();
+            s.run_holding(tick);
+            assert!(s.held.len() == 1 && s.asks() == 0);
+            // A key gets in before the app runs the session: the generation moved.
+            s.symbol("我在ㄋ");
+            s.w.reranked = w("我再ㄋ");
+            s.release_held();
+            assert!(s.asks() == 0 && s.w.writes.is_empty(), "the old session sends no poll and writes nothing");
+            s.run(tick);
+            assert!(s.asks() == 1 && s.w.text() == Some(&w("我再ㄋ")[..]), "the next tick's session writes the reranked text");
+        }
     }
 
     #[test]
     fn a_session_whose_composition_ended_asks_nothing_writes_nothing_and_opens_nothing() {
-        let mut s = Sim::default();
-        s.key("我在", "我再");
-        s.job_done();
-        s.run_holding(30);
-        // The app ended the composition (`OnCompositionTerminated`) before it ran the session.
-        s.w.comp = None;
-        s.p.ended();
-        s.release_held();
-        assert!(s.asks() == 0 && s.w.writes.is_empty() && s.w.comp.is_none() && !s.p.armed());
-        // A new composition (another object) before an old session runs: not the same composition, even if the timer is armed again.
-        let mut s = Sim::default();
-        s.key("我在", "我再");
-        s.job_done();
-        s.run_holding(30);
-        s.w.comp = Some((2, w("你")));
-        s.release_held();
-        assert!(s.asks() == 0 && s.w.text() == Some(&w("你")[..]), "a session for another composition object does nothing");
+        for tick in TICKS {
+            let mut s = Sim::new(tick);
+            s.key("我在", "我再");
+            s.job_done();
+            s.run_holding(tick);
+            // The app ended the composition (`OnCompositionTerminated`) before it ran the session.
+            s.w.comp = None;
+            s.p.ended();
+            s.release_held();
+            assert!(s.asks() == 0 && s.w.writes.is_empty() && s.w.comp.is_none() && !s.p.armed());
+            // A new composition (another object) before an old session runs: not the same composition, even if the timer is armed again.
+            let mut s = Sim::new(tick);
+            s.key("我在", "我再");
+            s.job_done();
+            s.run_holding(tick);
+            s.w.comp = Some((2, w("你")));
+            s.release_held();
+            assert!(s.asks() == 0 && s.w.text() == Some(&w("你")[..]), "a session for another composition object does nothing");
+        }
     }
 
     #[test]
     fn only_one_session_is_asked_for_at_a_time() {
-        let mut s = Sim::default();
-        s.key("我在", "我再");
-        s.run_holding(300);
-        assert!(s.held.len() == 1, "the app sits on the first session: no pile of sessions behind it");
-        s.job_done();
-        s.release_held();
-        assert!(s.asks() == 1 && s.w.writes.len() == 1);
+        for tick in TICKS {
+            let mut s = Sim::new(tick);
+            s.key("我在", "我再");
+            s.run_holding(300);
+            assert!(s.held.len() == 1, "the app sits on the first session: no pile of sessions behind it");
+            s.job_done();
+            s.release_held();
+            assert!(s.asks() == 1 && s.w.writes.len() == 1);
+        }
     }
 
     #[test]
     fn the_polls_go_on_for_600_ms_after_the_last_flagged_key_answer_and_a_new_one_starts_them_again() {
-        let mut s = Sim::default();
-        s.key("我在", "我再");
-        // The job never finishes: a poll every 30 ms while less than 600 ms have passed, none after.
-        s.run(570);
-        assert!(s.asks() == 19 && s.p.armed());
-        s.run(30);
-        assert!(s.asks() == 19 && !s.p.armed(), "the tick at 600 ms stops the timer and asks nothing");
-        s.run(1000);
-        assert!(s.asks() == 19);
-        // The answer to a poll (`running`, flag set) never started the span again: it ended 600 ms after the key.
-        // Another key answer with the flag: the timer starts again, for 600 ms from then.
-        s.symbol("我在ㄋ");
-        assert!(s.p.armed());
-        s.run(300);
-        assert!(s.asks() == 29);
-        // A key answer in the middle starts the span again.
-        s.symbol("我在ㄋㄧ");
-        s.run(570);
-        assert!(s.asks() == 48 && s.p.armed());
-        s.run(60);
-        assert!(!s.p.armed());
+        for tick in TICKS {
+            // Ticks that fall strictly inside a 600 ms span: the one at 600 ms stops the timer and asks nothing.
+            let span = (600 / tick - 1) as usize;
+            let mut s = Sim::new(tick);
+            s.key("我在", "我再");
+            // The job never finishes: a poll every tick while less than 600 ms have passed, none after.
+            s.run(600 - tick);
+            assert!(s.asks() == span && s.p.armed());
+            s.run(tick);
+            assert!(s.asks() == span && !s.p.armed(), "the tick at 600 ms stops the timer and asks nothing");
+            s.run(1000);
+            assert!(s.asks() == span);
+            // The answer to a poll (`running`, flag set) never started the span again: it ended 600 ms after the key.
+            // Another key answer with the flag: the timer starts again, for 600 ms from then.
+            s.symbol("我在ㄋ");
+            assert!(s.p.armed());
+            s.run(300);
+            assert!(s.asks() == span + (300 / tick) as usize);
+            // A key answer in the middle starts the span again.
+            let mid = s.asks();
+            s.symbol("我在ㄋㄧ");
+            s.run(600 - tick);
+            assert!(s.asks() == mid + span && s.p.armed());
+            s.run(tick);
+            assert!(!s.p.armed() && s.asks() == mid + span, "the tick at 600 ms after the last key answer stops the timer");
+        }
     }
 
     #[test]
     fn a_poll_that_times_out_stops_the_timer_until_the_next_flagged_key_answer_and_keeps_the_connection() {
-        let mut s = Sim::default();
-        s.key("我在", "我再");
-        s.job_done();
-        // The host applies the job, the answer does not arrive in time.
-        s.w.faults.push_back(Fault::TimedOut);
-        s.run(30);
-        assert!(s.asks() == 1 && s.w.writes.is_empty() && !s.p.armed() && s.w.snapshot.is_some());
-        assert!(s.w.gave_up == 0 && s.w.comp.is_some(), "the connection and the composition stay");
-        s.run(300);
-        assert!(s.asks() == 1, "no poll until a key answer with the flag");
-        // The host kept the applied snapshot, so its flag is set in the next key's answer; the timer starts again and the next poll brings the snapshot.
-        s.p.key();
-        s.answered(true);
-        s.run(30);
-        assert!(s.asks() == 2 && s.w.text() == Some(&w("我再")[..]), "the tick after the next key writes the reranked text");
-        assert!(s.w.gave_up == 0);
+        for tick in TICKS {
+            let mut s = Sim::new(tick);
+            s.key("我在", "我再");
+            s.job_done();
+            // The host applies the job, the answer does not arrive in time.
+            s.w.faults.push_back(Fault::TimedOut);
+            s.run(tick);
+            assert!(s.asks() == 1 && s.w.writes.is_empty() && !s.p.armed() && s.w.snapshot.is_some());
+            assert!(s.w.gave_up == 0 && s.w.comp.is_some(), "the connection and the composition stay");
+            s.run(300);
+            assert!(s.asks() == 1, "no poll until a key answer with the flag");
+            // The host kept the applied snapshot, so its flag is set in the next key's answer; the timer starts again and the next poll brings the snapshot.
+            s.p.key();
+            s.answered(true);
+            s.run(tick);
+            assert!(s.asks() == 2 && s.w.text() == Some(&w("我再")[..]), "the tick after the next key writes the reranked text");
+            assert!(s.w.gave_up == 0);
+        }
     }
 
     #[test]
     fn a_failed_poll_ends_the_composition_and_closes_the_connection() {
-        let mut s = Sim::default();
-        s.key("我在", "我再");
-        s.w.faults.push_back(Fault::Failed);
-        s.run(30);
-        assert!(s.w.gave_up == 1 && s.w.comp.is_none() && !s.p.armed() && s.w.writes.is_empty());
-        s.run(300);
-        assert!(s.asks() == 1);
+        for tick in TICKS {
+            let mut s = Sim::new(tick);
+            s.key("我在", "我再");
+            s.w.faults.push_back(Fault::Failed);
+            s.run(tick);
+            assert!(s.w.gave_up == 1 && s.w.comp.is_none() && !s.p.armed() && s.w.writes.is_empty());
+            s.run(300);
+            assert!(s.asks() == 1);
+        }
     }
 
     #[test]
@@ -858,63 +888,69 @@ mod tests {
             },
             |o| o.took_over = true,
         ];
-        for f in forged {
-            let mut s = Sim::default();
+        for (tick, f) in TICKS.into_iter().flat_map(|t| forged.into_iter().map(move |f| (t, f))) {
+            let mut s = Sim::new(tick);
             s.key("我在", "我再");
             let mut o = out("我再", true);
             f(&mut o);
             s.w.faults.push_back(Fault::Forged(o));
-            s.run(30);
+            s.run(tick);
             assert!(s.w.writes.is_empty(), "nothing is written");
             assert!(s.w.gave_up == 1 && !s.p.armed(), "it is a malformed answer: the connection closes");
         }
         // The composition is gone when the session runs (no `ended` reached the poller): nothing is asked, nothing written, nothing opened.
-        let mut s = Sim::default();
-        s.key("我在", "我再");
-        s.job_done();
-        s.w.comp = None;
-        s.run(30);
-        assert!(s.asks() == 0 && s.w.writes.is_empty() && s.w.comp.is_none() && !s.p.armed());
+        for tick in TICKS {
+            let mut s = Sim::new(tick);
+            s.key("我在", "我再");
+            s.job_done();
+            s.w.comp = None;
+            s.run(tick);
+            assert!(s.asks() == 0 && s.w.writes.is_empty() && s.w.comp.is_none() && !s.p.armed());
+        }
     }
 
     #[test]
     fn nothing_is_asked_while_the_candidate_window_is_open() {
-        let mut p = Poller::default();
-        p.key_answered(true, false, 0, 0, |_, _, _| {});
-        assert!(p.tick(30, Some(1), true).is_none() && p.armed(), "no session with the window open, the timer stays");
-        assert!(p.tick(60, Some(1), false).is_some());
+        for tick in TICKS {
+            let mut p = Poller::default();
+            p.key_answered(true, false, 0, 0, |_, _, _| {});
+            assert!(p.tick(tick, Some(1), true).is_none() && p.armed(), "no session with the window open, the timer stays");
+            assert!(p.tick(2 * tick, Some(1), false).is_some());
+        }
     }
 
     #[test]
     fn the_three_timing_events_are_written_at_their_moments_with_numbers_only() {
-        let mut s = Sim::default();
-        s.w.clock_us = 5_000;
-        s.key("我在", "我再");
-        assert!(s.w.lines == [(EV_KEY_PENDING, 1, 1)], "74: the key's answer carried the flag");
-        s.run(30);
-        // 72: the length of the exchange (the simulated one takes 700 µs) and its result.
-        assert!(s.w.lines[1] == (EV_POLL, 700, poll_result::RUNNING));
-        s.job_done();
-        s.run(30);
-        assert!(s.w.lines[2] == (EV_POLL, 700, poll_result::SNAPSHOT));
-        // 73: from the key answer with the flag (5,000) to the composition written (two ticks, two polls and the write later).
-        assert!(s.w.lines[3] == (EV_RERANK_SHOWN, 5_000, 5_000 + 60_000 + 2 * 700 + 300));
-        s.run(30);
-        assert!(s.w.lines[4] == (EV_POLL, 700, poll_result::IDLE) && s.w.lines.len() == 5);
-        // A key answer without the flag writes nothing; a timeout and a failure have their own results.
-        s.p.key();
-        s.answered(false);
-        assert!(s.w.lines.len() == 5);
-        for (fault, result) in [(Fault::TimedOut, poll_result::TIMEOUT), (Fault::Failed, poll_result::FAILED)] {
-            let mut s = Sim::default();
+        for tick in TICKS {
+            let mut s = Sim::new(tick);
+            s.w.clock_us = 5_000;
             s.key("我在", "我再");
-            s.w.faults.push_back(fault);
-            s.run(30);
-            assert!(s.w.lines[1] == (EV_POLL, 700, result) && s.w.lines.len() == 2);
-        }
-        // Every line is digits, tabs and a newline.
-        for (e, a, b) in s.w.lines {
-            assert!(format_line(e, a, b).bytes().all(|c| c.is_ascii_digit() || c == b'\t' || c == b'\n'));
+            assert!(s.w.lines == [(EV_KEY_PENDING, 1, 1)], "74: the key's answer carried the flag");
+            s.run(tick);
+            // 72: the length of the exchange (the simulated one takes 700 µs) and its result.
+            assert!(s.w.lines[1] == (EV_POLL, 700, poll_result::RUNNING));
+            s.job_done();
+            s.run(tick);
+            assert!(s.w.lines[2] == (EV_POLL, 700, poll_result::SNAPSHOT));
+            // 73: from the key answer with the flag (5,000) to the composition written (two ticks, two polls and the write later).
+            assert!(s.w.lines[3] == (EV_RERANK_SHOWN, 5_000, 5_000 + 2 * tick * 1000 + 2 * 700 + 300));
+            s.run(tick);
+            assert!(s.w.lines[4] == (EV_POLL, 700, poll_result::IDLE) && s.w.lines.len() == 5);
+            // A key answer without the flag writes nothing; a timeout and a failure have their own results.
+            s.p.key();
+            s.answered(false);
+            assert!(s.w.lines.len() == 5);
+            for (fault, result) in [(Fault::TimedOut, poll_result::TIMEOUT), (Fault::Failed, poll_result::FAILED)] {
+                let mut s = Sim::new(tick);
+                s.key("我在", "我再");
+                s.w.faults.push_back(fault);
+                s.run(tick);
+                assert!(s.w.lines[1] == (EV_POLL, 700, result) && s.w.lines.len() == 2);
+            }
+            // Every line is digits, tabs and a newline.
+            for (e, a, b) in s.w.lines {
+                assert!(format_line(e, a, b).bytes().all(|c| c.is_ascii_digit() || c == b'\t' || c == b'\n'));
+            }
         }
     }
 
@@ -984,30 +1020,32 @@ mod tests {
             }
         }
 
-        let mut p = Poller::default();
-        let mut rec = Vec::new();
-        // Key returned rerank pending = false, pred_pending = true: poller arms, NO EV_KEY_PENDING!
-        p.key_answered(false, true, 100, 1_000, |e, a, b| rec.push((e, a, b)));
-        assert!(p.armed());
-        assert!(rec.is_empty(), "pred_pending alone does not record EV_KEY_PENDING");
+        for tick in TICKS {
+            let mut p = Poller::default();
+            let mut rec = Vec::new();
+            // Key returned rerank pending = false, pred_pending = true: poller arms, NO EV_KEY_PENDING!
+            p.key_answered(false, true, 100, 1_000, |e, a, b| rec.push((e, a, b)));
+            assert!(p.armed());
+            assert!(rec.is_empty(), "pred_pending alone does not record EV_KEY_PENDING");
 
-        let req = p.tick(130, Some(1), false).expect("polls while pred_pending is true");
-        let pred_out = Out {
-            candidates: vec![w("好"), w("們")],
-            candidate_total: 2,
-            candidate_vertical: 2,
-            ..out("你", false)
-        };
-        let mut port = PredPort {
-            comp: 1,
-            asked: Some(Asked::Snapshot { snap: 1, out: pred_out, pending: false, pred_pending: false }),
-            lines: Vec::new(),
-            snaps_seen: 0,
-        };
-        p.session(req, &mut port);
-        assert_eq!(port.snaps_seen, 1);
-        assert!(!p.armed(), "poller stops when both pending and pred_pending are false");
-        assert!(!port.lines.iter().any(|(e, _, _)| *e == EV_RERANK_SHOWN), "passive prediction snapshot must not report EV_RERANK_SHOWN");
+            let req = p.tick(100 + tick, Some(1), false).expect("polls while pred_pending is true");
+            let pred_out = Out {
+                candidates: vec![w("好"), w("們")],
+                candidate_total: 2,
+                candidate_vertical: 2,
+                ..out("你", false)
+            };
+            let mut port = PredPort {
+                comp: 1,
+                asked: Some(Asked::Snapshot { snap: 1, out: pred_out, pending: false, pred_pending: false }),
+                lines: Vec::new(),
+                snaps_seen: 0,
+            };
+            p.session(req, &mut port);
+            assert_eq!(port.snaps_seen, 1);
+            assert!(!p.armed(), "poller stops when both pending and pred_pending are false");
+            assert!(!port.lines.iter().any(|(e, _, _)| *e == EV_RERANK_SHOWN), "passive prediction snapshot must not report EV_RERANK_SHOWN");
+        }
     }
 
     #[test]
@@ -1117,112 +1155,118 @@ mod tests {
 
     #[test]
     fn pending_key_mode_suppresses_poll_ignores_window_and_ticks_to_5s_deadline() {
-        let mut p = Poller::default();
-        // Normal rerank poll was armed before timeout; entering PendingKey clears `armed` and suppresses Poll.
-        p.key_answered(true, true, 1_000, 1_000_000, |_, _, _| {});
-        assert!(p.armed() && !p.in_pending_key());
-        let stale_poll_req = p.tick(1_030, Some(10), false).expect("normal poll req");
-        assert_eq!(stale_poll_req.kind, TickKind::Poll);
+        for t in TICKS {
+            let mut p = Poller::default();
+            // Normal rerank poll was armed before timeout; entering PendingKey clears `armed` and suppresses Poll.
+            p.key_answered(true, true, 1_000, 1_000_000, |_, _, _| {});
+            assert!(p.armed() && !p.in_pending_key());
+            let stale_poll_req = p.tick(1_000 + t, Some(10), false).expect("normal poll req");
+            assert_eq!(stale_poll_req.kind, TickKind::Poll);
 
-        p.enter_pending_key(1_500);
-        assert!(p.armed() && p.in_pending_key());
+            p.enter_pending_key(1_500);
+            assert!(p.armed() && p.in_pending_key());
 
-        // Stale normal Poll session queued prior to entering PendingKey must be ignored.
-        let mut s = Sim::default();
-        s.w.comp = Some((10, w("你")));
-        s.w.job = Some(true);
-        p.session(stale_poll_req, &mut s.w);
-        assert_eq!(s.asks(), 0, "PendingKey suppresses normal Poll session");
+            // Stale normal Poll session queued prior to entering PendingKey must be ignored.
+            let mut s = Sim::new(t);
+            s.w.comp = Some((10, w("你")));
+            s.w.job = Some(true);
+            p.session(stale_poll_req, &mut s.w);
+            assert_eq!(s.asks(), 0, "PendingKey suppresses normal Poll session");
 
-        // Ignores sel_open (`window == true`) and never emits TickKind::Poll; ticks every 30ms up to 5000ms.
-        let req1 = p.tick(1_530, Some(10), true).expect("ticks even when sel_open == true");
-        assert_eq!(req1.kind, TickKind::PendingKeyReap);
-        assert!(p.tick(1_560, Some(10), true).is_none(), "single in-flight session guard via asked");
-        assert!(p.begin_pending_key_session(&req1, Some(10)));
+            // Ignores sel_open (`window == true`) and never emits TickKind::Poll; one tick later, up to the 5000 ms deadline.
+            let req1 = p.tick(1_500 + t, Some(10), true).expect("ticks even when sel_open == true");
+            assert_eq!(req1.kind, TickKind::PendingKeyReap);
+            assert!(p.tick(1_500 + 2 * t, Some(10), true).is_none(), "single in-flight session guard via asked");
+            assert!(p.begin_pending_key_session(&req1, Some(10)));
 
-        // Still before 5000ms deadline (6500ms) -> PendingKeyReap.
-        let req2 = p.tick_pending_key(6_499, Some(10)).expect("before 5000ms deadline");
-        assert_eq!(req2.kind, TickKind::PendingKeyReap);
-        assert!(p.begin_pending_key_session(&req2, Some(10)));
+            // Still before 5000ms deadline (6500ms) -> PendingKeyReap.
+            let req2 = p.tick_pending_key(6_499, Some(10)).expect("before 5000ms deadline");
+            assert_eq!(req2.kind, TickKind::PendingKeyReap);
+            assert!(p.begin_pending_key_session(&req2, Some(10)));
 
-        // At/after 5000ms deadline -> PendingKeyExpired.
-        let req3 = p.tick_pending_key(6_500, Some(10)).expect("at 5000ms deadline");
-        assert_eq!(req3.kind, TickKind::PendingKeyExpired);
-        assert!(p.begin_pending_key_session(&req3, Some(10)));
+            // At/after 5000ms deadline -> PendingKeyExpired.
+            let req3 = p.tick_pending_key(6_500, Some(10)).expect("at 5000ms deadline");
+            assert_eq!(req3.kind, TickKind::PendingKeyExpired);
+            assert!(p.begin_pending_key_session(&req3, Some(10)));
 
-        // Different comp object rejects session.
-        let req4 = p.tick_pending_key(6_530, Some(10)).expect("expired tick");
-        assert!(!p.begin_pending_key_session(&req4, Some(99)));
+            // Different comp object rejects session.
+            let req4 = p.tick_pending_key(6_500 + t, Some(10)).expect("expired tick");
+            assert!(!p.begin_pending_key_session(&req4, Some(99)));
+        }
     }
 
     #[test]
     fn pending_key_clears_on_key_answered_ended_clear_and_bumps_gen_on_key() {
-        // 1. key() bumps generation without clearing PendingKey mode, invalidating prior async tick session.
-        let mut p = Poller::default();
-        p.enter_pending_key(100);
-        let req_before_key = p.tick_pending_key(130, Some(7)).unwrap();
-        p.key();
-        assert!(p.in_pending_key() && p.armed(), "key() preserves PendingKey mode when K+1 is eaten");
-        assert!(!p.begin_pending_key_session(&req_before_key, Some(7)), "stale req invalidated by key()");
-        let req_after_key = p.tick_pending_key(160, Some(7)).expect("new tick allowed after key()");
-        assert!(p.begin_pending_key_session(&req_after_key, Some(7)));
+        for t in TICKS {
+            // 1. key() bumps generation without clearing PendingKey mode, invalidating prior async tick session.
+            let mut p = Poller::default();
+            p.enter_pending_key(100);
+            let req_before_key = p.tick_pending_key(100 + t, Some(7)).unwrap();
+            p.key();
+            assert!(p.in_pending_key() && p.armed(), "key() preserves PendingKey mode when K+1 is eaten");
+            assert!(!p.begin_pending_key_session(&req_before_key, Some(7)), "stale req invalidated by key()");
+            let req_after_key = p.tick_pending_key(100 + 2 * t, Some(7)).expect("new tick allowed after key()");
+            assert!(p.begin_pending_key_session(&req_after_key, Some(7)));
 
-        // 2. key_answered clears PendingKey and arms normal Poll when pending/pred_pending set (or stops when false).
-        let mut rec = Vec::new();
-        p.key_answered(true, false, 200, 200_000, |e, a, b| rec.push((e, a, b)));
-        assert!(!p.in_pending_key() && p.armed());
-        assert_eq!(rec, [(EV_KEY_PENDING, 1, 1)]);
-        assert_eq!(p.tick(230, Some(7), false).unwrap().kind, TickKind::Poll);
+            // 2. key_answered clears PendingKey and arms normal Poll when pending/pred_pending set (or stops when false).
+            let mut rec = Vec::new();
+            p.key_answered(true, false, 200, 200_000, |e, a, b| rec.push((e, a, b)));
+            assert!(!p.in_pending_key() && p.armed());
+            assert_eq!(rec, [(EV_KEY_PENDING, 1, 1)]);
+            assert_eq!(p.tick(200 + t, Some(7), false).unwrap().kind, TickKind::Poll);
 
-        p.enter_pending_key(300);
-        p.key_answered(false, false, 350, 350_000, |_, _, _| {});
-        assert!(!p.in_pending_key() && !p.armed());
+            p.enter_pending_key(300);
+            p.key_answered(false, false, 350, 350_000, |_, _, _| {});
+            assert!(!p.in_pending_key() && !p.armed());
 
-        // 3. ended() clears PendingKey and stops timer.
-        p.enter_pending_key(400);
-        p.ended();
-        assert!(!p.in_pending_key() && !p.armed());
+            // 3. ended() clears PendingKey and stops timer.
+            p.enter_pending_key(400);
+            p.ended();
+            assert!(!p.in_pending_key() && !p.armed());
 
-        // 4. clear_pending_key() clears PendingKey and stops timer when Poll wasn't armed.
-        p.enter_pending_key(500);
-        p.clear_pending_key();
-        assert!(!p.in_pending_key() && !p.armed());
+            // 4. clear_pending_key() clears PendingKey and stops timer when Poll wasn't armed.
+            p.enter_pending_key(500);
+            p.clear_pending_key();
+            assert!(!p.in_pending_key() && !p.armed());
 
-        // 5. Normal Poll tick still stops when comp == None (only PendingKey allows comp == None).
-        p.key_answered(true, false, 600, 600_000, |_, _, _| {});
-        assert!(p.tick(630, None, false).is_none());
-        assert!(!p.armed());
+            // 5. Normal Poll tick still stops when comp == None (only PendingKey allows comp == None).
+            p.key_answered(true, false, 600, 600_000, |_, _, _| {});
+            assert!(p.tick(600 + t, None, false).is_none());
+            assert!(!p.armed());
+        }
     }
 
     #[test]
-    fn pending_key_idle_comp_none_ticks_30ms_reap_and_transitions_to_normal_poll() {
-        let mut p = Poller::default();
-        p.enter_pending_key(1_000);
-        assert!(p.in_pending_key() && p.armed());
+    fn pending_key_idle_comp_none_ticks_reap_and_transitions_to_normal_poll() {
+        for t in TICKS {
+            let mut p = Poller::default();
+            p.enter_pending_key(1_000);
+            assert!(p.in_pending_key() && p.armed());
 
-        // At +30 ms with comp == None, tick() emits PendingKeyReap and does NOT clear PendingKey.
-        let req1 = p.tick(1_030, None, false).expect("idle PendingKey ticks with comp == None");
-        assert_eq!(req1.kind, TickKind::PendingKeyReap);
-        assert_eq!(req1.comp, None);
-        assert!(p.in_pending_key() && p.armed());
-        // Single in-flight session guard holds while asked.
-        assert!(p.tick(1_060, None, false).is_none());
-        // Session validates only when comp is still None.
-        assert!(!p.begin_pending_key_session(&req1, Some(42)));
-        assert!(p.begin_pending_key_session(&req1, None));
+            // One tick in, with comp == None, tick() emits PendingKeyReap and does NOT clear PendingKey.
+            let req1 = p.tick(1_000 + t, None, false).expect("idle PendingKey ticks with comp == None");
+            assert_eq!(req1.kind, TickKind::PendingKeyReap);
+            assert_eq!(req1.comp, None);
+            assert!(p.in_pending_key() && p.armed());
+            // Single in-flight session guard holds while asked.
+            assert!(p.tick(1_000 + 2 * t, None, false).is_none());
+            // Session validates only when comp is still None.
+            assert!(!p.begin_pending_key_session(&req1, Some(42)));
+            assert!(p.begin_pending_key_session(&req1, None));
 
-        // After 5 s deadline with comp == None, emits PendingKeyExpired and validates with comp == None.
-        let req_exp = p.tick_pending_key(6_000, None).expect("expired tick with comp == None");
-        assert_eq!(req_exp.kind, TickKind::PendingKeyExpired);
-        assert!(p.begin_pending_key_session(&req_exp, None));
+            // After 5 s deadline with comp == None, emits PendingKeyExpired and validates with comp == None.
+            let req_exp = p.tick_pending_key(6_000, None).expect("expired tick with comp == None");
+            assert_eq!(req_exp.kind, TickKind::PendingKeyExpired);
+            assert!(p.begin_pending_key_session(&req_exp, None));
 
-        // Simulate reap opening a new composition (comp = Some(42)) with pending rerank -> switches to normal Poll.
-        let mut rec = Vec::new();
-        p.key_answered(true, false, 6_010, 6_010_000, |e, a, b| rec.push((e, a, b)));
-        assert!(!p.in_pending_key() && p.armed());
-        assert_eq!(rec, [(EV_KEY_PENDING, 1, 1)]);
-        let poll_req = p.tick(6_040, Some(42), false).expect("normal Poll after idle reap opened comp");
-        assert_eq!(poll_req.kind, TickKind::Poll);
-        assert_eq!(poll_req.comp, Some(42));
+            // Simulate reap opening a new composition (comp = Some(42)) with pending rerank -> switches to normal Poll.
+            let mut rec = Vec::new();
+            p.key_answered(true, false, 6_010, 6_010_000, |e, a, b| rec.push((e, a, b)));
+            assert!(!p.in_pending_key() && p.armed());
+            assert_eq!(rec, [(EV_KEY_PENDING, 1, 1)]);
+            let poll_req = p.tick(6_010 + t, Some(42), false).expect("normal Poll after idle reap opened comp");
+            assert_eq!(poll_req.kind, TickKind::Poll);
+            assert_eq!(poll_req.comp, Some(42));
+        }
     }
 }
