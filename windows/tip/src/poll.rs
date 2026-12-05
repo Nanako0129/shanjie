@@ -16,7 +16,7 @@ use shanjie_win_proto::{self as proto, ClientConfig, Out};
 pub const TICK_MS: u32 = 30;
 /// How long after the last key answer with the flag the polls go on.
 pub const WINDOW_MS: u64 = 600;
-/// How long an in-flight composing key that hit 0-byte `ERR_TIMEOUT` stays in `PendingKey` recovery mode.
+/// How long an in-flight key (composing or idle first key) that hit 0-byte `ERR_TIMEOUT` stays in `PendingKey` recovery mode.
 pub const PENDING_KEY_WINDOW_MS: u64 = 5_000;
 /// How long an already-shown passive prediction row stays inert (`waiting = true`) when an output has 0 candidates and `pred_pending = true`.
 pub const INERTIA_MS: u64 = 100;
@@ -247,7 +247,7 @@ pub enum TickKind {
 /// A tick's request for an edit session: what was true when it was made.
 pub struct Req {
     generation: u64,
-    comp: usize,
+    comp: Option<usize>,
     id: u64,
     pub kind: TickKind,
 }
@@ -341,14 +341,10 @@ impl Poller {
         self.stop();
     }
 
-    /// Dedicated `PendingKey` tick: ignores candidate-window `sel_open`, clears mode if `comp.is_none()`,
+    /// Dedicated `PendingKey` tick: ignores candidate-window `sel_open`, supports `comp == None` (idle first key),
     /// and emits `PendingKeyReap` or `PendingKeyExpired` without ever emitting `TickKind::Poll`.
     pub fn tick_pending_key(&mut self, now_ms: u64, comp: Option<usize>) -> Option<Req> {
         let deadline = self.pending_key_until_ms?;
-        let Some(comp) = comp else {
-            self.clear_pending_key();
-            return None;
-        };
         if self.asked.is_some() {
             return None;
         }
@@ -358,12 +354,13 @@ impl Poller {
         Some(Req { generation: self.generation, comp, id: self.requests, kind })
     }
 
-    /// Validates an asynchronous `PendingKey` edit session against current `Poller` generation and composition identity.
+    /// Validates an asynchronous `PendingKey` edit session against current `Poller` generation and composition identity
+    /// (`None == None` for an idle first-key `PendingKey` that has not opened a composition yet).
     pub fn begin_pending_key_session(&mut self, req: &Req, comp: Option<usize>) -> bool {
         if self.asked == Some(req.id) {
             self.asked = None;
         }
-        self.pending_key_until_ms.is_some() && self.generation == req.generation && comp == Some(req.comp)
+        self.pending_key_until_ms.is_some() && self.generation == req.generation && comp == req.comp
     }
 
     /// The timer fired. `comp`: the open composition; `window`: the candidate window is open (the core applies no rerank then, so nothing is asked).
@@ -384,7 +381,7 @@ impl Poller {
         }
         self.requests += 1;
         self.asked = Some(self.requests);
-        Some(Req { generation: self.generation, comp, id: self.requests, kind: TickKind::Poll })
+        Some(Req { generation: self.generation, comp: Some(comp), id: self.requests, kind: TickKind::Poll })
     }
 
     /// The edit session a tick asked for is running. Nothing is sent, written or opened unless there still is a composition, it is the same object, and no
@@ -393,7 +390,7 @@ impl Poller {
         if self.asked == Some(req.id) {
             self.asked = None;
         }
-        if req.kind != TickKind::Poll || self.in_pending_key() || !self.armed || self.generation != req.generation || p.comp() != Some(req.comp) {
+        if req.kind != TickKind::Poll || self.in_pending_key() || !self.armed || self.generation != req.generation || p.comp().is_none() || p.comp() != req.comp {
             return;
         }
         let t0 = p.now_us();
@@ -1159,7 +1156,7 @@ mod tests {
     }
 
     #[test]
-    fn pending_key_clears_on_key_answered_ended_clear_and_missing_comp_and_bumps_gen_on_key() {
+    fn pending_key_clears_on_key_answered_ended_clear_and_bumps_gen_on_key() {
         // 1. key() bumps generation without clearing PendingKey mode, invalidating prior async tick session.
         let mut p = Poller::default();
         p.enter_pending_key(100);
@@ -1191,9 +1188,41 @@ mod tests {
         p.clear_pending_key();
         assert!(!p.in_pending_key() && !p.armed());
 
-        // 5. comp == None clears PendingKey and returns None.
-        p.enter_pending_key(600);
-        assert!(p.tick_pending_key(630, None).is_none());
-        assert!(!p.in_pending_key() && !p.armed());
+        // 5. Normal Poll tick still stops when comp == None (only PendingKey allows comp == None).
+        p.key_answered(true, false, 600, 600_000, |_, _, _| {});
+        assert!(p.tick(630, None, false).is_none());
+        assert!(!p.armed());
+    }
+
+    #[test]
+    fn pending_key_idle_comp_none_ticks_30ms_reap_and_transitions_to_normal_poll() {
+        let mut p = Poller::default();
+        p.enter_pending_key(1_000);
+        assert!(p.in_pending_key() && p.armed());
+
+        // At +30 ms with comp == None, tick() emits PendingKeyReap and does NOT clear PendingKey.
+        let req1 = p.tick(1_030, None, false).expect("idle PendingKey ticks with comp == None");
+        assert_eq!(req1.kind, TickKind::PendingKeyReap);
+        assert_eq!(req1.comp, None);
+        assert!(p.in_pending_key() && p.armed());
+        // Single in-flight session guard holds while asked.
+        assert!(p.tick(1_060, None, false).is_none());
+        // Session validates only when comp is still None.
+        assert!(!p.begin_pending_key_session(&req1, Some(42)));
+        assert!(p.begin_pending_key_session(&req1, None));
+
+        // After 5 s deadline with comp == None, emits PendingKeyExpired and validates with comp == None.
+        let req_exp = p.tick_pending_key(6_000, None).expect("expired tick with comp == None");
+        assert_eq!(req_exp.kind, TickKind::PendingKeyExpired);
+        assert!(p.begin_pending_key_session(&req_exp, None));
+
+        // Simulate reap opening a new composition (comp = Some(42)) with pending rerank -> switches to normal Poll.
+        let mut rec = Vec::new();
+        p.key_answered(true, false, 6_010, 6_010_000, |e, a, b| rec.push((e, a, b)));
+        assert!(!p.in_pending_key() && p.armed());
+        assert_eq!(rec, [(EV_KEY_PENDING, 1, 1)]);
+        let poll_req = p.tick(6_040, Some(42), false).expect("normal Poll after idle reap opened comp");
+        assert_eq!(poll_req.kind, TickKind::Poll);
+        assert_eq!(poll_req.comp, Some(42));
     }
 }
