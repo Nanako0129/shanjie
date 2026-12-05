@@ -309,3 +309,15 @@ pre.cite { white-space: pre-wrap; overflow-wrap: anywhere; }
 .sponsor-box-copy .sponsor-box-title { margin: 0 0 4px; font-family: var(--serif); font-weight: 900; font-size: 18px; color: var(--ink); }
 .btn.sponsor { background: var(--seal-soft); border-color: var(--seal); color: var(--ink); font-weight: 600; flex-shrink: 0; }
 .btn.sponsor:hover { background: var(--seal); color: var(--seal-ink); border-color: var(--seal); }
+
+/* 基準測試頁「和其他注音輸入法比」的長條圖：顏色與 SVG 內文字跟隨深淺色 */
+.cmp-wrap { max-width: 760px; margin: 12px 0 0; }
+.cmp-chart { width: 100%; height: auto; display: block; }
+.cmp-chart .grid { stroke: var(--line); stroke-width: 1; }
+.cmp-chart text { fill: var(--ink-2); font: 12px var(--sans); }
+.cmp-chart .val { fill: var(--ink); }
+.cmp-chart .lab { fill: var(--ink); font-size: 14px; }
+.c-sj { fill: var(--seal); background: var(--seal); } .c-oc { fill: #E08A1E; background: #E08A1E; } .c-vc { fill: #257DE0; background: #257DE0; }
+.c-vd { fill: #86BFF5; background: #86BFF5; } .c-mb { fill: #9A8F84; background: #9A8F84; }
+.cmp-legend { display: flex; flex-wrap: wrap; gap: 4px 18px; list-style: none; padding: 0; margin: 12px 0 0; font-size: 15px; color: var(--ink-2); }
+.cmp-legend .sw { display: inline-block; width: 12px; height: 12px; border-radius: 3px; margin-right: 6px; vertical-align: -1px; }
