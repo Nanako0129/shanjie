@@ -160,6 +160,31 @@ pub(crate) fn highlight_span(out: &Out) -> Option<(u32, u32)> {
         .or_else(|| valid(out.active_span_utf16_start, out.active_span_utf16_len))
 }
 
+/// Clones `range` and slices it to the `[start .. start + len)` UTF-16 sub-range if valid and non-empty.
+///
+/// # Safety
+/// `ec` is the running edit cookie and `range` is a live `ITfRange` inside that edit session.
+pub(crate) unsafe fn sub_range(ec: u32, range: &ITfRange, start: u32, len: u32) -> Option<ITfRange> {
+    if len == 0 {
+        return None;
+    }
+    // SAFETY: caller contract; `moved` is a valid out pointer and `sub` is owned locally.
+    unsafe {
+        let sub = range.Clone().ok()?;
+        sub.Collapse(ec, TF_ANCHOR_START).ok()?;
+        let end_off = i32::try_from(start.saturating_add(len)).unwrap_or(i32::MAX);
+        let start_off = i32::try_from(start).unwrap_or(i32::MAX);
+        let mut moved = 0i32;
+        sub.ShiftEnd(ec, end_off, &mut moved, ptr::null()).ok()?;
+        sub.ShiftStart(ec, start_off, &mut moved, ptr::null()).ok()?;
+        if sub.IsEmpty(ec).is_ok_and(|empty| !empty.as_bool()) {
+            Some(sub)
+        } else {
+            None
+        }
+    }
+}
+
 /// Applies `DISPLAY_ATTR_COMPOSING` across the whole composition `range`, then overlays `DISPLAY_ATTR_ACTIVE`
 /// on the valid `[start .. start + len)` subrange when `highlight_span(out)` is `Some`.
 ///
@@ -172,18 +197,8 @@ unsafe fn apply_attrs(ec: u32, ctx: &ITfContext, range: &ITfRange, atoms: Atoms,
         prop.SetValue(ec, range, &VARIANT::from(atoms.composing as i32))?;
         if let Some((start, len)) = highlight_span(out) {
             if atoms.active != 0 {
-                if let Ok(sub) = range.Clone() {
-                    if sub.Collapse(ec, TF_ANCHOR_START).is_ok() {
-                        let end_off = i32::try_from(start.saturating_add(len)).unwrap_or(i32::MAX);
-                        let start_off = i32::try_from(start).unwrap_or(i32::MAX);
-                        let mut moved = 0i32;
-                        if sub.ShiftEnd(ec, end_off, &mut moved, ptr::null()).is_ok()
-                            && sub.ShiftStart(ec, start_off, &mut moved, ptr::null()).is_ok()
-                            && sub.IsEmpty(ec).is_ok_and(|empty| !empty.as_bool())
-                        {
-                            let _ = prop.SetValue(ec, &sub, &VARIANT::from(atoms.active as i32));
-                        }
-                    }
+                if let Some(sub) = sub_range(ec, range, start, len) {
+                    let _ = prop.SetValue(ec, &sub, &VARIANT::from(atoms.active as i32));
                 }
             }
         }

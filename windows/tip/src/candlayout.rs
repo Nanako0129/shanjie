@@ -795,6 +795,70 @@ pub fn wheel_step(accum: i32, delta_raw: i16) -> (i32, Option<i8>) {
     }
 }
 
+/// Returns the UTF-16 `(start, len)` sub-range of the single Unicode scalar (`len` is `1` or `2` UTF-16 code units)
+/// at the start of the candidate's target word/span so `GetTextExt` aligns the popup's left edge with the
+/// active span without wrapping across lines or splitting a UTF-16 surrogate pair.
+///
+/// Priority:
+/// 1. First scalar of `active_span_utf16_*` when non-empty and within `preedit`.
+/// 2. First scalar of `english_run_utf16_*` when non-empty and within `preedit`.
+/// 3. Pre-cursor scalar (`cursor_utf16` clamped to `preedit.len()`), or the first scalar at index `0` when `cursor_utf16 == 0`.
+/// Returns `None` when `preedit` is empty.
+pub fn anchor_span(out: &shanjie_win_proto::Out) -> Option<(u32, u32)> {
+    let pre = out.preedit.as_slice();
+    if pre.is_empty() {
+        return None;
+    }
+    let first_scalar_at = |start: usize, max_end: usize| -> Option<(u32, u32)> {
+        if start >= max_end || max_end > pre.len() {
+            return None;
+        }
+        let is_high = (0xD800..=0xDBFF).contains(&pre[start]);
+        let len = if is_high && start + 1 < max_end && (0xDC00..=0xDFFF).contains(&pre[start + 1]) {
+            2
+        } else {
+            1
+        };
+        Some((u32::try_from(start).ok()?, len))
+    };
+    let valid_span_first = |start: u32, len: u32| -> Option<(u32, u32)> {
+        if len == 0 {
+            return None;
+        }
+        let end = u64::from(start) + u64::from(len);
+        if end > pre.len() as u64 {
+            return None;
+        }
+        first_scalar_at(start as usize, end as usize)
+    };
+    if let Some(span) = valid_span_first(out.active_span_utf16_start, out.active_span_utf16_len) {
+        return Some(span);
+    }
+    if let Some(span) = valid_span_first(out.english_run_utf16_start, out.english_run_utf16_len) {
+        return Some(span);
+    }
+    let cur = (out.cursor_utf16 as usize).min(pre.len());
+    if cur > 0 {
+        let mut s = cur - 1;
+        let len = if s > 0 && (0xDC00..=0xDFFF).contains(&pre[s]) && (0xD800..=0xDBFF).contains(&pre[s - 1]) {
+            s -= 1;
+            2
+        } else {
+            1
+        };
+        Some((u32::try_from(s).ok()?, len))
+    } else {
+        first_scalar_at(0, pre.len())
+    }
+}
+
+/// Returns `true` when a `GetTextExt` anchor rectangle has non-degenerate vertical extent (`bottom > top`).
+/// Single-character anchors may have zero width in degenerate hosts, so `left`/`right` are not required to differ.
+pub fn rect_usable(left: i32, top: i32, right: i32, bottom: i32) -> bool {
+    let _ = (left, right);
+    bottom > top
+}
+
 /// Where the window's top-left corner goes: at the bottom-left of the composition `comp`; when it does not fit below inside `work` (the work area of
 /// the monitor), above the composition, its bottom at the composition's top; never above the top of `work`; pushed left when it runs out on the
 /// right, then right when out on the left, so it starts inside `work` (the left edge wins when the window is wider than the work area).
@@ -1099,5 +1163,151 @@ mod tests {
 
         let m144 = Metrics::new(144);
         assert_eq!(m144.mode_hint_size(), (42, 42));
+    }
+
+    fn test_out(preedit: &[u16], cursor_utf16: u32) -> shanjie_win_proto::Out {
+        shanjie_win_proto::Out {
+            config_gen: 1,
+            ran: true,
+            core_error: false,
+            took_over: false,
+            handled: true,
+            pending: false,
+            pred_pending: false,
+            commit: vec![],
+            preedit: preedit.to_vec(),
+            cursor_utf16,
+            candidate_selected: 0,
+            candidate_first: 0,
+            candidate_total: 1,
+            candidate_vertical: 1,
+            candidate_columns: 0,
+            english_run_utf16_start: 0,
+            english_run_utf16_len: 0,
+            active_span_utf16_start: 0,
+            active_span_utf16_len: 0,
+            candidates: vec![vec![0x597D]],
+        }
+    }
+
+    #[test]
+    fn anchor_span_selects_first_scalar_of_active_span_and_falls_back() {
+        // Empty preedit -> None.
+        let empty = test_out(&[], 0);
+        assert_eq!(anchor_span(&empty), None);
+
+        // Single-char active_span at end of "他很喜歡".
+        let pre: Vec<u16> = "他很喜歡".encode_utf16().collect();
+        let mut o = test_out(&pre, 4);
+        o.active_span_utf16_start = 3;
+        o.active_span_utf16_len = 1;
+        assert_eq!(anchor_span(&o), Some((3, 1)));
+
+        // Multi-char word active_span ("喜歡", start=2, len=2) -> first scalar only (2, 1).
+        o.cursor_utf16 = 2;
+        o.active_span_utf16_start = 2;
+        o.active_span_utf16_len = 2;
+        assert_eq!(anchor_span(&o), Some((2, 1)));
+
+        // Unfinished Zhuyin active_span ("她ㄏㄣ", active_span at "ㄏㄣ" start=1, len=2) -> (1, 1).
+        let zh: Vec<u16> = "她ㄏㄣ".encode_utf16().collect();
+        let mut oz = test_out(&zh, 3);
+        oz.active_span_utf16_start = 1;
+        oz.active_span_utf16_len = 2;
+        assert_eq!(anchor_span(&oz), Some((1, 1)));
+
+        // Mid-sentence cursor with active_span on "很" (start=1, len=1) -> (1, 1).
+        o.cursor_utf16 = 2;
+        o.active_span_utf16_start = 1;
+        o.active_span_utf16_len = 1;
+        assert_eq!(anchor_span(&o), Some((1, 1)));
+
+        // Fallback to english_run when active_span is (0, 0).
+        let mix: Vec<u16> = "他hello".encode_utf16().collect();
+        let mut om = test_out(&mix, 6);
+        om.english_run_utf16_start = 1;
+        om.english_run_utf16_len = 5;
+        assert_eq!(anchor_span(&om), Some((1, 1)));
+
+        // Fallback to pre-cursor scalar when both active_span and english_run are empty or out-of-bounds.
+        let mut ofb = test_out(&pre, 3);
+        assert_eq!(anchor_span(&ofb), Some((2, 1)));
+        ofb.active_span_utf16_start = u32::MAX;
+        ofb.active_span_utf16_len = 2;
+        ofb.english_run_utf16_start = 2;
+        ofb.english_run_utf16_len = 10;
+        assert_eq!(anchor_span(&ofb), Some((2, 1)));
+
+        // Out-of-bounds cursor_utf16 clamps to preedit.len() -> last scalar.
+        ofb.cursor_utf16 = 999;
+        assert_eq!(anchor_span(&ofb), Some((3, 1)));
+
+        // cursor_utf16 == 0 fallback -> char 0.
+        ofb.cursor_utf16 = 0;
+        assert_eq!(anchor_span(&ofb), Some((0, 1)));
+    }
+
+    #[test]
+    fn anchor_span_never_splits_utf16_surrogate_pairs() {
+        // U+20000 (Extension B Han, 2 UTF-16 units) + "好" (1 UTF-16 unit) + U+1F600 (emoji, 2 UTF-16 units).
+        let pre: Vec<u16> = "\u{20000}好\u{1F600}".encode_utf16().collect();
+        assert_eq!(pre.len(), 5);
+
+        // Surrogate pair in active_span -> len == 2.
+        let mut o = test_out(&pre, 5);
+        o.active_span_utf16_start = 0;
+        o.active_span_utf16_len = 3; // covers U+20000 + '好'
+        assert_eq!(anchor_span(&o), Some((0, 2)));
+
+        o.active_span_utf16_start = 3;
+        o.active_span_utf16_len = 2; // covers U+1F600
+        assert_eq!(anchor_span(&o), Some((3, 2)));
+
+        // Surrogate pair at cursor == 0 fallback -> (0, 2).
+        let mut o0 = test_out(&pre, 0);
+        assert_eq!(anchor_span(&o0), Some((0, 2)));
+
+        // Surrogate pair immediately before cursor > 0 -> steps back 2 units, never splits!
+        o0.cursor_utf16 = 5;
+        assert_eq!(anchor_span(&o0), Some((3, 2)));
+        o0.cursor_utf16 = 2;
+        assert_eq!(anchor_span(&o0), Some((0, 2)));
+        o0.cursor_utf16 = 3;
+        assert_eq!(anchor_span(&o0), Some((2, 1))); // BMP '好'
+
+        // Unpaired surrogates degrade safely to len == 1 without panic.
+        let unpaired = [0xD800u16, 0x0041, 0xDC00u16];
+        let mut ou = test_out(&unpaired, 0);
+        assert_eq!(anchor_span(&ou), Some((0, 1)));
+        ou.cursor_utf16 = 3;
+        assert_eq!(anchor_span(&ou), Some((2, 1)));
+    }
+
+    #[test]
+    fn rect_usable_checks_vertical_extent_including_negative_monitors() {
+        assert!(rect_usable(100, 200, 116, 224));
+        assert!(rect_usable(100, 200, 100, 224)); // zero width still usable
+        assert!(!rect_usable(100, 200, 116, 200)); // bottom == top
+        assert!(!rect_usable(100, 224, 116, 200)); // bottom < top
+        assert!(rect_usable(-500, -200, -484, -180)); // negative multi-monitor coords
+        assert!(!rect_usable(-500, -180, -484, -200));
+    }
+
+    #[test]
+    fn place_with_single_char_anchor_at_window_and_work_area_edges() {
+        let work = r(0, 0, 1920, 1032);
+        let (w, h) = (142, 323);
+
+        // Near Notepad right edge [40, 560], well inside work area -> unclamped (allowed past editor border).
+        assert_eq!(place(r(496, 100, 512, 124), w, h, work), (496, 124));
+
+        // Near screen work-area right edge -> clamped left to work.right - w.
+        assert_eq!(place(r(1856, 100, 1872, 124), w, h, work), (1920 - w, 124));
+
+        // Near left edge -> clamped right to work.left.
+        assert_eq!(place(r(-12, 100, 4, 124), w, h, work), (0, 124));
+
+        // Near bottom edge -> flips above to anchor.top - h.
+        assert_eq!(place(r(496, 800, 512, 824), w, h, work), (496, 800 - h));
     }
 }
