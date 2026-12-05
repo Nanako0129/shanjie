@@ -75,7 +75,7 @@ for lp in "zh-Hant|$NAME_ZH" "en|$NAME_EN"; do
     [ "$(pb "$k" "$S")" = "$name" ] || fail "$l InfoPlist.strings: $k"
   done
 done
-for f in mcbpmf-data.txt overlay-add.tsv sandhi-add.tsv names-add.tsv lexicon-core.sjlx demote.tsv variant-order.tsv std-exempt.tsv rerank-protect.tsv word-boost.tsv digits.tsv mixed-words.tsv english.tsv models.tsv shanjie.tiff \
+for f in mcbpmf-data.txt overlay-add.tsv sandhi-add.tsv names-add.tsv lexicon-core.sjlx predidx-core.sjpi demote.tsv variant-order.tsv std-exempt.tsv rerank-protect.tsv word-boost.tsv digits.tsv mixed-words.tsv english.tsv models.tsv shanjie.tiff \
          packs/acg-add.tsv packs/acg-sources.tsv packs/acg.json packs/it-add.tsv packs/it-sources.tsv packs/it.json packs/beauty-add.tsv packs/beauty-sources.tsv packs/beauty.json packs/meme-add.tsv packs/meme-sources.tsv packs/meme.json packs/quotes-add.tsv packs/quotes.json LICENSES/LICENSE LICENSES/McBopomofo-MIT.txt LICENSES/data.md LICENSES/CC-BY-SA-4.0-attribution.txt \
          LICENSES/name-suggestion-index-BSD-3-Clause.txt LICENSES/Sparkle-MIT.txt LICENSES/colloquial-attribution.tsv LICENSES/MOE-dict-revised-terms.txt LICENSES/MOE-dict-concised-terms.txt; do
   [ -s "$R/$f" ] || fail "Resources/$f is missing or empty"
@@ -90,6 +90,18 @@ LEXBIN_TMP="$(mktemp -d)"
 trap 'rm -rf "$LEXBIN_TMP"' EXIT
 "$ROOT/target/release/shanjie-eval" lexbin build --lexicon "$ROOT/data/lexicon" --out "$LEXBIN_TMP/lexicon-core.sjlx" 2>/dev/null || fail "shanjie-eval lexbin build failed on data/lexicon"
 cmp -s "$R/lexicon-core.sjlx" "$LEXBIN_TMP/lexicon-core.sjlx" || fail "Resources/lexicon-core.sjlx differs from the one rebuilt from data/lexicon"
+# predidx-core.sjpi likewise (docs/spec/prediction-index-binary.md §5: without it the engine builds the index at run time, and nothing says so). It binds
+# the .sjlx and data/lm/bigram.sjlm, so it is rebuilt from a folder of links to data/lexicon (minus the two binaries) plus the .sjlx rebuilt above, and the
+# model is first checked against its recorded hash: an index rebuilt from another model would match nothing and say so only as a difference.
+(cd "$ROOT" && shasum -a 256 -c data/bigram.sjlm.sha256 >/dev/null 2>&1) || fail "data/lm/bigram.sjlm does not match data/bigram.sjlm.sha256"
+PREDIDX_SRC="$LEXBIN_TMP/lexicon"
+mkdir "$PREDIDX_SRC"
+for f in "$ROOT"/data/lexicon/*; do
+  case "$(basename "$f")" in lexicon-core.sjlx|predidx-core.sjpi) ;; *) ln -s "$f" "$PREDIDX_SRC/" ;; esac
+done
+cp "$LEXBIN_TMP/lexicon-core.sjlx" "$PREDIDX_SRC/"
+"$ROOT/target/release/shanjie-eval" predidx build --lexicon "$PREDIDX_SRC" --lm "$ROOT/data/lm/bigram.sjlm" --out "$LEXBIN_TMP/predidx-core.sjpi" 2>/dev/null || fail "shanjie-eval predidx build failed on data/lexicon and data/lm/bigram.sjlm"
+cmp -s "$R/predidx-core.sjpi" "$LEXBIN_TMP/predidx-core.sjpi" || fail "Resources/predidx-core.sjpi differs from the one rebuilt from data/lexicon and data/lm/bigram.sjlm"
 # digits.tsv is optional for the core (a missing table turns the feature off without a word), so the bundle must carry exactly the repo's.
 cmp -s "$R/digits.tsv" "$(dirname "$0")/../data/lexicon/digits.tsv" || fail "Resources/digits.tsv differs from data/lexicon/digits.tsv"
 # So is mixed-words.tsv (a missing or bad table leaves the mixed words out of the candidate list without a word).
@@ -97,6 +109,7 @@ cmp -s "$R/mixed-words.tsv" "$(dirname "$0")/../data/lexicon/mixed-words.tsv" ||
 # So is word-boost.tsv (docs/spec/decoder.md §4.8: without it the decoder lifts no school abbreviation, and nothing says so).
 cmp -s "$R/word-boost.tsv" "$(dirname "$0")/../data/lexicon/word-boost.tsv" || fail "Resources/word-boost.tsv differs from data/lexicon/word-boost.tsv"
 grep -q '^word-boost.tsv:' "$R/LICENSES/CC-BY-SA-4.0-attribution.txt" || fail "the attribution file does not list word-boost.tsv"
+grep -q 'predidx-core.sjpi' "$R/LICENSES/CC-BY-SA-4.0-attribution.txt" || fail "the attribution file does not list predidx-core.sjpi"
 # So is english.tsv (without it the closing-key comparison of docs/spec/english-mixed.md §16 never happens, and nothing says so).
 cmp -s "$R/english.tsv" "$(dirname "$0")/../data/lexicon/english.tsv" || fail "Resources/english.tsv differs from data/lexicon/english.tsv"
 # The app icon (docs/spec/macos-shell.md §1.4): compiled by actool, named in Info.plist.

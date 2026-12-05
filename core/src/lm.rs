@@ -765,6 +765,29 @@ impl Lm {
         None
     }
 
+    /// `word_id` of each of `words` (`u32::MAX`: not in the model), in their order. Words that come ascending by their bytes (a lexicon's
+    /// words by number) cost one walk of the vocabulary together: the ids from 2 on are strictly ascending by bytes (`parse` checks it), so a
+    /// word at or above every word before it has its id at or after where the walk stands. A word below an earlier one, or a sentence
+    /// marker, is looked up by `word_id` itself.
+    pub(crate) fn word_ids<'a>(&self, words: impl Iterator<Item = &'a str>) -> Vec<u32> {
+        let raw: &[u8] = &self.raw;
+        let word = |j: usize| &raw[self.voff[j] as usize + 2..self.voff[j + 1] as usize];
+        let (mut j, mut top) = (2usize, &b""[..]);
+        words
+            .map(|w| {
+                let wb = w.as_bytes();
+                if wb < top || w == "<s>" || w == "</s>" {
+                    return self.word_id(w).unwrap_or(u32::MAX);
+                }
+                top = wb;
+                while j < self.v && word(j) < wb {
+                    j += 1;
+                }
+                if j < self.v && word(j) == wb { j as u32 } else { u32::MAX }
+            })
+            .collect()
+    }
+
     fn ctx_of(&self, id: Option<u32>) -> Ctx {
         let idx = id.and_then(|id| {
             LeU32Slice(&self.raw[self.ctx_id_off..self.ctx_id_off + 4 * self.c]).binary_search(&id).ok()
@@ -1139,6 +1162,17 @@ pub struct CappedCore {
     built_for: (u64, usize, usize),
 }
 
+/// The bytes `CappedCore::cap_bits_sha256` hashes.
+pub(crate) fn cap_bits_bytes(overlay: &[u64], pack: &[u64], ceil: &[u64]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(27 + (overlay.len() + pack.len() + ceil.len()) * 8);
+    for (tag, bits) in [(1u8, overlay), (2, pack), (3, ceil)] {
+        out.push(tag);
+        out.extend_from_slice(&(bits.len() as u64).to_le_bytes());
+        bits.iter().for_each(|w| out.extend_from_slice(&w.to_le_bytes()));
+    }
+    out
+}
+
 /// The capped entries of the lexicon's layer, laid out like `Lexicon::layer_ents` (each reading re-sorted by the capped score).
 #[derive(Default)]
 struct CappedLayer {
@@ -1428,6 +1462,39 @@ fn sort_packs(base: &Lexicon, packs: &mut Vec<(u32, u32)>) {
 }
 
 impl CappedCore {
+    /// The core's part of the prediction index built from this capped core; `base` is the core view it was capped on.
+    pub(crate) fn index_core(&self, base: Arc<Lexicon>, lm: &Lm) -> crate::predict::IndexCore {
+        crate::predict::IndexCore::new(base, |lex, r| main_list(lex, self, None, r, lm), lm)
+    }
+
+    /// Puts a core part of the prediction index that was read from a mapped file where `predict_index` would build one (`Engine::install_lm`,
+    /// before the first `predict_index`). False when there is one already (it is kept).
+    pub(crate) fn set_index(&self, index: crate::predict::IndexCore) -> bool {
+        self.index.set(Arc::new(index)).is_ok()
+    }
+
+    /// Where the core part of the prediction index came from: `mmap` (a mapped `predidx-core.sjpi`, `engine::attach_predidx`) or `text`
+    /// (built, or not built yet).
+    pub fn index_source(&self) -> &'static str {
+        self.index().map_or("text", |i| i.source())
+    }
+
+    /// The core part of the prediction index, when it is there already.
+    pub(crate) fn index(&self) -> Option<&Arc<crate::predict::IndexCore>> {
+        self.index.get()
+    }
+
+    pub(crate) fn unseen_ceil(&self) -> Option<f64> {
+        self.unseen_ceil
+    }
+
+    /// SHA-256 over the three capping bit vectors (`overlay_bits`, `pack_bits`, `ceil_bits`, in this order): for each, one tag byte (1, 2, 3),
+    /// its length in words as a little-endian u64, then its words little-endian. What `predidx-core.sjpi` binds (docs/spec/prediction-index-binary.md
+    /// §2): the bits say which entries the cap treated as overlay words, so any change to overlay-add.tsv, names-add.tsv, the pack rows of a
+    /// one-text lexicon or the evaluation CLI's extra rows that moves a score changes this value.
+    pub(crate) fn cap_bits_sha256(&self) -> [u8; 32] {
+        crate::eval::sha256(&cap_bits_bytes(&self.overlay_bits, &self.pack_bits, &self.ceil_bits))
+    }
     /// The core of `base` (which has no layer) capped: every word of `overlay`'s second column at its corpus frequency, the rows of `pack_text`
     /// (only when the core itself was parsed with pack rows) by their tag, as `CappedLexicon::with_packs_ceil` says. A row of the demotion table that
     /// names no entry is `found[i] == false`.
@@ -1571,7 +1638,7 @@ impl CappedLexicon {
 
     /// The core's part of the prediction index, built from the capped core.
     pub(crate) fn index_core(&self, lm: &Lm) -> crate::predict::IndexCore {
-        crate::predict::IndexCore::new(Arc::new(self.base.core_view()), |lex, r| main_list(lex, &self.core, None, r, lm), lm)
+        self.core.index_core(Arc::new(self.base.core_view()), lm)
     }
 
     /// The constructor without packs (`with_packs` is the one with them). `overlay` is the text of overlay-add.tsv; every word in its second
@@ -1675,7 +1742,7 @@ impl CappedLexicon {
         let core = self.core.legal.get_or_init(|| {
             let cv = self.base.core_view();
             let strs = |r: usize| -> (Vec<&str>, Vec<(&str, f64)>) {
-                (cv.key_of(r).iter().map(|&i| cv.syl_names()[i as usize].as_str()).collect(), main_list(&cv, &self.core, None, r, lm).into_iter().map(|e| (cv.str_at(e.off, e.len), e.score)).collect())
+                (cv.key_of(r).iter().map(|i| cv.syl_names()[i as usize].as_str()).collect(), main_list(&cv, &self.core, None, r, lm).into_iter().map(|e| (cv.str_at(e.off, e.len), e.score)).collect())
             };
             Arc::new(crate::digits::Legal::new((0..cv.n_readings()).map(strs)))
         });
@@ -1755,7 +1822,7 @@ impl CappedLexicon {
     }
 
     fn reading_strs(&self, r: usize, lm: &Lm) -> (Vec<&str>, Vec<(&str, f64)>) {
-        let key = self.base.key_of(r).iter().map(|&i| self.base.syl_names()[i as usize].as_str()).collect();
+        let key = self.base.key_of(r).iter().map(|i| self.base.syl_names()[i as usize].as_str()).collect();
         (key, self.main_list(r, lm).into_iter().map(|e| (self.base.str_at(e.off, e.len), e.score)).collect())
     }
 
@@ -2522,7 +2589,7 @@ pub fn decode_from_fuzzy_scored<'a>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::test_tri as tri_bytes;
     use super::*;
     use crate::Lexicon;
@@ -3115,7 +3182,7 @@ mod tests {
 
     /// A model file from vocabulary (ids from 0; `<s>`, `</s>`, then the words in byte order), unigram counts and
     /// contexts `(id, total, [(next id, count)])` sorted by id. N 20, `</s>` total 4, D 0.75.
-    fn lm_bytes(words: &[&str], uni: &[u64], ctxs: &[(u32, u64, &[(u32, u32)])]) -> Vec<u8> {
+    pub(crate) fn lm_bytes(words: &[&str], uni: &[u64], ctxs: &[(u32, u64, &[(u32, u32)])]) -> Vec<u8> {
         let mut b = b"SJLM0001".to_vec();
         b.extend((words.len() as u32).to_le_bytes());
         b.extend(20u64.to_le_bytes());

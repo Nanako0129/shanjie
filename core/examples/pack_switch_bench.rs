@@ -9,8 +9,10 @@
 //!   $B memory  data/lexicon data/packs data/lm <mask a> <mask b> <switches> shared|files   footprint of one engine, the peak while it was built
 //!                                                                                      from the files (startup_peak_mib), and over the switches (macOS only)
 //!   $B phases  data/lexicon data/packs data/lm <mask> <rounds>                   each construction step alone (reported only)
-//! Every line starts with `pack-switch bench:` and has `name=value` fields; the first line of a run is the load at the start, the last the load at
-//! the end. `typing` and `build` check their own criterion and exit 1 when a row fails; `memory` only reports (two processes are compared by hand).
+//! Every line starts with `pack-switch bench:` and has `name=value` fields, the last one `predidx=mmap|text|mixed|none`: where the engines built so
+//! far got the core part of their prediction index (docs/spec/prediction-index-binary.md §6; the lexicon folder decides: with both
+//! `lexicon-core.sjlx` and `predidx-core.sjpi` in it the index is mapped). The first line of a run is the load at the start, the last the load at
+//! the end. A model that does not load (a refused `predidx-core.sjpi` among the reasons, named on stderr) ends the run with status 1. `typing` and `build` check their own criterion and exit 1 when a row fails; `memory` only reports (two processes are compared by hand).
 use core::engine::*;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -44,11 +46,30 @@ impl Dirs {
 fn build_files(d: &Dirs, mask: u32) -> Engine {
     let mut e = Engine::new_with_packs(&d.lex, L, d.packs_arg(mask)).expect("new_with_packs");
     source_line(&e);
-    e.load_lm(&d.lm.join("bigram.sjlm")).expect("load_lm");
+    load_lm(&mut e, d);
     e.load_tinylm(&d.lm.join("tinylm.sjtl")).expect("load_tinylm");
     e.load_colloquial(&d.lm.join("colloquial.sjlm")).expect("load_colloquial");
     e.set_rerank(true).expect("set_rerank");
     e
+}
+
+/// `load_lm`; a failure (a `predidx-core.sjpi` that fails a check is named) ends the process with status 1.
+fn load_lm(e: &mut Engine, d: &Dirs) {
+    if e.load_lm(&d.lm.join("bigram.sjlm")).is_err() {
+        eprintln!("pack_switch_bench: load_lm failed{}", e.predidx_error().map_or(String::new(), |why| format!(": {why}")));
+        std::process::exit(1);
+    }
+    predidx_seen(e);
+}
+
+/// Bit 1: an engine with a mapped prediction index was built in this process; bit 2: one with a built index.
+static PREDIDX_SEEN: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Records the engine's `predidx_source` for the rows; the first one also goes to stderr (`predidx: source=mmap|text`), like `source_line`.
+fn predidx_seen(e: &Engine) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| eprintln!("predidx: source={}", e.predidx_source()));
+    PREDIDX_SEEN.fetch_or(if e.predidx_source() == "mmap" { 1 } else { 2 }, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// `lexicon: source=mmap|text` on stderr, once per process (docs/spec/lexicon-binary.md §5): a measurement of the mapped arm without `mmap` here is void.
@@ -59,6 +80,7 @@ fn source_line(e: &Engine) {
 
 fn build_shared(shared: &Shared, d: &Dirs, mask: u32) -> Engine {
     let mut e = Engine::new_shared(shared, L, d.packs_arg(mask)).expect("new_shared");
+    predidx_seen(&e);
     e.set_rerank(true).expect("set_rerank");
     e
 }
@@ -129,7 +151,8 @@ fn load1() -> String {
 }
 
 fn say(fields: &str) {
-    println!("{PREFIX} {fields}");
+    let predidx = ["none", "mmap", "text", "mixed"][PREDIDX_SEEN.load(std::sync::atomic::Ordering::Relaxed) as usize];
+    println!("{PREFIX} {fields} predidx={predidx}");
 }
 
 // ---- the process footprint (macOS) ----
@@ -308,7 +331,7 @@ fn phases(d: &Dirs, mask: u32, rounds: usize) {
         #[cfg(feature = "phase-timing")]
         eprintln!("laps new_with_packs {}", core::phase::laps());
         let i = Instant::now();
-        e.load_lm(&d.lm.join("bigram.sjlm")).expect("load_lm");
+        load_lm(&mut e, d);
         t[1].push(ms(i));
         #[cfg(feature = "phase-timing")]
         eprintln!("laps load_lm {}", core::phase::laps());
@@ -324,6 +347,9 @@ fn phases(d: &Dirs, mask: u32, rounds: usize) {
         let i = Instant::now();
         let n = Engine::new_shared(&shared, L, d.packs_arg(mask)).expect("new_shared");
         t[5].push(ms(i));
+        #[cfg(feature = "phase-timing")]
+        eprintln!("laps new_shared {}", core::phase::laps());
+        predidx_seen(&n);
         drop((n, shared, e));
     }
     for (name, v) in steps.iter().zip(&t) {

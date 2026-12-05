@@ -4,11 +4,14 @@
 //! shanjie-replay (--rows FILE | --dev N) [--profile chat|formal] [--no-tinylm] [--learn off|on] [--rerank each|final]
 //!                [--learn-file FILE] [--learn-guard on|off] [--correct] [--colloquial FILE | --no-colloquial] [--no-reading-decode] [--rowstats FILE] [--keys FILE]
 //!                [--firsts FILE] [--packs LIST] [--rerank-level conservative|standard|aggressive] [--sinit-stretches FILE]
-//!                [--no-recur] [--no-pool-recur] [--no-tone3] [--no-word-boost | --word-boost V] [--key-times FILE] [--pred [--pred-async-now | --pred-async-drop]] [--lexicon-bin FILE]
+//!                [--no-recur] [--no-pool-recur] [--no-tone3] [--no-word-boost | --word-boost V] [--key-times FILE] [--pred [--pred-async-now | --pred-async-drop]] [--lexicon-bin FILE [--predidx-bin FILE]]
 //!
 //! `--lexicon-bin FILE` (measurement only, docs/spec/lexicon-binary.md §5) maps the always-on lexicon from that `.sjlx` (its source files' SHA-256 held against
 //! the checkout's data/lexicon, the folder the replay always reads) instead of building it from the text; the output is unchanged. Every run prints
 //! `lexicon: source=mmap` or `lexicon: source=text` on stderr.
+//! `--predidx-bin FILE` (measurement only, docs/spec/prediction-index-binary.md §6; needs `--lexicon-bin`) maps the core part of the prediction index
+//! from that `.sjpi` instead of building it when the model loads; a file that fails a check ends the run with the check's name. Every run prints
+//! `predidx: source=mmap` or `predidx: source=text` on stderr.
 //!
 //! A row's reading may hold the marks `，。？！：、` as tokens of their own (sent as the App sends them, so the mark stays in the composition).
 //! `--rerank-level` (default standard, the App's) is evaluation only (`EPS_SINIT_FINE` 4, `EPS_SINIT_MID` 4 and `EPS_SINIT_COARSE` 2 are constants: docs/spec/learning.md §7.4);
@@ -99,7 +102,7 @@ fn run() -> Result<(), String> {
     let (mut colloquial, mut no_colloquial, mut reading_decode) = (None::<String>, false, true);
     let (mut packs_mask, mut packs_given) = (cli::replay::PACKS, false);
     let mut level = None::<RerankLevel>;
-    let mut lexicon_bin = None::<PathBuf>;
+    let (mut lexicon_bin, mut predidx_bin) = (None::<PathBuf>, None::<PathBuf>);
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         let mut val = || it.next().ok_or_else(|| "missing option value".to_string());
@@ -149,6 +152,7 @@ fn run() -> Result<(), String> {
             }
             "--key-times" => key_times = Some(val()?),
             "--lexicon-bin" => lexicon_bin = Some(PathBuf::from(val()?)),
+            "--predidx-bin" => predidx_bin = Some(PathBuf::from(val()?)),
             "--rerank-level" => {
                 level = Some(match val()?.as_str() {
                     "conservative" => RerankLevel::Conservative,
@@ -255,7 +259,14 @@ fn run() -> Result<(), String> {
     if lexicon_bin.as_deref().is_some_and(|p| !p.is_file()) {
         return Err("--lexicon-bin: file not found".into());
     }
+    if predidx_bin.is_some() && lexicon_bin.is_none() {
+        return Err("--predidx-bin needs --lexicon-bin (the file is bound to the mapped lexicon)".into());
+    }
+    if predidx_bin.as_deref().is_some_and(|p| !p.is_file()) {
+        return Err("--predidx-bin: file not found".into());
+    }
     core::engine::set_lexicon_bin(lexicon_bin);
+    core::engine::set_predidx_bin(predidx_bin);
     // The engine's error carries no reason; on a failure the lexicon is loaded once more on its own to name it (`bad lexicon-core.sjlx (Hash)`,
     // a stale or other source file), as shanjie-eval does.
     let mut e = build_engine_packs(&root, &lm_path, tl.then_some(tl_path.as_path()), colloquial.as_deref(), profile, learn, false, packs_mask).map_err(|err| {
@@ -265,6 +276,7 @@ fn run() -> Result<(), String> {
         }
     })?;
     eprintln!("lexicon: source={}", e.lexicon_source());
+    eprintln!("predidx: source={}", e.predidx_source());
     e.set_learn_guard(guard);
     e.set_reading_decode(reading_decode);
     e.set_recur(recur);

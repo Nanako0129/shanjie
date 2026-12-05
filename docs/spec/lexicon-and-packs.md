@@ -47,7 +47,7 @@
 - 每個讀音下的詞依分數由高到低排；同分時基底在前、疊加層依檔案順序、詞包列在最後（依檔案順序）。主詞庫的實作是「先照檔案順序收齊所有列，再對每個讀音各做一次穩定排序」，沒有另外建舊式的對照表；層對它動到的讀音做同一件事（§1.5）。
 - 每個詞字串另有一個「勝出的列」（`by_word`）：同一個詞出現在好幾列時取分數最高的；同分取檔案裡最前面的（嚴格較大才取代）。
 - 建置（`Builder::finish`）照實際數量一次配好完成後的表：`by_word` 的暫存 `winners` 與兩張位元表照不同詞數、`readings` 與 `fkeys` 照讀音數與讀音鍵總長（含常談列的讀音）、`ents` 照主表列數加上常談補位列數、`words` 照常談詞的位元組數，再把它們寫成一份剛好大小的影像（`Core::from_parts`，格式同預編譯檔，`docs/spec/lexicon-binary.md`；影像先算好總長、一次配好，寫完一段就釋放那張表，不倍增也不最後再縮成一份複本；超過影像上限的文字是載入錯誤 `Error::LexiconCap`），建好的主詞庫只留這份影像與解碼到 heap 的小表（`builder_finish_equals_the_c837ac4f_oracle` 斷言影像就是那些表的編碼）。原因：macOS 的配置器對超過約 1 MiB 的區塊，釋放之後仍把它算在行程的足跡裡到結束，所以降低尖峰靠的是不留整份文字、不讓表倍增再留下舊區塊，不是提早釋放；以前 `ents` 剛好配滿之後又被 13 筆常談列倍增（8.6 → 17.3 MB）。
-- 主詞庫的結構（`core/src/lib.rs`，`Core`；`Lexicon` 是主詞庫加上可有可無的一層，§1.5）。`Core` 的表存在一份 `SJLX0001` 影像裡（從文字建的在記憶體、預編譯檔是映射）：`readings`、`ents`、`words`、`by_word`、`colloq`、`overlay_bits` 每次讀一個元素就地以小端序解碼；`syl_ids`／`syl_names`、`key_pool`、`manual`、`variants`、`overlay_extra` 解碼到 heap（`docs/spec/lexicon-binary.md` §5）：
+- 主詞庫的結構（`core/src/lib.rs`，`Core`；`Lexicon` 是主詞庫加上可有可無的一層，§1.5）。`Core` 的表存在一份 `SJLX0001` 影像裡（從文字建的在記憶體、預編譯檔是映射）：`readings`、`ents`、`words`、`by_word`、`colloq`、`overlay_bits` 與 `key_pool` 每次讀一個元素就地以小端序解碼；`syl_ids`／`syl_names`、`manual`、`variants`、`overlay_extra` 解碼到 heap（`docs/spec/lexicon-binary.md` §5）：
 
 | 欄位 | 內容 |
 |---|---|
@@ -62,7 +62,7 @@
 | `overlay_extra` | 同一種詞、但詞庫丟掉了它的列（`colloq` 列的字數不等於音節數），所以不在 `by_word` 裡：排序的字串陣列，正式資料是空的、不佔堆；`is_overlay_only` 在 `by_word` 找不到時二分搜尋它 |
 
 - 查詢全用二分搜尋：讀音（`&[String]` 每次解碼先轉成編號，不認得的音節是 `u32::MAX`）、詞（依位元組）；由詞反查讀音用 `readings[].start` 的 `partition_point`。有層時先查主詞庫、再查層（§1.5）。
-- 分數維持 `f64`；只用標準函式庫。資料在執行時從文字檔解析，或從預編譯檔唯讀映射（`docs/spec/lexicon-binary.md`；新增的 `unsafe` 只有呼叫 `Mapped::open_bounded` 的那一處，查詢路徑上沒有）。
+- 分數維持 `f64`；只用標準函式庫。資料在執行時從文字檔解析，或從預編譯檔唯讀映射（`docs/spec/lexicon-binary.md`；新增的 `unsafe` 只有呼叫 `Mapped::open_bounded` 的那一處，查詢路徑上沒有）。預測索引的主詞庫部分也可以從預編譯檔 `predidx-core.sjpi` 唯讀映射（`docs/spec/prediction-index-binary.md`；新增的 `unsafe` 同樣只有 `predidx.rs` 呼叫 `Mapped::open_bounded` 的那一處）。
 - 公開的只有 `max_len`、`reading_count()`、`entries(&[String])`、`word_info(&str)` 等讀取函式，欄位都是私有的。`reading_count()`／`reading_syllables(r)` 列舉讀音的順序是主詞庫的讀音在前（依音節編號序列排序）、只有層才有的讀音在後；`CappedLexicon::readings()` 也是。讀它們的地方（預測索引、數字的合法表）不看順序。
 - 記憶體：這個結構落地時量過，載入 50 萬列疊加後的 `shanjie-eval --set dev --limit 302` 峰值常駐記憶體約 87 MB（只載基底約 37 MB）；詞庫之後變大（疊加層約 36 萬列、名單層約 2 千列、詞包再加），這些數字只當量級。
 - ITEM-F2 的量測（Mac、交錯 3 輪、量測時 1 分鐘負載 4.3–5.9，對 F2 之前的 `ae8779ea`）：建詞庫的尖峰（`/usr/bin/time -l shanjie-eval --rows <單列檔>`，不帶 `--lm`，peak memory footprint）84.38／84.13／84.07 MB → 62.83／57.44／57.57 MB（中位數少約 25.3 MiB）；一個引擎常駐（`pack_switch_bench memory data/lexicon data/packs data/lm 31 0 2 shared` 的 `one_engine_mib`）180／180／180 → 151／151／151；載入常談表（`pack_switch_bench phases … 31 5` 的 `load_colloquial` ms_median）152／183／126 → 15.6／13.0／13.1；`new_with_packs` ms_median 216／227／183 → 249／190／224（中位數比 1.04）。同一批對照：只做 c837ac4f 的版本尖峰 78.09／74.94／74.96 MB；另一種做法（建置前多讀一趟只數數量、原地重排、不穩定排序）尖峰 41.2 MB，但 `new_with_packs` 約 310–333 ms（慢約 50%），所以沒有採用。macOS 的配置器不歸還大區塊，這些數字是這個平台的；其他平台沒有量。

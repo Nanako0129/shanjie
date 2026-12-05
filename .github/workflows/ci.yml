@@ -1329,8 +1329,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: scripts/fetch-models.sh
 
-      # `make rust`: the static library macos/Package.swift links. The evaluation CLI too: the Swift tests' Resources carry lexicon-core.sjlx,
-      # which it builds from data/lexicon (macos/Tests/ShanjieKitTests/Support.swift, docs/spec/lexicon-binary.md §7).
+      # `make rust`: the static library macos/Package.swift links. The evaluation CLI too: the Swift tests' Resources carry lexicon-core.sjlx
+      # and predidx-core.sjpi, which it builds from data/lexicon and, for the second, data/lm/bigram.sjlm (the Fetch step above has checked it against
+      # data/bigram.sjlm.sha256; macos/Tests/ShanjieKitTests/Support.swift, docs/spec/lexicon-binary.md §7, docs/spec/prediction-index-binary.md §5).
       - name: Core static library
         run: |
           cargo build --release --locked -p core

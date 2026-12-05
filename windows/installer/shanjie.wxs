@@ -71,6 +71,8 @@
       <Component Id="CLexNames" Directory="LexiconDir" Guid="*"><File Id="FLexNames" Source="$(var.Repo)\data\lexicon\names-add.tsv" KeyPath="yes" /></Component>
       <!-- docs/spec/lexicon-binary.md §7: the always-on lexicon precompiled from the four texts above and variant-order.tsv (scripts/windows/build-msi.ps1 builds it into the binaries folder). -->
       <Component Id="CLexCore" Directory="LexiconDir" Guid="*"><File Id="FLexCore" Source="$(var.Bin)\lexicon-core.sjlx" KeyPath="yes" /></Component>
+      <!-- docs/spec/prediction-index-binary.md §5: the prediction index of that lexicon, bound to it and to bigram.sjlm (build-msi.ps1 builds it into the binaries folder). -->
+      <Component Id="CLexPredidx" Directory="LexiconDir" Guid="*"><File Id="FLexPredidx" Source="$(var.Bin)\predidx-core.sjpi" KeyPath="yes" /></Component>
       <Component Id="CLexDemote" Directory="LexiconDir" Guid="*"><File Id="FLexDemote" Source="$(var.Repo)\data\lexicon\demote.tsv" KeyPath="yes" /></Component>
       <Component Id="CLexVariant" Directory="LexiconDir" Guid="*"><File Id="FLexVariant" Source="$(var.Repo)\data\lexicon\variant-order.tsv" KeyPath="yes" /></Component>
       <Component Id="CLexStdExempt" Directory="LexiconDir" Guid="*"><File Id="FLexStdExempt" Source="$(var.Repo)\data\lexicon\std-exempt.tsv" KeyPath="yes" /></Component>

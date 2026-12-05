@@ -18,6 +18,7 @@ mod mmap;
 #[cfg(feature = "phase-timing")]
 pub mod phase;
 pub mod predict;
+pub mod predidx;
 pub mod reading;
 pub mod tinylm;
 pub mod tone3;
@@ -166,14 +167,14 @@ struct Tab {
 }
 
 /// The always-on lexicon, read-only and shared (`CoreParts` is what it holds). The large tables (`readings`, `ents`, the string pool `words`,
-/// `by_word`, `colloq`, `overlay_bits`) stay in the image and each element is decoded little-endian where it is read; the syllable tables, the
-/// key pool and the small tables are decoded to the heap when the core is made (docs/spec/lexicon-binary.md §5).
+/// `by_word`, `colloq`, `overlay_bits`, the key pool) stay in the image and each element is decoded little-endian where it is read; the syllable
+/// tables and the small tables are decoded to the heap when the core is made (docs/spec/lexicon-binary.md §5).
 struct Core {
     bytes: CoreBytes,
     max_len: usize,
     syl_ids: HashMap<String, u32>,
     syl_names: Vec<String>,
-    key_pool: Box<[u32]>,
+    key_pool: Tab,
     readings: Tab,
     ents: Tab,
     words: Tab,
@@ -188,6 +189,52 @@ struct Core {
     base_pool: u32,
     /// The image's header fields that are not tables (docs/spec/lexicon-binary.md §2).
     meta: lexbin::Meta,
+}
+
+/// The key of a reading: its syllable ids, each read little-endian from the 4 bytes it has in the image's key pool (or the layer's), where it is
+/// used. No `unsafe` and no reinterpreted slice: the bytes need no alignment. Two keys, or a key and a list of ids, compare by the decoded
+/// numbers in order (the bytes of an id above 255 do not sort like the number), which is the order the readings are sorted in.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct KeyIds<'a>(&'a [[u8; 4]]);
+
+impl<'a> KeyIds<'a> {
+    /// The key in `bytes` (4 per id; a tail shorter than 4 is not read).
+    fn of(bytes: &'a [u8]) -> KeyIds<'a> {
+        KeyIds(bytes.as_chunks::<4>().0)
+    }
+    #[inline]
+    pub(crate) fn len(self) -> usize {
+        self.0.len()
+    }
+    #[inline]
+    pub(crate) fn first(self) -> Option<u32> {
+        self.0.first().map(|b| u32::from_le_bytes(*b))
+    }
+    #[inline]
+    pub(crate) fn iter(self) -> impl DoubleEndedIterator<Item = u32> + ExactSizeIterator + Clone + 'a {
+        self.0.iter().map(|b| u32::from_le_bytes(*b))
+    }
+    #[inline]
+    pub(crate) fn cmp_ids(self, ids: &[u32]) -> std::cmp::Ordering {
+        self.iter().cmp(ids.iter().copied())
+    }
+}
+
+impl PartialEq for KeyIds<'_> {
+    fn eq(&self, o: &Self) -> bool {
+        self.0 == o.0
+    }
+}
+impl Eq for KeyIds<'_> {}
+impl PartialOrd for KeyIds<'_> {
+    fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(o))
+    }
+}
+impl Ord for KeyIds<'_> {
+    fn cmp(&self, o: &Self) -> std::cmp::Ordering {
+        self.iter().cmp(o.iter())
+    }
 }
 
 /// `slice::binary_search_by` over the indices `0..n` (a table read in place is no slice). The keys it is used on are unique, so the answer is
@@ -215,6 +262,47 @@ fn partition(n: usize, pred: impl Fn(usize) -> bool) -> usize {
     lo
 }
 
+/// Reading `i` of the table `t` of the image `b`.
+#[inline]
+fn reading_at(b: &[u8], t: Tab, i: usize) -> Reading {
+    let at = t.off + i * 12;
+    Reading { key_off: le32(b, at), key_len: le32(b, at + 4), start: le32(b, at + 8) }
+}
+
+/// The key of `r`, read in place from the key pool of the image `b`; empty for a range outside the pool (a validated image has none).
+#[inline]
+fn key_at<'a>(b: &'a [u8], key_pool: Tab, r: &Reading) -> KeyIds<'a> {
+    let (off, len) = (r.key_off as usize, r.key_len as usize);
+    if off + len > key_pool.n {
+        return KeyIds(&[]);
+    }
+    KeyIds::of(b.get(key_pool.off + off * 4..key_pool.off + (off + len) * 4).unwrap_or(&[]))
+}
+
+/// The keys of a lexicon's readings (`Lexicon::keys`), with where they are (the image's bytes, the two tables, the layer) found once: a scan
+/// that reads a key per entry (`predict::tiered`) pays for the walk from the lexicon to its image once, not at every entry.
+#[derive(Clone, Copy)]
+pub(crate) struct Keys<'a> {
+    b: &'a [u8],
+    readings: Tab,
+    key_pool: Tab,
+    layer: Option<&'a Layer>,
+}
+
+impl<'a> Keys<'a> {
+    /// The key of reading `r` (`Lexicon::key_of`).
+    #[inline]
+    pub(crate) fn key_of(&self, r: usize) -> KeyIds<'a> {
+        if r < self.readings.n {
+            key_at(self.b, self.key_pool, &reading_at(self.b, self.readings, r))
+        } else {
+            let l = self.layer.expect("a layer reading index");
+            let x = &l.readings[r - self.readings.n];
+            KeyIds(&l.key_pool[x.key_off as usize..(x.key_off + x.key_len) as usize])
+        }
+    }
+}
+
 /// Little-endian reads; a range past the end reads as zeros (a validated image never asks for one).
 #[inline]
 fn le32(b: &[u8], at: usize) -> u32 {
@@ -234,7 +322,8 @@ struct Layer {
     /// space, `Core::colloq_syls`), and every syllable name (the core's, then these) when there is one.
     syl_ids: HashMap<String, u32>,
     syl_names: Vec<String>,
-    key_pool: Vec<u32>,
+    /// The keys of `readings`, each id as its 4 little-endian bytes (what `KeyIds` reads, like the core's pool).
+    key_pool: Vec<[u8; 4]>,
     /// The readings only the packs have, sorted by syllable ids; `start` is an offset into `ents`.
     readings: Vec<Reading>,
     /// The core readings this layer replaces: (core reading index, start in `ents`, entry count), sorted by reading index; their entries come first in `ents`.
@@ -890,8 +979,7 @@ impl Core {
     }
     #[inline]
     fn reading_in(&self, t: Tab, i: usize) -> Reading {
-        let (b, at) = (self.b(), t.off + i * 12);
-        Reading { key_off: le32(b, at), key_len: le32(b, at + 4), start: le32(b, at + 8) }
+        reading_at(self.b(), t, i)
     }
     #[inline]
     fn reading(&self, i: usize) -> Reading {
@@ -933,14 +1021,16 @@ impl Core {
         let e = self.ent(p);
         self.pool_str(e.off, e.len)
     }
-    fn key_of(&self, r: &Reading) -> &[u32] {
-        self.key_pool.get(r.key_off as usize..r.key_off as usize + r.key_len as usize).unwrap_or(&[])
+    /// The key of `r`, read in place from the image's key pool; empty for a range outside the pool (a validated image has none).
+    #[inline]
+    fn key_of(&self, r: &Reading) -> KeyIds<'_> {
+        key_at(self.b(), self.key_pool, r)
     }
     fn ids(&self, syls: &[String]) -> Vec<u32> {
         syls.iter().map(|s| self.syl_ids.get(s).copied().unwrap_or(u32::MAX)).collect()
     }
     fn find(&self, ids: &[u32]) -> Option<usize> {
-        search(self.readings.n, |i| self.key_of(&self.reading(i)).cmp(ids)).ok()
+        search(self.readings.n, |i| self.key_of(&self.reading(i)).cmp_ids(ids)).ok()
     }
     fn range(&self, r: usize) -> std::ops::Range<usize> {
         let end = if r + 1 < self.readings.n { self.reading(r + 1).start as usize } else { self.main_ents };
@@ -1090,8 +1180,8 @@ impl Lexicon {
                 e += 1;
             }
             let k = key(order[s]);
-            rp = gallop(rp, core.n_readings(), |i| core.key_of(&core.reading(i)) < k);
-            if rp < core.n_readings() && core.key_of(&core.reading(rp)) == k {
+            rp = gallop(rp, core.n_readings(), |i| core.key_of(&core.reading(i)).cmp_ids(k).is_lt());
+            if rp < core.n_readings() && core.key_of(&core.reading(rp)).cmp_ids(k).is_eq() {
                 over.insert(rp, order[s..e].to_vec());
             } else {
                 fresh.push(&order[s..e]);
@@ -1168,7 +1258,7 @@ impl Lexicon {
         for g in fresh {
             let k = key(g[0]);
             l.readings.push(Reading { key_off: l.key_pool.len() as u32, key_len: k.len() as u32, start: l.ents.len() as u32 });
-            l.key_pool.extend_from_slice(k);
+            l.key_pool.extend(k.iter().map(|i| i.to_le_bytes()));
             let h = key_hash(k);
             l.filter[h / 64] |= 1 << (h % 64);
             max_len = max_len.max(k.len());
@@ -1359,6 +1449,12 @@ impl Lexicon {
     pub fn core_source(&self) -> &'static str {
         if self.core.is_mapped() { "mmap" } else { "text" }
     }
+    /// The content hash in the header of the `lexicon-core.sjlx` this lexicon's core is mapped from; `None` for a core built from the text
+    /// (its in-memory image has no hash). What `predidx-core.sjpi` is bound to.
+    pub(crate) fn core_image_hash(&self) -> Option<[u8; 32]> {
+        let b = self.core.b();
+        self.core.is_mapped().then(|| b.get(lexbin::HASH_AT..lexbin::HASH_AT + 32).and_then(|h| h.try_into().ok())).flatten()
+    }
     /// The reading indices whose entries are the layer's: the core readings it replaces, then its own.
     pub(crate) fn layer_readings(&self) -> impl Iterator<Item = usize> + '_ {
         let rc = self.core.n_readings();
@@ -1391,15 +1487,14 @@ impl Lexicon {
     pub(crate) fn n_readings(&self) -> usize {
         self.core.n_readings() + self.layer.as_ref().map_or(0, |l| l.readings.len())
     }
-    pub(crate) fn key_of(&self, r: usize) -> &[u32] {
-        let rc = self.core.n_readings();
-        if r < rc {
-            self.core.key_of(&self.core.reading(r))
-        } else {
-            let l = self.layer.as_ref().expect("a layer reading index");
-            let x = &l.readings[r - rc];
-            &l.key_pool[x.key_off as usize..(x.key_off + x.key_len) as usize]
-        }
+    #[inline]
+    pub(crate) fn key_of(&self, r: usize) -> KeyIds<'_> {
+        self.keys().key_of(r)
+    }
+    /// The keys of this lexicon's readings, for a loop that reads many (`Keys`).
+    #[inline]
+    pub(crate) fn keys(&self) -> Keys<'_> {
+        Keys { b: self.core.b(), readings: self.core.readings, key_pool: self.core.key_pool, layer: self.layer.as_ref() }
     }
     pub(crate) fn syl_names(&self) -> &[String] {
         match &self.layer {
@@ -1416,8 +1511,8 @@ impl Lexicon {
             return Some(r);
         }
         let l = self.layer.as_ref().filter(|l| bit(&l.filter, key_hash(ids)))?;
-        let at = |x: &Reading| &l.key_pool[x.key_off as usize..(x.key_off + x.key_len) as usize];
-        l.readings.binary_search_by(|x| at(x).cmp(ids)).ok().map(|i| self.core.n_readings() + i)
+        let at = |x: &Reading| KeyIds(&l.key_pool[x.key_off as usize..(x.key_off + x.key_len) as usize]);
+        l.readings.binary_search_by(|x| at(x).cmp_ids(ids)).ok().map(|i| self.core.n_readings() + i)
     }
     pub(crate) fn range(&self, r: usize) -> std::ops::Range<usize> {
         let (c, n) = (&self.core, self.core.n_ents());
@@ -1442,7 +1537,7 @@ impl Lexicon {
         let c = &self.core;
         // The core's own two syllable numberings: a syllable that only a pack has is no syllable of a colloquial row.
         let ids: Vec<u32> = syls.iter().map(|s| c.syl_ids.get(s).or_else(|| c.colloq_syls.get(s)).copied().unwrap_or(u32::MAX)).collect();
-        let i = search(c.n_colloq(), |i| c.key_of(&c.colloq_reading(i)).cmp(&ids)).ok()?;
+        let i = search(c.n_colloq(), |i| c.key_of(&c.colloq_reading(i)).cmp_ids(&ids)).ok()?;
         Some(c.colloq_range_of(i))
     }
     /// Whether `w` came in through overlay-add.tsv or an enabled pack and mcbpmf-data.txt lacks it: the words the colloquial term's k counts
@@ -1462,7 +1557,7 @@ impl Lexicon {
         let c = &self.core;
         let name = |s: u32| c.syl_names.get(s as usize).cloned().or_else(|| c.colloq_syls.iter().find(|&(_, &i)| i == s).map(|(n, _)| n.clone())).expect("a colloquial syllable");
         let mut rows: Vec<(Vec<String>, String)> = self.colloq_ranges().enumerate().flat_map(|(i, range)| {
-            let key: Vec<String> = c.key_of(&c.colloq_reading(i)).iter().map(|&s| name(s)).collect();
+            let key: Vec<String> = c.key_of(&c.colloq_reading(i)).iter().map(name).collect();
             range.map(move |p| (key.clone(), self.word(p).to_string()))
         }).collect();
         // By the readings' text (the readings are in the order of their syllable numbers, which differ by design); a reading's own rows keep their order.
@@ -1519,7 +1614,8 @@ impl Lexicon {
             _ => c.word(c.by_word_at(wix) as usize),
         }
     }
-    pub(crate) fn reading_syl_ids(&self, r: usize) -> &[u32] {
+    #[inline]
+    pub(crate) fn reading_syl_ids(&self, r: usize) -> KeyIds<'_> {
         self.key_of(r)
     }
     /// The number of distinct words of the core (the length of the core's word bits, `CapMask`).
@@ -1543,7 +1639,7 @@ impl Lexicon {
     }
     /// The one-syllable readings: (syllable id, entry positions).
     pub(crate) fn single_readings(&self) -> impl Iterator<Item = (u32, std::ops::Range<usize>)> + '_ {
-        (0..self.n_readings()).filter(|&r| self.key_of(r).len() == 1).map(|r| (self.key_of(r)[0], self.range(r)))
+        (0..self.n_readings()).filter_map(|r| Some((self.key_of(r).first().filter(|_| self.key_of(r).len() == 1)?, self.range(r))))
     }
     /// The word and the file score of the entry at `p`.
     pub(crate) fn entry(&self, p: usize) -> (&str, f64) {
@@ -1849,7 +1945,7 @@ impl Lexicon {
     /// The syllables of reading `r` (`0..reading_count()`), for the exhaustive clean-typing test of docs/spec/english-mixed.md §13.1.
     #[doc(hidden)]
     pub fn reading_syllables(&self, r: usize) -> Vec<&str> {
-        self.key_of(r).iter().map(|&i| self.syl_names()[i as usize].as_str()).collect()
+        self.key_of(r).iter().map(|i| self.syl_names()[i as usize].as_str()).collect()
     }
     /// Sorted (word, score) list of one reading; empty when the reading is unknown.
     pub fn entries(&self, key: &[String]) -> Vec<(&str, f64)> {
@@ -1867,7 +1963,7 @@ impl Lexicon {
     /// by_word[word]: the winning reading and score.
     pub fn word_info(&self, word: &str) -> Option<(Syls, f64)> {
         let p = self.winner(word)?;
-        Some((self.key_of(self.reading_of(p)).iter().map(|&i| self.syl_names()[i as usize].clone()).collect(), self.ent(p).score))
+        Some((self.key_of(self.reading_of(p)).iter().map(|i| self.syl_names()[i as usize].clone()).collect(), self.ent(p).score))
     }
 
     /// Score of the row (`syl`, `word`) of the one-syllable reading `syl`: the largest over duplicate rows (a reading's entries are sorted
