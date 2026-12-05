@@ -2,7 +2,7 @@ cask "bopomola" do
   version "0.0.0"
   sha256 "0000000000000000000000000000000000000000000000000000000000000000"
 
-  url "https://github.com/Nanako0129/BopoMola/releases/download/v#{version}/bopomola-#{version}.zip"
+  url "https://github.com/Nanako0129/BopoMola/releases/download/v#{version}/bopomola-#{version}-macos.zip"
   name "善解輸入法"
   name "BopoMola"
   desc "Zhuyin input method that converts whole sentences on the device"

@@ -66,7 +66,7 @@ Swift 程式放在 `macos/`（`Package.swift`，swift-tools 6.0，平台 macOS 2
 | 其他（`build-app.sh` 與 `make bundle` 的預設是 `….shanjie.dev`） | `善解（開發版）.app` | 善解（開發版）／BopoMola (Dev) |
 
 - Info.plist 的基礎 `CFBundleDisplayName` 等於資料夾名稱（Finder 只在兩者一致時套用在地化名稱）；`zh-Hant.lproj` 給中文名，`en.lproj` 與 `CFBundleName` 給英文名；`InfoPlist.strings` 另有輸入模式 ID 的名稱。非中文系統顯示英文名。
-- 不變的 ASCII 名稱：執行檔 `Contents/MacOS/shanjie`、bundle ID、Release 附件 `bopomola-<版本>.zip`（解壓後是中文名的 App；用 Finder 或 `ditto` 解壓，`unzip` 指令可能把中文檔名弄亂）。
+- 不變的 ASCII 名稱：執行檔 `Contents/MacOS/shanjie`、bundle ID、Release 附件 `bopomola-<版本>-macos.zip`（解壓後是中文名的 App；用 Finder 或 `ditto` 解壓，`unzip` 指令可能把中文檔名弄亂）。
 - 輸入模式 ID、連線名稱、更新程式的 bundle ID（`<ID>.updater`）、偏好設定網域、沙盒 container 都跟著 bundle ID。
 - `build-app.sh` 在建置輸出資料夾放 `.metadata_never_index`，並在建置前清掉兩種名稱的舊 bundle；`build/` 裡的 bundle 不得啟動或註冊，實際使用與驗收以 `~/Library/Input Methods` 裡安裝的那份為準；`make clean-bundle` 對兩種名稱逐一 `lsregister -u` 後刪除。
 
