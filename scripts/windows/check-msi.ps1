@@ -3,7 +3,7 @@
 Checks a built installer against the installer contract: decompiles it with WiX's dark.exe (-sras: every action with its sequence number;
 -x: the installed files and the Binary table extracted) and reads that XML, then the extracted files with dumpbin. Prints every row it
 reads, one line per finding, and exits 1 when anything differs. Every failure line starts with "FAIL [<area>]" so a broken copy can be
-matched to the place it was broken (ci.yml's windows-msi job builds eighteen broken copies and the test package T and expects each to fail).
+matched to the place it was broken (ci.yml's windows-msi job builds nineteen broken copies and the test package T and expects each to fail).
 
   check-msi.ps1 -Msi <file.msi> [-Arch x64|arm64] [-Work <dir>]
 
@@ -645,6 +645,18 @@ foreach ($b in Nodes '//w:Binary') {
     Write-Host "$id  PE=$pe  $path"
     if ($pe -and $id -cne 'InstallerCa') { Fail 'Binary' "$id is a program (MZ); the only custom action DLL may be InstallerCa" }
     if ($id -ceq 'InstallerCa') { $caPath = $path }
+}
+# The two dialog bitmaps are ours (shanjie.wxs WixVariable WixUIBannerBmp / WixUIDialogBmp), not WiX's: the Binary rows hold the repository's files byte for byte.
+foreach ($pair in @(@('WixUI_Bmp_Banner', 'banner.bmp'), @('WixUI_Bmp_Dialog', 'dialog.bmp'))) {
+    $bin = @(Nodes "//w:Binary[@Id='$($pair[0])']")
+    $want = Join-Path $Repo "windows\installer\assets\$($pair[1])"
+    if ($bin.Count -ne 1) { Fail 'Binary' "expected 1 Binary $($pair[0]), found $($bin.Count)"; continue }
+    $path = Extracted $bin[0]
+    if (-not $path -or -not (Test-Path -LiteralPath $path -PathType Leaf)) { Fail 'Binary' "$($pair[0]) was not extracted"; continue }
+    $gotHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash
+    $wantHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $want).Hash
+    Write-Host "$($pair[0])  $gotHash  (windows/installer/assets/$($pair[1]) $wantHash)"
+    if ($gotHash -cne $wantHash) { Fail 'Binary' "$($pair[0]) is not windows/installer/assets/$($pair[1]) (SHA-256 $gotHash, expected $wantHash)" }
 }
 if (-not $caPath) { Fail 'Binary' 'no InstallerCa' }
 else {

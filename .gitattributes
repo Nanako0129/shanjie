@@ -6,3 +6,6 @@ eval/** text=auto eol=lf
 core/tests/** text=auto eol=lf
 cli/tests/** text=auto eol=lf
 scripts/** text=auto eol=lf
+
+# The MSI dialog bitmaps are compared byte for byte by scripts/windows/check-msi.ps1: never convert line endings.
+windows/installer/assets/*.bmp binary

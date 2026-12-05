@@ -545,7 +545,7 @@ jobs:
   # The Windows installer (windows/installer/shanjie.wxs, windows/installer-ca): the release-identity tests, the binaries, three MSIs and
   # scripts/windows/check-msi.ps1 on the shipped one across [x64, arm64]. A ships; T (A plus a deferred action that fails on WIXFAILWHENDEFERRED=1)
   # and C (version N+1, binaries built again with another SHANJIE_BUILD_ID so their bytes differ) are for the VM acceptance runs only.
-  # The check must also fail on eighteen broken copies of A (plus wrong-arch) and on T, each at the place broken. Skipped when run is false (not with mac_core).
+  # The check must also fail on nineteen broken copies of A (plus wrong-arch) and on T, each at the place broken. Skipped when run is false (not with mac_core).
   # The two signing steps are empty: certificates live only in the release workflow's protected environment, never in pull_request CI.
   windows-msi:
     needs: changes
@@ -694,7 +694,10 @@ jobs:
                With = '<File Id="FHost" Name="shanjie-host.exe" Source="$(var.Bin)\shanjie-settings.exe" KeyPath="yes" />' },
             @{ Name = 'tip-imports-winhttp'; Area = 'FAIL [Binaries]'; Marker = 'shanjie_tip.dll imports forbidden network DLL winhttp.dll'
                Find = '<File Id="FTipDll" Source="$(var.Bin)\shanjie_tip.dll" KeyPath="yes" />'
-               With = '<File Id="FTipDll" Name="shanjie_tip.dll" Source="$(var.Bin)\shanjie-settings.exe" KeyPath="yes" />' }
+               With = '<File Id="FTipDll" Name="shanjie_tip.dll" Source="$(var.Bin)\shanjie-settings.exe" KeyPath="yes" />' },
+            @{ Name = 'other-banner-bitmap'; Area = 'FAIL [Binary]'; Marker = 'WixUI_Bmp_Banner is not windows/installer/assets/banner.bmp'
+               Find = '<WixVariable Id="WixUIBannerBmp" Value="$(var.Repo)\windows\installer\assets\banner.bmp" />'
+               With = '<WixVariable Id="WixUIBannerBmp" Value="$(var.Repo)\windows\installer\assets\dialog.bmp" />' }
           )
           New-Item -ItemType Directory -Force build/msi/broken | Out-Null
           $ver = "0.0.$env:RUN"

@@ -191,8 +191,14 @@
          Change button, and the keep page). No licence page, no folder or feature page, no MsiRMFilesInUse (the Restart Manager is off).
          WiX's FilesInUse page is there: with the full UI, Windows Installer's built-in files-in-use handling shows the package's FilesInUse
          dialog, and without one it showed error 2803 twice instead (test VM, an upgrade with Notepad holding the DLL).
-         WixUI_Common is not referenced. The WiX pages bring WiX's own bitmaps, icons and text styles with them (a first build that defined
-         its own bitmaps failed with LGHT0091, duplicate symbols); check-msi.ps1 fails if that brought in any custom action. ===== -->
+         WixUI_Common is not referenced. The WiX pages bring WiX's icons and text styles with them, and its two dialog bitmaps, which the two
+         WixVariable lines below replace with ours (windows/installer/assets, made by scripts/windows/gen-msi-bitmaps.py). The bitmaps are replaced
+         through WixUIBannerBmp and WixUIDialogBmp, not by defining Binary WixUI_Bmp_Banner and WixUI_Bmp_Dialog ourselves: a first build that
+         defined its own bitmaps failed with LGHT0091, duplicate symbols. check-msi.ps1 fails if the Binary table does not hold our two files,
+         or if the WiX pages brought in any custom action. ===== -->
+
+    <WixVariable Id="WixUIBannerBmp" Value="$(var.Repo)\windows\installer\assets\banner.bmp" />
+    <WixVariable Id="WixUIDialogBmp" Value="$(var.Repo)\windows\installer\assets\dialog.bmp" />
 
     <UI Id="ShanjieDialogs">
       <TextStyle Id="WixUI_Font_Normal" FaceName="Microsoft JhengHei UI" Size="8" />
