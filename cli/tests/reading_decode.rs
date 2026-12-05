@@ -45,14 +45,17 @@ fn tmp(name: &str) -> Dir {
 /// `c45111c8…`, `c6f729c3…`). With the new file one of them is not the default's line: `FORMAL_TYPING76_DEFAULT`.
 // The two rerank-on dev302 rows moved with the rerank-protect list (data/lexicon/rerank-protect.tsv, 2026-11-10), not with the reading term: the mask keeps
 // 祭出 (row 156, both profiles) and 改期 (row 138, formal), so chat 266 -> 267 and formal 278 -> 280; `--no-reading-decode` and the default still print the same line.
+// The four dev302 rows moved again on 2026-12-04 with the lex-1204 manual words (拭鏡布 is now in the pool of rows 275 and 300, oracle@64 300 -> 302, and first at
+// both rows except formal without the small model, whose n-gram keeps 試鏡布 first at row 300, 拭鏡布 second): chat 249 -> 251 and 268 -> 270, formal 260 -> 261 and 289 -> 291
+// (old top1_sha256 `3f8a405f…`, `f0b64d70…`, `3c6f177c…`, `f509beec…`; oracle@64 was 300 in all four).
 const BEFORE: [(&str, bool, &str, usize, usize, usize, &str); 8] = [
-    ("chat", false, "dev302", 302, 249, 300, "3f8a405ff0de1a327f6bfa1935b10bf24cd54b15305c1cf79b09d406da9de17c"),
+    ("chat", false, "dev302", 302, 251, 302, "c28146c23c603af6a1d02cba1493ef9e5dde51050f6db101e1c72c1d7c7605be"),
     ("chat", false, "typing76", 76, 70, 75, "0b9e970b7ed1c0897711257c45ceb0e6dc7c9d8458fc3747a46d96ee752deed9"),
-    ("chat", true, "dev302", 302, 268, 300, "f0b64d70bfa72e2e43840a5c239aa3ed321a4049933d2754da33a8c578a4db66"),
+    ("chat", true, "dev302", 302, 270, 302, "1dfbf98637ee7864038c64eaa20992fc5576b19695d3b487e8fa8c8008080ba1"),
     ("chat", true, "typing76", 76, 74, 75, "18cc1a1c71f6096a1383168226abdd8539043a3b30739adb679e749c455defd2"),
-    ("formal", false, "dev302", 302, 260, 300, "3c6f177cdd786ae2b28c852a065e99318bc22693c1a87bbc8b7f6f1386dee66c"),
+    ("formal", false, "dev302", 302, 261, 302, "6fa7d20e6c865e3a859c8963529c59c9addc977b1c11d70c6a6996631f3303b8"),
     ("formal", false, "typing76", 76, 69, 75, "0d5dbcbb7f2913a8f8a98c6cb30a7ad0d75791f9ac6966fa63c58d7828c306a9"),
-    ("formal", true, "dev302", 302, 289, 300, "f509beecb4fde32865ecdd65e18e24f9c5dc8a0e9b010d56c1a55caa0c1497a4"),
+    ("formal", true, "dev302", 302, 291, 302, "130637405986eb8ef5ee8966c6968b17f9837c78bc0b04fef7455a17d1075b53"),
     ("formal", true, "typing76", 76, 73, 75, "2436f17667ba734e63f5787fc1a43e120922814265916dbfd7479afb59790864"),
 ];
 
@@ -75,9 +78,10 @@ const DUMP_BEFORE: [(&str, &str, &str); 4] = [
     // (was e47b4ce5… / 15afc3b6… / c3a14822… / 978db889… on MOEDICT-OUT).
     // Remade again when MOEDICT-BACK put the 萌典補詞 rows back into overlay-add.tsv (docs/spec/lexicon-and-packs.md §2.7; was e92acd95… / aa2cfa1c… / d24d1669… / ccef211f… on main ca702197):
     // the summary pins of this test (n, top1, oracle@64, top1_sha256) did not change, so every first candidate string is unchanged; the dumps differ in lower-rank candidates.
-    ("chat", "dev302", "54645b1ffb80044dfc7a1a14fdb8a7ed5fb69f3e00549f69d73509654218a155"),
+    // Both dev302 dumps remade again for the lex-1204 manual words (was 54645b1f… chat, 94268ab3… formal): only rows 275 and 300 (拭鏡布) differ; the typing76 dumps are unchanged.
+    ("chat", "dev302", "f830e5ab38ee0ddb11418d9ee18386a121b0c301507097416db1512a55d02ab6"),
     ("chat", "typing76", "1d3d6ba502957131797bef94714132b36670554bfba282c8f7ca8dfc094b1645"),
-    ("formal", "dev302", "94268ab3c6994d394919a03cf8017690d101f7075bca7c06fcb30dd48595a125"),
+    ("formal", "dev302", "082e9020a3172375cdb9ea5d45d930ed72d72b3563520c39beeaffd50eda66ac"),
     ("formal", "typing76", "a70bc5832953874adc5eda2e1160212e19fb048ae2bfc2883dd31fe44916d15e"),
 ];
 

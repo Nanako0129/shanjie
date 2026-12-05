@@ -261,18 +261,19 @@ fn sw_probe_matches_python_golden_byte_for_byte() {
 /// S2k acceptance 3: `--no-classes` is the arithmetic without the word-class term. The two summary lines are what the Python
 /// `lm_eval.py --no-classes --profile P --dev 302 --context` prints (regenerated 2026-10-27 for SJ-LM-7, docs/spec/decoder.md §3.6: kn.sjkn beside the model is
 /// on in both, names layer on, each profile with its own table: `+tri:` of trigram-chat.sjt3 for chat and of trigram.sjt3 for formal, whose `+kn:` is at
-/// beta 0.75; before it regenerated for model-v6, trigram-core slice C3 and dec-recombine, and before that they were the ones main's s2h-lm-context.txt held before S2k).
+/// beta 0.75; regenerated 2026-12-04 for the lex-1204 manual words (拭鏡布 is now first at dev302 rows 275 and 300 in chat, 275 in formal, and both rows are in
+/// the pool: chat 249 -> 251, formal 260 -> 261, oracle@64 300 -> 302); before it regenerated for model-v6, trigram-core slice C3 and dec-recombine, and before that they were the ones main's s2h-lm-context.txt held before S2k).
 #[test]
 fn no_classes_flag_matches_its_pinned_numbers() {
     let lm = lm_path();
     let line = |p: &str| run_py(&["--lm", &lm, "--no-classes", "--profile", p, "--dev", "302", "--context"]);
     assert_eq!(
         line("chat"),
-        "## dev302  lm-chat+ctx-noclasses+kn:880ee87c:θ1:β1+tri:24ee8645  {'n': 302, 'top1': 249, 'oracle@64': 300, 'top1_sha256': '3f8a405ff0de1a327f6bfa1935b10bf24cd54b15305c1cf79b09d406da9de17c'}\n"
+        "## dev302  lm-chat+ctx-noclasses+kn:880ee87c:θ1:β1+tri:24ee8645  {'n': 302, 'top1': 251, 'oracle@64': 302, 'top1_sha256': 'c28146c23c603af6a1d02cba1493ef9e5dde51050f6db101e1c72c1d7c7605be'}\n"
     );
     assert_eq!(
         line("formal"),
-        "## dev302  lm-formal+ctx-noclasses+kn:880ee87c:θ1:β0.75+tri:34305a2d  {'n': 302, 'top1': 260, 'oracle@64': 300, 'top1_sha256': '3c6f177cdd786ae2b28c852a065e99318bc22693c1a87bbc8b7f6f1386dee66c'}\n"
+        "## dev302  lm-formal+ctx-noclasses+kn:880ee87c:θ1:β0.75+tri:34305a2d  {'n': 302, 'top1': 261, 'oracle@64': 302, 'top1_sha256': '6fa7d20e6c865e3a859c8963529c59c9addc977b1c11d70c6a6996631f3303b8'}\n"
     );
 }
 
@@ -484,6 +485,11 @@ fn predict_no_kn_scores_differently_from_the_golden() {
 /// rows 121-122 the two readings of 空白頁), measured with the command above on the final files; rows 1-42 are unchanged. Not first: row 55 靠齊 (first:
 /// 靠其), 60 試寫 (是寫), 62 互盯 (戶町), 65 戰錘 (戰鎚), 97 字級 (字集) at all nine settings; row 66 漸退 (件退) in chat without the colloquial table at all three
 /// strengths and with it at conservative; row 120 錒系 (阿細) in chat without the colloquial table at all three strengths and at conservative in the other two.
+/// Rows 123-130 (2026-12-04) are the manual words added from the typo reports (lex-1204; rows 1, 25, 120, 172, 175 and 187 of
+/// eval/dev/user-reported.txt), one row each alone, in the order of overlay-manual.tsv: 幀數 under ㄓㄣ ㄕㄨˋ and ㄓㄥˋ ㄕㄨˋ, 拭鏡布, 過膝襪, 一鍵部署 under
+/// ㄅㄨˋ ㄕㄨˇ and ㄅㄨˋ ㄕㄨˋ, and the reading refills 偽造 (ㄨㄟˇ) and 哇靠 (ㄨㄚ˙). Measured with the command above on the final files; rows 1-122 are unchanged.
+/// Not first, pinned as misses: row 123 幀數 under ㄓㄣ (first: 真樹, or 真數 in chat with --colloquial-core at the standard and aggressive strengths) and row 124 under ㄓㄥˋ (first: 正數, the common word of that reading) at all nine settings,
+/// row 125 拭鏡布 in formal at all three strengths (first: 試鏡布 or 試鏡不). In their typo-report sentences all six words are first in both profiles.
 #[test]
 fn manual_words_come_first_in_the_shipping_setting() {
     let root = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
@@ -493,18 +499,26 @@ fn manual_words_come_first_in_the_shipping_setting() {
     let stats = std::env::temp_dir().join(format!("shanjie-manual-words-{}.rowstats", std::process::id()));
     let lm = lm_path();
     // (profile, with the colloquial table, [conservative, standard, aggressive] misses)
-    let chat_misses = vec!["8", "23", "25", "55", "60", "62", "65", "66", "97", "120"];
+    let chat_misses = vec!["8", "23", "25", "55", "60", "62", "65", "66", "97", "120", "123", "124"];
     let settings = [
         ("chat", false, [chat_misses.clone(), chat_misses.clone(), chat_misses]),
         (
             "chat",
             true,
-            [vec!["23", "25", "55", "60", "62", "65", "66", "97", "120"], vec!["23", "25", "55", "60", "62", "65", "97"], vec!["23", "25", "55", "60", "62", "65", "97"]],
+            [
+                vec!["23", "25", "55", "60", "62", "65", "66", "97", "120", "123", "124"],
+                vec!["23", "25", "55", "60", "62", "65", "97", "123", "124"],
+                vec!["23", "25", "55", "60", "62", "65", "97", "123", "124"],
+            ],
         ),
         (
             "formal",
             false,
-            [vec!["23", "25", "31", "55", "60", "62", "65", "97", "120"], vec!["23", "31", "55", "60", "62", "65", "97"], vec!["23", "31", "55", "60", "62", "65", "97"]],
+            [
+                vec!["23", "25", "31", "55", "60", "62", "65", "97", "120", "123", "124", "125"],
+                vec!["23", "31", "55", "60", "62", "65", "97", "123", "124", "125"],
+                vec!["23", "31", "55", "60", "62", "65", "97", "123", "124", "125"],
+            ],
         ),
     ];
     for (profile, with_colloquial, per_level) in settings {
@@ -517,7 +531,7 @@ fn manual_words_come_first_in_the_shipping_setting() {
             args.extend(["--rowstats", stats.to_str().unwrap()]);
             run(&args);
             let got = std::fs::read_to_string(&stats).unwrap();
-            assert_eq!(got.lines().count(), 122, "{profile} {level}");
+            assert_eq!(got.lines().count(), 130, "{profile} {level}");
             let got: Vec<&str> = got.lines().map(|l| l.split('\t').collect::<Vec<_>>()).filter(|f| f[1] == "0").map(|f| f[0]).collect();
             assert_eq!(got, misses, "{profile} colloquial {with_colloquial} {level}: rows whose manual word is not first");
         }
@@ -531,6 +545,8 @@ fn manual_words_come_first_in_the_shipping_setting() {
 /// this setting tells whether the row is there. The base reading ㄨㄟˊ keeps giving the same word. No `--colloquial-core`: without `--tinylm` that term is off.
 /// 部署 under ㄅㄨˋ ㄕㄨˇ (2026-11-25) is the n-gram's first only because a refill row takes the base word's own score when that is higher (§2.9): with the
 /// length score plus the bonus (-6.42 against the base -5.19) the chat n-gram gave 部屬.
+/// 偽造 under ㄨㄟˇ ㄗㄠˋ and 哇靠 under ㄨㄚ˙ ㄎㄠˋ (2026-12-04, rows 187 and 25 of eval/dev/user-reported.txt): before their rows the n-gram gave 委造 (chat) or
+/// 唯造 (formal) and 娃靠; 偽造 takes the base word's score (-5.00), 哇靠 the length score plus the bonus (-6.42).
 #[test]
 fn manual_reading_refills_are_the_ngram_first_choice() {
     let dir = std::env::temp_dir().join(format!("shanjie-refill-{}", std::process::id()));
@@ -538,7 +554,7 @@ fn manual_reading_refills_are_the_ngram_first_choice() {
     let (rows, stats) = (dir.join("rows.txt"), dir.join("rows.rowstats"));
     std::fs::write(
         &rows,
-        "|為啥|ㄨㄟˋ ㄕㄚˊ\n|為啥|ㄨㄟˊ ㄕㄚˊ\n|不足為外人道|ㄅㄨˋ ㄗㄨˊ ㄨㄟˋ ㄨㄞˋ ㄖㄣˊ ㄉㄠˋ\n|不足為外人道|ㄅㄨˋ ㄗㄨˊ ㄨㄟˊ ㄨㄞˋ ㄖㄣˊ ㄉㄠˋ\n|部署|ㄅㄨˋ ㄕㄨˇ\n|部署|ㄅㄨˋ ㄕㄨˋ\n",
+        "|為啥|ㄨㄟˋ ㄕㄚˊ\n|為啥|ㄨㄟˊ ㄕㄚˊ\n|不足為外人道|ㄅㄨˋ ㄗㄨˊ ㄨㄟˋ ㄨㄞˋ ㄖㄣˊ ㄉㄠˋ\n|不足為外人道|ㄅㄨˋ ㄗㄨˊ ㄨㄟˊ ㄨㄞˋ ㄖㄣˊ ㄉㄠˋ\n|部署|ㄅㄨˋ ㄕㄨˇ\n|部署|ㄅㄨˋ ㄕㄨˋ\n|偽造|ㄨㄟˇ ㄗㄠˋ\n|偽造|ㄨㄟˋ ㄗㄠˋ\n|哇靠|ㄨㄚ˙ ㄎㄠˋ\n|哇靠|ㄨㄚ ㄎㄠˋ\n",
     )
     .unwrap();
     let lm = lm_path();
@@ -547,7 +563,7 @@ fn manual_reading_refills_are_the_ngram_first_choice() {
         run(&["--lm", &lm, "--profile", profile, "--context", "--packs", "acg,it,meme,beauty", "--rows", rows.to_str().unwrap(), "--rowstats", stats.to_str().unwrap()]);
         let got = std::fs::read_to_string(&stats).unwrap();
         let misses: Vec<&str> = got.lines().map(|l| l.split('\t').collect::<Vec<_>>()).filter(|f| f[1] == "0").map(|f| f[0]).collect();
-        assert_eq!(got.lines().count(), 6, "{profile}");
+        assert_eq!(got.lines().count(), 10, "{profile}");
         assert!(misses.is_empty(), "{profile}: rows whose word is not the n-gram's first choice: {misses:?}");
     }
     std::fs::remove_dir_all(&dir).unwrap();
