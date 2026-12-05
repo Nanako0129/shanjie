@@ -17,7 +17,7 @@ in this script.
 
   build-msi.ps1 msi -Bin <dir> [-WinuiPayload <dir>] -Out <file.msi> [-Arch x64|arm64] [-Variant A|T] [-Source <wxs>] [-SkipValidation]
       Prints and checks the WiX version (the runner's WiX 3, at least 3.14.1), writes the generated files (CC-BY-SA-4.0-attribution.txt
-      and winui-payload.wxs; the dialog bitmaps and icons are WiX's own) into the work folder, and runs candle (-arch $Arch) and light
+      and winui-payload.wxs; the two dialog bitmaps are windows/installer/assets/*.bmp, made by gen-msi-bitmaps.py, and the icons are WiX's own) into the work folder, and runs candle (-arch $Arch) and light
       (zh-TW, -sice:ICE43 -sice:ICE57 for the per-machine Start Menu shortcut; plus -sice:ICE80 when -Arch arm64 because WiX 3.14
       darice.cub predates ARM64; every other ICE on, including ICE63). -WinuiPayload defaults to <Bin>\..\winui when that folder exists.
       The version is SHANJIE_VERSION and nothing else (MAJOR.MINOR.PATCH within the MSI limits 255.255.65535); without it the build fails.

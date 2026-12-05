@@ -147,7 +147,7 @@ Supports **Windows 10 22H2** and **Windows 11** (64-bit, **x64** and **ARM64**).
 > **Unsigned installer notice:** The Windows installers are currently **unsigned**. Windows SmartScreen will block execution—click **"More info" → "Run anyway"**—and the UAC prompt will show **"Unknown publisher"**. Check the `.sha256` file on the release page before installing (`Get-FileHash .\<installer-file> -Algorithm SHA256` in PowerShell).
 
 - **x64**: Download `bopomola-<version>-x64-setup.exe` from [GitHub Releases](https://github.com/Nanako0129/BopoMola/releases/latest) and run it. For bulk deployment, use `bopomola-<version>-x64.msi` with `msiexec /i bopomola-<version>-x64.msi /qn`.
-- **ARM64**: There is no `setup.exe` for ARM64; download `bopomola-<version>-arm64.msi` from Releases and run it as administrator (or `msiexec /i bopomola-<version>-arm64.msi /qn`).
+- **ARM64**: Download `bopomola-<version>-arm64-setup.exe` from the same page and run it. For bulk deployment, use `bopomola-<version>-arm64.msi` with `msiexec /i bopomola-<version>-arm64.msi /qn`. On an ARM64 PC use the `arm64` files: the x64 installer shows a notice on ARM64 and exits.
 - **Using & updating**: Press `Win + Space` to select **善解輸入法 (BopoMola)**. Left-click the taskbar **解 / 英** icon to toggle Chinese/English, right-click for quick switches and settings, or open **善解輸入法設定** from the Start menu. Updating on Windows is manual by running a newer installer; settings and selection memory are preserved. Full Windows guide: [bopomola.dev/install#windows](https://bopomola.dev/install#windows).
 
 ---

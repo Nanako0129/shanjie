@@ -4,7 +4,7 @@ version = "0.0.0"
 edition = "2021"
 publish = false
 
-# WIN-W11 Stage 5 custom Win32 installer (`shanjie-setup.exe`, published as `bopomola-<ver>-x64-setup.exe`).
+# WIN-W11 Stage 5 custom Win32 installer (`shanjie-setup.exe`, published as `bopomola-<ver>-x64-setup.exe` and, built for aarch64-pc-windows-msvc, `bopomola-<ver>-arm64-setup.exe`).
 # Embeds the signed MSI into RT_RCDATA ID 101 with compile-time EMBEDDED_MSI_SHA256 verification.
 
 [features]
