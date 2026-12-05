@@ -199,6 +199,8 @@ def self_test():
         assert out.index('id="references"') < out.index('<section id="app:a"') and '表 1：' in out
         one, app, ref_k = "<h2>One</h2>", "<h2>App</h2>", '<div id="ref-k"'
         tab = r"\begin{tabular}{l}\toprule H \\ I \\ \midrule x \\ \end{tabular}"
+        assert '<link rel="canonical" href="https://bopomola.dev/paper/zh">' in run(
+            page=page.replace(one, one + '<link rel="canonical" href="https://bopomola.dev/paper/zh">'))
         for expect, broken in (
                 ("commands pandoc skipped", dict(log="[INFO] Skipped '\\pageref{sec:one}' at m.tex line 2\n")),
                 ("commands pandoc skipped", dict(log="[INFO] Skipped '\\begin{tabular}' at m.tex line 2\n")),
@@ -244,6 +246,7 @@ def self_test():
                 ("links to an id that is not on the page", dict(page=page.replace(one, one + '<a href="#nope">x</a>'))),
                 ("unresolved \\ref", dict(page=page.replace(app, app + "[sec:zz]"))),
                 ("load something from another site", dict(page=page.replace(one, one + '<script src="//h/x.js"></script>'))),
+                ("load something from another site", dict(page=page.replace(one, one + '<link rel="canonical" href="https://bopomola.nyanako.com/paper/zh">'))),
                 ("odd number of $", dict(tex=tex + " $"))):
             try:
                 run(**broken)
@@ -496,7 +499,7 @@ def main():
     check("links to an id that is not on the page", sum(1 for h in re.findall(r'href="#([^"]+)"', s) if h not in ids), 0)
     check("unresolved \\ref left in the text", len(re.findall(r"\[(?:sec|eq|tab|fig|app):", s)), 0)
     # Anything a browser fetches must be a path on this site ("/x", not "//host/x"); <a href> may point anywhere.
-    local = r'(?:/(?!/)|https://bopomola\.nyanako\.com/)'
+    local = r'(?:/(?!/)|https://bopomola\.dev/)'
     outside = re.findall(rf'\b(?:src|srcset|poster|data|xlink:href)="(?!{local})[^"]*"|<link[^>]*\bhref="(?!{local})[^"]*"'
                          r'|url\(|@import|<iframe|<object|<embed|<image\b', s)
     check("attributes that load something from another site", len(outside), 0)
