@@ -1007,8 +1007,12 @@ jobs:
           if ($rcFake -eq 0) { throw 'shanjie-setup release-ids unexpectedly succeeded with non-OLE2 MSI' }
 
           # 3. Build real setup.exe embedding MSI A and run full check-setup.ps1 + release-ids unit tests.
+          $global:LASTEXITCODE = 0
           ./scripts/windows/build-msi.ps1 setup -Msi $msi -Out $setupExe
+          if ($LASTEXITCODE -ne 0) { throw "build-msi.ps1 setup exited with $LASTEXITCODE" }
+          $global:LASTEXITCODE = 0
           ./scripts/windows/check-setup.ps1 -Setup $setupExe -Msi $msi -ExpectedVersion $ver
+          if ($LASTEXITCODE -ne 0) { throw "check-setup.ps1 exited with $LASTEXITCODE" }
           $env:SHANJIE_EMBED_MSI = (Resolve-Path $msi).Path
           try {
             cargo test --release --locked --target-dir build/msi/setup-test/cargo -p shanjie-setup --features release-ids
@@ -1088,8 +1092,12 @@ jobs:
           $msi = "build/msi/out/bopomola-$ver-arm64.msi"
           $setupExe = "build/msi/out/bopomola-$ver-arm64-setup.exe"
           $env:SHANJIE_VERSION = $ver
+          $global:LASTEXITCODE = 0
           ./scripts/windows/build-msi.ps1 setup -Arch arm64 -Msi $msi -Out $setupExe
+          if ($LASTEXITCODE -ne 0) { throw "build-msi.ps1 setup -Arch arm64 exited with $LASTEXITCODE" }
+          $global:LASTEXITCODE = 0
           ./scripts/windows/check-setup.ps1 -Arch arm64 -Setup $setupExe -Msi $msi -ExpectedVersion $ver
+          if ($LASTEXITCODE -ne 0) { throw "check-setup.ps1 -Arch arm64 exited with $LASTEXITCODE" }
           $setupName = [IO.Path]::GetFileName($setupExe)
           $setupLine = '{0}  {1}' -f (Get-FileHash -Algorithm SHA256 $setupExe).Hash.ToLowerInvariant(), $setupName
           Write-Host $setupLine
