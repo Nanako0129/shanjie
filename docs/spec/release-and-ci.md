@@ -205,7 +205,7 @@
 ### 5.1 觸發與 job
 
 - `push` 一個 `v*` tag：關卡、建置、簽章、發佈。
-- `workflow_dispatch`（只能在 `main` 上）：乾跑（版本 `0.0.0`），做關卡、macOS 建置／簽章與驗證、以及 `build-windows`（建置並以 `check-msi.ps1`／`check-setup.ps1` 核對 x64 與 ARM64 安裝檔）與 `sign-windows-feed`／`verify-windows-feed`（用正式金鑰簽一份版本為字面值 `0.0.0` 的 `windows-update.txt` 並用用戶端的程式驗過），不簽 macOS 的 feed、不發佈；macOS 兩個簽好的 zip 留成一天的 artifact `signed`，Windows 未簽章安裝檔（x64 與 ARM64）與 `.sha256` 留成一天的 artifact `windows-release`，`0.0.0` 的清單留成一天的 artifact `windows-feed`（不寫 main），給虛擬機與實機驗收。
+- `workflow_dispatch`（只能在 `main` 上）：乾跑（版本 `0.0.0`），做關卡、macOS 建置／簽章與驗證、以及 `build-windows`（建置並以 `check-msi.ps1` 核對 x64 與 ARM64 的 MSI、以 `check-setup.ps1` 核對 x64 的 `setup.exe`）與 `sign-windows-feed`／`verify-windows-feed`（用正式金鑰簽一份版本為字面值 `0.0.0` 的 `windows-update.txt` 並用用戶端的程式驗過），不簽 macOS 的 feed、不發佈；macOS 兩個簽好的 zip 留成一天的 artifact `signed`，Windows 未簽章安裝檔（x64 與 ARM64）與 `.sha256` 留成一天的 artifact `windows-release`，`0.0.0` 的清單留成一天的 artifact `windows-feed`（不寫 main），給虛擬機與實機驗收。
 - 其他事件與 ref 一律拒絕（`gate`、`sign`、`publish` 各自再檢查一次）。
 - 頂層 `permissions: {}`，每個 job 自己寫權限。簽章材料與 tap 金鑰只存在 `release` Environment 的 secret，不放 repo secret；`sign`、`sign-windows-feed` 與 `publish` 進這個 Environment，且各自只引用自己需要的 secret（`sign-windows-feed` 只引用 `SPARKLE_PRIVATE_KEY`）。
 - `gate`（ubuntu-latest，120 分）：§5.2、§5.3。
