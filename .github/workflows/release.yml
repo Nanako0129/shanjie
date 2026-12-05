@@ -1022,7 +1022,8 @@ jobs:
             # A plain assignment, so errexit stops the step if the listing fails (inside a pipeline in
             # a command substitution it would not, and the tag would be marked Latest by default).
             TAGS=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 200 --json tagName -q '.[].tagName')
-            NEWEST=$(printf '%s\n' "$TAGS" "$GITHUB_REF_NAME" | grep '^v' | sort -V | tail -n 1)
+            # '^v[0-9]': data releases share the v prefix (vchewing-dict-2), and sort -V puts them after v1.0.0.
+            NEWEST=$(printf '%s\n' "$TAGS" "$GITHUB_REF_NAME" | grep '^v[0-9]' | sort -V | tail -n 1)
             LATEST=false
             [ "$NEWEST" = "$GITHUB_REF_NAME" ] && LATEST=true
             UPLOAD_FILES=()
