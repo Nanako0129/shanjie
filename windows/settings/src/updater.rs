@@ -1322,17 +1322,13 @@ mod tests {
             "bopomola-1.0.0-x64-setup.exe.sha256"
         );
 
-        // ARM64 ships the MSI only (no setup.exe, windows-tip.md §8); the setup.exe name stays defined for the helper.
-        assert_eq!(
-            release_asset_name(WinArch::Arm64, WinInstallerKind::Msi, ver),
-            "bopomola-1.0.0-arm64.msi"
-        );
-        assert_eq!(
-            release_asset_name(WinArch::Arm64, WinInstallerKind::SetupExe, ver),
-            "bopomola-1.0.0-arm64-setup.exe"
-        );
+        // ARM64 ships the MSI and the self-made setup.exe too (windows-tip.md §8).
+        let arm64_msi = release_asset_name(WinArch::Arm64, WinInstallerKind::Msi, ver);
+        let arm64_setup = release_asset_name(WinArch::Arm64, WinInstallerKind::SetupExe, ver);
+        assert_eq!(arm64_msi, "bopomola-1.0.0-arm64.msi");
+        assert_eq!(arm64_setup, "bopomola-1.0.0-arm64-setup.exe");
 
-        for name in [&x64_msi, &x64_setup] {
+        for name in [&x64_msi, &x64_setup, &arm64_msi, &arm64_setup] {
             assert!(!name.contains(' '), "asset name must not contain spaces: {name}");
             assert!(name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_')));
         }
@@ -1341,23 +1337,75 @@ mod tests {
             "https://github.com/Nanako0129/BopoMola/releases/tag/v1.0.0"
         );
 
-        // Verify .github/workflows/release.yml declares the x64 MSI, x64 setup.exe and ARM64 MSI templates, and no ARM64 setup.exe.
+        // `publish` only runs on a tag push and the dry run never reaches it, so this is where a Windows asset missing from the
+        // release is caught before the merge. Each job is cut out of release.yml first: the x64 name templates also appear in
+        // `sign-windows-feed` and `verify-windows-feed`, and a `contains` over the whole file would be satisfied by those.
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let release_yml = std::fs::read_to_string(root.join(".github/workflows/release.yml")).expect("read release.yml");
-        for template in [
-            "bopomola-${{ needs.build.outputs.version }}-x64.msi",
-            "bopomola-${{ needs.build.outputs.version }}-x64-setup.exe",
-            "bopomola-${{ needs.build.outputs.version }}-arm64.msi",
+
+        let publish = workflow_job(&release_yml, "publish");
+        for line in [
+            "      WIN_X64_MSI: bopomola-${{ needs.build.outputs.version }}-x64.msi",
+            "      WIN_X64_SETUP: bopomola-${{ needs.build.outputs.version }}-x64-setup.exe",
+            "      WIN_ARM64_MSI: bopomola-${{ needs.build.outputs.version }}-arm64.msi",
+            "      WIN_ARM64_SETUP: bopomola-${{ needs.build.outputs.version }}-arm64-setup.exe",
         ] {
-            assert!(
-                release_yml.contains(template),
-                ".github/workflows/release.yml must declare asset template {template}"
-            );
+            assert!(publish.lines().any(|l| l == line), "job publish must have the env line `{}`", line.trim());
         }
         assert!(
-            !release_yml.contains("-arm64-setup.exe"),
-            ".github/workflows/release.yml must not ship an ARM64 setup.exe (windows-tip.md §8)"
+            publish.lines().any(|l| l.trim() == r#"WIN_ASSETS=("$WIN_X64_MSI" "$WIN_X64_SETUP" "$WIN_ARM64_MSI" "$WIN_ARM64_SETUP")"#),
+            "job publish must list all four Windows installers in WIN_ASSETS"
         );
+        // The upload and the rerun comparison use ASSETS: it must be derived from the two lists, never written by hand again.
+        let assets_lines: Vec<&str> = publish.lines().map(str::trim).filter(|l| l.starts_with("ASSETS=(")).collect();
+        assert_eq!(
+            assets_lines,
+            [r#"ASSETS=("${MAC_ASSETS[@]}" "${WIN_ASSETS[@]}")"#],
+            "job publish must derive ASSETS from MAC_ASSETS and WIN_ASSETS"
+        );
+
+        let build_windows = workflow_job(&release_yml, "build-windows");
+        let want_line = build_windows
+            .lines()
+            // The x64 step's own list is built from `$expectedReleaseFiles`; the one with literal names is the ARM64 step's.
+            .find(|l| l.trim_start().starts_with(r#"$wantReleaseFiles = @(""#))
+            .expect("job build-windows must list the release files in a literal $wantReleaseFiles");
+        for name in ["x64.msi", "x64-setup.exe", "arm64.msi", "arm64-setup.exe"] {
+            for suffix in ["", ".sha256"] {
+                let item = format!(r#""bopomola-$v-{name}{suffix}""#);
+                assert!(want_line.contains(&item), "$wantReleaseFiles must list {item}");
+            }
+        }
+        assert_eq!(want_line.matches(r#""bopomola-$v-"#).count(), 8, "$wantReleaseFiles must list exactly 8 names");
+        assert!(
+            build_windows.contains("$actualReleaseFiles.Count -ne 8"),
+            "job build-windows must require exactly 8 release files"
+        );
+        assert!(
+            build_windows.contains("check-setup.ps1 -Arch arm64"),
+            "job build-windows must check the ARM64 setup.exe"
+        );
+    }
+
+    /// The text of one top-level job of a workflow file: from its `  <job>:` line up to the next job key.
+    fn workflow_job<'a>(yml: &'a str, job: &str) -> &'a str {
+        let is_job_key = |l: &str| {
+            let t = l.trim_end();
+            t.starts_with("  ") && !t.starts_with("   ") && !t.starts_with("  #") && t.ends_with(':') && !t[2..].contains(' ')
+        };
+        let mut start = None;
+        let mut offset = 0;
+        for line in yml.split_inclusive('\n') {
+            if start.is_none() {
+                if line.trim_end() == format!("  {job}:") {
+                    start = Some(offset);
+                }
+            } else if is_job_key(line) {
+                return &yml[start.unwrap()..offset];
+            }
+            offset += line.len();
+        }
+        &yml[start.unwrap_or_else(|| panic!("release.yml has no job {job}"))..]
     }
 
     #[test]

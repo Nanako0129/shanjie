@@ -1,14 +1,14 @@
 # 善解輸入法 Windows 版：安裝與解除安裝
 
-Windows 版的安裝檔目前沒有數位簽章，所以 Windows 會多出幾道警告，下面逐一說明。目前已在 Windows 11 25H2（x64）與 Windows 10 22H2（x64）完成端對端 VM 實機驗證，ARM64 的 MSI 在 Windows 11 Arm 23H2 VM 驗過安裝、打字與解除安裝；ARM64 提供 `bopomola-<版本>-arm64.msi`，同樣隨 GitHub Releases 發佈；不支援 32 位元（x86）。
+Windows 版的安裝檔目前沒有數位簽章，所以 Windows 會多出幾道警告，下面逐一說明。目前已在 Windows 11 25H2（x64）與 Windows 10 22H2（x64）完成端對端 VM 實機驗證，ARM64 的 MSI 在 Windows 11 Arm 23H2 VM 驗過安裝、打字與解除安裝，ARM64 的 `setup.exe` 還沒有在 ARM64 的電腦上驗過；ARM64 提供 `bopomola-<版本>-arm64-setup.exe` 與 `bopomola-<版本>-arm64.msi`，同樣隨 GitHub Releases 發佈；不支援 32 位元（x86）。
 
 提供兩種安裝檔：
-- **一般使用者（x64）**：`bopomola-<版本>-x64-setup.exe`（圖形化自製安裝程式，內嵌已驗證之 MSI，支援安裝、更新、修復與解除安裝，可自 [GitHub Releases](https://github.com/Nanako0129/BopoMola/releases) 下載）。
-- **企業／指令列靜默部署（x64／ARM64）**：獨立的 `bopomola-<版本>-x64.msi` 與 `bopomola-<版本>-arm64.msi`（都可自 GitHub Releases 下載，供 `msiexec /i ... /qn` 使用）。ARM64 沒有 setup.exe：ARM64 的電腦直接雙擊 `bopomola-<版本>-arm64.msi` 安裝。
+- **一般使用者**：x64 的電腦用 `bopomola-<版本>-x64-setup.exe`，ARM64 的電腦用 `bopomola-<版本>-arm64-setup.exe`（圖形化自製安裝程式，內嵌已驗證之 MSI，支援安裝、更新、修復與解除安裝，可自 [GitHub Releases](https://github.com/Nanako0129/BopoMola/releases) 下載）。x64 的安裝程式在 ARM64 的電腦上會提示改用 `arm64` 的並結束，什麼都不裝。
+- **企業／指令列靜默部署（x64／ARM64）**：獨立的 `bopomola-<版本>-x64.msi` 與 `bopomola-<版本>-arm64.msi`（都可自 GitHub Releases 下載，供 `msiexec /i ... /qn` 使用）。
 
 ## 先確認拿到的是真的檔
 
-每個正式發佈的 Windows 安裝檔在 [GitHub Releases](https://github.com/Nanako0129/BopoMola/releases) 上都附有對應的 `.sha256` 雜湊檔（`bopomola-<版本>-x64-setup.exe.sha256`、`bopomola-<版本>-x64.msi.sha256` 與 `bopomola-<版本>-arm64.msi.sha256`）。在 PowerShell 算出你手上這個檔的：
+每個正式發佈的 Windows 安裝檔在 [GitHub Releases](https://github.com/Nanako0129/BopoMola/releases) 上都附有對應的 `.sha256` 雜湊檔（`bopomola-<版本>-x64-setup.exe.sha256`、`bopomola-<版本>-x64.msi.sha256`、`bopomola-<版本>-arm64-setup.exe.sha256` 與 `bopomola-<版本>-arm64.msi.sha256`）。在 PowerShell 算出你手上這個檔的：
 
 ```powershell
 Get-FileHash .\bopomola-<版本>-x64-setup.exe -Algorithm SHA256
@@ -16,13 +16,13 @@ Get-FileHash .\bopomola-<版本>-x64-setup.exe -Algorithm SHA256
 
 輸出的 `Hash` 要和對應 `.sha256` 檔裡公布的那一串完全相同（大小寫不計）。對不上就不要裝。
 
-正式版（`v*` tag）的 Windows 安裝檔（`bopomola-<版本>-x64-setup.exe`、`bopomola-<版本>-x64.msi`、`bopomola-<版本>-arm64.msi` 與各自的 `.sha256`）隨 macOS 安裝檔一併發佈於 GitHub Releases（詳見 `docs/spec/release-and-ci.md` §3.7）。
+正式版（`v*` tag）的 Windows 安裝檔（`bopomola-<版本>-x64-setup.exe`、`bopomola-<版本>-x64.msi`、`bopomola-<版本>-arm64-setup.exe`、`bopomola-<版本>-arm64.msi` 與各自的 `.sha256`）隨 macOS 安裝檔一併發佈於 GitHub Releases（詳見 `docs/spec/release-and-ci.md` §3.7）。
 
 ## 安裝
 
 需要系統管理員的授權：善解輸入法裝在 `C:\Program Files\Shanjie\`，這台電腦的所有使用者都能用。UAC（使用者帳戶控制）不能關掉。
 
-1. 在檔案總管按兩下 `bopomola-<版本>-x64-setup.exe`。從瀏覽器下載的檔，會看到 SmartScreen 的攔阻：按「其他資訊」，再按「仍要執行」。
+1. 在檔案總管按兩下 `bopomola-<版本>-x64-setup.exe`（ARM64 的電腦是 `bopomola-<版本>-arm64-setup.exe`）。從瀏覽器下載的檔，會看到 SmartScreen 的攔阻：按「其他資訊」，再按「仍要執行」。
 2. 歡迎頁會顯示「善解輸入法 `<版本>`」（可展開 `> 詳細資訊` 檢視安裝說明與授權摘要）。按「安裝」。
 3. 系統跳出 UAC 權限提示時，上面會寫「發行者: 未知」（因為目前沒有數位簽章）；確認這是你剛才開的安裝檔，按「是」。
 4. 等待進度條跑完。完成頁會顯示「✓ 已經裝好了」以及切輸入法與加入鍵盤的說明；一般桌面使用者可直接按「打開語言設定」或按「完成」。
@@ -54,8 +54,8 @@ Windows 版不會將你打的字傳送到網路。本機選字學習僅寫入本
 
 ## 升級與修復
 
-- **升級**：執行新版 `bopomola-<版本>-x64-setup.exe`，歡迎頁會顯示「更新善解輸入法 `<版本>`」與目前版本，按「更新」直接覆蓋舊版，設定與選字記憶都會保留（直接使用新版 `.msi` 升級亦同）。裝了較新的版本時不支援降級，會顯示「已經裝了更新的版本」（獨立 `.msi` 會顯示「這台電腦已經裝了較新版本的善解輸入法。」）。
-- **修復**：重新執行同版 `bopomola-<版本>-x64-setup.exe` 按「修復」（直接由內嵌封裝還原缺失或損毀的檔案），或從「設定 → 應用程式 → 已安裝的應用程式」（Windows 10 為「設定 → 應用程式 → 應用程式與功能」）找到「善解輸入法」→「修改」→「修復」執行 `shanjie-maintain.exe`。若本機快取已遺失安裝來源檔（錯誤代碼 `1612`），維護程式會提示重新執行 `bopomola-<版本>-x64-setup.exe` 進行修復。
+- **升級**：執行新版的 `setup.exe`（`bopomola-<版本>-x64-setup.exe` 或 `bopomola-<版本>-arm64-setup.exe`），歡迎頁會顯示「更新善解輸入法 `<版本>`」與目前版本，按「更新」直接覆蓋舊版，設定與選字記憶都會保留（直接使用新版 `.msi` 升級亦同）。裝了較新的版本時不支援降級，會顯示「已經裝了更新的版本」（獨立 `.msi` 會顯示「這台電腦已經裝了較新版本的善解輸入法。」）。
+- **修復**：重新執行同版的 `setup.exe` 按「修復」（直接由內嵌封裝還原缺失或損毀的檔案），或從「設定 → 應用程式 → 已安裝的應用程式」（Windows 10 為「設定 → 應用程式 → 應用程式與功能」）找到「善解輸入法」→「修改」→「修復」執行 `shanjie-maintain.exe`。若本機快取已遺失安裝來源檔（錯誤代碼 `1612`），維護程式會提示重新執行同版的 `setup.exe` 進行修復。
 
 已經開著的 App 在重開之前還是用舊版；新開的 App 用新版。
 
@@ -100,7 +100,7 @@ msiexec /x bopomola-<版本>-x64.msi /qn KEEPSETTINGS=0 KEEPMEMORY=0
 - UAC 關掉的機器不能用。
 - 開著 Smart App Control 或公司的應用程式控制（WDAC）的機器，可能擋下未簽章的安裝檔或 DLL；防毒軟體也可能把載進每個 App 的未簽章 DLL 當成可疑。這兩種都還沒測過。
 - 沒有繁體中文語言的帳號還沒測過。一般帳號用另一個管理員帳號的密碼過 UAC 來安裝或解除安裝時：按「完成」啟動的常駐程序是那個一般帳號的；解除安裝時沒勾「保留設定」或「保留選字記憶」，刪掉的是那個一般帳號的設定或選字記憶，不是管理員帳號的。
-- 目前沒有自動下載安裝更新；要新版就下載新的 `bopomola-<版本>-x64-setup.exe`（或獨立 `.msi`）執行。
+- 目前沒有自動下載安裝更新；要新版就下載新的 `setup.exe`（或獨立 `.msi`）執行。
 
 ## 回報問題
 

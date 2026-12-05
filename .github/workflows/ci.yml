@@ -545,7 +545,7 @@ jobs:
   # The Windows installer (windows/installer/shanjie.wxs, windows/installer-ca): the release-identity tests, the binaries, three MSIs and
   # scripts/windows/check-msi.ps1 on the shipped one across [x64, arm64]. A ships; T (A plus a deferred action that fails on WIXFAILWHENDEFERRED=1)
   # and C (version N+1, binaries built again with another SHANJIE_BUILD_ID so their bytes differ) are for the VM acceptance runs only.
-  # The check must also fail on eighteen broken copies of A (plus wrong-arch) and on T, each at the place broken. Skipped when run is false (not with mac_core).
+  # The check must also fail on nineteen broken copies of A (plus wrong-arch) and on T, each at the place broken. Skipped when run is false (not with mac_core).
   # The two signing steps are empty: certificates live only in the release workflow's protected environment, never in pull_request CI.
   windows-msi:
     needs: changes
@@ -694,7 +694,10 @@ jobs:
                With = '<File Id="FHost" Name="shanjie-host.exe" Source="$(var.Bin)\shanjie-settings.exe" KeyPath="yes" />' },
             @{ Name = 'tip-imports-winhttp'; Area = 'FAIL [Binaries]'; Marker = 'shanjie_tip.dll imports forbidden network DLL winhttp.dll'
                Find = '<File Id="FTipDll" Source="$(var.Bin)\shanjie_tip.dll" KeyPath="yes" />'
-               With = '<File Id="FTipDll" Name="shanjie_tip.dll" Source="$(var.Bin)\shanjie-settings.exe" KeyPath="yes" />' }
+               With = '<File Id="FTipDll" Name="shanjie_tip.dll" Source="$(var.Bin)\shanjie-settings.exe" KeyPath="yes" />' },
+            @{ Name = 'other-banner-bitmap'; Area = 'FAIL [Binary]'; Marker = 'WixUI_Bmp_Banner is not windows/installer/assets/banner.bmp'
+               Find = '<WixVariable Id="WixUIBannerBmp" Value="$(var.Repo)\windows\installer\assets\banner.bmp" />'
+               With = '<WixVariable Id="WixUIBannerBmp" Value="$(var.Repo)\windows\installer\assets\dialog.bmp" />' }
           )
           New-Item -ItemType Directory -Force build/msi/broken | Out-Null
           $ver = "0.0.$env:RUN"
@@ -977,7 +980,8 @@ jobs:
           exit 0
 
       # WIN-W11 (windows-setup): fail-closed build.rs, custom setup.exe build + check-setup.ps1, and negative mutation tests.
-      - name: Custom setup.exe build, check-setup.ps1, and negative tests (windows-setup)
+      # The x64 shard also runs the setup tests (the runner is x64); the arm64 shard only builds and checks (next step).
+      - name: Custom setup.exe build, check-setup.ps1, and negative tests (windows-setup, x64)
         if: matrix.arch == 'x64'
         run: |
           Set-StrictMode -Version Latest
@@ -1003,8 +1007,12 @@ jobs:
           if ($rcFake -eq 0) { throw 'shanjie-setup release-ids unexpectedly succeeded with non-OLE2 MSI' }
 
           # 3. Build real setup.exe embedding MSI A and run full check-setup.ps1 + release-ids unit tests.
+          $global:LASTEXITCODE = 0
           ./scripts/windows/build-msi.ps1 setup -Msi $msi -Out $setupExe
+          if ($LASTEXITCODE -ne 0) { throw "build-msi.ps1 setup exited with $LASTEXITCODE" }
+          $global:LASTEXITCODE = 0
           ./scripts/windows/check-setup.ps1 -Setup $setupExe -Msi $msi -ExpectedVersion $ver
+          if ($LASTEXITCODE -ne 0) { throw "check-setup.ps1 exited with $LASTEXITCODE" }
           $env:SHANJIE_EMBED_MSI = (Resolve-Path $msi).Path
           try {
             cargo test --release --locked --target-dir build/msi/setup-test/cargo -p shanjie-setup --features release-ids
@@ -1051,6 +1059,45 @@ jobs:
             throw "check-setup did not fail [Manifest] on shanjie-host.exe: $($rMan.Lines -join '; ')"
           }
 
+          # 4f. -Arch arm64 on the x64 setup.exe -> FAIL [Headers] (machine 8664, not AA64) and FAIL [EmbeddedMsi] (platform x64, not Arm64).
+          $outArm = pwsh -NoProfile -File scripts/windows/check-setup.ps1 -Arch arm64 -Setup $setupExe -Msi $msi -ExpectedVersion $ver -Work 'build/msi/setup-neg/chk-arch' 2>&1 | Out-String
+          $rcArm = $LASTEXITCODE
+          $linesArm = @($outArm -split "`r?`n" | Where-Object { $_.StartsWith('FAIL [') })
+          if ($rcArm -eq 0 -or -not ($linesArm | Where-Object { $_.StartsWith('FAIL [Headers]') }) -or -not ($linesArm | Where-Object { $_.StartsWith('FAIL [EmbeddedMsi]') -and $_.Contains('expected') })) {
+            throw "check-setup -Arch arm64 did not fail [Headers] and [EmbeddedMsi] on the x64 setup: $($linesArm -join '; ')"
+          }
+
+          # 4g. build-msi.ps1 setup -Arch arm64 on the x64 MSI stops before cargo: the MSI's platform is x64.
+          $outWrong = pwsh -NoProfile -File scripts/windows/build-msi.ps1 setup -Arch arm64 -Msi $msi -Out 'build/msi/setup-neg/wrong-arch-setup.exe' 2>&1 | Out-String
+          $rcWrong = $LASTEXITCODE
+          if ($rcWrong -eq 0 -or -not $outWrong.Contains("needs 'Arm64'") -or (Test-Path -LiteralPath 'build/msi/setup-neg/wrong-arch-setup.exe')) {
+            throw "build-msi.ps1 setup -Arch arm64 did not refuse the x64 MSI: $outWrong"
+          }
+
+          $setupName = [IO.Path]::GetFileName($setupExe)
+          $setupLine = '{0}  {1}' -f (Get-FileHash -Algorithm SHA256 $setupExe).Hash.ToLowerInvariant(), $setupName
+          Write-Host $setupLine
+          [IO.File]::WriteAllText("build/msi/out/$setupName.sha256", "$setupLine`n", [Text.UTF8Encoding]::new($false))
+          exit 0
+
+      # ARM64 setup.exe: built with --target aarch64-pc-windows-msvc around the ARM64 MSI A and checked statically (machine AA64, imports,
+      # manifest, version, embedded MSI hash and platform). It cannot run on this x64 runner, so it has no tests; it goes to build/msi/out
+      # like the x64 one.
+      - name: ARM64 setup.exe build and check-setup.ps1 (windows-setup, arm64)
+        if: matrix.arch == 'arm64'
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $ver = "0.0.$env:RUN"
+          $msi = "build/msi/out/bopomola-$ver-arm64.msi"
+          $setupExe = "build/msi/out/bopomola-$ver-arm64-setup.exe"
+          $env:SHANJIE_VERSION = $ver
+          $global:LASTEXITCODE = 0
+          ./scripts/windows/build-msi.ps1 setup -Arch arm64 -Msi $msi -Out $setupExe
+          if ($LASTEXITCODE -ne 0) { throw "build-msi.ps1 setup -Arch arm64 exited with $LASTEXITCODE" }
+          $global:LASTEXITCODE = 0
+          ./scripts/windows/check-setup.ps1 -Arch arm64 -Setup $setupExe -Msi $msi -ExpectedVersion $ver
+          if ($LASTEXITCODE -ne 0) { throw "check-setup.ps1 -Arch arm64 exited with $LASTEXITCODE" }
           $setupName = [IO.Path]::GetFileName($setupExe)
           $setupLine = '{0}  {1}' -f (Get-FileHash -Algorithm SHA256 $setupExe).Hash.ToLowerInvariant(), $setupName
           Write-Host $setupLine

@@ -320,6 +320,39 @@ fn has_package_identity() -> bool {
     }
 }
 
+/// Native machine of this Windows (`pNativeMachine` of `IsWow64Process2`, e.g. 0xAA64 on ARM64), or `None` when the function is
+/// missing or fails. Resolved like `has_package_identity`, so the static import table does not change.
+#[cfg(target_arch = "x86_64")]
+pub fn native_machine() -> Option<u16> {
+    type IsWow64Process2Fn = unsafe extern "system" fn(HANDLE, *mut u16, *mut u16) -> i32;
+    let k32 = wide_nul("kernel32.dll");
+    // SAFETY: kernel32.dll is already mapped in every Win32 process; the function is resolved dynamically and called with
+    // the pseudo handle of this process and two valid out pointers.
+    unsafe {
+        let h = GetModuleHandleW(k32.as_ptr());
+        if h.is_null() {
+            return None;
+        }
+        let p = GetProcAddress(h, b"IsWow64Process2\0".as_ptr())?;
+        let f: IsWow64Process2Fn = std::mem::transmute(p);
+        let (mut process, mut native) = (0u16, 0u16);
+        if f(GetCurrentProcess(), &mut process, &mut native) == 0 {
+            return None;
+        }
+        Some(native)
+    }
+}
+
+/// Plain information box with no owner window; `text` is built from constants and the compile-time version only.
+#[cfg(target_arch = "x86_64")]
+pub fn show_arch_blocked(text: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONINFORMATION, MB_OK};
+    let msg = wide_nul(text);
+    let cap = wide_nul(crate::PRODUCT_NAME);
+    // SAFETY: modal MessageBoxW with NUL-terminated strings and a NULL owner.
+    unsafe { MessageBoxW(std::ptr::null_mut(), msg.as_ptr(), cap.as_ptr(), MB_OK | MB_ICONINFORMATION) };
+}
+
 fn read_token_facts(token: HANDLE) -> Option<TokenFacts> {
     let user_buf = query_token_buf(token, TokenUser)?;
     let label_buf = query_token_buf(token, TokenIntegrityLevel)?;

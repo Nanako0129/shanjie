@@ -44,10 +44,36 @@ pub struct MaintainConfig {
     pub version_str: &'static str,
 }
 
+/// `IMAGE_FILE_MACHINE_ARM64`: what `IsWow64Process2` reports as the native machine of an ARM64 Windows.
+pub const IMAGE_FILE_MACHINE_ARM64: u16 = 0xAA64;
+
+/// Architecture guard of the x64 setup executable. `native` is the native machine from `IsWow64Process2`, or `None` when the
+/// function is missing or failed (only an x64 Windows can do that: every ARM64 Windows has it), which keeps the current behaviour.
+/// Only `pNativeMachine` counts: under emulation `GetNativeSystemInfo`, `IsWow64Process` and the environment all say AMD64, and the
+/// environment can be set by the parent.
+pub fn should_block(native: Option<u16>) -> bool {
+    native == Some(IMAGE_FILE_MACHINE_ARM64)
+}
+
+/// The guard applies to the setup executable only: `shanjie-maintain.exe` must still uninstall and modify an x64 package that
+/// was put on an ARM64 machine, so it never goes through the guard.
+pub fn arch_gate(mode: AppMode, native: Option<u16>) -> bool {
+    mode == AppMode::Setup && should_block(native)
+}
+
+/// Text of the box shown when the guard blocks. Only constants and the compile-time version: no argv, environment or own path.
+pub fn arch_blocked_message(version_str: &str) -> String {
+    format!(
+        "這台電腦是 ARM64 版的 Windows，請改用 ARM64 版的安裝程式：bopomola-{version_str}-arm64-setup.exe。\r\n\r\n這個安裝程式是給 x64 的電腦用的，裝上去會把已經安裝的 ARM64 版換掉。"
+    )
+}
+
 /// Exit codes for pre-UI failures.
 pub const EXIT_HARDEN_FAILED: i32 = 2;
 pub const EXIT_INVALID_CLI: i32 = 87; // ERROR_INVALID_PARAMETER
 pub const EXIT_SINGLE_INSTANCE: i32 = 0;
+/// `ERROR_INSTALL_PLATFORM_UNSUPPORTED`: the x64 setup was started on ARM64 Windows.
+pub const EXIT_PLATFORM_UNSUPPORTED: i32 = 1633;
 
 /// Entry point for `bopomola-setup.exe` (Windows only).
 #[cfg(windows)]
@@ -97,6 +123,17 @@ fn run_common(
             return api.quiet_uninstall() as i32;
         }
 
+        // 3b. Architecture guard (x64 setup executable only): an x64 install or repair on ARM64 Windows would replace the installed
+        //     ARM64 package with the x64 one. Before S10 on purpose: a blocked process holds no mutex and no window class, so it can
+        //     never keep a genuine ARM64 setup from starting. `--uninstall --quiet` (step 3) and an invalid CLI (step 2) never get here.
+        #[cfg(target_arch = "x86_64")]
+        {
+            if arch_gate(mode, sys_win::native_machine()) {
+                sys_win::show_arch_blocked(&arch_blocked_message(version_str));
+                return EXIT_PLATFORM_UNSUPPORTED;
+            }
+        }
+
         // 4. Query process token facts and acquire session single-instance mutex (S10).
         let Some(facts) = sys_win::process_token_facts() else {
             return EXIT_HARDEN_FAILED;
@@ -120,6 +157,32 @@ fn run_common(
             facts,
         })
     })
+}
+
+#[cfg(test)]
+mod arch_tests {
+    use super::*;
+
+    #[test]
+    fn should_block_only_on_the_arm64_native_machine() {
+        assert!(should_block(Some(0xAA64)));
+        assert!(!should_block(Some(0x8664)));
+        assert!(!should_block(None));
+    }
+
+    #[test]
+    fn maintain_mode_never_goes_through_the_guard() {
+        assert!(arch_gate(AppMode::Setup, Some(0xAA64)));
+        assert!(!arch_gate(AppMode::Maintain, Some(0xAA64)));
+        assert!(!arch_gate(AppMode::Setup, Some(0x8664)));
+        assert!(!arch_gate(AppMode::Setup, None));
+    }
+
+    #[test]
+    fn blocked_message_names_the_arm64_installer_and_the_exit_code_is_1633() {
+        assert!(arch_blocked_message("1.2.3").contains("bopomola-1.2.3-arm64-setup.exe"));
+        assert_eq!(EXIT_PLATFORM_UNSUPPORTED, 1633);
+    }
 }
 
 /// R2 child-process panic leakage tests (Windows only): verifies panic payloads never reach

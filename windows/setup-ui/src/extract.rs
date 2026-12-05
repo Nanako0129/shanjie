@@ -9,7 +9,7 @@
 //!   - Fails closed on `ERROR_ALREADY_EXISTS` (never reuses an existing directory).
 //! - Pins the created directory with `FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT` and NO `FILE_SHARE_DELETE`,
 //!   verifies `!FILE_ATTRIBUTE_REPARSE_POINT` and directory owner.
-//! - Writes `bopomola-<ver>-x64.msi` with `CREATE_NEW | FILE_FLAG_OPEN_REPARSE_POINT` while streaming SHA-256; aborts and deletes on mismatch
+//! - Writes `bopomola-<ver>-<arch>.msi` (`x64` or `arm64`, by the build target) with `CREATE_NEW | FILE_FLAG_OPEN_REPARSE_POINT` while streaming SHA-256; aborts and deletes on mismatch
 //!   against compile-time `EMBEDDED_MSI_SHA256`.
 //! - RAII `Drop` removes the extracted MSI and directory on every exit path (success, cancel, failure, panic).
 
@@ -76,9 +76,35 @@ pub fn format_temp_dir_name(random_16: &[u8; 16]) -> String {
     format!("shanjie-setup-{}", sha256::to_hex(random_16))
 }
 
-/// Formats the temporary MSI filename `bopomola-<major>.<minor>.<patch>-x64.msi`.
-pub fn msi_temp_filename(version: Version) -> String {
-    format!("bopomola-{}-x64.msi", version.display())
+/// Architecture of the MSI a setup executable embeds (the build target of that executable).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MsiArch {
+    X64,
+    Arm64,
+}
+
+impl MsiArch {
+    const fn as_str(self) -> &'static str {
+        match self {
+            MsiArch::X64 => "x64",
+            MsiArch::Arm64 => "arm64",
+        }
+    }
+}
+
+/// The architecture this executable was built for. Chosen at compile time, never guessed at run time; any other Windows
+/// target architecture does not build.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub const BUILD_MSI_ARCH: MsiArch = MsiArch::X64;
+#[cfg(all(windows, target_arch = "aarch64"))]
+pub const BUILD_MSI_ARCH: MsiArch = MsiArch::Arm64;
+#[cfg(all(windows, not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
+compile_error!("shanjie-setup-ui supports only x86_64 and aarch64 Windows targets");
+
+/// Formats the temporary MSI filename `bopomola-<major>.<minor>.<patch>-<arch>.msi`. Pure: the arch is a parameter, so the
+/// tests give the same result on every host.
+pub fn msi_temp_filename(version: Version, arch: MsiArch) -> String {
+    format!("bopomola-{}-{}.msi", version.display(), arch.as_str())
 }
 
 /// Verifies streaming SHA-256 of `bytes` against `expected` in 64 KiB chunks.
@@ -129,7 +155,7 @@ mod win_impl {
     /// RAII handle to an extracted MSI in a protected temporary directory.
     ///
     /// Keeps the directory handle open without `FILE_SHARE_DELETE` until drop, preventing
-    /// directory rename/swap races while Windows Installer reads `bopomola-<ver>-x64.msi`.
+    /// directory rename/swap races while Windows Installer reads `bopomola-<ver>-<arch>.msi`.
     pub struct ExtractedMsi {
         dir_wide: Vec<u16>,
         file_wide: Vec<u16>,
@@ -138,7 +164,7 @@ mod win_impl {
     }
 
     impl ExtractedMsi {
-        /// NUL-terminated UTF-16 path to the verified `bopomola-<ver>-x64.msi` file.
+        /// NUL-terminated UTF-16 path to the verified `bopomola-<ver>-<arch>.msi` file.
         pub fn msi_path_wide(&self) -> &[u16] {
             &self.file_wide
         }
@@ -318,7 +344,7 @@ mod win_impl {
         let parent = parent_temp_dir(elevated)?;
         let dir_name = format_temp_dir_name(&rand_bytes);
         let dir_str = format!("{parent}\\{dir_name}");
-        let file_name = msi_temp_filename(bundled_version);
+        let file_name = msi_temp_filename(bundled_version, BUILD_MSI_ARCH);
         let file_str = format!("{dir_str}\\{file_name}");
         let dir_wide = wide_nul(&dir_str);
         let file_wide = wide_nul(&file_str);
@@ -394,7 +420,7 @@ mod win_impl {
             file_created: false,
         };
 
-        // Create bopomola-<ver>-x64.msi with CREATE_NEW | FILE_FLAG_OPEN_REPARSE_POINT.
+        // Create bopomola-<ver>-<arch>.msi with CREATE_NEW | FILE_FLAG_OPEN_REPARSE_POINT.
         // SAFETY: creates a brand-new regular file inside our pinned, owner-verified directory.
         let file_handle = unsafe {
             CreateFileW(
@@ -521,14 +547,18 @@ mod tests {
     }
 
     #[test]
-    fn msi_temp_filename_formats_version_without_separators_or_spaces() {
-        let name = msi_temp_filename(Version { major: 1, minor: 2, patch: 3 });
-        assert_eq!(name, "bopomola-1.2.3-x64.msi");
-        assert!(!name.contains(['/', '\\', ' ']));
-
-        let edge = msi_temp_filename(Version { major: 0, minor: 0, patch: 65535 });
-        assert_eq!(edge, "bopomola-0.0.65535-x64.msi");
-        assert!(!edge.contains(['/', '\\', ' ']));
+    fn msi_temp_filename_formats_version_and_arch_without_separators_or_spaces() {
+        // The arch is a parameter, so both names are asserted on any host (Apple Silicon Mac, x64 or ARM64 Windows).
+        let v = Version { major: 1, minor: 2, patch: 3 };
+        let edge = Version { major: 0, minor: 0, patch: 65535 };
+        for (arch, tail) in [(MsiArch::X64, "x64"), (MsiArch::Arm64, "arm64")] {
+            let name = msi_temp_filename(v, arch);
+            assert_eq!(name, format!("bopomola-1.2.3-{tail}.msi"));
+            assert!(!name.contains(['/', '\\', ' ']));
+            let name = msi_temp_filename(edge, arch);
+            assert_eq!(name, format!("bopomola-0.0.65535-{tail}.msi"));
+            assert!(!name.contains(['/', '\\', ' ']));
+        }
     }
 
     #[cfg(windows)]
@@ -557,7 +587,7 @@ mod tests {
             extracted.msi_path_wide().strip_suffix(&[0]).unwrap_or(extracted.msi_path_wide()),
         );
         assert!(
-            msi_path_str.ends_with("\\bopomola-1.2.3-x64.msi"),
+            msi_path_str.ends_with(&format!("\\bopomola-1.2.3-{}.msi", BUILD_MSI_ARCH.as_str())),
             "unexpected extracted path: {msi_path_str}"
         );
         let msi_path = PathBuf::from(&msi_path_str);
