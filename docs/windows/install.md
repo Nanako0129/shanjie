@@ -1,6 +1,6 @@
 # 善解輸入法 Windows 版：安裝與解除安裝
 
-Windows 版的安裝檔目前沒有數位簽章，所以 Windows 會多出幾道警告，下面逐一說明。目前已在 Windows 11 25H2（x64）與 Windows 10 22H2（x64）完成端對端 VM 實機驗證；ARM64 提供 `bopomola-<版本>-arm64.msi`，同樣隨 GitHub Releases 發佈；不支援 32 位元（x86）。
+Windows 版的安裝檔目前沒有數位簽章，所以 Windows 會多出幾道警告，下面逐一說明。目前已在 Windows 11 25H2（x64）與 Windows 10 22H2（x64）完成端對端 VM 實機驗證，ARM64 的 MSI 在 Windows 11 Arm 23H2 VM 驗過安裝、打字與解除安裝；ARM64 提供 `bopomola-<版本>-arm64.msi`，同樣隨 GitHub Releases 發佈；不支援 32 位元（x86）。
 
 提供兩種安裝檔：
 - **一般使用者（x64）**：`bopomola-<版本>-x64-setup.exe`（圖形化自製安裝程式，內嵌已驗證之 MSI，支援安裝、更新、修復與解除安裝，可自 [GitHub Releases](https://github.com/Nanako0129/BopoMola/releases) 下載）。
