@@ -1,14 +1,14 @@
 # 善解輸入法 Windows 版：安裝與解除安裝
 
-Windows 版的安裝檔目前沒有數位簽章，所以 Windows 會多出幾道警告，下面逐一說明。目前已在 Windows 11 25H2（x64）與 Windows 10 22H2（x64）完成端對端 VM 實機驗證；CI 亦建置 ARM64（`bopomola-<版本>-arm64.msi`）產物（ARM64 實機尚未驗證，暫不隨 GitHub Releases 發佈）；不支援 32 位元（x86）。
+Windows 版的安裝檔目前沒有數位簽章，所以 Windows 會多出幾道警告，下面逐一說明。目前已在 Windows 11 25H2（x64）與 Windows 10 22H2（x64）完成端對端 VM 實機驗證；ARM64 提供 `bopomola-<版本>-arm64.msi`，同樣隨 GitHub Releases 發佈；不支援 32 位元（x86）。
 
 提供兩種安裝檔：
 - **一般使用者（x64）**：`bopomola-<版本>-x64-setup.exe`（圖形化自製安裝程式，內嵌已驗證之 MSI，支援安裝、更新、修復與解除安裝，可自 [GitHub Releases](https://github.com/Nanako0129/BopoMola/releases) 下載）。
-- **企業／指令列靜默部署（x64／ARM64）**：獨立的 `bopomola-<版本>-x64.msi`（可自 GitHub Releases 下載，供 `msiexec /i ... /qn` 使用）；ARM64 的 `bopomola-<版本>-arm64.msi` 於實機驗證完成前僅保留於 GitHub Actions `windows-msi-arm64` 建置產物。
+- **企業／指令列靜默部署（x64／ARM64）**：獨立的 `bopomola-<版本>-x64.msi` 與 `bopomola-<版本>-arm64.msi`（都可自 GitHub Releases 下載，供 `msiexec /i ... /qn` 使用）。ARM64 沒有 setup.exe：ARM64 的電腦直接雙擊 `bopomola-<版本>-arm64.msi` 安裝。
 
 ## 先確認拿到的是真的檔
 
-每個正式發佈的 x64 安裝檔在 [GitHub Releases](https://github.com/Nanako0129/BopoMola/releases) 上都附有對應的 `.sha256` 雜湊檔（`bopomola-<版本>-x64-setup.exe.sha256` 與 `bopomola-<版本>-x64.msi.sha256`）。在 PowerShell 算出你手上這個檔的：
+每個正式發佈的 Windows 安裝檔在 [GitHub Releases](https://github.com/Nanako0129/BopoMola/releases) 上都附有對應的 `.sha256` 雜湊檔（`bopomola-<版本>-x64-setup.exe.sha256`、`bopomola-<版本>-x64.msi.sha256` 與 `bopomola-<版本>-arm64.msi.sha256`）。在 PowerShell 算出你手上這個檔的：
 
 ```powershell
 Get-FileHash .\bopomola-<版本>-x64-setup.exe -Algorithm SHA256
@@ -16,7 +16,7 @@ Get-FileHash .\bopomola-<版本>-x64-setup.exe -Algorithm SHA256
 
 輸出的 `Hash` 要和對應 `.sha256` 檔裡公布的那一串完全相同（大小寫不計）。對不上就不要裝。
 
-正式版（`v*` tag）的 x64 安裝檔（`bopomola-<版本>-x64-setup.exe`、`bopomola-<版本>-x64.msi` 與各自的 `.sha256`）隨 macOS 安裝檔一併發佈於 GitHub Releases；ARM64 產物（`bopomola-<版本>-arm64.msi` 與其 `.sha256`）在實機驗證完成前僅留於 GitHub Actions `windows-msi-arm64` 建置產物（詳見 `docs/spec/release-and-ci.md` §3.7）。
+正式版（`v*` tag）的 Windows 安裝檔（`bopomola-<版本>-x64-setup.exe`、`bopomola-<版本>-x64.msi`、`bopomola-<版本>-arm64.msi` 與各自的 `.sha256`）隨 macOS 安裝檔一併發佈於 GitHub Releases（詳見 `docs/spec/release-and-ci.md` §3.7）。
 
 ## 安裝
 
