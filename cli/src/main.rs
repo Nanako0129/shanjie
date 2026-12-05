@@ -1919,11 +1919,16 @@ fn run_abbr_time_keys(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// `--pred-row-dump OUT --rows FILE [--rows FILE …] --lm FILE [--profile chat|formal]`: types every row key by key with the prediction row on
-/// and the abbreviation composer off (macOS composition-time prediction settings) and writes `row\tkey\tcand1\t…\n` after each key. Self-contained
-/// so a baseline branch can compile it unchanged.
+/// `--pred-row-dump OUT --rows FILE [--rows FILE …] --lm FILE [--profile chat|formal] [--lexicon-bin FILE [--predidx-bin FILE]]`: types every
+/// row key by key with the prediction row on and the abbreviation composer off (macOS composition-time prediction settings) and writes
+/// `row\tkey\tcand1\t…\n` after each key. Self-contained so a baseline branch can compile it unchanged.
+///
+/// `--lexicon-bin FILE` maps the always-on lexicon from that `.sjlx` (docs/spec/lexicon-binary.md §5) and, with it, `--predidx-bin FILE` maps
+/// the core part of the prediction index from that `.sjpi` (docs/spec/prediction-index-binary.md §6) instead of building them: the output is
+/// unchanged; stderr says `lexicon: source=…` and `predidx: source=mmap|text`. A file that fails a check ends the run with the check's name.
 fn run_pred_row_dump(args: &[String]) -> Result<(), String> {
     let (mut out_file, mut files, mut lm_path, mut profile) = (None, Vec::new(), None, Profile::Chat);
+    let (mut lexicon_bin, mut predidx_bin) = (None::<PathBuf>, None::<PathBuf>);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let mut val = || it.next().cloned().ok_or_else(|| "missing option value".to_string());
@@ -1938,10 +1943,20 @@ fn run_pred_row_dump(args: &[String]) -> Result<(), String> {
                     _ => return Err("--profile takes chat or formal".into()),
                 };
             }
+            "--lexicon-bin" => lexicon_bin = Some(PathBuf::from(val()?)),
+            "--predidx-bin" => predidx_bin = Some(PathBuf::from(val()?)),
             _ => return Err("unknown argument".into()),
         }
     }
     let (out_file, lm_path) = (out_file.ok_or("--pred-row-dump is required")?, PathBuf::from(lm_path.ok_or("--lm is required")?));
+    if predidx_bin.is_some() && lexicon_bin.is_none() {
+        return Err("--predidx-bin needs --lexicon-bin (the file is bound to the mapped lexicon)".into());
+    }
+    for (flag, p) in [("--lexicon-bin", &lexicon_bin), ("--predidx-bin", &predidx_bin)] {
+        if p.as_deref().is_some_and(|p| !p.is_file()) {
+            return Err(format!("{flag}: file not found"));
+        }
+    }
     if files.is_empty() {
         return Err("--pred-row-dump needs --rows".into());
     }
@@ -1952,7 +1967,15 @@ fn run_pred_row_dump(args: &[String]) -> Result<(), String> {
     for f in &files {
         rows.extend(read_rows(f)?);
     }
-    let mut e = cli::replay::build_engine_packs(&root(), &lm_path, None, None, profile, false, false, cli::replay::PACKS)?;
+    core::engine::set_lexicon_bin(lexicon_bin);
+    core::engine::set_predidx_bin(predidx_bin);
+    // The engine's error names only a refused index; a refused lexicon is loaded once more on its own to name it, as shanjie-replay does.
+    let mut e = cli::replay::build_engine_packs(&root(), &lm_path, None, None, profile, false, false, cli::replay::PACKS).map_err(|err| match core::engine::load_lexicon_packs_detailed(&root().join("data/lexicon"), None) {
+        Err(why) => format!("{err}: {why}"),
+        Ok(_) => err,
+    })?;
+    eprintln!("lexicon: source={}", e.lexicon_source());
+    eprintln!("predidx: source={}", e.predidx_source());
     e.set_prediction(true).map_err(|_| "cannot switch the prediction row on".to_string())?;
     let mut buf = String::new();
     for (r_idx, (_, syls, ctx)) in rows.iter().enumerate() {
@@ -2361,10 +2384,44 @@ fn run_lexbin(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// `shanjie-eval predidx build --lexicon DIR --lm FILE --out FILE` (docs/spec/prediction-index-binary.md §5): the core part of the prediction
+/// index of DIR (its `lexicon-core.sjlx` mapped, as the engine loads it) and the model FILE, built by the engine's code, checked like a load,
+/// and written to the output through a new file renamed over it.
+fn run_predidx(args: &[String]) -> Result<(), String> {
+    const USAGE: &str = "usage: shanjie-eval predidx build --lexicon DIR --lm FILE --out FILE";
+    let mut it = args.iter();
+    if it.next().map(String::as_str) != Some("build") {
+        return Err(USAGE.into());
+    }
+    let (mut out, mut dir, mut lm) = (None::<PathBuf>, None::<PathBuf>, None::<PathBuf>);
+    while let Some(a) = it.next() {
+        let mut val = || it.next().map(PathBuf::from).ok_or_else(|| format!("{a}: missing value"));
+        match a.as_str() {
+            "--out" => out = Some(val()?),
+            "--lexicon" => dir = Some(val()?),
+            "--lm" => lm = Some(val()?),
+            _ => return Err(format!("unknown argument {a}; {USAGE}")),
+        }
+    }
+    let (out, dir, lm) = (out.ok_or(USAGE)?, dir.ok_or(USAGE)?, lm.ok_or(USAGE)?);
+    let image = core::predidx::build_image(&dir, &lm)?;
+    core::lexbin::write_atomic(&out, &image)?;
+    eprintln!("predidx: wrote {} ({} bytes)", out.display(), image.len());
+    Ok(())
+}
+
 fn run() -> Result<(), String> {
     let all: Vec<String> = std::env::args().skip(1).collect();
+    if all.first().map(String::as_str) == Some("predidx") {
+        return run_predidx(&all[1..]);
+    }
     if all.iter().any(|a| a == "--pred-row-dump") {
         return run_pred_row_dump(&all);
+    }
+    // Only the routes that load the model through the engine read the file (`--pred-row-dump` here, and shanjie-replay): the decode route
+    // caps its own lexicon and reads no prediction index, `--predict` builds its own.
+    if all.iter().any(|a| a == "--predidx-bin") {
+        return Err("--predidx-bin is only read by --pred-row-dump (and shanjie-replay): the decode route and --predict do not load the engine's prediction index".into());
     }
     // The abbreviated-typing measurement: drives the engine; reads no lenient table.
     if all.iter().any(|a| a == "--abbr") {

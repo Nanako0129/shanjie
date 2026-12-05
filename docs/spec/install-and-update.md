@@ -480,10 +480,10 @@ root 階段成功之後（或 `moveToSystem` 時不經 root 階段），在安�
 ### 7.1 流程與資產
 
 - 觸發：推 `v*` tag（完整發佈），或在 main 上 `workflow_dispatch`（乾跑，§7.5）。其他 ref 在 gate、sign、publish 都被拒絕。
-- 資產：`bopomola-<版本>.zip` 與 `.sha256`（輸入法）；`bopomola-installer-<版本>.zip` 與 `.sha256`（安裝程式）；main 上的 `appcast.xml`；tap 裡的 cask。
-- job 順序：`gate`（要求這個 tag 的 `docs/releases/<tag>.md` 存在且非空；要求這個 commit 在 main 上的 `ci.yml` push run 是 `success`，`scripts/check-ci-gate.sh`）→ `build`（無 secret，唯讀 token）→ `sign`（進 `release` Environment）→ `publish`（只有 tag）。
+- 資產：`bopomola-<版本>.zip` 與 `.sha256`（輸入法）；`bopomola-installer-<版本>.zip` 與 `.sha256`（安裝程式）；main 上的 `appcast.xml`；main 上的 `windows-update.txt`（Windows 版的更新清單，`docs/spec/windows-tip.md` §7「清單的發佈端」）；tap 裡的 cask。
+- job 順序：`gate`（要求這個 tag 的 `docs/releases/<tag>.md` 存在且非空；要求這個 commit 在 main 上的 `ci.yml` push run 是 `success`，`scripts/check-ci-gate.sh`）→ `build`（無 secret，唯讀 token）→ `sign`（進 `release` Environment）→ `publish`（只有 tag）；Windows 那條是 `build-windows` → `sign-windows-feed`（進 `release` Environment，只引用 `SPARKLE_PRIVATE_KEY`）→ `verify-windows-feed`（沒有 secret），兩條都接到 `publish`。
 - `build`：以 `SHANJIE_RELEASE_BUILD=1`、`BUNDLE_ID=com.nyanako.inputmethod.shanjie` 呼叫 `build-app.sh`（ad-hoc，沒有 runtime）；再用 `build-installer.sh` 組出**未簽章的安裝程式骨架**（除了輸入法 zip 都在），好讓 `sign` 不跑任何 repo 的程式；兩者用 tar 上傳（tar 保留模式與符號連結，`upload-artifact` 不保留）。
-- `check-ci-gate.sh`：對這個 commit 的 `ci.yml` push run（`head_sha`、`main`、`push`）輪詢到 `completed`；run 還不存在最多寬限 `CI_GATE_GRACE`（預設 300 秒，tag 可能比 CI 先到）；進行中最多等 `CI_GATE_TIMEOUT`（預設 6600 秒：比 `ci.yml` 最長的路徑 changes 5 分接 windows 45 分接 rowstats 5 分再加 15 分排隊還長；gate job 上限 120 分）；API 連續三次讀不到就失敗；失敗訊息附復原方法。**只改 `appcast.xml` 的 commit**（對唯一的父 commit 只改了 `appcast.xml`；它是 publish 工作以 `GITHUB_TOKEN` 寫到 main 的 feed，這種 push 不會觸發 `ci.yml`）往回跳過，最多 20 個，用第一個別的 commit 的 CI 結果——`appcast.xml` 是沒有任何建置或測試讀的資料。`CI_GATE_GH` 可替換 `gh`（`scripts/test-check-ci-gate.sh` 用替身測）。
+- `check-ci-gate.sh`：對這個 commit 的 `ci.yml` push run（`head_sha`、`main`、`push`）輪詢到 `completed`；run 還不存在最多寬限 `CI_GATE_GRACE`（預設 300 秒，tag 可能比 CI 先到）；進行中最多等 `CI_GATE_TIMEOUT`（預設 6600 秒：比 `ci.yml` 最長的路徑（changes 5 分接 windows-msi 或 swift 各 60 分，共 65 分）再加 15 分排隊還長；gate job 上限 120 分）；API 連續三次讀不到就失敗；失敗訊息附復原方法。**只改 `appcast.xml` 的 commit**（對唯一的父 commit 只改了 `appcast.xml`；它是 publish 工作以 `GITHUB_TOKEN` 寫到 main 的 feed，這種 push 不會觸發 `ci.yml`）往回跳過，最多 20 個，用第一個別的 commit 的 CI 結果——`appcast.xml` 是沒有任何建置或測試讀的資料。`CI_GATE_GH` 可替換 `gh`（`scripts/test-check-ci-gate.sh` 用替身測）。
 
 ### 7.2 簽章與檢查（sign 工作）
 
@@ -501,7 +501,7 @@ sign 工作不 checkout、不跑任何 repo 的程式：只用 Apple 的工具�
 
 ### 7.3 feed（sign 工作）
 
-- **金鑰成對檢查**（乾跑與推 tag 都跑，在簽章 keychain 刪掉之後）：用 workflow 內嵌的 CryptoKit（`Curve25519.Signing.PrivateKey(rawRepresentation:)`，不是 repo 的程式）從 secret 推出公鑰，與正式 zip 裡 Info.plist 的 `SUPublicEDKey` 比對，不同就失敗（否則這把私鑰簽的更新會被出貨的 App 全部拒絕）。私鑰從 stdin 進、只輸出公鑰；乾跑不用正式金鑰簽任何東西。
+- **金鑰成對檢查**（乾跑與推 tag 都跑，在簽章 keychain 刪掉之後）：用 workflow 內嵌的 CryptoKit（`Curve25519.Signing.PrivateKey(rawRepresentation:)`，不是 repo 的程式）從 secret 推出公鑰，與正式 zip 裡 Info.plist 的 `SUPublicEDKey` 比對，不同就失敗（否則這把私鑰簽的更新會被出貨的 App 全部拒絕）。私鑰從 stdin 進、只輸出公鑰；這一步不簽任何東西。乾跑裡用正式金鑰簽的只有 `sign-windows-feed` 那份版本 `0.0.0` 的 Windows 清單（§7.5）。
 - **簽 feed**（獨立一步，條件 `github.event_name == 'push'`，在簽章 keychain 刪掉之後）：工具是 Sparkle 官方 release 的 tarball（版本與 `Package.resolved` 相同，SHA-256 以字面值寫在 workflow 裡）的 `generate_appcast`；舊的 `appcast.xml` 與這個 tag 的發版說明（改名成 `bopomola-<版本>.md`）用 sparse checkout 取、當資料讀。輸入資料夾只放舊 feed、這一個 zip（與 publish 上傳的同一份位元組，不放安裝程式的 zip）與發版說明。私鑰從 stdin 交給工具（`--ed-key-file -`），不寫進檔案。參數：
   - `--download-url-prefix https://github.com/Nanako0129/BopoMola/releases/download/v<版本>/`（不給的話網址會從 `SUFeedURL` 的資料夾拼出來，指到不存在的檔案）；
   - `--embed-release-notes`（markdown 嵌進新項目；Sparkle 用文字檢視顯示，沒有網頁檢視、遠端資源或 JavaScript）；
@@ -514,11 +514,12 @@ sign 工作不 checkout、不跑任何 repo 的程式：只用 Apple 的工具�
 - 先確認 main 的 `appcast.xml` 的 blob SHA 等於被打 tag 的 commit 的，或等於新 feed 的（重跑）；否則停下，不發佈任何東西（另一個發版在這期間改了 feed，發佈會丟掉它的項目）。
 - 建立 GitHub Release 要能重跑：這個 tag 的 release 已存在時，兩個 zip 都在且 `.sha256` 與這次的相同才略過建立，其他情況失敗，讓 cask 不會指向不同的雜湊。Latest 只給最新的版本線。
 - 把 `appcast.xml` 以 contents API 寫到 main，帶剛讀到的 blob SHA（中間有變動就由 GitHub 拒絕，409）；已經一樣就略過。這個 commit 由 `GITHUB_TOKEN` 做，不觸發 `ci.yml`。安裝中的 App 從 `SUFeedURL` 讀它。
+- 接著寫 `windows-update.txt`：同樣先在建 Release 之前確認 main 上的這個檔等於 tag commit 上的（兩邊都沒有也算）或等於新清單（重跑），並核對清單的 SHA-256、版本與 `sha256_x64`；Release 與 `appcast.xml` 都寫完之後，帶 blob `sha=` 只寫這一個路徑，版本必須嚴格大於 main 上現有的，否則不寫（細節見 `docs/spec/windows-tip.md` §7「清單的發佈端」）。這個 commit 和 appcast 的一樣由 `GITHUB_TOKEN` 做、不觸發 `ci.yml`。
 - 之後渲染 cask 並推到 tap（§8）。
 
 ### 7.5 乾跑
 
-只能從 main 觸發（`workflow_dispatch`）：版本寫死 `0.0.0`（關於頁顯示「開發版」）；跑完 gate、build、sign、公證、`verify()`、`verify_sparkle()`、金鑰成對檢查；不簽 feed、不發佈任何東西。簽章、公證後的兩個 zip 以 `actions/upload-artifact` 保留一天（`signed`），給虛擬機與實機驗收 Developer ID 版用。`0.0.0` 的安裝程式遇到已裝的 0.4.x 只啟用、不複製（不降版），所以驗收這個版本用解出的 zip 加 `install-ime.sh`（它不比版本）。
+只能從 main 觸發（`workflow_dispatch`）：版本寫死 `0.0.0`（關於頁顯示「開發版」）；跑完 gate、build、sign、公證、`verify()`、`verify_sparkle()`、金鑰成對檢查；不簽 macOS 的 feed、不發佈任何東西。簽章、公證後的兩個 zip 以 `actions/upload-artifact` 保留一天（`signed`），給虛擬機與實機驗收 Developer ID 版用。Windows 那條也跑：`build-windows` 的 `0.0.0` 安裝檔（x64 與 ARM64，`windows-release`），以及 `sign-windows-feed` 用正式金鑰簽的一份版本為字面值 `0.0.0` 的 `windows-update.txt`（`windows-feed`，保留一天、不寫 main），由 `verify-windows-feed` 用用戶端的程式驗過。`0.0.0` 不會讓任何已安裝的 Windows 版跳出通知（用戶端只認嚴格較新的版本）；最壞是有人拿它重放、讓使用者看到「已是最新」，這個風險接受。`0.0.0` 的安裝程式遇到已裝的 0.4.x 只啟用、不複製（不降版），所以驗收這個版本用解出的 zip 加 `install-ime.sh`（它不比版本）。
 
 ### 7.6 金鑰輪換與外洩
 
@@ -526,6 +527,7 @@ sign 工作不 checkout、不跑任何 repo 的程式：只用 Apple 的工具�
 - 輪換不能走 Developer ID（zip 不帶程式碼簽章）：輪換那一版用**舊**私鑰簽壓縮檔與 feed、App 裡帶**新**公鑰，之後的版本才用新私鑰。舊私鑰遺失時 Sparkle 推不了任何更新，只能請使用者手動重裝。EdDSA 沒有撤銷，還沒更新的使用者在攻擊者同時有舊私鑰與 feed 寫入權時仍有風險。
 - Sparkle 拒絕「新版拿掉 `SUPublicEDKey`」的更新（只允許輪換、不允許移除），所以要拿掉 Sparkle 的那一版仍要保留 `SUPublicEDKey`、用目前的私鑰簽、保留有效的程式碼簽章；或讓 appcast 不再有新項目，使用者改用安裝程式更新。
 - 裝在 `/Library` 時，金鑰外洩的影響多了「以 root 換檔」（§1.3）。
+- **Windows**：同一把金鑰也簽 Windows 版的 `windows-update.txt`；公鑰在用戶端是編譯期常數 `PROD_PUBKEY_B64`（`windows/settings/src/updater.rs`，測試核對它等於 `build-app.sh` 與 `release.yml` 的值）。網域分離是單向的：Windows 用戶端只收第一行 `format=shanjie-windows-update-v1` 的正文，所以拒絕 Sparkle 簽的 zip 與 appcast；macOS 這邊靠的是這把金鑰在 Windows 那條只簽這種第一行固定的正文（`sign-windows-feed` 簽前的正規式斷言）。Windows 版沒有 Sparkle 那種「舊金鑰簽、新公鑰隨版本帶過去」的路：換金鑰之後，已安裝的 Windows 版驗不過新清單，會一直顯示「檢查更新失敗」，直到使用者手動裝上帶新公鑰的版本；換金鑰的那一版發版說明要寫明這件事。清單沒有效期、可以被重放，是已接受的風險（`docs/spec/windows-tip.md` §7）。
 
 ## 8. Homebrew
 

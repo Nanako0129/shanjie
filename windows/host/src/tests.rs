@@ -187,21 +187,23 @@ fn the_rerank_comes_back_through_a_poll_and_only_to_its_owner() {
     check(sent.commit == w("我等一下再過去") && !sent.pending, "Enter sends the reranked text");
 }
 
-/// A client of the protocol before this one (PROTO 4) is told so, and nothing else (WIN-W1 §1.2).
+/// A client of an older protocol (PROTO 4 or PROTO 5) is told so with `Refuse { 1 }`, and nothing else (WIN-W12 §1.3).
 #[test]
-fn a_proto_4_hello_is_refused_with_reason_1() {
+fn a_proto_5_hello_is_refused_with_reason_1() {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
     let name = server_name();
     let access = 0x0000_0001 | 0x0000_0002 | 0x0010_0000 | 0x0002_0000;
     let flags = FILE_FLAGS_AND_ATTRIBUTES(FILE_FLAG_OVERLAPPED.0 | SECURITY_SQOS_PRESENT.0 | SECURITY_IDENTIFICATION.0);
-    // SAFETY: NUL-terminated name.
-    let h = unsafe { CreateFileW(PCWSTR(name.as_ptr()), access, FILE_SHARE_MODE(0), None, OPEN_EXISTING, flags, None) }.need("the test pipe opens");
-    let pipe = Pipe::new(h).need("event");
-    let mut hello = proto::encode_client(5, &ClientMsg::Hello { build_hash: proto::BUILD_HASH, pid: std::process::id(), tid: 0, app_id: vec![] }).need("encode");
-    hello[4..6].copy_from_slice(&4u16.to_le_bytes());
-    pipe.write_all(&hello, deadline()).need("write");
-    let f = pipe.read_frame(deadline()).need("an answer");
-    check(proto::decode_server(&f) == Some((5, ServerMsg::Refuse { reason: proto::REFUSE_PROTO })), "Refuse { 1 } with the seq of the Hello");
+    for old_proto in [4u16, 5u16] {
+        // SAFETY: NUL-terminated name.
+        let h = unsafe { CreateFileW(PCWSTR(name.as_ptr()), access, FILE_SHARE_MODE(0), None, OPEN_EXISTING, flags, None) }.need("the test pipe opens");
+        let pipe = Pipe::new(h).need("event");
+        let mut hello = proto::encode_client(5, &ClientMsg::Hello { build_hash: proto::BUILD_HASH, pid: std::process::id(), tid: 0, app_id: vec![] }).need("encode");
+        hello[4..6].copy_from_slice(&old_proto.to_le_bytes());
+        pipe.write_all(&hello, deadline()).need("write");
+        let f = pipe.read_frame(deadline()).need("an answer");
+        check(proto::decode_server(&f) == Some((5, ServerMsg::Refuse { reason: proto::REFUSE_PROTO })), "Refuse { 1 } with the seq of the Hello");
+    }
 }
 
 // ---- the candidate window (docs/spec/windows-tip.md §3.15) ----
@@ -489,15 +491,17 @@ fn window_keys_match_the_core() {
     }
 }
 
-/// docs/spec/windows-tip.md §3.6, WIN-W7 §1.2 / §3.1: `may_eat(&cfg, composing, window, key)` against the real core across the full matrix
-/// `(scheme ∈ {0, 1}) × (layout ∈ {0, 1}) × (punct_layout ∈ {0, 1}) × (half_punct_mask ∈ {0, 0x006099FF, 0x07FFFFFF}) × all VKs × all modifiers`.
+/// docs/spec/windows-tip.md §3.6, WIN-W3, WIN-W7 §1.2 / §3.1: `may_eat(&cfg, composing, window, key)` against the real core across:
+/// 1) the W7 matrix `(scheme ∈ {0, 1}) × (layout ∈ {0, 1}) × (punct_layout ∈ {0, 1}) × (half_punct_mask ∈ {0, 0x006099FF, 0x07FFFFFF})`, and
+/// 2) the W3 matrix `(scheme ∈ {0, 1}) × (layout ∈ {0, 1}) × (english ∈ {false, true}) × (abbreviation ∈ {false, true})`.
 /// With an empty composition both ways: 0 misses and 0 false eats (explicitly verifying ETen S0 `5`/`6` -> `false`).
 /// With an unfinished syllable, a composition or a window open: 0 misses.
 #[test]
 fn may_eat_matches_the_core_in_both_schemes() {
-    use crate::keys::{map_key, may_eat, may_eat_either, Mods};
+    use crate::keys::{map_key, may_eat, may_eat_either, passthrough_ascii, Mods};
     use shanjie_win_proto::settings::{Settings, HALF_PUNCT_ALL_MASK, HALF_PUNCT_DEFAULT_MASK};
     let vks = all_vks();
+    let mut configs = Vec::new();
     for scheme in [0u8, 1] {
         for layout in [0u8, 1] {
             for punct_layout in [0u8, 1] {
@@ -508,47 +512,79 @@ fn may_eat_matches_the_core_in_both_schemes() {
                     s.punct_layout = punct_layout;
                     s.half_punct = hp_mask != 0;
                     s.half_punct_mask = hp_mask;
-                    let core = Direct::with_settings(&s);
-                    let cfg = s.to_client_config(1, 0, shanjie_win_proto::LEARNING_STATUS_UNAVAILABLE);
-                    if layout == 1 {
-                        check(!may_eat(&cfg, false, false, chr('5')) && !may_eat(&cfg, false, false, chr('6')), "ETen S0 5 and 6 must return false");
-                    }
-                    let states: [(&str, fn(&Direct), bool, bool); 4] = if layout == 0 {
-                        [("empty", Direct::reset, false, false), ("syllable", open_syllable, true, false), ("composition", open_composition, true, false), ("window", open_window, true, true)]
-                    } else {
-                        [
-                            ("empty", Direct::reset, false, false),
-                            ("syllable", open_syllable_eten, true, false),
-                            ("composition", open_composition_eten, true, false),
-                            ("window", open_window_eten, true, true),
-                        ]
-                    };
-                    let (mut combos, mut eaten, mut taken) = (0u32, 0u32, 0u32);
-                    for (name, prepare, composing, window) in states {
-                        for &vk in &vks {
-                            for bits in 0..8u32 {
-                                let mods = Mods { shift: bits & 1 != 0, ctrl: bits & 2 != 0, caps: bits & 4 != 0, ..Mods::default() };
-                                let Some(k) = map_key(vk, mods, window) else { continue };
-                                prepare(&core);
-                                let snap = core.key(k);
-                                let core_takes = snap.handled || !snap.commit.is_empty();
-                                let eat = may_eat(&cfg, composing, window, k);
-                                combos += 1;
-                                eaten += u32::from(eat);
-                                taken += u32::from(core_takes);
-                                let what = format!("scheme {scheme}, layout {layout}, punct {punct_layout}, hp {hp_mask:#x}, {name}, vk {vk:#x}, mods {bits}");
-                                check(!core_takes || eat, &format!("{what}: the core takes the key, OnTestKeyDown must say TRUE"));
-                                if !composing && !window {
-                                    check(!eat || core_takes, &format!("{what}: OnTestKeyDown says TRUE, the core passes the key on (an IMM32 host would lose it)"));
-                                    check(may_eat_either(k) || !eat, &format!("{what}: may_eat_either is TRUE whenever any config eats"));
-                                }
-                            }
-                        }
-                    }
-                    println!("scheme {scheme} layout {layout} punct {punct_layout} hp {hp_mask:#x}: {combos} combos, {eaten} eaten, {taken} taken, 0 disagreements");
+                    configs.push(s);
+                }
+            }
+            for english in [false, true] {
+                for abbreviation in [false, true] {
+                    let mut s = Settings::default();
+                    s.key_scheme = scheme;
+                    s.layout = layout;
+                    s.english = english;
+                    s.abbreviation = abbreviation;
+                    configs.push(s);
                 }
             }
         }
+    }
+    for s in configs {
+        let core = Direct::with_settings(&s);
+        let cfg = s.to_client_config(1, 0, shanjie_win_proto::LEARNING_STATUS_UNAVAILABLE);
+        if s.layout == 1 {
+            check(!may_eat(&cfg, false, false, chr('5')) && !may_eat(&cfg, false, false, chr('6')), "ETen S0 5 and 6 must return false");
+        }
+        let states: [(&str, fn(&Direct), bool, bool); 4] = if s.layout == 0 {
+            [("empty", Direct::reset, false, false), ("syllable", open_syllable, true, false), ("composition", open_composition, true, false), ("window", open_window, true, true)]
+        } else {
+            [
+                ("empty", Direct::reset, false, false),
+                ("syllable", open_syllable_eten, true, false),
+                ("composition", open_composition_eten, true, false),
+                ("window", open_window_eten, true, true),
+            ]
+        };
+        let (mut combos, mut eaten, mut taken) = (0u32, 0u32, 0u32);
+        for (name, prepare, composing, window) in states {
+            for &vk in &vks {
+                for bits in 0..8u32 {
+                    let mods = Mods { shift: bits & 1 != 0, ctrl: bits & 2 != 0, caps: bits & 4 != 0, ..Mods::default() };
+                    let Some(k) = map_key(vk, mods, window) else { continue };
+                    prepare(&core);
+                    let snap = core.key(k);
+                    let core_takes = snap.handled || !snap.commit.is_empty();
+                    let eat = may_eat(&cfg, composing, window, k);
+                    combos += 1;
+                    eaten += u32::from(eat);
+                    taken += u32::from(core_takes);
+                    let what = format!(
+                        "scheme {}, layout {}, punct {}, hp {:#x}, en={}, abbr={}, {name}, vk {vk:#x}, mods {bits}",
+                        s.key_scheme, s.layout, s.punct_layout, cfg.half_punct_mask, s.english, s.abbreviation
+                    );
+                    check(!core_takes || eat, &format!("{what}: the core takes the key, OnTestKeyDown must say TRUE"));
+                    if mods.caps {
+                        check(!eat && !core_takes, &format!("{what}: Rule 1 CapsLock must never be claimed in OnTestKeyDown or taken by the core"));
+                    }
+                    if !composing && !window {
+                        check(!eat || core_takes, &format!("{what}: OnTestKeyDown says TRUE, the core passes the key on (an IMM32 host would lose it)"));
+                        check(may_eat_either(k) || !eat, &format!("{what}: may_eat_either is TRUE whenever any config eats"));
+                    } else if eat && !snap.handled && snap.preedit.is_empty() && snap.selected < 0 && !mods.ctrl && !mods.alt && !mods.win {
+                        let is_printable_vk = (0x41..=0x5A).contains(&vk)
+                            || (0x30..=0x39).contains(&vk)
+                            || matches!(vk, 0x20 | 0xBA | 0xBF | 0xC0 | 0xDB | 0xDC | 0xDD | 0xDE | 0xBB | 0xBD | 0xBC | 0xBE);
+                        if is_printable_vk {
+                            check(
+                                passthrough_ascii(vk, mods).is_some(),
+                                &format!("{what}: Rule 21 printable ASCII passthrough must be mapped by keys::passthrough_ascii"),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        println!(
+            "scheme {} layout {} punct {} hp {:#x} en={} abbr={}: {combos} combos, {eaten} eaten, {taken} taken, 0 disagreements",
+            s.key_scheme, s.layout, s.punct_layout, cfg.half_punct_mask, s.english, s.abbreviation
+        );
     }
 }
 
@@ -815,8 +851,8 @@ fn out_of(s: &Snap) -> Out {
         candidate_total: if open { s.total } else { 0 },
         candidate_vertical: if open { s.vertical } else { 0 },
         candidate_columns: if open { s.columns } else { 0 },
-        english_run_utf16_start: 0,
-        english_run_utf16_len: 0,
+        english_run_utf16_start: s.english_run_utf16_start,
+        english_run_utf16_len: s.english_run_utf16_len,
         active_span_utf16_start: s.active_span_start,
         active_span_utf16_len: s.active_span_len,
         candidates: if open { s.candidates.clone() } else { Vec::new() },
@@ -841,7 +877,15 @@ fn run_segment(core: &Direct, keys: &str) -> (Vec<u16>, Snap, Snap) {
 /// docs/spec/keys-and-composition.md §4.1.1 on the host's own engine with key scheme 1: every segment of `REPLAY_KEYS_MS` ends as its expectation says, and every output passes `proto::out_ok`.
 #[test]
 fn replay_keys_ms() {
-    let core = Direct::with_scheme(1);
+    // `REPLAY_KEYS_MS` validates the pre-W2/pre-English Microsoft Zhuyin baseline (matching
+    // `Direct::with_scheme(1)` with `prediction = false`, plus `english = false` so standalone
+    // 3/4/6/7 append tone marks rather than starting an English/digit run).
+    let mut s = shanjie_win_proto::settings::Settings::default();
+    s.key_scheme = 1;
+    s.rerank = false;
+    s.prediction = false;
+    s.english = false;
+    let core = Direct::with_settings(&s);
     for (name, want) in REPLAY_KEYS_MS {
         let (commit, before, last) = run_segment(&core, keys_of(name));
         match want {
@@ -963,7 +1007,14 @@ fn proto_5_config_and_stubs_work_over_pipe() {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
     let mut c = Client::welcomed();
     match c.call(&ClientMsg::GetConfig) {
-        ServerMsg::Config(cfg) => check(cfg == engine::client_config() && cfg.config_gen == engine::config_gen(), "GetConfig returns live ClientConfig"),
+        ServerMsg::Config(cfg) => {
+            let mut stripped = cfg;
+            stripped.app_chat_state = proto::APP_CHAT_HIDDEN;
+            check(stripped == engine::client_config() && cfg.config_gen == engine::config_gen(), "GetConfig returns live ClientConfig");
+            let me = token::process_facts().need("own token");
+            let eligible = crate::startup::may_toggle_app_chat(me.app_container.is_some(), me.restricted, me.elevated, me.integrity);
+            check((cfg.app_chat_state != proto::APP_CHAT_HIDDEN) == eligible, "GetConfig overlays per-connection app_chat_state");
+        }
         _ => fail("GetConfig did not return Config"),
     }
     for req in [ClientMsg::Pick { ctx: 1, index: 0 }, ClientMsg::SetAscii { ctx: 1, on: true }, ClientMsg::Page { ctx: 1, delta: 1 }, ClientMsg::Page { ctx: 1, delta: -1 }] {
@@ -1393,9 +1444,20 @@ fn layout_hot_swap_invariants_and_pending_setter_retention() {
     }
     let after_sp = c.keyk(ctx, kind(ENTER));
     check(after_sp.commit == w("你 "), "ETen layout + KeyScheme=1 retained across pending_eng swap");
+    // Under KeyScheme=1 (MS), Rule 2m bypasses HalfPunct/PunctLayout so S+1 (`!`) and S+' (`"`) pass through in S0.
+    let s1_ms = c.keyk(ctx, parse_keys("S+1")[0]);
+    check(!s1_ms.handled && s1_ms.commit.is_empty(), "KeyScheme=1 Rule 2m passes S+1 through in S0");
+    let sq_ms = c.keyk(ctx, parse_keys("S+'")[0]);
+    check(!sq_ms.handled && sq_ms.commit.is_empty(), "KeyScheme=1 Rule 2m passes S+' through in S0");
+    // Switch ONLY KeyScheme -> 0 (leaving PunctLayout=1 and HalfPunct=1 untouched) to prove both were retained across the swap.
+    let mut cfg_mac = cfg_mid.clone();
+    cfg_mac.key_scheme = 0;
+    let gen_mac = engine::apply_settings_in_place(&cfg_mac);
+    check(gen_mac > committed.config_gen && engine::client_config().key_scheme == 0, "in-place KeyScheme=0 update");
     c.keyk(ctx, parse_keys("S+1")[0]);
     c.keyk(ctx, parse_keys("S+'")[0]);
     check(c.keyk(ctx, kind(ENTER)).commit == w("!；"), "HalfPunct=1 + PunctLayout=1 retained across swap");
+    engine::apply_settings_in_place(&cfg_mid);
     for k in parse_keys("p 9 2 e y 3") {
         c.keyk(ctx, k);
     }
@@ -1404,8 +1466,11 @@ fn layout_hot_swap_invariants_and_pending_setter_retention() {
     for ch in ['o', '2'] {
         xo2_last = c.keyk(ctx, chr(ch));
     }
-    check(xo2_last.preedit == w("ㄨㄛ"), "Tone3Sandhi=0 retained across swap (ㄨㄛˊ refused)");
-    check(c.keyk(ctx, kind(ESC)).preedit.is_empty(), "Esc clears unfinished ㄨㄛ");
+    check(
+        xo2_last.preedit == w("ㄨㄛˊ") && xo2_last.active_span_utf16_start == 0 && xo2_last.active_span_utf16_len == 3,
+        "Tone3Sandhi=0 retained across swap (ㄨㄛˊ stays unconverted under KeyScheme=1 rule 10m)",
+    );
+    check(c.keyk(ctx, kind(ESC)).preedit.is_empty(), "Esc clears unfinished ㄨㄛˊ");
 
     // 5. Rebuild failure via ReloadDriver preserves live ClientConfig.layout == 1.
     let bad_dir = std::env::temp_dir().join(format!("shanjie-w7-bad-layout-{}", std::process::id()));
@@ -1506,8 +1571,10 @@ fn w7_input_options_behavior_and_combinations() {
     check(Direct::with_settings(&one_eten).typed("x o 3 c e q 3 7 u 4").1 == w("我想去"), "ETen bit 5 decodes 我想去");
 
     // 4. Tone3 sandhi on vs off (ㄨㄛˊ = `j i 6` on Standard).
+    // Disable English-in-Chinese so rejected `j i 6` stays Zhuyin (`ㄨㄛ`) instead of entering an English run.
     let mut t3_on = Settings::default();
     t3_on.key_scheme = 0;
+    t3_on.english = false;
     t3_on.tone3_sandhi = true;
     check(Direct::with_settings(&t3_on).typed("j i 6").1 == w("我"), "tone3 on accepts ㄨㄛˊ as 我");
     let mut t3_off = t3_on;
@@ -1593,19 +1660,16 @@ fn windows_punctuation_table_works_in_loaded_and_rebuilt_engines() {
         committed.commit
     };
 
-    let check_punct_on_direct = |core: &Direct, scheme: u32| {
-        let period_seq = if scheme == 1 { "C+." } else { "S+." };
-        let comma_seq = if scheme == 1 { "C+," } else { "S+," };
-
+    let check_punct_on_direct = |core: &Direct| {
         // `。` -> includes both `……` (U+2026 U+2026) and `⋯⋯` (U+22EF U+22EF); picking `……` commits exact `……`.
         core.reset();
-        for k in parse_keys(period_seq) {
+        for k in parse_keys("S+.") {
             let _ = core.key(k);
         }
         let open = core.key(kind(DOWN));
         check(open.selected == 0, "period down opens candidates");
         check(open.candidates.contains(&w("\u{2026}\u{2026}")) && open.candidates.contains(&w("\u{22EF}\u{22EF}")), "period candidates include …… and ⋯⋯");
-        check(pick_direct(core, period_seq, "\u{2026}\u{2026}") == w("\u{2026}\u{2026}"), "picking …… commits exact ……");
+        check(pick_direct(core, "S+.", "\u{2026}\u{2026}") == w("\u{2026}\u{2026}"), "picking …… commits exact ……");
 
         // `、` (`\` and `C+\`) and `～` (`S+``) -> include `——` (U+2014 U+2014) and commit exact `——`.
         for seq in ["\\", "C+\\", "S+`"] {
@@ -1620,7 +1684,7 @@ fn windows_punctuation_table_works_in_loaded_and_rebuilt_engines() {
 
         // All existing DEFAULT_PUNCT marks keep their original alternatives intact.
         for (seq, want) in [
-            (comma_seq, &["，", "〈", "《", "︿", "︽"][..]),
+            ("S+,", &["，", "〈", "《", "︿", "︽"][..]),
             ("S+;", &["：", "；"][..]),
             ("[", &["「", "『", "《", "〔", "｛", "〈", "【", "〖"][..]),
             ("]", &["」", "』", "》", "〕", "｝", "〉", "】", "〗"][..]),
@@ -1639,24 +1703,64 @@ fn windows_punctuation_table_works_in_loaded_and_rebuilt_engines() {
         }
     };
 
-    // 1. Direct engine in KeyScheme 1 (Windows default) and KeyScheme 0; also assert C ABI rc == 0 (idempotent re-apply).
+    // 1. Direct engine in KeyScheme 0 (Mac): WINDOWS_PUNCT_TABLE expands …… / ⋯⋯ / —— and DEFAULT_PUNCT alternatives.
+    //    Direct engine in KeyScheme 1 (MS default): no punctuation candidate table (`C+.` + `Down` lists only `。`;
+    //    `\` / `S+`` pass through in S0 and list only `\` / `~` in S2). Also assert C ABI rc == 0 (idempotent re-apply).
+    let s0 = Direct::with_scheme(0);
+    check_punct_on_direct(&s0);
+
     let s1 = Direct::with_scheme(1);
-    check_punct_on_direct(&s1, 1);
     // SAFETY: live engine handle on this thread; `apply_windows_punctuation_raw` checks rc == 0.
     check(unsafe { engine::apply_windows_punctuation_raw(s1.0) }, "shanjie_engine_set_punctuation returns 0 on idempotent re-apply");
+    let check_ms_no_punct_table = |core: &Direct| {
+        for (seq, want) in [("C+,", "，"), ("C+.", "。"), ("C+;", "；"), ("C+'", "、"), ("C+[", "【"), ("C+]", "】")] {
+            core.reset();
+            for k in parse_keys(seq) {
+                let _ = core.key(k);
+            }
+            let open = core.key(kind(DOWN));
+            check(open.selected == 0 && open.candidates == vec![w(want)], "scheme 1 punct Down lists only typed mark");
+            let seven = core.key(chr('7'));
+            check(seven.handled && seven.preedit == w(want) && seven.selected == 0, "scheme 1 C+. + Down + 7 keeps 。");
+            let chosen = core.key(kind(ENTER));
+            check(chosen.preedit == w(want) && chosen.selected == -1, "Enter closes without ……/⋯⋯");
+        }
+        // `C+\` passes through in S0; `\` and `S+`` pass through in S0 and list only half-width ASCII in S2.
+        core.reset();
+        let cbs = core.key(parse_keys("C+\\")[0]);
+        check(!cbs.handled && cbs.commit.is_empty(), "scheme 1 Ctrl+\\ passes through");
+        for (seq, want) in [("\\", "\\"), ("S+`", "~")] {
+            core.reset();
+            let s0_out = core.key(parse_keys(seq)[0]);
+            check(!s0_out.handled && s0_out.commit.is_empty(), "scheme 1 symbol passes through in S0");
+            core.reset();
+            for k in parse_keys("s u 3") {
+                let _ = core.key(k);
+            }
+            let s2_sym = core.key(parse_keys(seq)[0]);
+            check(s2_sym.handled && s2_sym.preedit.ends_with(&w(want)), "scheme 1 symbol inserts half-width in S2");
+            let open = core.key(kind(DOWN));
+            check(open.selected == 0 && open.candidates == vec![w(want)], "scheme 1 half-width Down lists only typed ASCII");
+        }
+    };
+    check_ms_no_punct_table(&s1);
 
-    let s0 = Direct::with_scheme(0);
-    check_punct_on_direct(&s0, 0);
-
-    // 2. Rebuilt engine via `rebuild_from_shared` also installs the Windows punctuation table.
+    // 2. Rebuilt engine via `rebuild_from_shared` also installs the Windows punctuation table (active in scheme 0, bypassed in scheme 1).
     // SAFETY: live engine exclusive to this thread.
     let shared = unsafe { engine::share(s1.0) }.need("shanjie_engine_share succeeds");
-    let mut cfg = Settings::default();
-    cfg.key_scheme = 1;
-    let rebuilt = engine::rebuild_from_shared(&shared, crate::testkit::repo_root(), &cfg).need("rebuild_from_shared succeeds");
-    let rebuilt = std::mem::ManuallyDrop::new(rebuilt);
-    let rebuilt_direct = Direct(rebuilt.as_ptr()); // `Direct::drop` frees the handle via `shanjie_engine_free`.
-    check_punct_on_direct(&rebuilt_direct, 1);
+    let mut cfg0 = Settings::default();
+    cfg0.key_scheme = 0;
+    let rebuilt0 = engine::rebuild_from_shared(&shared, crate::testkit::repo_root(), &cfg0).need("rebuild_from_shared scheme 0 succeeds");
+    let rebuilt0 = std::mem::ManuallyDrop::new(rebuilt0);
+    let rebuilt0_direct = Direct(rebuilt0.as_ptr()); // `Direct::drop` frees the handle via `shanjie_engine_free`.
+    check_punct_on_direct(&rebuilt0_direct);
+
+    let mut cfg1 = Settings::default();
+    cfg1.key_scheme = 1;
+    let rebuilt1 = engine::rebuild_from_shared(&shared, crate::testkit::repo_root(), &cfg1).need("rebuild_from_shared scheme 1 succeeds");
+    let rebuilt1 = std::mem::ManuallyDrop::new(rebuilt1);
+    let rebuilt1_direct = Direct(rebuilt1.as_ptr());
+    check_ms_no_punct_table(&rebuilt1_direct);
 }
 
 /// Real pipe server integration check for Windows punctuation candidates (`……`, `⋯⋯`, `——`).
@@ -2332,4 +2436,657 @@ fn pipe_hello_app_id_live_profile_reload_and_token_gated_left_context() {
         std::thread::sleep(Duration::from_millis(5));
     }
     restore_test_baseline();
+}
+
+// ---- WIN-W4 learning tests (F2, F3, F4, F6, F7, F9, F11, F12) ----
+
+/// Installs a fresh test engine (scheme 0, rerank on, prediction off) with `learning_dir` opened, returning the `ShanjieShared` handle.
+fn install_test_engine_with_learning(learning_dir: &std::path::Path) -> engine::SharedHandle {
+    let mut s = shanjie_win_proto::settings::Settings::default();
+    s.key_scheme = 0;
+    s.rerank = true;
+    s.prediction = false;
+    let e = engine::load_with_settings(crate::testkit::repo_root(), &s).need("load engine");
+    // SAFETY: `e` is live and not yet shared.
+    let shared = unsafe { engine::share(e) }.need("share engine");
+    // SAFETY: `e` is unexposed.
+    let cdir = unsafe { engine::open_learning_raw(e, learning_dir) }.need("open learning dir");
+    engine::install_with_learning(e, &s, Some(cdir));
+    shared
+}
+
+/// Restores the shared test server's default no-store engine (scheme 0, rerank on, prediction off) so earlier tests stay isolated,
+/// draining background rerank/pred workers and releasing any `LearnStore` directory handle before temp dir cleanup.
+fn restore_no_learning_test_engine() {
+    let drain_until = Instant::now() + Duration::from_secs(10);
+    while !engine::probe::idle() || !engine::probe::pred_idle() {
+        check(Instant::now() < drain_until, "background rerank/pred threads drain before baseline restore");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let mut s = shanjie_win_proto::settings::Settings::default();
+    s.key_scheme = 0;
+    s.rerank = true;
+    s.prediction = false;
+    let e = engine::load_with_settings(crate::testkit::repo_root(), &s).need("reload baseline engine");
+    engine::install_with_settings(e, &s);
+}
+
+fn eng_key(me: engine::Owner, k: Key, auth: engine::LearnAuth) -> Out {
+    match engine::key_with_auth(me, k, auth) {
+        engine::Answer::Out(o) => {
+            check(o.ran && !o.core_error && proto::out_ok(&o), "usable Out");
+            o
+        }
+        engine::Answer::Busy => fail("engine busy"),
+        engine::Answer::NotReady => fail("engine not ready"),
+    }
+}
+
+/// Teaches a 2-character new word (`#` record) by typing two syllables whose combined reading has no lexicon word
+/// (`ㄆㄥˊ ㄏㄨㄛˇ`: `q / 6 c j i 3`), opening the candidate window on the second character, picking candidate #2,
+/// and committing with Enter. Returns the committed 2-char word.
+fn teach_newword(owner: engine::Owner, auth: engine::LearnAuth) -> Vec<u16> {
+    // `q / 6` = ㄆㄥˊ, `c j i 3` = ㄏㄨㄛˇ (no 2-char lexicon word under ㄆㄥˊ-ㄏㄨㄛˇ).
+    for k in parse_keys("q / 6 c j i 3") {
+        eng_key(owner, k, auth);
+    }
+    let w_open = eng_key(owner, kind(SPACE), auth);
+    check(w_open.candidate_selected >= 0 && w_open.candidates.len() >= 2, "candidate window opens with >=2 choices");
+    eng_key(owner, chr('2'), auth);
+    let committed = eng_key(owner, kind(ENTER), auth);
+    check(!committed.commit.is_empty(), "Enter commits taught word");
+    committed.commit
+}
+
+/// WIN-W4 §3.1 (F2, F3, F6, F7):
+/// - Plain Medium (`write: true, read: true`) teaches a `#` new word persisted to `learning.tsv`.
+/// - Low/AC/Restricted (`write: false, read: false`) CANNOT see the `#` new word in preedit/candidates (F6).
+/// - Forged `MOD_COMMAND+Backspace` cannot forget the learned word (F2).
+/// - Elevated (`write: false, read: true`) sees the learned word, but its re-pick does NOT write to `learning.tsv` (F7).
+/// - `clear_learning()` drops memory and deletes `learning.tsv` (F3).
+#[test]
+fn learning_auth_isolation_modifier_strip_and_clear() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    server_name();
+    quiet();
+
+    let dir = std::env::temp_dir().join(format!("shanjie-w4-auth-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let _shared = install_test_engine_with_learning(&dir);
+    check(!engine::probe::learning_unavailable(), "learning is available after open");
+
+    let med = engine::Owner { conn: 9001, ctx: 1 };
+    let low = engine::Owner { conn: 9002, ctx: 1 };
+    let elev = engine::Owner { conn: 9003, ctx: 1 };
+    let auth_med = engine::LearnAuth { write: true, read: true };
+    let auth_low = engine::LearnAuth { write: false, read: false };
+    let auth_elev = engine::LearnAuth { write: false, read: true };
+
+    // 1. Plain Medium teaches a `#` new word and persists it to `learning.tsv`.
+    let taught = teach_newword(med, auth_med);
+    let tsv_path = dir.join("learning.tsv");
+    let raw_before = std::fs::read_to_string(&tsv_path).need("learning.tsv exists after Medium commit");
+    check(raw_before.contains("\n#\t"), "learning.tsv persisted a `#` new-word record");
+
+    // 2. Medium re-typing the same syllables sees the learned `#` new word immediately.
+    let med_pre = parse_keys("q / 6 c j i 3").into_iter().map(|k| eng_key(med, k, auth_med)).last().need("med keys");
+    check(med_pre.preedit == taught, "Medium sees taught new word");
+    eng_key(med, kind(ESC), auth_med);
+
+    // 3. F6: Low/AC/Restricted (`read: false`) must NOT see the learned `#` new word in preedit or candidates.
+    let low_pre = parse_keys("q / 6 c j i 3").into_iter().map(|k| eng_key(low, k, auth_low)).last().need("low keys");
+    check(low_pre.preedit != taught, "Low/AC/Restricted preedit does not leak learned `#` new word");
+    let low_win = eng_key(low, kind(SPACE), auth_low);
+    check(!low_win.candidates.contains(&taught), "Low/AC/Restricted candidate list does not leak learned `#` new word");
+    // F2: Forged MOD_COMMAND + Backspace while candidate window is open must be stripped and NOT forget anything.
+    const MOD_COMMAND: u32 = 1 << 3;
+    eng_key(low, Key { kind: 4, ch: 0, modifiers: MOD_COMMAND }, auth_low);
+    eng_key(low, kind(ESC), auth_low);
+
+    // Confirm Medium still sees the taught word (forged MOD_COMMAND+Backspace had zero effect).
+    let med_after_cmd = parse_keys("q / 6 c j i 3").into_iter().map(|k| eng_key(med, k, auth_med)).last().need("med keys after forged cmd");
+    check(med_after_cmd.preedit == taught, "forged MOD_COMMAND+Backspace did not forget learned word");
+    // Also try forged MOD_COMMAND+Backspace from Medium itself with window open on the learned word: must still be stripped!
+    eng_key(med, kind(SPACE), auth_med);
+    eng_key(med, Key { kind: 4, ch: 0, modifiers: MOD_COMMAND }, auth_med);
+    eng_key(med, kind(ESC), auth_med);
+    let med_still = parse_keys("q / 6 c j i 3").into_iter().map(|k| eng_key(med, k, auth_med)).last().need("med keys still");
+    check(med_still.preedit == taught, "MOD_COMMAND is stripped by host allowlist on all connections");
+    eng_key(med, kind(ESC), auth_med);
+
+    // 4. F7: Elevated (`write: false, read: true`) sees the learned word, but re-picking and committing does NOT modify `learning.tsv`.
+    let elev_pre = parse_keys("q / 6 c j i 3").into_iter().map(|k| eng_key(elev, k, auth_elev)).last().need("elev keys");
+    check(elev_pre.preedit == taught, "Elevated may read learned word");
+    let elev_win = eng_key(elev, kind(SPACE), auth_elev);
+    if elev_win.candidates.len() >= 3 {
+        eng_key(elev, chr('3'), auth_elev);
+    }
+    eng_key(elev, kind(ENTER), auth_elev);
+    let raw_after_elev = std::fs::read_to_string(&tsv_path).need("learning.tsv readable after Elevated");
+    check(raw_after_elev == raw_before, "Elevated commit must not write to learning.tsv");
+
+    // 5. F3: `clear_learning()` clears memory and deletes `learning.tsv`.
+    check(engine::clear_learning(), "clear_learning returns true");
+    check(!tsv_path.exists(), "learning.tsv removed by clear_learning");
+    let med_cleared = parse_keys("q / 6 c j i 3").into_iter().map(|k| eng_key(med, k, auth_med)).last().need("med after clear");
+    check(med_cleared.preedit != taught, "cleared memory no longer predicts forgotten new word");
+    eng_key(med, kind(ESC), auth_med);
+
+    engine::release(med);
+    engine::release(low);
+    engine::release(elev);
+    restore_no_learning_test_engine();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// WIN-W4 §3.1 (F3, F6): real pipe client impersonating a Restricted token (`CreateRestrictedToken` +
+/// `ImpersonateLoggedOnUser`) is disconnected without reply on `T_CLEAR_LEARNING` and denied learning reads/writes.
+#[test]
+fn restricted_token_pipe_client_refused_clear_learning_and_learning_read() {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::{
+        CreateRestrictedToken, ImpersonateLoggedOnUser, RevertToSelf, CREATE_RESTRICTED_TOKEN_FLAGS, PSID, SID_AND_ATTRIBUTES, TOKEN_DUPLICATE, TOKEN_IMPERSONATE, TOKEN_QUERY,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    let pipe_w = server_name().to_vec();
+    quiet();
+
+    let dir = std::env::temp_dir().join(format!("shanjie-w4-restr-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let _shared = install_test_engine_with_learning(&dir);
+
+    let med = engine::Owner { conn: 9101, ctx: 1 };
+    let taught = teach_newword(med, engine::LearnAuth { write: true, read: true });
+    engine::release(med);
+
+    let me = token::process_facts().need("own token");
+    let user_sid = me.user.clone();
+    let taught_clone = taught.clone();
+
+    // Run restricted client on a dedicated thread so impersonation never leaks onto the test runner thread.
+    let handle = std::thread::spawn(move || {
+        let mut proc_tok = HANDLE::default();
+        // SAFETY: current process token, closed below.
+        unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_IMPERSONATE | TOKEN_QUERY, &mut proc_tok) }.need("OpenProcessToken");
+        let restrict_sids = [SID_AND_ATTRIBUTES { Sid: PSID(user_sid.as_ptr() as *mut _), Attributes: 0 }];
+        let mut rtok = HANDLE::default();
+        // SAFETY: valid token and SID array; `rtok` closed below.
+        let made = unsafe { CreateRestrictedToken(proc_tok, CREATE_RESTRICTED_TOKEN_FLAGS(0), None, None, Some(&restrict_sids), &mut rtok) };
+        // SAFETY: opened above.
+        unsafe {
+            let _ = CloseHandle(proc_tok);
+        }
+        made.need("CreateRestrictedToken");
+
+        // SAFETY: impersonate restricted token strictly for opening the named pipe.
+        unsafe { ImpersonateLoggedOnUser(rtok) }.need("ImpersonateLoggedOnUser");
+        let access = 0x0000_0001 | 0x0000_0002 | 0x0010_0000 | 0x0002_0000;
+        let flags = FILE_FLAGS_AND_ATTRIBUTES(FILE_FLAG_OVERLAPPED.0 | SECURITY_SQOS_PRESENT.0 | SECURITY_IDENTIFICATION.0);
+        // SAFETY: NUL-terminated pipe name.
+        let h = unsafe { CreateFileW(PCWSTR(pipe_w.as_ptr()), access, FILE_SHARE_MODE(0), None, OPEN_EXISTING, flags, None) }.need("restricted pipe open");
+        // SAFETY: revert immediately after pipe open (the server captured the client token at open/impersonate).
+        unsafe {
+            let _ = RevertToSelf();
+            let _ = CloseHandle(rtok);
+        }
+
+        let mut c = Client { pipe: Pipe::new(h).need("event"), seq: 0 };
+        let wmsg = c.call(&ClientMsg::Hello { build_hash: proto::BUILD_HASH, pid: std::process::id(), tid: 0, app_id: vec![] });
+        check(matches!(wmsg, ServerMsg::Welcome { .. }), "restricted client gets Welcome");
+
+        // 1. Even if client sends `allow_learning: true`, host forces read=0 and write=0.
+        let mut last_pre = Vec::new();
+        for k in parse_keys("q / 6 c j i 3") {
+            match c.call(&ClientMsg::Key { ctx: 55, key: k, allow_learning: true, left_context: vec![] }) {
+                ServerMsg::Out(o) => last_pre = o.preedit,
+                _ => fail("expected Out for restricted key"),
+            }
+        }
+        check(last_pre != taught_clone, "restricted pipe client cannot read learned `#` new word");
+
+        // 2. Sending `T_CLEAR_LEARNING` disconnects immediately without any reply (F3).
+        c.send(&ClientMsg::ClearLearning);
+        check(c.pipe.read_frame(Some(Instant::now() + Duration::from_secs(3))).is_err(), "restricted pipe client disconnected on ClearLearning");
+    });
+    handle.join().expect("restricted client thread");
+
+    // Verify `learning.tsv` is completely intact after restricted client's ClearLearning attempt.
+    check(dir.join("learning.tsv").exists(), "learning.tsv untouched after restricted ClearLearning");
+
+    restore_no_learning_test_engine();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// WIN-W4 §3.1 (F4): during `catch_up()`'s 100 ms `SHARED` unlock window on a private Enter (`write: false`),
+/// another thread flipping `set_learning(1)` cannot cause the pending pick to be learned on commit because
+/// `key_with_auth` always re-applies `set_learning(auth.write)` AFTER `catch_up()` immediately before `send(e, k)`.
+#[test]
+fn catch_up_100ms_window_cannot_leak_private_enter_to_learning() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    server_name();
+    quiet();
+
+    let dir = std::env::temp_dir().join(format!("shanjie-w4-catchup-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let _shared = install_test_engine_with_learning(&dir);
+
+    let a = engine::Owner { conn: 9201, ctx: 1 };
+    let auth_priv = engine::LearnAuth { write: false, read: true };
+    let auth_pub = engine::LearnAuth { write: true, read: true };
+
+    // Hold the rerank worker at `GATE` so `a`'s Enter enters `catch_up()` and drops `SHARED` for ~100 ms.
+    let gate = engine::probe::GATE.lock().unwrap_or_else(PoisonError::into_inner);
+    // Pick with `write: true` so the pick sits in pending learns; append `RERANK_SENTENCE` so a rerank job is guaranteed in-flight.
+    for k in parse_keys("q / 6 c j i 3") {
+        eng_key(a, k, auth_pub);
+    }
+    let w_open = eng_key(a, kind(SPACE), auth_pub);
+    check(w_open.candidate_selected >= 0 && w_open.candidates.len() >= 2, "window open before catch_up test");
+    eng_key(a, chr('2'), auth_pub);
+    for k in parse_keys(RERANK_SENTENCE) {
+        eng_key(a, k, auth_pub);
+    }
+    check(engine::probe::in_flight(a), "rerank job in flight before private Enter");
+
+    let waits_before = engine::probe::ENTER_WAITS.load(std::sync::atomic::Ordering::SeqCst);
+    // Commit arrives with `write: false`: MUST drop pending learns even if `set_learning(1)` is flipped during `catch_up()`.
+    let t_enter = std::thread::spawn(move || eng_key(a, kind(ENTER), auth_priv));
+
+    // Wait until `t_enter` has entered `catch_up()` and released `SHARED`.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while engine::probe::ENTER_WAITS.load(std::sync::atomic::Ordering::SeqCst) == waits_before {
+        check(Instant::now() < deadline, "Enter entered catch_up()");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    // Flip `set_learning(1)` while `SHARED` is released during the 100 ms `catch_up()` wait!
+    engine::probe::force_set_learning(true);
+    let out_enter = t_enter.join().expect("Enter thread");
+    drop(gate);
+    check(!out_enter.commit.is_empty(), "Enter committed the composition");
+
+    let settle_until = Instant::now() + Duration::from_secs(5);
+    while !engine::probe::idle() && Instant::now() < settle_until {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let tsv = dir.join("learning.tsv");
+    check(!tsv.exists(), "private Enter under catch_up race must never write learning.tsv");
+
+    engine::release(a);
+    restore_no_learning_test_engine();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// WIN-W4 §1.1 / §3.1: W1 `ShanjieShared` engine hot-swap preserves learning across BOTH
+/// (1) immediate idle swap (`g.owner.is_none()`) and (2) deferred `pending_eng` swap (active composition),
+/// and concurrent `key_with_auth` / `clear_learning` never observe an un-opened `new_eng`.
+#[test]
+fn hotswap_immediate_and_pending_preserve_learning_continuity() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    server_name();
+    quiet();
+
+    let dir = std::env::temp_dir().join(format!("shanjie-w4-swap-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let shared = install_test_engine_with_learning(&dir);
+
+    let owner = engine::Owner { conn: 9301, ctx: 1 };
+    let auth = engine::LearnAuth { write: true, read: true };
+    let taught = teach_newword(owner, auth);
+    engine::release(owner);
+
+    let mut next_settings = shanjie_win_proto::settings::Settings::default();
+    next_settings.key_scheme = 0;
+    next_settings.rerank = true;
+    next_settings.prediction = false;
+    next_settings.pack_it = false; // pack toggle triggers rebuild
+
+    // Path 1: immediate swap while `g.owner.is_none()`.
+    let gen0 = engine::probe::eng_gen();
+    let rebuilt1 = engine::rebuild_from_shared(&shared, crate::testkit::repo_root(), &next_settings).need("rebuild 1");
+    engine::install_rebuilt(rebuilt1, &next_settings);
+    check(engine::probe::eng_gen() == gen0 + 1, "immediate swap bumped eng_gen");
+    check(!engine::probe::has_pending_eng(), "no pending_eng after immediate swap");
+    check(!engine::probe::learning_unavailable(), "learning stays available after immediate swap");
+
+    // Re-typing on the swapped-in engine immediately recalls `taught` from disk.
+    let pre1 = parse_keys("q / 6 c j i 3").into_iter().map(|k| eng_key(owner, k, auth)).last().need("pre after immediate swap");
+    check(pre1.preedit == taught, "immediate hot-swap preserved learned word");
+
+    // Path 2: deferred swap via `pending_eng` while `owner` holds an active composition (`pre1` is still open!).
+    next_settings.pack_it = true;
+    let gen1 = engine::probe::eng_gen();
+    let rebuilt2 = engine::rebuild_from_shared(&shared, crate::testkit::repo_root(), &next_settings).need("rebuild 2");
+    engine::install_rebuilt(rebuilt2, &next_settings);
+    check(engine::probe::eng_gen() == gen1, "active composition defers swap");
+    check(engine::probe::has_pending_eng(), "rebuilt2 parked in pending_eng");
+
+    // End the active composition (Esc) -> triggers `promote_pending` -> `swap_engine_locked` inside `SHARED`.
+    eng_key(owner, kind(ESC), auth);
+    check(!engine::probe::has_pending_eng(), "pending_eng promoted at composition end");
+    check(engine::probe::eng_gen() == gen1 + 1, "deferred swap bumped eng_gen");
+    check(!engine::probe::learning_unavailable(), "learning stays available after deferred pending_eng swap");
+
+    // Verify new engine immediately recalls `taught` AND `clear_learning()` succeeds (`true`, proving learning_open completed before exposure).
+    let pre2 = parse_keys("q / 6 c j i 3").into_iter().map(|k| eng_key(owner, k, auth)).last().need("pre after pending swap");
+    check(pre2.preedit == taught, "deferred pending_eng swap preserved learned word");
+    eng_key(owner, kind(ESC), auth);
+    check(engine::clear_learning(), "clear_learning succeeds immediately after deferred swap");
+
+    engine::release(owner);
+    restore_no_learning_test_engine();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// WIN-W4 §1.2 / §3.1: `learning_status_flags` reports live `cannot_save` (bit1) when a full rewrite fails,
+/// clears back to 0 after `clear_learning()`, and `proto::decode_server` rejects reserved high bits (`& !0x03 != 0`).
+#[test]
+fn learning_status_flags_reports_cannot_save_live_and_rejects_reserved_bits() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    server_name();
+    quiet();
+
+    let dir = std::env::temp_dir().join(format!("shanjie-w4-flags-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let _shared = install_test_engine_with_learning(&dir);
+    check(engine::client_config().learning_status_flags == 0, "fresh opened store has flags == 0");
+
+    // Place a directory obstacle at `learning.tsv.tmp` so full rewrite fails and sets core status bit0 (`cannot_save` = bit1 on wire).
+    let obstacle = dir.join("learning.tsv.tmp");
+    std::fs::create_dir_all(&obstacle).expect("create obstacle dir");
+    let owner = engine::Owner { conn: 9401, ctx: 1 };
+    let _ = teach_newword(owner, engine::LearnAuth { write: true, read: true });
+    let cfg_err = engine::client_config();
+    check(cfg_err.learning_status_flags == proto::LEARNING_STATUS_CANNOT_SAVE, "failed full rewrite surfaces live LEARNING_STATUS_CANNOT_SAVE (bit1)");
+
+    // Remove obstacle and clear -> bit1 clears back to 0.
+    let _ = std::fs::remove_dir(&obstacle);
+    check(engine::clear_learning(), "clear_learning succeeds after removing obstacle");
+    check(engine::client_config().learning_status_flags == 0, "learning_status_flags returns to 0 after successful clear");
+
+    // Verify wire decoder rejects any reserved bit in `learning_status_flags` (body offset 24 in PROTO 6).
+    let mut cfg_frame = proto::encode_server(7, &ServerMsg::Config(engine::client_config())).need("encode Config");
+    let flags_off = proto::HEADER_LEN + 24;
+    for bad in [4u8, 8, 0x80, 0xFF] {
+        cfg_frame[flags_off] = bad;
+        check(proto::decode_server(&cfg_frame).is_none(), "reserved learning_status_flags bit rejected by decode_server");
+    }
+
+    engine::release(owner);
+    restore_no_learning_test_engine();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// WIN-W3 §1.2 / §3.1: `T_SET_ASCII` over the pipe enforces owner isolation, forwards `english_run_utf16_start/len`,
+/// records `ascii_on`/`ascii_off` in `diag` only when `DiagLog == 1`, never records `interrupted`, and `Shift+letter`
+/// never writes any ascii diagnostic row.
+#[test]
+fn t_set_ascii_pipe_isolation_and_diag_hygiene() {
+    use crate::diag;
+
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    installed();
+    quiet();
+    crate::testkit::restore_test_baseline();
+    let mut st_on = shanjie_win_proto::settings::Settings::default();
+    st_on.key_scheme = 0;
+    st_on.rerank = true;
+    engine::apply_settings_in_place(&st_on);
+    diag::init(true);
+
+    let mut a = Client::welcomed();
+    let mut b = Client::welcomed();
+
+    // 1. A types Shift+G (English run) -> english_run_utf16_start/len forwarded; ZERO ascii diag written!
+    let o_sg = a.keyk(1, Key { kind: 1, ch: b'g' as u32, modifiers: 1 });
+    check(o_sg.preedit == w("G") && o_sg.english_run_utf16_start == 0 && o_sg.english_run_utf16_len == 1, "Shift+G forwards english_run_utf16");
+    let (_, _, diag0_u16) = diag::export();
+    let diag0 = String::from_utf16_lossy(&diag0_u16);
+    check(!diag0.contains("event=ascii") && !diag0.contains("interrupted"), "Shift+letter writes zero ascii diag rows");
+
+    // 2. Non-owner B sends T_SET_ASCII -> core_error=true, took_over=true, handled=false; A's run stays intact; no ascii diag recorded.
+    let ServerMsg::Out(b_denied) = b.call(&ClientMsg::SetAscii { ctx: 2, on: true }) else {
+        fail("expected Out from SetAscii");
+    };
+    check(b_denied.ran && b_denied.core_error && b_denied.took_over && !b_denied.handled, "non-owner SetAscii returns non-destructive error");
+    let (_, _, diag1_u16) = diag::export();
+    let diag1 = String::from_utf16_lossy(&diag1_u16);
+    check(!diag1.contains("event=ascii"), "denied non-owner SetAscii writes no ascii diag");
+
+    // 3. Owner A sends T_SET_ASCII(true) -> translated '!' enters preedit; T_SET_ASCII(false) closes run.
+    let ServerMsg::Out(a_on) = a.call(&ClientMsg::SetAscii { ctx: 1, on: true }) else {
+        fail("expected Out from owner SetAscii(true)");
+    };
+    check(a_on.handled && !a_on.core_error && !a_on.took_over && a_on.preedit == w("G"), "owner SetAscii(true) succeeds");
+    let o_bang = a.key(1, '!');
+    check(o_bang.preedit == w("G!"), "translated '!' enters preedit in ascii mode");
+    let ServerMsg::Out(a_off) = a.call(&ClientMsg::SetAscii { ctx: 1, on: false }) else {
+        fail("expected Out from owner SetAscii(false)");
+    };
+    check(!a_off.core_error && a_off.english_run_utf16_len == 0, "owner SetAscii(false) settles");
+
+    let (_, empty2, diag2_u16) = diag::export();
+    let diag2 = String::from_utf16_lossy(&diag2_u16);
+    check(!empty2 && diag2.contains("event=ascii tag=ascii_on") && diag2.contains("event=ascii tag=ascii_off"), "DiagLog=1 records host-observed T_SET_ASCII");
+    check(!diag2.contains("interrupted") && !diag2.contains("G!"), "no interrupted and no typed text in diag");
+
+    // 4. DiagLog=0 suppresses ascii diag.
+    diag::set_enabled(false);
+    let _ = a.call(&ClientMsg::SetAscii { ctx: 1, on: true });
+    let (_, empty3, text3) = diag::export();
+    check(empty3 && text3.is_empty(), "DiagLog=0 records nothing");
+
+    a.send(&ClientMsg::Release { ctx: 1 });
+    diag::init(true);
+    crate::testkit::restore_test_baseline();
+}
+
+/// WIN-W12 S2, S3 / §3.1: real restricted-token pipe client receives `app_chat_state == 0` in `Welcome`
+/// and is silently disconnected with zero reply and zero side effect on `T_MENU_ACTION`.
+#[test]
+fn w12_restricted_client_menu_action_drops_without_reply_and_app_chat_hidden() {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::{
+        CreateRestrictedToken, ImpersonateLoggedOnUser, RevertToSelf, CREATE_RESTRICTED_TOKEN_FLAGS, PSID, SID_AND_ATTRIBUTES, TOKEN_DUPLICATE, TOKEN_IMPERSONATE, TOKEN_QUERY,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    let pipe_w = server_name().to_vec();
+    quiet();
+    crate::testkit::restore_test_baseline();
+
+    let before_pred = engine::client_config().prediction;
+    let me = token::process_facts().need("own token");
+    let user_sid = me.user.clone();
+
+    let handle = std::thread::spawn(move || {
+        let mut proc_tok = HANDLE::default();
+        // SAFETY: current process token, closed below.
+        unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_IMPERSONATE | TOKEN_QUERY, &mut proc_tok) }.need("OpenProcessToken");
+        let restrict_sids = [SID_AND_ATTRIBUTES { Sid: PSID(user_sid.as_ptr() as *mut _), Attributes: 0 }];
+        let mut rtok = HANDLE::default();
+        // SAFETY: valid token and SID array; closed below.
+        let made = unsafe { CreateRestrictedToken(proc_tok, CREATE_RESTRICTED_TOKEN_FLAGS(0), None, None, Some(&restrict_sids), &mut rtok) };
+        // SAFETY: opened above.
+        unsafe {
+            let _ = CloseHandle(proc_tok);
+        }
+        made.need("CreateRestrictedToken");
+
+        // SAFETY: impersonate restricted token strictly for opening the named pipe.
+        unsafe { ImpersonateLoggedOnUser(rtok) }.need("ImpersonateLoggedOnUser");
+        let access = 0x0000_0001 | 0x0000_0002 | 0x0010_0000 | 0x0002_0000;
+        let flags = FILE_FLAGS_AND_ATTRIBUTES(FILE_FLAG_OVERLAPPED.0 | SECURITY_SQOS_PRESENT.0 | SECURITY_IDENTIFICATION.0);
+        // SAFETY: NUL-terminated pipe name.
+        let h = unsafe { CreateFileW(PCWSTR(pipe_w.as_ptr()), access, FILE_SHARE_MODE(0), None, OPEN_EXISTING, flags, None) }.need("restricted pipe open");
+        // SAFETY: revert immediately.
+        unsafe {
+            let _ = RevertToSelf();
+            let _ = CloseHandle(rtok);
+        }
+
+        let mut c = Client { pipe: Pipe::new(h).need("event"), seq: 0 };
+        match c.call(&ClientMsg::Hello { build_hash: proto::BUILD_HASH, pid: std::process::id(), tid: 0, app_id: w("notepad.exe") }) {
+            ServerMsg::Welcome { config, .. } => {
+                check(config.app_chat_state == proto::APP_CHAT_HIDDEN, "restricted client gets app_chat_state == 0");
+            }
+            _ => fail("restricted client did not get Welcome"),
+        }
+        // S2: sending T_MENU_ACTION disconnects silently with zero reply and zero side effect.
+        c.send(&ClientMsg::MenuAction { action: proto::MenuAction::TogglePrediction as u8 });
+        check(c.pipe.read_frame(Some(Instant::now() + Duration::from_secs(3))).is_err(), "restricted client disconnected silently on MenuAction");
+    });
+    handle.join().expect("restricted client thread");
+
+    check(engine::client_config().prediction == before_pred, "restricted MenuAction caused zero side effect");
+}
+
+/// WIN-W12 S2, S3, S8 / §3.1: authorized client receives same-`seq` `ServerMsg::Config` on `T_MENU_ACTION`,
+/// authoritative server-side preconditions reject `ToggleRerank` when `rerank_levels_mask == 0`,
+/// `ToggleAbbreviation` when `!prediction`, and `ToggleEnglish` when `layout == 1`, and a spoofed
+/// `Hello.app_id` can NEVER pollute `AppProfiles`.
+#[test]
+fn w12_menu_action_same_seq_config_preconditions_and_no_hello_spoof() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    server_name();
+    quiet();
+    crate::testkit::restore_test_baseline();
+
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            crate::testkit::restore_test_baseline();
+        }
+    }
+    let _restore = Restore;
+
+    // Connect with a spoofed `Hello.app_id` to prove S3 ignores it completely.
+    let mut c = {
+        let name = server_name();
+        let access = 0x0000_0001 | 0x0000_0002 | 0x0010_0000 | 0x0002_0000;
+        let flags = FILE_FLAGS_AND_ATTRIBUTES(FILE_FLAG_OVERLAPPED.0 | SECURITY_SQOS_PRESENT.0 | SECURITY_IDENTIFICATION.0);
+        // SAFETY: NUL-terminated pipe name.
+        let h = unsafe { CreateFileW(PCWSTR(name.as_ptr()), access, FILE_SHARE_MODE(0), None, OPEN_EXISTING, flags, None) }.need("pipe open");
+        let mut cli = Client { pipe: Pipe::new(h).need("event"), seq: 0 };
+        match cli.call(&ClientMsg::Hello { build_hash: proto::BUILD_HASH, pid: std::process::id(), tid: 0, app_id: w("spoofed_evil.exe") }) {
+            ServerMsg::Welcome { .. } => cli,
+            _ => fail("expected Welcome"),
+        }
+    };
+
+    // 1. ToggleRerank with rerank_levels_mask == 0 is rejected (no mutation), still returns same-seq Config.
+    let orig_rerank = engine::client_config().rerank;
+    let orig_mask = engine::probe::rerank_levels_mask();
+    engine::probe::set_test_rerank_levels_mask(0);
+    match c.call(&ClientMsg::MenuAction { action: proto::MenuAction::ToggleRerank as u8 }) {
+        ServerMsg::Config(cfg) => check(cfg.rerank == orig_rerank && cfg.rerank_levels_mask == 0, "ToggleRerank with rerank_levels_mask == 0 rejected"),
+        _ => fail("expected Config for ToggleRerank"),
+    }
+    engine::probe::set_test_rerank_levels_mask(orig_mask);
+
+    // 2. ToggleAbbreviation with prediction == false is rejected, returns same-seq Config.
+    let orig_abbr = engine::client_config().abbreviation;
+    check(!engine::client_config().prediction, "baseline has prediction == false");
+    match c.call(&ClientMsg::MenuAction { action: proto::MenuAction::ToggleAbbreviation as u8 }) {
+        ServerMsg::Config(cfg) => check(cfg.abbreviation == orig_abbr, "ToggleAbbreviation with !prediction rejected"),
+        _ => fail("expected Config for ToggleAbbreviation"),
+    }
+
+    // 3. ToggleEnglish with layout == 1 (ETen) is rejected, returns same-seq Config.
+    let orig_english = engine::client_config().english;
+    engine::probe::set_test_layout_abbr(1, false);
+    match c.call(&ClientMsg::MenuAction { action: proto::MenuAction::ToggleEnglish as u8 }) {
+        ServerMsg::Config(cfg) => check(cfg.english == orig_english, "ToggleEnglish with layout == 1 rejected"),
+        _ => fail("expected Config for ToggleEnglish"),
+    }
+    engine::probe::set_test_layout_abbr(0, false);
+
+    // 4. ToggleThisAppChat with profile_mode == 1 (forced chat) is rejected and NEVER writes spoofed Hello.app_id.
+    engine::update_in_place_field(|s| s.profile_mode = 1);
+    match c.call(&ClientMsg::MenuAction { action: proto::MenuAction::ToggleThisAppChat as u8 }) {
+        ServerMsg::Config(_) => {}
+        _ => fail("expected Config for ToggleThisAppChat"),
+    }
+    let hkcu_settings = crate::settings_reg::read_initial_settings().settings;
+    check(!hkcu_settings.app_profiles.contains_key("spoofed_evil.exe"), "spoofed Hello.app_id must NEVER enter AppProfiles");
+
+    // 5. Blocked/AppContainer/shanjie-settings.exe always compute app_chat_state == 0 (S3 / W5 F10).
+    check(engine::app_chat_state_for(None) == proto::APP_CHAT_HIDDEN, "None identity gives app_chat_state == 0");
+    check(crate::startup::is_app_chat_blocked("shanjie-settings.exe") && crate::startup::is_app_chat_blocked("shanjie-host.exe"), "settings/host blocked from app_chat");
+}
+
+/// WIN-FIX-A: `ConfigCache` refreshes `learning_status_flags` via `sync_learning_flags_if_changed`
+/// across `key_with_auth` and `set_ascii_with_auth` rewrites and clears back to 0 on `clear_learning()`.
+#[test]
+fn config_cache_refreshes_learning_status_flags_across_rewrites_and_clear() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    server_name();
+    quiet();
+
+    let dir = std::env::temp_dir().join(format!("shanjie-win-fix-a-cfg-flags-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let _shared = install_test_engine_with_learning(&dir);
+    check(engine::client_config().learning_status_flags == 0, "fresh store starts with flags == 0 in ConfigCache");
+
+    let owner = engine::Owner { conn: 9501, ctx: 1 };
+    let auth = engine::LearnAuth { write: true, read: true };
+    let obstacle = dir.join("learning.tsv.tmp");
+    let discord = Some(crate::profile::AppIdentity::from_name("discord.exe"));
+
+    // 1. key_with_auth rewrite failure sets LEARNING_STATUS_CANNOT_SAVE in ConfigCache.
+    std::fs::create_dir_all(&obstacle).expect("create obstacle dir");
+    let _ = teach_newword(owner, auth);
+    check(
+        engine::client_config().learning_status_flags == proto::LEARNING_STATUS_CANNOT_SAVE,
+        "key_with_auth rewrite failure updates ConfigCache learning_status_flags",
+    );
+    check(
+        engine::client_config_for(discord).learning_status_flags == proto::LEARNING_STATUS_CANNOT_SAVE,
+        "client_config_for observes updated ConfigCache learning_status_flags",
+    );
+
+    let _ = std::fs::remove_dir(&obstacle);
+    check(engine::clear_learning(), "clear_learning clears obstacle state");
+    check(engine::client_config().learning_status_flags == 0, "clear_learning resets ConfigCache learning_status_flags to 0");
+
+    // 2. set_ascii_with_auth 128-unit auto-commit rewrite failure also updates ConfigCache.
+    for k in parse_keys("q / 6 c j i 3 u 4") {
+        eng_key(owner, k, auth);
+    }
+    let w_open = eng_key(owner, kind(DOWN), auth);
+    check(w_open.candidate_selected >= 0 && w_open.candidates.len() >= 2, "window opens for pick_with_auth");
+    match engine::pick_with_auth(owner, 1, auth) {
+        engine::Answer::Out(o) => check(!o.core_error, "pick_with_auth succeeds"),
+        _ => fail("expected Out from pick_with_auth"),
+    }
+    let syl_keys = parse_keys("s u 3");
+    for _ in 0..124 {
+        for &k in &syl_keys {
+            eng_key(owner, k, auth);
+        }
+    }
+    match engine::set_ascii_with_auth(owner, true, auth) {
+        engine::Answer::Out(o) => check(!o.core_error, "set_ascii_with_auth(true) succeeds"),
+        _ => fail("expected Out from set_ascii_with_auth(true)"),
+    }
+    eng_key(owner, Key { kind: 1, ch: u32::from('z'), modifiers: 0 }, auth);
+    std::fs::create_dir_all(&obstacle).expect("create obstacle dir for set_ascii");
+    match engine::set_ascii_with_auth(owner, false, auth) {
+        engine::Answer::Out(o) => check(!o.core_error && !o.commit.is_empty(), "set_ascii_with_auth(false) auto-commits"),
+        _ => fail("expected Out from set_ascii_with_auth(false)"),
+    }
+    check(
+        engine::client_config().learning_status_flags == proto::LEARNING_STATUS_CANNOT_SAVE,
+        "set_ascii_with_auth rewrite failure updates ConfigCache learning_status_flags",
+    );
+
+    let _ = std::fs::remove_dir(&obstacle);
+    check(engine::clear_learning(), "second clear_learning succeeds");
+    check(engine::client_config().learning_status_flags == 0, "second clear_learning resets ConfigCache learning_status_flags to 0");
+
+    engine::release(owner);
+    restore_no_learning_test_engine();
+    let _ = std::fs::remove_dir_all(&dir);
 }

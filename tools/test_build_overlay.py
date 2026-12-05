@@ -1,7 +1,7 @@
 """Tests for tools/build_overlay.py manual words (data/lexicon/overlay-manual.tsv) and their tail of overlay-add.tsv.
 Synthetic files except the last test, which reads the committed lexicon files; no dumps, no network.
 Run: python3 -m unittest tools/test_build_overlay.py   (from the repo root)."""
-import contextlib, gzip, io, itertools, os, sys, tempfile, unittest, zipfile
+import collections, contextlib, gzip, io, itertools, os, sys, tempfile, unittest, zipfile
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -197,23 +197,42 @@ class LexgapRows(unittest.TestCase):
         self.assertEqual(len(self.rows("ㄐㄧㄚˇ-ㄧˇ\t臺乙\t0\tlexgap\n", by_reading={("ㄅㄧㄥˇ", "ㄧˇ"): [("台乙", -5.0)]})), 1)   # the same fold on another reading is no variant
 
 
-class OtherLayersAndRetiredSupplement(unittest.TestCase):
-    """docs/spec/lexicon-and-packs.md §2.7: the source 萌典補詞 is retired; nothing builds it and --tails-only drops what an old file still has."""
+class OtherLayersAndMoedictSupplement(unittest.TestCase):
+    """docs/spec/lexicon-and-packs.md §2.7: the 萌典補詞 rows are fixed data; nothing builds them and --tails-only keeps them like the wikt and zhwiki rows."""
 
     def setUp(self):
         self.d = tempfile.TemporaryDirectory(); self.addCleanup(self.d.cleanup)
 
-    def test_tails_only_drops_the_retired_rows_and_keeps_the_others(self):
+    def test_tails_only_keeps_the_moedict_rows_in_place(self):
         base = ime.Lexicon(B.BASE)
         chars = sorted(w for w in base.by_word if B.MANUAL_WORD.match(w) and len(w) == 1 and w not in "一不和")[:200]
         taken = B.other_layers() | B.manual_words()
-        new = [a + b for a, b in itertools.product(chars, chars) if a + b not in base.by_word and a + b not in taken][:2]
+        new = [a + b for a, b in itertools.product(chars, chars) if a + b not in base.by_word and a + b not in taken][:3]
         row = lambda w, tag: f"{'-'.join(B.normalize(w, base.to_syllables(w)))}\t{w}\t-7.0\t{tag}\n"
         old = os.path.join(self.d.name, "overlay-add.tsv")
-        open(old, "w", encoding="utf-8").write(row(new[0], "wikt") + row(new[1], B.RETIRED_SRC))
-        out = B.rebuild_tails(out=old)
-        self.assertEqual([r for r in out if r.split("\t")[1] in new], [row(new[0], "wikt")])
-        self.assertFalse([r for r in out if r.rstrip("\n").endswith(B.RETIRED_SRC)])
+        rows = [row(new[0], "wikt"), row(new[1], "萌典補詞"), row(new[2], "補詞")]
+        open(old, "w", encoding="utf-8").writelines(rows)
+        self.assertEqual([r for r in B.rebuild_tails(out=old) if r.split("\t")[1] in new], rows)      # kept, same order
+        seen = []
+        B.rebuild_tails(out=old, supplement=lambda committed: seen.append(committed) or [])
+        self.assertEqual(seen[0], rows[:2])                                                           # the supplement sees the 萌典補詞 row as committed, not the old 補詞 one
+
+    def test_a_dropped_moedict_word_can_be_a_manual_word(self):
+        # 濕濕: the 萌典補詞 row is dropped by overlay-drop.tsv and the manual row of the same word is written (the manual tail reads the rows left after the drop)
+        base = ime.Lexicon(B.BASE)
+        chars = sorted(w for w in base.by_word if B.MANUAL_WORD.match(w) and len(w) == 1 and w not in "一不和")[:200]
+        taken = B.other_layers() | B.manual_words()
+        w = next(a + b for a, b in itertools.product(chars, chars) if a + b not in base.by_word and a + b not in taken)
+        syls = B.normalize(w, base.to_syllables(w))
+        d = self.d.name
+        add, drop, manual, slang = (os.path.join(d, n) for n in ("overlay-add.tsv", "overlay-drop.tsv", "overlay-manual.tsv", "slang-add.tsv"))
+        open(add, "w", encoding="utf-8").write(f"{'-'.join(syls)}\t{w}\t-7.0\t萌典補詞\n")
+        open(drop, "w", encoding="utf-8").write(f"{w}\t-\t由手動詞取代\n")
+        open(manual, "w", encoding="utf-8").write(f"{w}\t{' '.join(syls)}\t測試\n")
+        tail = B.tail_rows   # its path defaults are bound at definition, so the test passes its own files
+        with mock.patch.object(B, "DROP", drop), mock.patch.object(B, "tail_rows", lambda *a, **k: tail(*a, **{**k, "manual": manual, "slang": slang})):
+            out = B.rebuild_tails(out=add)
+        self.assertEqual([r.rstrip("\n").split("\t")[3] for r in out if r.split("\t")[1] == w], ["manual"])
 
     def test_the_supplement_flag_is_gone(self):
         with mock.patch.object(sys, "argv", ["build_overlay.py", "--moedict-supplement", "x.txt"]), contextlib.redirect_stderr(io.StringIO()), \
@@ -229,6 +248,209 @@ class OtherLayersAndRetiredSupplement(unittest.TestCase):
         open(names, "w", encoding="utf-8").write("ㄅ\t庚辛\t-7.0\tnames\n")
         with mock.patch.object(B, "PACKS", packs), mock.patch.object(B, "NAMES", names):
             self.assertEqual(B.other_layers(), {"甲乙", "丙丁", "庚辛"})                # *-add.tsv only, as the engine loads them
+
+
+class Supplement(unittest.TestCase):
+    """docs/spec/lexicon-and-packs.md §2.14 `補詞`: supplement() on synthetic title pools and counts over the committed base; the real dumps, CC-CEDICT and corpora are not read."""
+    @classmethod
+    def setUpClass(cls):
+        cls.base = ime.Lexicon(B.BASE)
+        cls.chars = sorted(w for w in cls.base.by_word if B.MANUAL_WORD.match(w) and len(w) == 1 and w not in "一不和" and w not in B.CANTO_CHARS)[:300]
+        cls.taken = set(cls.base.by_word) | B.other_layers() | B.manual_words()
+        assert "臺" in cls.base.by_word and "台" in cls.base.by_word
+        cls.fresh_words = [a + b for a, b in itertools.product(cls.chars, cls.chars) if a + b not in cls.taken and a != b]
+
+    def fresh(self, n=1, skip=()):
+        out = [w for w in self.fresh_words if w not in skip][:n]
+        return out[0] if n == 1 else out
+
+    def pick(self, override=None):
+        """the reader's role: the base reading (normalized), or the given one."""
+        def pick(w):
+            return B.Pick((override or {}).get(w) or B.normalize(w, self.base.to_syllables(w)), "readings.py", [], None, [])
+        return pick
+
+    def run_sup(self, cedict=(), wiki=(), use=None, default=(100, 100), committed=(), pick=None, jp=(), conv=None, simp=(), moe=(), patches=()):
+        """use: {word: (count in the wiki text, count in the other corpora)}, default for the rest. moe: Moedict headwords the build must NOT consult."""
+        use = use or {}
+        count = lambda cand: tuple(collections.Counter({w: use.get(w, default)[i] for w in cand}) for i in (0, 1))
+        with contextlib.ExitStack() as st:
+            st.enter_context(mock.patch.object(bc, "TRAD_SIMP_ONLY", set(simp)))
+            st.enter_context(mock.patch.object(B, "moe_titles", lambda: set(moe)))
+            for p in patches:
+                st.enter_context(p)
+            return B.supplement(list(committed), set(cedict), set(wiki), count, self.base, pick or self.pick(), {}, set(jp), conv)
+
+    def written(self, res):
+        return {r.split("\t")[1] for r in res[0]}
+
+    def test_a_plain_candidate_is_written_with_the_tag_the_length_score_and_the_base_reading(self):
+        w = self.fresh()
+        rows, removed, st = self.run_sup(cedict=[w])
+        self.assertEqual(rows, [f"{'-'.join(B.normalize(w, self.base.to_syllables(w)))}\t{w}\t{B.length_scores(self.base)[2]!r}\t補詞\n"])
+        self.assertEqual(st["words"], {w: ("cedict", "readings.py")})
+
+    def test_rows_are_sorted_by_code_point_and_a_word_with_a_sandhi_row_writes_both(self):
+        words = self.fresh(3)
+        bu = next(w for w in ("不" + c for c in self.chars) if w not in self.taken and self.base.to_syllables(w) and B.sandhi_variant(w, B.normalize(w, self.base.to_syllables(w))))
+        rows = self.run_sup(wiki=[words[2], bu, words[0], words[1]])[0]
+        order = [r.split("\t")[1] for r in rows]
+        self.assertEqual(sorted(order), order)
+        self.assertEqual(order.count(bu), 2)                                        # the main row and its 一／不 sandhi row (overlay_rows)
+        self.assertEqual({r.rstrip("\n").split("\t")[3] for r in rows}, {"補詞"})
+
+    def test_each_filter_keeps_a_word_out(self):
+        good = self.fresh()
+        w_other = self.fresh(2)[1]
+        in_overlay = self.fresh(3)[2]
+        line = lambda w: f"{'-'.join(B.normalize(w, self.base.to_syllables(w)))}\t{w}\t-7.0\tmanual\n"
+        odd = next(chr(i) for i in range(0x4E00, 0x9FFF) if chr(i) not in self.base.by_word)   # a Han character the base has no single-character entry for
+        bad_char = odd + self.chars[0]
+        simp = self.chars[-1] + self.chars[-2]                                       # its first character is declared Simplified-only below
+        self.assertNotIn(simp, self.taken)
+        one_char = self.chars[0]
+        long = "".join(self.chars[:11])
+        base_word = next(w for w in self.base.by_word if len(w) == 2)
+        cjk_x = self.fresh(5)[4] + "a"                                                # not pure Han
+        res = self.run_sup(cedict=[good, in_overlay, bad_char, simp, one_char, long, base_word, cjk_x], wiki=[w_other], committed=[line(in_overlay)], simp={simp[0]})
+        self.assertEqual(self.written(res), {good, w_other})
+        n = res[2]["drop"]
+        self.assertEqual((n["1 taken"], n["1 char-not-base"], n["1 simp-only"], n["1 not-han-2-10"]), (2, 1, 1, 3))
+
+    def test_a_word_with_a_cantonese_character_is_out(self):
+        canto = next(c for c in B.CANTO_CHARS if c in self.base.by_word)
+        w = canto + self.chars[0]
+        self.assertNotIn(w, self.taken)
+        self.assertEqual(self.written(self.run_sup(cedict=[w])), set())
+
+    def test_the_japanese_form_step_is_a_character_level_exclusion(self):
+        a, b = self.fresh(2)
+        res = self.run_sup(cedict=[a, b], jp={a[0]})
+        self.assertEqual(self.written(res), {x for x in (a, b) if a[0] not in x})
+        self.assertIn(("3", a, a[0]), res[1])
+
+    def test_the_usage_rules(self):
+        c1, c2, c3, w1, w2, w3, both = self.fresh(7)
+        use = {c1: (1, 1), c2: (1, 0), c3: (0, 2),                     # in CC-CEDICT: the count over all the corpora must be >= 2
+               w1: (10 ** 6, 20), w2: (10 ** 6, 19), w3: (0, 500),       # only a wiki title: the other corpora must have it >= 20 times, the wiki text does not count
+               both: (1, 1)}                                             # in both: the CC-CEDICT rule
+        res = self.run_sup(cedict=[c1, c2, c3, both], wiki=[w1, w2, w3, both], use=use)
+        self.assertEqual(self.written(res), {c1, c3, w1, w3, both})
+        self.assertEqual(res[2]["drop"]["4"], 2)
+        self.assertEqual(res[2]["words"][both][0], "both")
+
+    def test_a_word_in_a_committed_moedict_row_is_taken_and_so_is_its_fold(self):
+        # docs §2.7/§2.14: 萌典補詞 rows count as committed overlay rows: step 1 takes the word whatever its reading, step 6 takes a variant that folds onto it
+        line = lambda w, r: f"{'-'.join(r)}\t{w}\t-7.0\t萌典補詞\n"
+        w1, w2 = self.fresh(2)
+        other = tuple(reversed(B.normalize(w1, self.base.to_syllables(w1))))
+        res = self.run_sup(cedict=[w1, w2], committed=[line(w1, other)])
+        self.assertEqual(self.written(res), {w2})                                  # w1 is taken although the candidate's reading differs from the row's
+        self.assertEqual(res[2]["drop"]["1 taken"], 1)
+        c = next(c for c in self.chars if "臺" + c not in self.taken and "台" + c not in self.taken
+                 and self.base.to_syllables("臺" + c)[0] == self.base.to_syllables("台" + c)[0])
+        a, f = "臺" + c, "台" + c
+        res = self.run_sup(cedict=[a], committed=[line(f, B.normalize(f, self.base.to_syllables(f)))])
+        self.assertEqual(self.written(res), set())
+        self.assertIn(("6", a, f), res[1])
+
+    def test_a_fold_target_that_the_usage_rule_removed_does_not_remove_the_word(self):
+        # 臺X and 台X fold to the same string and share a reading; only the Taiwan-form target 台X being a kept candidate removes 臺X (docs §2.14 step 6)
+        c = next(c for c in self.chars if "臺" + c not in self.taken and "台" + c not in self.taken
+                 and self.base.to_syllables("臺" + c)[0] == self.base.to_syllables("台" + c)[0])
+        a, f = "臺" + c, "台" + c
+        both = self.run_sup(cedict=[a, f])
+        self.assertEqual(self.written(both), {f})
+        self.assertIn(("6", a, f), both[1])
+        weak = self.run_sup(cedict=[a, f], use={f: (0, 0)})                   # the target lacks the usage: it is no target, the original stays
+        self.assertEqual(self.written(weak), {a})
+
+    def test_a_word_is_a_twin_when_only_the_to_syllables_reading_matches_the_base_twin(self):
+        # the reading written for w differs from the base twin's; the reading that to_syllables guesses (today's reading) is the twin's: still a twin
+        for b in sorted(self.base.by_word):
+            if len(b) == 2 and b[0] == "台" and b[1] in self.base.by_word and "臺" + b[1] not in self.taken:
+                w = "臺" + b[1]
+                old = tuple(B.normalize(w, self.base.to_syllables(w)))
+                if b in [x for x, _ in self.base.by_reading.get(old, ())] and len(set(old)) == 2:
+                    break
+        else:
+            self.fail("no base word fits the setup")
+        other = list(reversed(old))
+        res = self.run_sup(cedict=[w], pick=self.pick({w: other}))
+        self.assertEqual(self.written(res), set())
+        self.assertIn(("5 twin", w, b), res[1])
+
+    def test_whole_word_simplified_and_headword_exemptions_are_not_given_to_a_supplement_word(self):
+        # a Moedict headword gets no exemption: the Cantonese rule, the S2n step and phrase_twin all see an empty headword set (docs §2.14 step 1, 5, 7)
+        canto = next(c for c in B.CANTO_CHARS if c in self.base.by_word)
+        wc = canto + self.chars[0]
+        ws, wp = self.fresh(2)
+        target = next(b for b in self.base.by_word if len(b) == 2)
+        conv = ({wp: target}, {}, 2)                                              # phrase table: wp is the whole-word Simplified form of a base word
+        res = self.run_sup(cedict=[wc, ws, wp], moe={wc, ws, wp}, conv=conv,
+                           patches=[mock.patch.object(bc, "is_simplified", lambda t: t == ws), mock.patch.object(bc, "convert", lambda t, *a: "X" + t)])
+        self.assertEqual(self.written(res), set())
+        self.assertEqual([(a, w) for a, w, _ in res[1]], [("5 s2n", ws), ("7", wp)])   # wc is out at step 1 (counted, not listed)
+        self.assertEqual(res[2]["drop"]["1 canto"], 1)
+
+    def test_the_overlay_drop_list_is_step_8(self):
+        a, b = self.fresh(2)
+        res = self.run_sup(cedict=[a, b], patches=[mock.patch.object(B, "drop_list", lambda words, path=None: {a: "-"})])
+        self.assertEqual(self.written(res), {b})
+        self.assertIn(("8", a, "-"), res[1])
+
+    def test_cedict_with_another_hash_stops_the_build_and_only_the_first_column_is_read(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "c.gz")
+            with gzip.open(path, "wt", encoding="utf-8") as f:
+                f.write("#! version=1\n# comment\n甲乙 甲乙 [jia3 yi3] /first/\n丙丁 丙丁 [bing3 ding1] /second/\n")
+            with self.assertRaisesRegex(SystemExit, "SHA-256 mismatch"):
+                B.load_cedict(path)
+            with mock.patch.object(B, "CEDICT_SHA256", B.sha256_file(path)):
+                self.assertEqual(B.load_cedict(path), {"甲乙", "丙丁"})
+
+    def test_tails_only_keeps_every_other_row_in_order_and_puts_the_supplement_before_colloq_and_the_tail(self):
+        with open(B.OUT, encoding="utf-8") as f:
+            kept = [l for l in f if l.rstrip("\n").split("\t")[3] not in ("manual", "slang", "colloq", B.SUPPLEMENT_SRC)]
+        w = self.fresh()
+        mine = f"{'-'.join(B.normalize(w, self.base.to_syllables(w)))}\t{w}\t-7.0\t補詞\n"
+        seen = []
+        with tempfile.TemporaryDirectory() as d:
+            old = os.path.join(d, "o.tsv")
+            open(old, "w", encoding="utf-8").writelines(kept[:500] + [mine.replace("-7.0", "-9.0")])    # a stale 補詞 row of an earlier build
+            sup = lambda committed: seen.append(committed) or [mine]
+            got = B.rebuild_tails(out=old, supplement=sup)
+            self.assertEqual(got[:500], kept[:500])                                  # nothing before the supplement changes
+            self.assertEqual(got[500], mine)                                         # the stale row is gone, the new one follows the kept rows
+            self.assertEqual([l for l in got if l.endswith("補詞\n")], [mine])
+            self.assertEqual(seen[0], kept[:500])                                    # the supplement sees the committed rows without the 補詞 ones
+            open(old, "w", encoding="utf-8").writelines(got)
+            self.assertEqual(B.rebuild_tails(out=old, supplement=sup), got)          # a second build over its own output is the same
+            self.assertEqual(B.rebuild_tails(out=old), got)                          # without the flag the 補詞 rows are kept like the other generated rows
+
+    def test_the_count_is_the_substring_count_even_at_the_end_of_a_line(self):
+        # a slice at the end of a line is cut short; cut short to an equal of a shorter candidate it used to count once per longer length (3 became 19)
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "c.txt")
+            open(p, "w", encoding="utf-8").write("甲乙\n丙甲乙\n甲乙丁\n")
+            cand = {"甲乙", "甲乙丁", "丙甲乙", "丙甲乙丁甲乙", "乙丁", "甲乙丁戊己庚辛壬癸子"}
+            want = collections.Counter({"甲乙": 3, "甲乙丁": 1, "丙甲乙": 1, "乙丁": 1})
+            for jobs in (1, 2):
+                self.assertEqual(+B.count_substrings([p], cand, jobs), want, jobs)
+            with open(p, "a", encoding="utf-8") as f:
+                f.write("甲乙甲乙甲\n")                                              # overlapping occurrences count, a candidate never spans two lines
+            self.assertEqual(B.count_substrings([p], {"甲乙", "乙甲"}, 1), collections.Counter({"甲乙": 5, "乙甲": 2}))
+
+    def test_a_missing_cedict_says_where_to_put_it(self):
+        with tempfile.TemporaryDirectory() as d, self.assertRaisesRegex(SystemExit, "put cedict_1_0_ts_utf-8_mdbg.txt.gz"):
+            B.load_cedict(os.path.join(d, "absent.gz"))
+
+    def test_the_flags(self):
+        for argv in (["--supplement"], ["--tails-only", "--supplement"], ["--tails-only", "--supplement", "--supplement-wiki", "w"],
+                     ["--supplement-wiki", "w"], ["--supplement-corpus", "c"], ["--tails-only", "--jobs", "4"], ["--jobs", "1"], ["--supplement", "--supplement-wiki", "w", "--supplement-corpus", "c"]):
+            with mock.patch.object(sys, "argv", ["build_overlay.py", *argv]), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as e:
+                B.main()
+            self.assertEqual(e.exception.code, 2, argv)
 
 
 class BuildFlags(unittest.TestCase):
@@ -716,12 +938,12 @@ class Cantonese(unittest.TestCase):
 
     def test_the_shipped_overlay_keeps_only_these_cantonese_character_words(self):
         """The rule's observed result on the committed overlay (the build reads the MOE dictionary, which CI does not have): the
-        non-manual words with a CANTO_CHARS character are exactly these dictionary headwords (the retired Moedict supplement, docs/spec/lexicon-and-packs.md §2.7, brought a tenth, 從諗, that is gone with it). Regenerating with another rule or
+        non-manual words with a CANTO_CHARS character are exactly these dictionary headwords (the 萌典補詞 rows, docs/spec/lexicon-and-packs.md §2.7, bring the tenth, 從諗). Regenerating with another rule or
         dictionary changes this set and has to update it here on purpose."""
         with open(B.OUT, encoding="utf-8") as f:
             words = {l.split("\t")[1] for l in f if l.rstrip("\n").split("\t")[3] not in ("manual", "slang")}
         self.assertEqual({w for w in words if not B.CANTO_CHARS.isdisjoint(w)},
-                         {"付畀", "凝睇", "咿唔", "唔篤", "噏呷", "投畀豺虎", "曼睩", "睇眄", "迎睇"})
+                         {"付畀", "凝睇", "咿唔", "唔篤", "噏呷", "投畀豺虎", "曼睩", "睇眄", "迎睇", "從諗"})
 
 
 class ShippedOverlay(unittest.TestCase):
@@ -737,7 +959,10 @@ class ShippedOverlay(unittest.TestCase):
         taken = set(base.by_word) | {l.split("\t")[1] for l in lines[:tail]}
         self.assertEqual(lines[tail:], B.tail_rows(taken, B.length_scores(base), B.base_syllables(base), fixed=B.fixed_pairs(base)))
         self.assertEqual(lines, B.rebuild_tails())
-        self.assertNotIn(B.RETIRED_SRC, tags, "the retired source must not come back (docs/spec/lexicon-and-packs.md §2.7)")
+        self.assertEqual(tags.count("萌典補詞"), 19607, "the fixed 萌典補詞 rows stay, minus 濕濕 (a manual word now; docs/spec/lexicon-and-packs.md §2.7)")
+        first, last = tags.index("萌典補詞"), len(tags) - 1 - tags[::-1].index("萌典補詞")
+        self.assertEqual(set(tags[first:last + 1]), {"萌典補詞"}, "one block")
+        self.assertTrue(set(tags[:first]) <= {"wikt", "zhwiki"} and "補詞" not in tags[:last], "after the wiki rows, before the 補詞 rows")
 
     def test_no_slang_file_leaves_the_manual_tail_alone(self):
         base = ime.Lexicon(B.BASE)

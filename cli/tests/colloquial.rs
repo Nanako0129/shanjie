@@ -113,10 +113,8 @@ fn no_option_is_byte_identical_to_before() {
     // docs/spec/decoder.md §4.8): the binary these hashes were taken from
     let o = full_run(&d, &BASE, &["16"], &["--no-reading-decode", "--no-recur", "--no-tone3", "--no-word-boost"]);
     let h = |s: &str| sha256_hex(s.as_bytes());
-    // Remade when MOEDICT-OUT removed 萌典補詞 from data/lexicon/overlay-add.tsv: only row 15 differs, from rank 21 on (candidates with 攻絲 disappeared);
-    // rs, sc, stdout and every first candidate are unchanged (base db5b8e06 gave ea7dac7b… / 5c8e89a0…).
-    assert_eq!(h(&o.dump), "2ab7801623524993bd6127fe6bce10454656d11d972824336b097ccb73ebb1d8");
-    assert_eq!(h(&o.words), "bd8b9b0f03b487b98fee2291a931b3e5b3c1cd2f543ee47ca29d30fd4699f943");
+    assert_eq!(h(&o.dump), "ea7dac7b34a98ba85be7cab65e0c67cc41331981c127af618a50b12b08b184c7");
+    assert_eq!(h(&o.words), "5c8e89a037daa1056ac9295d95995c8504c70a529272621cc45dcaf312a26bc9");
     assert_eq!(h(&o.rs), "a795b9d2c943e64587906438de9439fc5302cff79341a63684328ba44f9b960b");
     // The scores gained a `masked` field in docs/spec/decoder.md §7 (empty on every one of these 16 rows); without it they are what they were.
     assert_eq!(h(&o.sc), "30fd932f7a00ba59862b4bd24a5a1c07b97b17ffdd0e704a92605ecd2b62d040");

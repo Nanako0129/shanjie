@@ -62,6 +62,89 @@ pub fn download_url_for(ver: (u16, u16, u16)) -> String {
     format!("{DOWNLOAD_URL_PREFIX}{}.{}.{}", ver.0, ver.1, ver.2)
 }
 
+/// Target CPU architecture for canonical Windows GitHub Release installer assets.
+#[allow(dead_code)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WinArch {
+    X64,
+    Arm64,
+}
+
+#[allow(dead_code)]
+impl WinArch {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::X64 => "x64",
+            Self::Arm64 => "arm64",
+        }
+    }
+}
+
+/// Canonical Windows GitHub Release installer package kind.
+#[allow(dead_code)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WinInstallerKind {
+    Msi,
+    SetupExe,
+}
+
+/// Canonical GitHub Release asset filename for a Windows installer (zero spaces; matches `.github/workflows/release.yml`).
+#[allow(dead_code)]
+pub fn release_asset_name(arch: WinArch, kind: WinInstallerKind, ver: (u16, u16, u16)) -> String {
+    let arch_s = arch.as_str();
+    match kind {
+        WinInstallerKind::Msi => format!("bopomola-{}.{}.{}-{arch_s}.msi", ver.0, ver.1, ver.2),
+        WinInstallerKind::SetupExe => format!("bopomola-{}.{}.{}-{arch_s}-setup.exe", ver.0, ver.1, ver.2),
+    }
+}
+
+/// Canonical `.sha256` sidecar filename for a Windows GitHub Release installer asset.
+#[allow(dead_code)]
+pub fn release_checksum_asset_name(arch: WinArch, kind: WinInstallerKind, ver: (u16, u16, u16)) -> String {
+    format!("{}.sha256", release_asset_name(arch, kind, ver))
+}
+
+/// Errors returned when parsing a `shasum -a 256` release `.sha256` sidecar file.
+#[allow(dead_code)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Sha256FileError {
+    InvalidAscii,
+    MissingTrailingNewline,
+    MultipleLines,
+    InvalidFormat,
+    InvalidDigest,
+    FilenameMismatch,
+}
+
+/// Strictly parses a `shasum -a 256` release sidecar (`<64-char lowercase hex>  <expected_filename>\n`).
+///
+/// Rejects UTF-8 BOM or any non-ASCII byte, CR/CRLF, missing trailing LF, extra lines, single-space
+/// or binary-mode separators, uppercase hex, wrong digest length, and filename mismatches.
+#[allow(dead_code)]
+pub fn parse_sha256_file(raw: &[u8], expected_filename: &str) -> Result<String, Sha256FileError> {
+    if expected_filename.is_empty() || !expected_filename.bytes().all(|b| (0x21..=0x7E).contains(&b)) {
+        return Err(Sha256FileError::FilenameMismatch);
+    }
+    if !raw.iter().all(|&b| b == b'\n' || (0x20..=0x7E).contains(&b)) {
+        return Err(Sha256FileError::InvalidAscii);
+    }
+    let Some(line_bytes) = raw.strip_suffix(b"\n") else {
+        return Err(Sha256FileError::MissingTrailingNewline);
+    };
+    if line_bytes.contains(&b'\n') {
+        return Err(Sha256FileError::MultipleLines);
+    }
+    let line = std::str::from_utf8(line_bytes).map_err(|_| Sha256FileError::InvalidAscii)?;
+    let (digest, filename) = line.split_once("  ").ok_or(Sha256FileError::InvalidFormat)?;
+    if !is_lower_hex64(digest) {
+        return Err(Sha256FileError::InvalidDigest);
+    }
+    if filename != expected_filename {
+        return Err(Sha256FileError::FilenameMismatch);
+    }
+    Ok(digest.to_owned())
+}
+
 /// Persisted status code stored in `HKCU\<IDS.settings_key>\Update\UpdateStatus`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u32)]
@@ -380,6 +463,17 @@ pub fn is_newer(candidate: (u16, u16, u16), current: (u16, u16, u16)) -> bool {
     candidate > current
 }
 
+/// Authoritative S5 gate for `shanjie-settings.exe --open-update` (WIN-W12 S5):
+/// permits opening ONLY when `release_ids && !timing`, `state.status == UpdateStatus::Available`,
+/// and `state.available_version` is strictly newer than `current`.
+pub fn validated_open_update_version(release_ids: bool, timing: bool, current: (u16, u16, u16), state: &UpdateState) -> Option<(u16, u16, u16)> {
+    if !release_ids || timing || state.status != UpdateStatus::Available {
+        return None;
+    }
+    let avail = state.available_version?;
+    is_newer(avail, current).then_some(avail)
+}
+
 /// Formats fixed local zh-TW notification strings interpolating ONLY numeric `(major, minor, patch)` (W9-05).
 pub fn notification_text(ver: (u16, u16, u16)) -> (&'static str, String) {
     (
@@ -634,12 +728,26 @@ mod win_impl {
     }
 
     /// Opens the official GitHub release page for `ver` in the user's browser (W9-02).
-    pub fn open_download_page(hwnd: Option<HWND>, ver: (u16, u16, u16)) {
+    pub(crate) fn open_download_page_checked(hwnd: Option<HWND>, ver: (u16, u16, u16)) -> bool {
         let url = download_url_for(ver);
         let url_w = wide_nul(&url);
         // SAFETY: hardcoded official HTTPS release-tag URL template with strictly numeric version components.
-        unsafe {
-            let _ = ShellExecuteW(hwnd, w!("open"), PCWSTR(url_w.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+        let h = unsafe { ShellExecuteW(hwnd, w!("open"), PCWSTR(url_w.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };
+        (h.0 as isize) > 32
+    }
+
+    /// Opens the official GitHub release page for `ver` in the user's browser (W9-02).
+    #[allow(dead_code)]
+    pub fn open_download_page(hwnd: Option<HWND>, ver: (u16, u16, u16)) {
+        let _ = open_download_page_checked(hwnd, ver);
+    }
+
+    /// Re-reads and re-validates `HKCU\<IDS.settings_key>\Update` (anti-link) and opens ONLY
+    /// `download_url_for(ver)` when every S5 precondition holds; otherwise does nothing (WIN-W12 S5).
+    pub fn run_open_update() {
+        let st = reg::read_update_state();
+        if let Some(ver) = validated_open_update_version(cfg!(feature = "release-ids"), cfg!(feature = "timing"), shanjie_win_proto::APP_VERSION.tuple(), &st) {
+            open_download_page(None, ver);
         }
     }
 
@@ -831,7 +939,9 @@ mod win_impl {
 }
 
 #[cfg(windows)]
-pub use win_impl::{check_now, open_download_page, run_background_check};
+pub(crate) use win_impl::open_download_page_checked;
+#[cfg(windows)]
+pub use win_impl::{check_now, run_background_check, run_open_update};
 #[cfg(all(windows, test))]
 use win_impl::fetch_https_manifest;
 
@@ -935,6 +1045,146 @@ mod tests {
         assert_eq!(parse_and_verify_manifest(b"", TEST_PUBKEY_B64), Err(ManifestError::SizeOutOfRange));
     }
 
+    /// Fixed test-only seed (WIN-UPDFEED acceptance 2); never a release key.
+    const FEED_TEST_SEED: [u8; 32] = *b"shanjie-win-update-feed-test-key";
+    const FEED_SHA: &str = "5115555dfdc9f6a5c4a81d16379d5481da2fa877e0d2bfbcfea74a26bb2c9241";
+
+    fn b64(bytes: &[u8]) -> String {
+        const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for c in bytes.chunks(3) {
+            let n = (u32::from(c[0]) << 16) | (u32::from(*c.get(1).unwrap_or(&0)) << 8) | u32::from(*c.get(2).unwrap_or(&0));
+            for i in 0..4 {
+                out.push(if i <= c.len() { A[(n >> (18 - 6 * i)) as usize & 63] as char } else { '=' });
+            }
+        }
+        out
+    }
+
+    /// `(public key Base64, signed_part + "ed25519=<sig>\n")`, the signature taken over `signed_part` exactly.
+    fn feed_sign(signed_part: &str) -> (String, Vec<u8>) {
+        let (pk, sig) = ed25519::test_sign(&FEED_TEST_SEED, signed_part.as_bytes());
+        (b64(&pk), format!("{signed_part}ed25519={}\n", b64(&sig)).into_bytes())
+    }
+
+    /// The exact body release.yml's `feed_body` writes (WIN-UPDFEED §1.1).
+    fn feed_body(ver: &str) -> String {
+        format!("{EXPECTED_FORMAT_LINE}\nversion={ver}\nsha256_x64={FEED_SHA}\n")
+    }
+
+    #[test]
+    fn feed_test_signer_round_trips_through_strict_base64() {
+        let (pk, raw) = feed_sign(&feed_body("1.0.0"));
+        assert!(decode_base64_exact::<32>(&pk).is_some());
+        let line = std::str::from_utf8(&raw).unwrap().lines().last().unwrap().strip_prefix("ed25519=").unwrap().to_owned();
+        assert_eq!(line.len(), 88);
+        assert!(decode_base64_exact::<64>(&line).is_some());
+    }
+
+    #[test]
+    fn generator_shaped_manifests_verify_for_release_and_dry_run_versions() {
+        for (ver, tuple) in [("1.0.0", (1, 0, 0)), ("0.0.0", (0, 0, 0)), ("12.34.56", (12, 34, 56))] {
+            let (pk, raw) = feed_sign(&feed_body(ver));
+            let m = parse_and_verify_manifest(&raw, &pk).expect("generator-shaped manifest verifies");
+            assert_eq!(m.version, tuple);
+            assert_eq!(m.sha256_x64, FEED_SHA);
+            assert_eq!(m.sha256_arm64, None);
+        }
+        // The dry run's 0.0.0 never reads as an update for any installed version (WIN-UPDFEED §1.5).
+        assert!(!is_newer((0, 0, 0), (0, 0, 0)));
+        assert!(!is_newer((0, 0, 0), (1, 0, 0)));
+    }
+
+    /// WIN-UPDFEED acceptance 2: every mutation is validly signed by the test key where a signature applies, so the
+    /// rejection comes from the structural check named by the expected `ManifestError` variant.
+    #[test]
+    fn feed_mutations_are_rejected_with_their_manifest_error() {
+        let f = EXPECTED_FORMAT_LINE;
+        let v = "version=1.0.0";
+        let s = format!("sha256_x64={FEED_SHA}");
+        let (pk, good) = feed_sign(&feed_body("1.0.0"));
+        let good_s = String::from_utf8(good.clone()).unwrap();
+        let sig_line = good_s.lines().last().unwrap().to_owned();
+        let check = |raw: &[u8], want: ManifestError, what: &str| {
+            assert_eq!(parse_and_verify_manifest(raw, &pk), Err(want), "{what}");
+        };
+        let signed_check = |signed_part: String, want: ManifestError, what: &str| {
+            let (pk2, raw) = feed_sign(&signed_part);
+            assert_eq!(pk2, pk);
+            check(&raw, want, what);
+        };
+
+        // `format=` not on the first line (moved, or absent).
+        signed_check(format!("{v}\n{f}\n{s}\n"), ManifestError::MissingFormatHeader, "format= on line 2");
+        signed_check(format!("{v}\n{s}\n{f}\n"), ManifestError::MissingFormatHeader, "format= on the last body line");
+        signed_check(format!("{v}\n{s}\n"), ManifestError::MissingFormatHeader, "format= absent");
+        signed_check(format!("{f}x\n{v}\n{s}\n"), ManifestError::MissingFormatHeader, "format= with a suffix");
+
+        // `ed25519=` not on the last line, or followed by anything.
+        check(format!("{good_s}{v}\n").as_bytes(), ManifestError::MissingSignatureLine, "a line after ed25519=");
+        check(format!("{good_s}\n").as_bytes(), ManifestError::MissingSignatureLine, "an empty line after ed25519=");
+        check(format!("{}{sig_line} \n", feed_body("1.0.0")).as_bytes(), ManifestError::InvalidSignatureEncoding, "a space after the signature");
+        check(format!("{}{sig_line}x\n", feed_body("1.0.0")).as_bytes(), ManifestError::InvalidSignatureEncoding, "a byte after the signature");
+        signed_check(format!("{f}\n{v}\n{sig_line}\n{s}\n"), ManifestError::DuplicateKey, "ed25519= inside the signed body");
+
+        // Empty lines.
+        signed_check(format!("{f}\n\n{v}\n{s}\n"), ManifestError::InvalidLine, "an empty line in the body");
+        signed_check(format!("{f}\n{v}\n{s}\n\n"), ManifestError::InvalidLine, "an empty line before ed25519=");
+
+        // `format` or `ed25519` repeated.
+        signed_check(format!("{f}\n{v}\n{f}\n{s}\n"), ManifestError::DuplicateKey, "format= twice");
+        signed_check(format!("{f}\n{v}\n{s}\ned25519=AAAA\n"), ManifestError::DuplicateKey, "ed25519= twice");
+
+        // Unknown keys and repeated keys.
+        signed_check(format!("{f}\n{v}\n{s}\nurl=https://evil.example/\n"), ManifestError::UnknownKey, "unknown key url=");
+        signed_check(format!("{f}\nVersion=1.0.0\n{s}\n"), ManifestError::UnknownKey, "key with different case");
+        signed_check(format!("{f}\n{v}\n{v}\n{s}\n"), ManifestError::DuplicateKey, "version= twice");
+        signed_check(format!("{f}\n{v}\n{s}\n{s}\n"), ManifestError::DuplicateKey, "sha256_x64= twice");
+
+        // CRLF, signed or only on the signature line.
+        let (_, crlf_signed) = feed_sign(&format!("{f}\r\n{v}\r\n{s}\r\n"));
+        check(&crlf_signed, ManifestError::InvalidAscii, "CRLF body");
+        check(format!("{}{sig_line}\r\n", feed_body("1.0.0")).as_bytes(), ManifestError::InvalidAscii, "CRLF after ed25519=");
+
+        // No final LF.
+        check(&good[..good.len() - 1], ManifestError::MissingTrailingNewline, "missing final LF");
+
+        // Any single byte changed: always rejected; inside the signed body, as BadSignature whenever the changed byte
+        // stays printable ASCII (a byte turned into a control is refused earlier as InvalidAscii).
+        assert!(parse_and_verify_manifest(&good, &pk).is_ok(), "the unmutated manifest verifies");
+        let body_len = feed_body("1.0.0").len();
+        for i in 0..good.len() {
+            for flip in [0x01u8, 0x20] {
+                let mut t = good.clone();
+                t[i] ^= flip;
+                let got = parse_and_verify_manifest(&t, &pk);
+                assert!(got.is_err(), "byte {i} ^ {flip:#04x} accepted");
+                if i < body_len && good[i] != b'\n' && (0x20..=0x7E).contains(&t[i]) && t[i] != b'\n' {
+                    assert_eq!(got, Err(ManifestError::BadSignature), "byte {i} ^ {flip:#04x}");
+                }
+            }
+        }
+    }
+
+    /// WIN-UPDFEED §1.3: release.yml's `verify-windows-feed` runs this against the manifest `sign-windows-feed` produced,
+    /// with the production key. Ignored in ordinary runs; with `--ignored` a missing variable fails it, never skips it.
+    #[test]
+    #[ignore = "release.yml verify-windows-feed only (SHANJIE_FEED_MANIFEST, SHANJIE_FEED_VERSION, SHANJIE_FEED_SHA256_X64)"]
+    fn release_feed_manifest_verifies_with_the_production_key() {
+        let var = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("{k} is not set"));
+        let raw = std::fs::read(var("SHANJIE_FEED_MANIFEST")).expect("read the manifest");
+        let want_ver = var("SHANJIE_FEED_VERSION");
+        let want_sha = var("SHANJIE_FEED_SHA256_X64");
+        let m = parse_and_verify_manifest(&raw, PROD_PUBKEY_B64).expect("the manifest verifies with PROD_PUBKEY_B64");
+        assert_eq!(m.version, parse_version(&want_ver).expect("SHANJIE_FEED_VERSION is M.m.p"));
+        assert_eq!(m.sha256_x64, want_sha);
+        assert_eq!(m.sha256_arm64, None);
+        // Exactly the generator's three body lines, in order (WIN-UPDFEED §1.1).
+        let body = format!("{EXPECTED_FORMAT_LINE}\nversion={want_ver}\nsha256_x64={want_sha}\n");
+        assert!(raw.starts_with(body.as_bytes()), "the body is not exactly format, version, sha256_x64");
+        assert_eq!(raw[body.len()..].iter().filter(|&&b| b == b'\n').count(), 1, "more than one line after the body");
+    }
+
     #[test]
     fn tls_fallback_falls_back_only_on_invalid_parameter_to_tls12() {
         // Win11: TLS 1.2 | TLS 1.3 succeeds directly.
@@ -1001,6 +1251,18 @@ mod tests {
         assert!(is_newer((1, 2, 4), (1, 2, 3)));
         assert!(!is_newer((1, 2, 3), (1, 2, 3)));
         assert!(!is_newer((1, 2, 2), (1, 2, 3)));
+
+        // WIN-W12 S5: validated_open_update_version enforces release_ids && !timing, Available, and strictly newer.
+        let avail_st = UpdateState { status: UpdateStatus::Available, available_version: Some((2, 0, 0)), ..UpdateState::default() };
+        assert_eq!(validated_open_update_version(true, false, (1, 0, 0), &avail_st), Some((2, 0, 0)));
+        assert_eq!(validated_open_update_version(false, false, (1, 0, 0), &avail_st), None, "dev build rejected");
+        assert_eq!(validated_open_update_version(true, true, (1, 0, 0), &avail_st), None, "timing build rejected");
+        assert_eq!(validated_open_update_version(true, false, (2, 0, 0), &avail_st), None, "equal version rejected");
+        assert_eq!(validated_open_update_version(true, false, (2, 1, 0), &avail_st), None, "older version rejected");
+        let never_st = UpdateState { status: UpdateStatus::Never, available_version: Some((2, 0, 0)), ..UpdateState::default() };
+        assert_eq!(validated_open_update_version(true, false, (1, 0, 0), &never_st), None, "non-Available status rejected");
+        let poisoned_st = UpdateState { status: UpdateStatus::Available, available_version: None, ..UpdateState::default() };
+        assert_eq!(validated_open_update_version(true, false, (1, 0, 0), &poisoned_st), None, "poisoned/missing version never triggers ShellExecuteW");
     }
 
     #[test]
@@ -1040,6 +1302,136 @@ mod tests {
         // Expired deadline returns ERROR_WINHTTP_TIMEOUT (12002) without looping.
         let past = std::time::Instant::now() - std::time::Duration::from_millis(1);
         assert_eq!(read_bounded_body(past, |_| Ok(1)), Err(12002));
+    }
+
+    #[test]
+    fn release_asset_names_match_release_yml_and_have_no_spaces() {
+        let ver = (1, 0, 0);
+        let x64_msi = release_asset_name(WinArch::X64, WinInstallerKind::Msi, ver);
+        let x64_setup = release_asset_name(WinArch::X64, WinInstallerKind::SetupExe, ver);
+
+        assert_eq!(x64_msi, "bopomola-1.0.0-x64.msi");
+        assert_eq!(x64_setup, "bopomola-1.0.0-x64-setup.exe");
+
+        assert_eq!(
+            release_checksum_asset_name(WinArch::X64, WinInstallerKind::Msi, ver),
+            "bopomola-1.0.0-x64.msi.sha256"
+        );
+        assert_eq!(
+            release_checksum_asset_name(WinArch::X64, WinInstallerKind::SetupExe, ver),
+            "bopomola-1.0.0-x64-setup.exe.sha256"
+        );
+
+        // ARM64 ships the MSI only (no setup.exe, windows-tip.md §8); the setup.exe name stays defined for the helper.
+        assert_eq!(
+            release_asset_name(WinArch::Arm64, WinInstallerKind::Msi, ver),
+            "bopomola-1.0.0-arm64.msi"
+        );
+        assert_eq!(
+            release_asset_name(WinArch::Arm64, WinInstallerKind::SetupExe, ver),
+            "bopomola-1.0.0-arm64-setup.exe"
+        );
+
+        for name in [&x64_msi, &x64_setup] {
+            assert!(!name.contains(' '), "asset name must not contain spaces: {name}");
+            assert!(name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_')));
+        }
+        assert_eq!(
+            download_url_for(ver),
+            "https://github.com/Nanako0129/BopoMola/releases/tag/v1.0.0"
+        );
+
+        // Verify .github/workflows/release.yml declares the x64 MSI, x64 setup.exe and ARM64 MSI templates, and no ARM64 setup.exe.
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let release_yml = std::fs::read_to_string(root.join(".github/workflows/release.yml")).expect("read release.yml");
+        for template in [
+            "bopomola-${{ needs.build.outputs.version }}-x64.msi",
+            "bopomola-${{ needs.build.outputs.version }}-x64-setup.exe",
+            "bopomola-${{ needs.build.outputs.version }}-arm64.msi",
+        ] {
+            assert!(
+                release_yml.contains(template),
+                ".github/workflows/release.yml must declare asset template {template}"
+            );
+        }
+        assert!(
+            !release_yml.contains("-arm64-setup.exe"),
+            ".github/workflows/release.yml must not ship an ARM64 setup.exe (windows-tip.md §8)"
+        );
+    }
+
+    #[test]
+    fn release_sha256_sidecars_feed_ed25519_signed_manifest_and_reject_malformed() {
+        // Test-only Ed25519 keypair + signed v1.0.0 x64-only manifest vector (zero private key material in crate).
+        const V100_PUBKEY_B64: &str = "lsKol8Y+PWZ1qCmwEtNjy2FZfuibIbBRWmu6LCwXXfc=";
+        const V100_X64_MSI_SHA: &str = "c23c5d35a44c0cb25d4240dd36a1597b0938b94fcc2701766d2988a6a5471f07";
+        const V100_X64_SETUP_SHA: &str = "5115555dfdc9f6a5c4a81d16379d5481da2fa877e0d2bfbcfea74a26bb2c9241";
+        const V100_SIG_B64: &str = "d006sHAaabNvEsF82RslL7aHmCfd2zGHXwDq92gt4ur68vjYEFvH8hCmmZXJ8glcCtLDYQWQsy8S66WZtcx2CA==";
+
+        let ver = (1, 0, 0);
+        let x64_msi = release_asset_name(WinArch::X64, WinInstallerKind::Msi, ver);
+        let x64_setup = release_asset_name(WinArch::X64, WinInstallerKind::SetupExe, ver);
+
+        // Exact `shasum -a 256` format: `<64-char lowercase hex>  <filename>\n` (ASCII, no BOM, LF-only).
+        let x64_msi_file = format!("{V100_X64_MSI_SHA}  {x64_msi}\n");
+        let x64_setup_file = format!("{V100_X64_SETUP_SHA}  {x64_setup}\n");
+
+        let parsed_x64_msi = parse_sha256_file(x64_msi_file.as_bytes(), &x64_msi).expect("x64 msi .sha256 valid");
+        let parsed_x64_setup = parse_sha256_file(x64_setup_file.as_bytes(), &x64_setup).expect("x64 setup .sha256 valid");
+        assert_eq!(parsed_x64_msi, V100_X64_MSI_SHA);
+        assert_eq!(parsed_x64_setup, V100_X64_SETUP_SHA);
+
+        // Feed parsed x64 sidecar digest verbatim into signed `windows-update.txt` (x64-only: `sha256_arm64: None`)
+        // and verify with strict Ed25519.
+        let body = format!("{EXPECTED_FORMAT_LINE}\nversion=1.0.0\nsha256_x64={parsed_x64_msi}\n");
+        let manifest = parse_and_verify_manifest(&signed(&body, V100_SIG_B64), V100_PUBKEY_B64)
+            .expect("v1.0.0 x64-only manifest signed over parsed .sha256 digest must verify");
+        assert_eq!(manifest.version, (1, 0, 0));
+        assert_eq!(manifest.sha256_x64, V100_X64_MSI_SHA);
+        assert_eq!(manifest.sha256_arm64, None);
+        assert_eq!(
+            download_url_for(manifest.version),
+            "https://github.com/Nanako0129/BopoMola/releases/tag/v1.0.0"
+        );
+
+        // Malformed `.sha256` sidecars MUST fail closed.
+        let upper_hex = format!("{}  {x64_msi}\n", V100_X64_MSI_SHA.to_ascii_uppercase());
+        assert_eq!(parse_sha256_file(upper_hex.as_bytes(), &x64_msi), Err(Sha256FileError::InvalidDigest));
+
+        let crlf = format!("{V100_X64_MSI_SHA}  {x64_msi}\r\n");
+        assert_eq!(parse_sha256_file(crlf.as_bytes(), &x64_msi), Err(Sha256FileError::InvalidAscii));
+
+        let mut with_bom = vec![0xEF, 0xBB, 0xBF];
+        with_bom.extend_from_slice(x64_msi_file.as_bytes());
+        assert_eq!(parse_sha256_file(&with_bom, &x64_msi), Err(Sha256FileError::InvalidAscii));
+
+        assert_eq!(
+            parse_sha256_file(x64_setup_file.as_bytes(), &x64_msi),
+            Err(Sha256FileError::FilenameMismatch)
+        );
+
+        let single_space = format!("{V100_X64_MSI_SHA} {x64_msi}\n");
+        assert_eq!(parse_sha256_file(single_space.as_bytes(), &x64_msi), Err(Sha256FileError::InvalidFormat));
+
+        let binary_marker = format!("{V100_X64_MSI_SHA} *{x64_msi}\n");
+        assert_eq!(parse_sha256_file(binary_marker.as_bytes(), &x64_msi), Err(Sha256FileError::InvalidFormat));
+
+        let extra_line = format!("{x64_msi_file}{x64_setup_file}");
+        assert_eq!(parse_sha256_file(extra_line.as_bytes(), &x64_msi), Err(Sha256FileError::MultipleLines));
+
+        let trailing_blank = format!("{x64_msi_file}\n");
+        assert_eq!(parse_sha256_file(trailing_blank.as_bytes(), &x64_msi), Err(Sha256FileError::MultipleLines));
+
+        let no_nl = format!("{V100_X64_MSI_SHA}  {x64_msi}");
+        assert_eq!(parse_sha256_file(no_nl.as_bytes(), &x64_msi), Err(Sha256FileError::MissingTrailingNewline));
+
+        let short_hex = format!("{}  {x64_msi}\n", &V100_X64_MSI_SHA[..63]);
+        assert_eq!(parse_sha256_file(short_hex.as_bytes(), &x64_msi), Err(Sha256FileError::InvalidDigest));
+
+        let trailing_space = format!("{V100_X64_MSI_SHA}  {x64_msi} \n");
+        assert_eq!(parse_sha256_file(trailing_space.as_bytes(), &x64_msi), Err(Sha256FileError::FilenameMismatch));
+
+        assert_eq!(parse_sha256_file(b"", &x64_msi), Err(Sha256FileError::MissingTrailingNewline));
     }
 
     #[cfg(windows)]

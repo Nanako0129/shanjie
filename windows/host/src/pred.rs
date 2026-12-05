@@ -102,22 +102,9 @@ pub fn ensure_pred_thread() {
     });
 }
 
-#[cfg(windows)]
-fn below_normal() {
-    use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
-    // SAFETY: the pseudo handle of this thread; failure leaves normal priority.
-    unsafe {
-        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-    }
-}
-
-#[cfg(not(windows))]
-fn below_normal() {}
-
 /// The one background prediction thread: pops queued job, runs `shanjie_pred_run` without any lock,
-/// then stores the result if still wanted or drops it.
+/// then stores the result if still wanted or drops it. Runs at `THREAD_PRIORITY_NORMAL`.
 fn pred_thread() -> ! {
-    below_normal();
     loop {
         let (token, job) = {
             let mut s = lock();

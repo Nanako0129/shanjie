@@ -28,6 +28,8 @@ mod profile;
 mod rerank;
 // The pipe I/O, the token checks and the timing file are the text service's own modules, shared by path (one copy of each).
 #[cfg(windows)]
+mod learn_lock;
+#[cfg(windows)]
 #[path = "../../tip/src/pipeio.rs"]
 mod pipeio;
 #[cfg(windows)]

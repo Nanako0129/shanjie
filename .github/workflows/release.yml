@@ -1,13 +1,19 @@
 name: Release
 
 # docs/spec/release-and-ci.md, modeled on syrtis's release.yml.
-#   push of a v* tag   gate, build, sign + notarize + verify + Sparkle key pair + EdDSA feed, publish
-#                      (GitHub release, appcast.xml on main, then the Homebrew cask in
-#                      Nanako0129/homebrew-tap)
-#   workflow_dispatch  dry run on main: gate, build, sign + notarize + verify + Sparkle key pair;
-#                      signs no feed and publishes nothing (both signed zips, input method and installer,
-#                      stay a one-day artifact, `signed`, for the VM and device checks of docs/spec/install-and-update.md
-#                      §10.4)
+#   push of a v* tag   gate, build + sign (macOS: sign + notarize + verify + Sparkle key pair + EdDSA feed)
+#                      and build-windows (unsigned Windows x64 MSI + setup.exe and ARM64 MSI, each with its
+#                      .sha256, verified by check-msi.ps1 (+ check-setup.ps1 for the x64 setup.exe)),
+#                      sign-windows-feed + verify-windows-feed (windows-update.txt, the Windows update manifest,
+#                      signed with the Sparkle key and checked with the Windows client's own parser),
+#                      publish (GitHub release with macOS signed zips and the unsigned Windows installers (x64 MSI +
+#                      setup.exe, ARM64 MSI),
+#                      appcast.xml on main, windows-update.txt on main, then the Homebrew cask in Nanako0129/homebrew-tap)
+#   workflow_dispatch  dry run on main: gate, build, sign (no macOS feed signed), build-windows (version 0.0.0), and
+#                      sign-windows-feed + verify-windows-feed (a windows-update.txt for the literal version 0.0.0);
+#                      publishes nothing (macOS signed zips stay a one-day artifact `signed`, Windows unsigned
+#                      installers (x64 and ARM64) a one-day artifact `windows-release`, and the 0.0.0 manifest a one-day
+#                      artifact `windows-feed`, for the VM and device checks of docs/spec/install-and-update.md §10.4)
 on:
   push:
     tags: ["v*"]
@@ -20,17 +26,18 @@ permissions: {}
 # secrets:
 #   secrets    DEVELOPER_ID_P12_BASE64, DEVELOPER_ID_P12_PASSWORD, NOTARY_KEY_P8,
 #              SPARKLE_PRIVATE_KEY (the EdDSA seed of the update feed, docs/spec/install-and-update.md),
-#              HOMEBREW_TAP_DEPLOY_KEY (write deploy key of Nanako0129/homebrew-tap),
-#              SIGNPATH_API_TOKEN (SignPath Foundation REST API token for Windows signing; optional until enabled)
-#   variables  NOTARY_KEY_ID, NOTARY_ISSUER_ID, APPLE_TEAM_ID,
-#              SIGNPATH_ORGANIZATION_ID, SIGNPATH_PROJECT_SLUG,
-#              SIGNPATH_SIGNING_POLICY_SLUG_BINARIES, SIGNPATH_SIGNING_POLICY_SLUG_MSI
-# `sign`, `publish`, `sign-windows-binaries`, and `sign-windows-msi` enter it. An Environment secret
-# reaches a job only where the job references it: `sign` references only the macOS signing material and
-# the Sparkle key, `publish` only the tap key, and the Windows signing jobs only `SIGNPATH_API_TOKEN`
-# (with zero `actions/checkout` and zero repository scripts). `build`, `build-windows`, and
-# `pack-windows-msi` run the toolchains with zero secrets. Windows signing jobs are NOT in `publish`'s
-# `needs:`, so they never block macOS releases. The login keychain of any machine is never involved.
+#              HOMEBREW_TAP_DEPLOY_KEY (write deploy key of Nanako0129/homebrew-tap)
+#   variables  NOTARY_KEY_ID, NOTARY_ISSUER_ID, APPLE_TEAM_ID
+# `sign`, `sign-windows-feed`, and `publish` enter it. An Environment secret reaches a job only where the job
+# references it: `sign` references only the macOS signing material and the Sparkle key, `sign-windows-feed` only
+# the Sparkle key (with zero `actions/checkout` and zero repository code), and `publish` only the tap key.
+# `build`, `build-windows`, and `verify-windows-feed` run the toolchains with zero secrets.
+# `publish` depends on `[build, sign, build-windows, sign-windows-feed, verify-windows-feed]` so the GitHub
+# release atomically attaches both macOS signed zips and the unsigned Windows installers (x64 MSI + setup.exe,
+# ARM64 MSI; the self-made setup.exe is x64 only, docs/spec/windows-tip.md §8), and windows-update.txt names
+# exactly the x64 setup.exe published (its manifest carries sha256_x64 only; the client's sha256_arm64 is optional).
+# The SignPath Windows signing pipeline has been removed; it is to be added back once signing is available.
+# The login keychain of any machine is never involved.
 #
 # Trust model (docs/spec/install-and-update.md §1.3): with
 # SUVerifyUpdateBeforeExtraction, Sparkle (read in 2.9.3's source; SUUpdateValidator.m differs in
@@ -41,7 +48,10 @@ permissions: {}
 # write access to main's appcast.xml can therefore run code in every installed copy. The feed is
 # EdDSA-signed too (SURequireSignedFeed). Three steps of `sign` reference the key: the emptiness
 # check of the signing material, the key-pair check (dry runs and tags) and the feed step (tags
-# only, after the signing keychain is gone, handed to Sparkle's own tool on stdin).
+# only, after the signing keychain is gone, handed to Sparkle's own tool on stdin). Two steps of
+# `sign-windows-feed` reference it: its emptiness check and the step that signs windows-update.txt
+# (dry runs and tags; the Windows client accepts only a body whose first line is
+# `format=shanjie-windows-update-v1`, which no zip or appcast has).
 
 jobs:
   # CI does not run on tags: the tagged (or dispatched) commit's own ci.yml run on main must be
@@ -471,7 +481,8 @@ jobs:
       # secret must equal the SUPublicEDKey of the zip just verified, or every update signed with this
       # secret would be refused by the shipped app. The derivation is the Swift below, written here
       # rather than taken from the repo or the build artifact; the key goes in on stdin and only the
-      # public half comes out. A dry run signs nothing with it.
+      # public half comes out. A dry run signs nothing with it in this job (sign-windows-feed signs the
+      # 0.0.0 Windows manifest in a dry run, kept as an artifact only).
       - name: Check the Sparkle key pair
         env:
           SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
@@ -593,11 +604,234 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  # The only job that writes: the GitHub release, appcast.xml on main, then the cask in the tap
-  # (docs/spec/release-and-ci.md). Tags only; a dry run never gets here. Rerunning it with the same artifact
-  # finishes a release whose cask bump failed.
+  # The Windows update manifest windows-update.txt (docs/spec/windows-tip.md §7, WIN-W9; contract WIN-UPDFEED), signed with
+  # the Sparkle key: the Windows client (windows/settings/src/updater.rs) verifies it with the same public key, kept apart from
+  # the macOS feed by its first line `format=shanjie-windows-update-v1`. Runs no repository code: no checkout, no scripts/, no
+  # cargo; the artifact's setup.exe is only hashed, never executed or signed, and no string from any artifact reaches the
+  # body. The body is three lines built from literals, the checked version and the hash this job computes; the key goes to
+  # Sparkle's own sign_update (2.10.0, the tarball `sign` pins) on stdin and is never written or passed in argv. Tags sign
+  # vX.Y.Z's manifest for `publish`; a dry run signs the literal version 0.0.0 and keeps it as an artifact only
+  # (docs/spec/install-and-update.md §7.6).
+  sign-windows-feed:
+    needs: [build, build-windows]
+    runs-on: xcode-27
+    timeout-minutes: 20
+    environment: release
+    permissions:
+      contents: read
+    outputs:
+      manifest-sha256: ${{ steps.verify.outputs.manifest-sha256 }}
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+      WIN_VERSION: ${{ needs.build-windows.outputs.version }}
+      WIN_X64_SETUP: bopomola-${{ needs.build.outputs.version }}-x64-setup.exe
+      # The client's PROD_PUBKEY_B64 and the app's SUPublicEDKey (windows/settings/src/updater.rs tests that both match).
+      FEED_PUBLIC_KEY: cM3S7qQf78Hi2yH5gwD+nZm5T/6Vw05tD9ZWET3Rcew=
+    steps:
+      # Backstop for the Environment's deployment policy.
+      - name: Require a release ref
+        run: |
+          case "$GITHUB_EVENT_NAME:$GITHUB_REF" in
+            push:refs/tags/v*|workflow_dispatch:refs/heads/main) ;;
+            *) echo "error: signing refused for $GITHUB_EVENT_NAME on $GITHUB_REF" >&2; exit 1 ;;
+          esac
+
+      # An empty secret must stop the release. The value is never printed.
+      - name: Require the feed key
+        env:
+          SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
+        run: '[ -n "$SPARKLE_PRIVATE_KEY" ] || { echo "error: SPARKLE_PRIVATE_KEY is empty in the release Environment" >&2; exit 1; }'
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: windows-release
+          path: ${{ runner.temp }}/windows-release
+
+      # No secret in scope. The version: build's output, equal to the tag without its v and to build-windows's (a dry run:
+      # the literal 0.0.0). sha256_x64: computed here from the setup.exe, which must also match its .sha256 byte for byte.
+      # feed_body is the only code that writes the body; windows/settings/check-feed-body.sh (run by verify-windows-feed)
+      # extracts it from this file by its two marker lines and feeds it hostile values.
+      - name: Build the manifest body
+        run: |
+          set -euo pipefail
+          umask 077
+          fail() { echo "error: $*" >&2; exit 1; }
+          # feed_body:begin
+          # feed_body <version> <sha256_x64> <out>: writes exactly `format=shanjie-windows-update-v1`, `version=<version>`,
+          # `sha256_x64=<sha256_x64>`, each ending in LF, or fails and leaves no <out>.
+          feed_body() {
+            local v="$1" sha="$2" out="$3"
+            rm -f -- "$out" "$out.tmp"
+            [[ "$v" =~ ^(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})$ ]] || { echo "error: the version is not M.m.p" >&2; return 1; }
+            [[ "$sha" =~ ^[0-9a-f]{64}$ ]] || { echo "error: sha256_x64 is not 64 lowercase hex digits" >&2; return 1; }
+            printf 'format=shanjie-windows-update-v1\nversion=%s\nsha256_x64=%s\n' "$v" "$sha" > "$out.tmp" || { rm -f -- "$out.tmp"; return 1; }
+            python3 -I -c 'import re, sys; sys.exit(re.fullmatch(rb"format=shanjie-windows-update-v1\nversion=\d+\.\d+\.\d+\nsha256_x64=[0-9a-f]{64}\n", open(sys.argv[1], "rb").read()) is None)' "$out.tmp" \
+              || { rm -f -- "$out.tmp"; echo "error: the manifest body is not exactly the three lines" >&2; return 1; }
+            mv -- "$out.tmp" "$out"
+          }
+          # feed_body:end
+          [ "$WIN_VERSION" = "$VERSION" ] || fail "build ($VERSION) and build-windows ($WIN_VERSION) disagree on the version"
+          case "$GITHUB_EVENT_NAME" in
+            push) [ "$GITHUB_REF_NAME" = "v$VERSION" ] || fail "the version $VERSION is not the tag $GITHUB_REF_NAME without its v" ;;
+            workflow_dispatch) [ "$VERSION" = 0.0.0 ] || fail "a dry run signs only the literal version 0.0.0, not $VERSION" ;;
+            *) fail "no manifest for $GITHUB_EVENT_NAME" ;;
+          esac
+          W="$RUNNER_TEMP/windows-release"
+          for f in "$WIN_X64_SETUP" "$WIN_X64_SETUP.sha256"; do
+            [ -f "$W/$f" ] && [ ! -L "$W/$f" ] || fail "$f is not a regular file in the windows-release artifact"
+          done
+          SHA=$(shasum -a 256 "$W/$WIN_X64_SETUP" | cut -d ' ' -f 1)
+          printf '%s  %s\n' "$SHA" "$WIN_X64_SETUP" | cmp -s - "$W/$WIN_X64_SETUP.sha256" \
+            || fail "$WIN_X64_SETUP does not match its .sha256"
+          mkdir "$RUNNER_TEMP/feed-body"
+          feed_body "$VERSION" "$SHA" "$RUNNER_TEMP/feed-body/body.txt"
+
+      # The only step with the key, in a fresh mktemp -d folder: first the public key derived from it must be the
+      # client's (the same Swift as `sign`'s key-pair check; the key on stdin, only the public half out), then the body is
+      # checked once more against the exact three-line pattern, then sign_update -p signs that .txt (a .txt is signed as
+      # is, never rewritten; the cmp below proves it) and prints only the signature.
+      - name: Sign the manifest
+        env:
+          SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          fail() { echo "error: $*" >&2; exit 1; }
+          W=$(mktemp -d "$RUNNER_TEMP/sign-feed.XXXXXX")
+          cd "$W"
+          cat > edpub.swift <<'SWIFT'
+          import CryptoKit
+          import Foundation
+          // generate_keys exports a new key as the base64 of its 32-byte Ed25519 seed.
+          let line = (readLine(strippingNewline: true) ?? "").trimmingCharacters(in: .whitespaces)
+          guard let seed = Data(base64Encoded: line), seed.count == 32,
+                let key = try? Curve25519.Signing.PrivateKey(rawRepresentation: seed) else {
+              FileHandle.standardError.write(Data("error: SPARKLE_PRIVATE_KEY is not the base64 of a 32-byte Ed25519 seed\n".utf8))
+              exit(1)
+          }
+          print(key.publicKey.rawRepresentation.base64EncodedString())
+          SWIFT
+          FROM_SECRET=$(printf '%s\n' "$SPARKLE_PRIVATE_KEY" | swift edpub.swift)
+          [ "$FROM_SECRET" = "$FEED_PUBLIC_KEY" ] || fail "SPARKLE_PRIVATE_KEY does not belong to $FEED_PUBLIC_KEY"
+          curl -fsSL --retry 3 -o Sparkle-2.10.0.tar.xz \
+            https://github.com/sparkle-project/Sparkle/releases/download/2.10.0/Sparkle-2.10.0.tar.xz
+          echo "c2bf58aa8387266ac179357b1415d6f2635f044da8be41042af32425dae6da0c  Sparkle-2.10.0.tar.xz" | shasum -a 256 -c -
+          mkdir sparkle
+          tar -xJf Sparkle-2.10.0.tar.xz -C sparkle
+          SIGN="$W/sparkle/bin/sign_update"
+          [ -x "$SIGN" ] || fail "sign_update is not in Sparkle-2.10.0.tar.xz"
+          cp "$RUNNER_TEMP/feed-body/body.txt" body.txt
+          cp body.txt body.ref
+          python3 -I -c 'import re, sys; sys.exit(re.fullmatch(rb"format=shanjie-windows-update-v1\nversion=\d+\.\d+\.\d+\nsha256_x64=[0-9a-f]{64}\n", open(sys.argv[1], "rb").read()) is None)' body.txt \
+            || fail "the manifest body is not exactly the three lines"
+          SIG=$(printf '%s\n' "$SPARKLE_PRIVATE_KEY" | "$SIGN" --ed-key-file - -p "$W/body.txt")
+          unset SPARKLE_PRIVATE_KEY
+          cmp -s body.txt body.ref || fail "sign_update changed the body"
+          [[ "$SIG" =~ ^[A-Za-z0-9+/]{86}==$ ]] || fail "sign_update did not print one 88-character signature"
+          mkdir "$RUNNER_TEMP/windows-feed"
+          { cat body.txt; printf 'ed25519=%s\n' "$SIG"; } > "$RUNNER_TEMP/windows-feed/windows-update.txt"
+
+      # No secret in scope: CryptoKit checks the manifest's signature over its first three lines with the public key, the
+      # way the client will (the client's own parser runs in verify-windows-feed).
+      - name: Verify the signature with CryptoKit
+        id: verify
+        run: |
+          set -euo pipefail
+          fail() { echo "error: $*" >&2; exit 1; }
+          M="$RUNNER_TEMP/windows-feed/windows-update.txt"
+          V=$(mktemp -d "$RUNNER_TEMP/verify-feed.XXXXXX")
+          [ "$(wc -l < "$M")" -eq 4 ] || fail "windows-update.txt is not four lines"
+          head -n 3 "$M" > "$V/body.txt"
+          cmp -s "$V/body.txt" "$RUNNER_TEMP/feed-body/body.txt" || fail "windows-update.txt does not start with the built body"
+          SIG=$(tail -n 1 "$M")
+          [[ "$SIG" =~ ^ed25519=[A-Za-z0-9+/]{86}==$ ]] || fail "the last line is not ed25519=<signature>"
+          cat > "$V/verify.swift" <<'SWIFT'
+          import CryptoKit
+          import Foundation
+          let a = CommandLine.arguments
+          guard a.count == 4, let pk = Data(base64Encoded: a[1]), let sig = Data(base64Encoded: a[3]),
+                let body = FileManager.default.contents(atPath: a[2]),
+                let key = try? Curve25519.Signing.PublicKey(rawRepresentation: pk),
+                key.isValidSignature(sig, for: body) else {
+              FileHandle.standardError.write(Data("error: the signature does not verify with the public key\n".utf8))
+              exit(1)
+          }
+          SWIFT
+          (cd "$V" && swift verify.swift "$FEED_PUBLIC_KEY" "$V/body.txt" "${SIG#ed25519=}")
+          cat "$M"
+          echo "manifest-sha256=$(shasum -a 256 "$M" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: windows-feed
+          path: ${{ runner.temp }}/windows-feed
+          if-no-files-found: error
+          retention-days: 1
+
+  # The client's own check of what sign-windows-feed signed (WIN-UPDFEED §1.3). No secrets, no Environment, read-only token:
+  # windows/settings's parse_and_verify_manifest with PROD_PUBKEY_B64 (an ignored test run on its own), the version and
+  # sha256_x64 against this run's build output and setup.exe, and the body snippet of sign-windows-feed against hostile
+  # values. `publish` depends on it.
+  verify-windows-feed:
+    needs: [build, sign-windows-feed]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+      WIN_X64_SETUP: bopomola-${{ needs.build.outputs.version }}-x64-setup.exe
+      FEED_SHA256: ${{ needs.sign-windows-feed.outputs.manifest-sha256 }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      # The same toolchain as ci.yml and the other release jobs.
+      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067 # master
+        with:
+          toolchain: 1.97.1
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: windows-feed
+          path: ${{ runner.temp }}/windows-feed
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: windows-release
+          path: ${{ runner.temp }}/windows-release
+
+      - name: The manifest body snippet against hostile values
+        run: windows/settings/check-feed-body.sh .github/workflows/release.yml
+
+      - name: Verify the manifest with the client's parser
+        run: |
+          set -euo pipefail
+          fail() { echo "error: $*" >&2; exit 1; }
+          D="$RUNNER_TEMP/windows-feed"
+          F="$D/windows-update.txt"
+          [ "$(find "$D" -mindepth 1 -printf '%P\n')" = windows-update.txt ] || fail "the windows-feed artifact is not exactly windows-update.txt"
+          [ -f "$F" ] && [ ! -L "$F" ] || fail "windows-update.txt is not a regular file"
+          [ "$(sha256sum "$F" | cut -d ' ' -f 1)" = "$FEED_SHA256" ] || fail "windows-update.txt is not the file sign-windows-feed signed"
+          SETUP="$RUNNER_TEMP/windows-release/$WIN_X64_SETUP"
+          [ -f "$SETUP" ] && [ ! -L "$SETUP" ] || fail "$WIN_X64_SETUP is not a regular file"
+          SHA=$(sha256sum "$SETUP" | cut -d ' ' -f 1)
+          LOG="$RUNNER_TEMP/verify-feed.log"
+          rc=0
+          SHANJIE_FEED_MANIFEST="$F" SHANJIE_FEED_VERSION="$VERSION" SHANJIE_FEED_SHA256_X64="$SHA" \
+            cargo test --release --locked -p shanjie-settings --lib -- \
+            --ignored --exact updater::tests::release_feed_manifest_verifies_with_the_production_key > "$LOG" 2>&1 || rc=$?
+          cat "$LOG"
+          [ "$rc" -eq 0 ] || fail "the client refused windows-update.txt (exit $rc)"
+          grep -q '^test result: ok\. 1 passed; 0 failed; 0 ignored' "$LOG" || fail "the client check did not run exactly once"
+          echo "windows-update.txt verifies with the client's parser: version $VERSION, sha256_x64 $SHA"
+
+  # The only job that writes: the GitHub release, appcast.xml on main, windows-update.txt on main, then the cask in the
+  # tap (docs/spec/release-and-ci.md). Tags only; a dry run never gets here. Rerunning it with the same artifact
+  # finishes a release whose manifest write or cask bump failed.
   publish:
-    needs: [build, sign]
+    needs: [build, sign, build-windows, sign-windows-feed, verify-windows-feed]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     environment: release
@@ -605,8 +839,12 @@ jobs:
       contents: write
     env:
       VERSION: ${{ needs.build.outputs.version }}
+      WIN_VERSION: ${{ needs.build-windows.outputs.version }}
       ZIP: bopomola-${{ needs.build.outputs.version }}.zip
       IZIP: bopomola-installer-${{ needs.build.outputs.version }}.zip
+      WIN_X64_MSI: bopomola-${{ needs.build.outputs.version }}-x64.msi
+      WIN_X64_SETUP: bopomola-${{ needs.build.outputs.version }}-x64-setup.exe
+      WIN_ARM64_MSI: bopomola-${{ needs.build.outputs.version }}-arm64.msi
     steps:
       - name: Require a release tag
         run: |
@@ -634,6 +872,19 @@ jobs:
         with:
           name: signed
           path: ${{ runner.temp }}/signed
+
+      # Downloaded into an isolated directory first so the unprivileged `build-windows` artifact
+      # can never overwrite `signed/appcast.xml` or the signed macOS zips.
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: windows-release
+          path: ${{ runner.temp }}/windows-release
+
+      # Its own folder too: the folder must hold exactly windows-update.txt (checked below).
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: windows-feed
+          path: ${{ runner.temp }}/windows-feed
 
       # Before anything is published (Syrtis's pattern, docs/spec/install-and-update.md §2.2, §3.7, §7.2–§7.4): the
       # new feed extends the tagged commit's appcast.xml. If main's has changed since (another release
@@ -663,29 +914,104 @@ jobs:
           fi
           echo "tagged=$TAGGED" >> "$GITHUB_OUTPUT"
 
-      # A rerun of this job (same artifact) finds the release already there: creation is skipped
-      # when both zips (input method and installer) are attached and both .sha256 assets are
-      # identical; anything else fails, so the cask never points at a different zip.
+      # The same check for windows-update.txt (WIN-UPDFEED §1.4), also before anything is published: main's file must be the
+      # tagged commit's (both absent counts as equal) or already this release's (a rerun). And the manifest itself: the
+      # artifact folder holds exactly windows-update.txt, its SHA-256 is the one sign-windows-feed reported, its version
+      # is this release's, and its sha256_x64 is the setup.exe this job uploads.
+      - name: Require main's windows-update.txt to match the tagged commit
+        id: winfeed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FEED_SHA256: ${{ needs.sign-windows-feed.outputs.manifest-sha256 }}
+        run: |
+          set -euo pipefail
+          fail() { echo "error: $*" >&2; exit 1; }
+          D="$RUNNER_TEMP/windows-feed"
+          F="$D/windows-update.txt"
+          [ "$(find "$D" -mindepth 1 -printf '%P\n')" = windows-update.txt ] || fail "the windows-feed artifact is not exactly windows-update.txt"
+          [ -f "$F" ] && [ ! -L "$F" ] || fail "windows-update.txt is not a regular file"
+          [ "$(sha256sum "$F" | cut -d ' ' -f 1)" = "$FEED_SHA256" ] || fail "windows-update.txt is not the file sign-windows-feed signed"
+          [ "$(sed -n 2p "$F")" = "version=$VERSION" ] || fail "windows-update.txt is not for version $VERSION"
+          SETUP="$RUNNER_TEMP/windows-release/$WIN_X64_SETUP"
+          [ -f "$SETUP" ] && [ ! -L "$SETUP" ] || fail "$WIN_X64_SETUP is not a regular file"
+          [ "$(sed -n 3p "$F")" = "sha256_x64=$(sha256sum "$SETUP" | cut -d ' ' -f 1)" ] \
+            || fail "windows-update.txt's sha256_x64 is not the $WIN_X64_SETUP this release uploads"
+          # blob <ref>: the Git blob SHA of windows-update.txt at <ref>, `absent` when there is none.
+          blob() {
+            local out rc=0
+            out=$(gh api "repos/$GITHUB_REPOSITORY/contents/windows-update.txt?ref=$1" -q .sha 2>&1) || rc=$?
+            if [ "$rc" -eq 0 ]; then echo "$out"
+            elif grep -q 'HTTP 404' <<<"$out"; then echo absent
+            else echo "error: reading windows-update.txt at $1: $out" >&2; return 1; fi
+          }
+          TAGGED=$(blob "$GITHUB_SHA")
+          MAIN=$(blob main)
+          NEW=$(git hash-object "$F")
+          # MAIN == TAGGED includes main and the tagged commit both without the file.
+          if [ "$MAIN" != "$TAGGED" ] && [ "$MAIN" != "$NEW" ]; then
+            fail "main's windows-update.txt changed after $GITHUB_REF_NAME was tagged; tag again on top of main and release that"
+          fi
+          echo "tagged=$TAGGED" >> "$GITHUB_OUTPUT"
+
+      # A rerun of this job (same artifacts) finds the release already there: creation is skipped
+      # when all macOS zips and unsigned Windows installers (x64 MSI + setup.exe, ARM64 MSI) are attached and every .sha256 asset is
+      # identical; anything else fails, so the cask and release checksums never diverge.
       - name: Create the GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
         working-directory: ${{ runner.temp }}/signed
         run: |
           set -euo pipefail
-          ZIPS=("$ZIP" "$IZIP")
-          for z in "${ZIPS[@]}"; do shasum -a 256 -c "$z.sha256"; done
+          [ "$WIN_VERSION" = "$VERSION" ] \
+            || { echo "error: version mismatch between build ($VERSION) and build-windows ($WIN_VERSION)" >&2; exit 1; }
+          MAC_ASSETS=("$ZIP" "$IZIP")
+          WIN_ASSETS=("$WIN_X64_MSI" "$WIN_X64_SETUP" "$WIN_ARM64_MSI")
+          ASSETS=("$ZIP" "$IZIP" "$WIN_X64_MSI" "$WIN_X64_SETUP" "$WIN_ARM64_MSI")
+
+          for a in "${MAC_ASSETS[@]}"; do shasum -a 256 -c "$a.sha256"; done
+
+          # Validate the unprivileged windows-release artifact in isolation before staging into
+          # $RUNNER_TEMP/signed: exact 6 expected regular files, strict ASCII LF-only .sha256 format,
+          # verified SHA-256 digests, and zero filename overlap with signed macOS files or appcast.xml.
+          WIN_DIR="$RUNNER_TEMP/windows-release"
+          EXPECTED_WIN=()
+          for w in "${WIN_ASSETS[@]}"; do EXPECTED_WIN+=("$w" "$w.sha256"); done
+          ACTUAL_WIN=$(find "$WIN_DIR" -mindepth 1 -printf '%P\n' | LC_ALL=C sort)
+          WANT_WIN=$(printf '%s\n' "${EXPECTED_WIN[@]}" | LC_ALL=C sort)
+          [ "$ACTUAL_WIN" = "$WANT_WIN" ] \
+            || { echo "error: unexpected windows-release artifact contents: $ACTUAL_WIN" >&2; exit 1; }
+          for w in "${WIN_ASSETS[@]}"; do
+            [ -f "$WIN_DIR/$w" ] && [ ! -L "$WIN_DIR/$w" ] \
+              || { echo "error: $w is not a regular file" >&2; exit 1; }
+            [ -f "$WIN_DIR/$w.sha256" ] && [ ! -L "$WIN_DIR/$w.sha256" ] \
+              || { echo "error: $w.sha256 is not a regular file" >&2; exit 1; }
+            EXPECTED_BYTES=$((64 + 2 + ${#w} + 1))
+            EXPECTED_RE="^[0-9a-f]{64}  ${w//./\\.}$"
+            if ! [ "$(wc -c < "$WIN_DIR/$w.sha256")" -eq "$EXPECTED_BYTES" ] \
+              || ! [ "$(wc -l < "$WIN_DIR/$w.sha256")" -eq 1 ] \
+              || ! LC_ALL=C grep -qxE "$EXPECTED_RE" "$WIN_DIR/$w.sha256"; then
+              echo "error: malformed checksum file $w.sha256" >&2; exit 1
+            fi
+            (cd "$WIN_DIR" && shasum -a 256 -c "$w.sha256")
+            [ ! -e "$w" ] && [ ! -e "$w.sha256" ] \
+              || { echo "error: filename clash with signed artifact for $w" >&2; exit 1; }
+            cp -P -- "$WIN_DIR/$w" "$WIN_DIR/$w.sha256" .
+          done
+
           if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
             # Captured first: `gh | grep -q` under pipefail can fail on SIGPIPE.
-            ASSETS=$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json assets -q '.assets[].name')
-            for z in "${ZIPS[@]}"; do
-              grep -qxF "$z" <<<"$ASSETS" \
-                || { echo "error: release $GITHUB_REF_NAME exists without $z" >&2; exit 1; }
+            PUBLISHED=$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json assets -q '.assets[].name')
+            for a in "${ASSETS[@]}"; do
+              grep -qxF "$a" <<<"$PUBLISHED" \
+                || { echo "error: release $GITHUB_REF_NAME exists without $a" >&2; exit 1; }
+              grep -qxF "$a.sha256" <<<"$PUBLISHED" \
+                || { echo "error: release $GITHUB_REF_NAME exists without $a.sha256" >&2; exit 1; }
               rm -f "$RUNNER_TEMP/published.sha256"
-              gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" -p "$z.sha256" -O "$RUNNER_TEMP/published.sha256"
-              cmp -s "$RUNNER_TEMP/published.sha256" "$z.sha256" \
-                || { echo "error: release $GITHUB_REF_NAME has a different $z.sha256" >&2; exit 1; }
+              gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" -p "$a.sha256" -O "$RUNNER_TEMP/published.sha256"
+              cmp -s "$RUNNER_TEMP/published.sha256" "$a.sha256" \
+                || { echo "error: release $GITHUB_REF_NAME has a different $a.sha256" >&2; exit 1; }
             done
-            echo "release $GITHUB_REF_NAME already published with these zips; not creating it again"
+            echo "release $GITHUB_REF_NAME already published with these assets; not creating it again"
             # The repo is the source of truth for the notes (docs/releases/README.md): say so when they differ.
             BODY=$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json body -q .body)
             [ "$BODY" = "$(cat "$GITHUB_WORKSPACE/docs/releases/$GITHUB_REF_NAME.md")" ] \
@@ -699,8 +1025,10 @@ jobs:
             NEWEST=$(printf '%s\n' "$TAGS" "$GITHUB_REF_NAME" | grep '^v' | sort -V | tail -n 1)
             LATEST=false
             [ "$NEWEST" = "$GITHUB_REF_NAME" ] && LATEST=true
+            UPLOAD_FILES=()
+            for a in "${ASSETS[@]}"; do UPLOAD_FILES+=("$a" "$a.sha256"); done
             gh release create "$GITHUB_REF_NAME" \
-              "${ZIPS[0]}" "${ZIPS[0]}.sha256" "${ZIPS[1]}" "${ZIPS[1]}.sha256" \
+              "${UPLOAD_FILES[@]}" \
               --repo "$GITHUB_REPOSITORY" --title "善解 $VERSION" \
               --notes-file "$GITHUB_WORKSPACE/docs/releases/$GITHUB_REF_NAME.md" --latest="$LATEST"
           fi
@@ -730,6 +1058,57 @@ jobs:
           [ "$MAIN" = absent ] || ARGS+=(-f sha="$MAIN")
           gh api "${ARGS[@]}" > /dev/null
           echo "appcast.xml for $GITHUB_REF_NAME is on main"
+
+      # After the release and the appcast (WIN-UPDFEED §1.4): windows-update.txt, the only path written, through the
+      # contents API with main's blob SHA (a change in between makes GitHub refuse with 409, never overwrite). Its
+      # sha256_x64 must equal the setup.exe .sha256 now on the Release (just uploaded, or already there on a rerun).
+      # Already on main (a rerun): nothing to do. Not newer than main's manifest: not written (a fix on an older line
+      # must not move installed copies back), with a warning.
+      - name: Publish windows-update.txt to main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAGGED: ${{ steps.winfeed.outputs.tagged }}
+        run: |
+          set -euo pipefail
+          fail() { echo "error: $*" >&2; exit 1; }
+          F="$RUNNER_TEMP/windows-feed/windows-update.txt"
+          NEW=$(git hash-object "$F")
+          P="$RUNNER_TEMP/published-setup.sha256"
+          rm -f "$P"
+          gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" -p "$WIN_X64_SETUP.sha256" -O "$P"
+          [ "$(sed -n 3p "$F")" = "sha256_x64=$(cut -d ' ' -f 1 "$P")" ] \
+            || fail "windows-update.txt's sha256_x64 is not the $WIN_X64_SETUP.sha256 on release $GITHUB_REF_NAME"
+          rc=0
+          out=$(gh api "repos/$GITHUB_REPOSITORY/contents/windows-update.txt?ref=main" -q .sha 2>&1) || rc=$?
+          if [ "$rc" -eq 0 ]; then MAIN="$out"
+          elif grep -q 'HTTP 404' <<<"$out"; then MAIN=absent
+          else fail "reading main's windows-update.txt: $out"; fi
+          if [ "$MAIN" = "$NEW" ]; then echo "main already has this windows-update.txt"; exit 0; fi
+          [ -n "$TAGGED" ] && [ "$MAIN" = "$TAGGED" ] \
+            || fail "main's windows-update.txt changed after $GITHUB_REF_NAME was tagged; tag again on top of main and release that"
+          # Versions only move forward: strictly newer than main's manifest, compared field by field as numbers.
+          if [ "$MAIN" != absent ]; then
+            OLD=$(gh api "repos/$GITHUB_REPOSITORY/git/blobs/$MAIN" -q .content | base64 -d | sed -n 2p)
+            [[ "$OLD" =~ ^version=([0-9]{1,5})\.([0-9]{1,5})\.([0-9]{1,5})$ ]] || fail "main's windows-update.txt has no version line"
+            o=("${BASH_REMATCH[@]:1}")
+            NEW_VER=$(sed -n 2p "$F")
+            [[ "$NEW_VER" =~ ^version=([0-9]{1,5})\.([0-9]{1,5})\.([0-9]{1,5})$ ]] || fail "windows-update.txt has no version line"
+            n=("${BASH_REMATCH[@]:1}")
+            newer=false
+            for i in 0 1 2; do
+              if (( 10#${n[i]} > 10#${o[i]} )); then newer=true; break; fi
+              if (( 10#${n[i]} < 10#${o[i]} )); then break; fi
+            done
+            if [ "$newer" != true ]; then
+              echo "::warning::windows-update.txt ${NEW_VER#version=} is not newer than main's ${OLD#version=}; not written"
+              exit 0
+            fi
+          fi
+          ARGS=(-X PUT "repos/$GITHUB_REPOSITORY/contents/windows-update.txt" -f branch=main
+                -f message="chore(release): windows-update.txt for $GITHUB_REF_NAME" -f content="$(base64 < "$F" | tr -d '\n')")
+          [ "$MAIN" = absent ] || ARGS+=(-f sha="$MAIN")
+          gh api "${ARGS[@]}" > /dev/null
+          echo "windows-update.txt for $GITHUB_REF_NAME is on main"
 
       # No secret in scope while repository scripts run. The hash is the first field of the
       # .sha256 file; render-cask.sh checks both values' format again.
@@ -766,17 +1145,16 @@ jobs:
             commit -q -m "bopomola $VERSION"
           git push -q origin HEAD
 
-  # ---- Windows SignPath Foundation 4-job isolated pipeline (WIN-W9 §1.7, W9-SP-01..04) ----
-  # SignPath Foundation only; never added to macOS `publish.needs:` so it never blocks macOS releases.
-  # Protected `environment: release` jobs (`sign-windows-binaries`, `sign-windows-msi`) have ZERO
-  # `actions/checkout`, ZERO repo scripts, ZERO macOS secrets, 40-hex SHA-pinned actions, cross-hop
-  # SHA-256 binding, and inline pre/post `Get-AuthenticodeSignature` verification.
-
-  # Stage 1: build strictly the 4 self-built PEs with zero secrets and run the pre-sign binary gate.
+  # ---- Windows unsigned release build ----
+  # `build-windows` builds and checks unsigned x64 MSI + setup.exe and ARM64 MSI installers (uploaded as `windows-release`
+  # for `publish`; the self-made setup.exe is x64 only, docs/spec/windows-tip.md §8) with ZERO secrets, NO
+  # `environment: release`, and `permissions: contents: read`. Only `outputs.version` is consumed downstream
+  # (`sign-windows-feed`, `publish`); the other outputs and the `windows-unsigned-binaries` artifact are kept
+  # as the hand-off for a signing pipeline to be added back later.
   build-windows:
     needs: gate
     runs-on: windows-2025
-    timeout-minutes: 45
+    timeout-minutes: 60
     permissions:
       contents: read
     defaults:
@@ -790,6 +1168,7 @@ jobs:
       sha256-host: ${{ steps.precheck.outputs.sha256-host }}
       sha256-settings: ${{ steps.precheck.outputs.sha256-settings }}
       sha256-ca: ${{ steps.precheck.outputs.sha256-ca }}
+      sha256-maintain: ${{ steps.precheck.outputs.sha256-maintain }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -798,6 +1177,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067 # master
         with:
           toolchain: 1.97.1
+
+      - name: Fetch the language model
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/fetch-models.sh
 
       - name: Version
         id: version
@@ -817,7 +1202,7 @@ jobs:
           }
           "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
-      - name: Build the four unsigned Windows PEs
+      - name: Build unsigned Windows installers (x64)
         id: build
         env:
           SHANJIE_VERSION: ${{ steps.version.outputs.version }}
@@ -838,21 +1223,144 @@ jobs:
           }
           $env:SHANJIE_PRODUCT_NAME = $productName
           "product-name=$productName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          cargo build --release --locked --target-dir build/win/cargo `
-            -p shanjie-tip -p shanjie-host -p shanjie-settings -p shanjie-installer-ca `
-            --features release-ids
+
+          $releaseDir = 'build/win/release'
+          if (Test-Path -LiteralPath $releaseDir) { Remove-Item -LiteralPath $releaseDir -Recurse -Force }
+          New-Item -ItemType Directory -Force $releaseDir | Out-Null
+
+          $stageDir = 'build/win/stage-x64'
+          if (Test-Path -LiteralPath $stageDir) { Remove-Item -LiteralPath $stageDir -Recurse -Force }
+
+          $global:LASTEXITCODE = 0
+          ./scripts/windows/build-msi.ps1 binaries -Out $stageDir
+          if ($LASTEXITCODE -ne 0) { throw "build-msi.ps1 binaries exited with $LASTEXITCODE" }
+
+          $msiName = "bopomola-$($env:SHANJIE_VERSION)-x64.msi"
+          $msiStage = Join-Path $stageDir $msiName
+          $global:LASTEXITCODE = 0
+          ./scripts/windows/build-msi.ps1 msi -Bin (Join-Path $stageDir 'bin') -WinuiPayload (Join-Path $stageDir 'winui') -Out $msiStage -Variant A
+          if ($LASTEXITCODE -ne 0) { throw "build-msi.ps1 msi exited with $LASTEXITCODE" }
+
+          $global:LASTEXITCODE = 0
+          ./scripts/windows/check-msi.ps1 -Msi $msiStage
+          if ($LASTEXITCODE -ne 0) { throw "check-msi.ps1 exited with $LASTEXITCODE" }
+
+          $setupName = "bopomola-$($env:SHANJIE_VERSION)-x64-setup.exe"
+          $setupStage = Join-Path $stageDir $setupName
+          $global:LASTEXITCODE = 0
+          ./scripts/windows/build-msi.ps1 setup -Msi $msiStage -Out $setupStage
+          if ($LASTEXITCODE -ne 0) { throw "build-msi.ps1 setup exited with $LASTEXITCODE" }
+
+          $global:LASTEXITCODE = 0
+          ./scripts/windows/check-setup.ps1 -Setup $setupStage -Msi $msiStage -ExpectedVersion $env:SHANJIE_VERSION
+          if ($LASTEXITCODE -ne 0) { throw "check-setup.ps1 exited with $LASTEXITCODE" }
+
+          # Copy only the final x64 installers into build/win/release (keeping *.work and *.check folders inside stage-x64).
+          $expectedReleaseFiles = [Collections.Generic.List[string]]::new()
+          foreach ($item in @(@($msiStage, $msiName), @($setupStage, $setupName))) {
+            $src = $item[0]
+            $name = $item[1]
+            if ($name -cnotmatch '^[A-Za-z0-9._-]+$') {
+              throw "error: installer filename '$name' contains disallowed characters"
+            }
+            $dst = Join-Path $releaseDir $name
+            Copy-Item -LiteralPath $src -Destination $dst -Force
+            if ((Get-Item -LiteralPath $dst).Length -le 0) {
+              throw "error: installer '$name' is empty"
+            }
+            $sha = (Get-FileHash -Algorithm SHA256 -LiteralPath $dst).Hash.ToLowerInvariant()
+            if ($sha -cnotmatch '^[0-9a-f]{64}$') {
+              throw "error: invalid SHA-256 '$sha' for '$name'"
+            }
+            # Strictly ASCII-only, no BOM, LF-only (`shasum -a 256 -c` compatible on ubuntu-latest).
+            $line = "$sha  $name`n"
+            $shaDst = [IO.Path]::GetFullPath("$dst.sha256", (Get-Location).Path)
+            [IO.File]::WriteAllBytes($shaDst, [Text.Encoding]::ASCII.GetBytes($line))
+            Write-Host "$sha  $name"
+            $expectedReleaseFiles.Add($name)
+            $expectedReleaseFiles.Add("$name.sha256")
+          }
+
+          $actualReleaseFiles = @(Get-ChildItem -LiteralPath $releaseDir -Recurse | ForEach-Object { $_.Name } | Sort-Object)
+          $wantReleaseFiles = @($expectedReleaseFiles | Sort-Object)
+          if ($actualReleaseFiles.Count -ne 4 -or ($actualReleaseFiles -join ',') -cne ($wantReleaseFiles -join ',')) {
+            throw "error: unexpected build/win/release contents: $($actualReleaseFiles -join ', ')"
+          }
+
+          # Preserve the exact 5 x64 PEs in build/win/unsigned-pe for precheck and a future signing pipeline.
+          $peOut = 'build/win/unsigned-pe'
+          if (Test-Path -LiteralPath $peOut) { Remove-Item -LiteralPath $peOut -Recurse -Force }
+          New-Item -ItemType Directory -Force $peOut | Out-Null
+          $x64Bin = 'build/win/stage-x64/bin'
+          foreach ($pe in @('shanjie_tip.dll', 'shanjie-host.exe', 'shanjie-settings.exe', 'shanjie-maintain.exe', 'installer-ca.dll')) {
+            Copy-Item -LiteralPath (Join-Path $x64Bin $pe) -Destination (Join-Path $peOut $pe) -Force
+          }
+
+      # The ARM64 MSI, built the way ci.yml's windows-msi shard (arch arm64) builds it: the MSVC ARM64 static CRT must be on
+      # the runner, then the aarch64 target. Its own stage dir keeps the cargo target dir apart from the x64 one.
+      - name: Preflight and target for arm64
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $arm64Crt = @(& $vswhere -latest -products '*' -find 'VC/Tools/MSVC/**/lib/arm64/libcmt.lib') | Select-Object -First 1
+          if (-not $arm64Crt) { throw 'MSVC ARM64 libcmt.lib not found on runner' }
+          Write-Host "Found MSVC ARM64 CRT: $arm64Crt"
+          rustup target add aarch64-pc-windows-msvc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $out = 'build/win/unsigned-pe'
-          if (Test-Path -LiteralPath $out) { Remove-Item -LiteralPath $out -Recurse -Force }
-          New-Item -ItemType Directory -Force $out | Out-Null
-          $rel = 'build/win/cargo/release'
-          foreach ($pair in @(
-            @('shanjie_tip.dll', 'shanjie_tip.dll'),
-            @('shanjie-host.exe', 'shanjie-host.exe'),
-            @('shanjie-settings.exe', 'shanjie-settings.exe'),
-            @('installer_ca.dll', 'installer-ca.dll')
-          )) {
-            Copy-Item -LiteralPath (Join-Path $rel $pair[0]) -Destination (Join-Path $out $pair[1]) -Force
+
+      # Same binaries -> msi -> check-msi.ps1 chain as x64 (-Arch arm64, Variant A, same version and identity), no setup.exe.
+      # check-msi.ps1 -Arch arm64 also rejects a timing, update-test or test-fail build (SjMark* exports), so the
+      # marker rule of the pre-sign gate holds for these PEs too. Adds the MSI and its .sha256 to build/win/release.
+      - name: Build unsigned Windows ARM64 MSI
+        id: build-arm64
+        env:
+          SHANJIE_VERSION: ${{ steps.version.outputs.version }}
+          SHANJIE_PRODUCT_NAME: ${{ steps.build.outputs.product-name }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $releaseDir = 'build/win/release'
+          $stageDir = 'build/win/stage-arm64'
+          if (Test-Path -LiteralPath $stageDir) { Remove-Item -LiteralPath $stageDir -Recurse -Force }
+
+          $global:LASTEXITCODE = 0
+          ./scripts/windows/build-msi.ps1 binaries -Arch arm64 -Out $stageDir
+          if ($LASTEXITCODE -ne 0) { throw "build-msi.ps1 binaries (arm64) exited with $LASTEXITCODE" }
+
+          $msiName = "bopomola-$($env:SHANJIE_VERSION)-arm64.msi"
+          $msiStage = Join-Path $stageDir $msiName
+          $global:LASTEXITCODE = 0
+          ./scripts/windows/build-msi.ps1 msi -Arch arm64 -Bin (Join-Path $stageDir 'bin') -WinuiPayload (Join-Path $stageDir 'winui') -Out $msiStage -Variant A
+          if ($LASTEXITCODE -ne 0) { throw "build-msi.ps1 msi (arm64) exited with $LASTEXITCODE" }
+
+          $global:LASTEXITCODE = 0
+          ./scripts/windows/check-msi.ps1 -Arch arm64 -Msi $msiStage
+          if ($LASTEXITCODE -ne 0) { throw "check-msi.ps1 (arm64) exited with $LASTEXITCODE" }
+
+          if ($msiName -cnotmatch '^[A-Za-z0-9._-]+$') {
+            throw "error: installer filename '$msiName' contains disallowed characters"
+          }
+          $dst = Join-Path $releaseDir $msiName
+          Copy-Item -LiteralPath $msiStage -Destination $dst -Force
+          if ((Get-Item -LiteralPath $dst).Length -le 0) {
+            throw "error: installer '$msiName' is empty"
+          }
+          $sha = (Get-FileHash -Algorithm SHA256 -LiteralPath $dst).Hash.ToLowerInvariant()
+          if ($sha -cnotmatch '^[0-9a-f]{64}$') {
+            throw "error: invalid SHA-256 '$sha' for '$msiName'"
+          }
+          # Strictly ASCII-only, no BOM, LF-only (`shasum -a 256 -c` compatible on ubuntu-latest), as for the x64 files.
+          $line = "$sha  $msiName`n"
+          $shaDst = [IO.Path]::GetFullPath("$dst.sha256", (Get-Location).Path)
+          [IO.File]::WriteAllBytes($shaDst, [Text.Encoding]::ASCII.GetBytes($line))
+          Write-Host "$sha  $msiName"
+
+          $v = $env:SHANJIE_VERSION
+          $wantReleaseFiles = @("bopomola-$v-x64.msi", "bopomola-$v-x64.msi.sha256", "bopomola-$v-x64-setup.exe", "bopomola-$v-x64-setup.exe.sha256", $msiName, "$msiName.sha256") | Sort-Object
+          $actualReleaseFiles = @(Get-ChildItem -LiteralPath $releaseDir -Recurse | ForEach-Object { $_.Name } | Sort-Object)
+          if ($actualReleaseFiles.Count -ne 6 -or ($actualReleaseFiles -join ',') -cne ($wantReleaseFiles -join ',')) {
+            throw "error: unexpected build/win/release contents: $($actualReleaseFiles -join ', ')"
           }
 
       - name: Pre-sign binary gate and SHA-256
@@ -863,8 +1371,8 @@ jobs:
         run: |
           Set-StrictMode -Version Latest
           $ErrorActionPreference = 'Stop'
-          $dir = 'build/win/unsigned-pe'
-          $expected = @('installer-ca.dll', 'shanjie-host.exe', 'shanjie-settings.exe', 'shanjie_tip.dll')
+          $dir = [IO.Path]::GetFullPath('build/win/unsigned-pe', (Get-Location).Path)
+          $expected = @('installer-ca.dll', 'shanjie-host.exe', 'shanjie-maintain.exe', 'shanjie-settings.exe', 'shanjie_tip.dll') | Sort-Object
           $actual = @(Get-ChildItem -LiteralPath $dir -Recurse | ForEach-Object { $_.Name } | Sort-Object)
           if (($actual -join ',') -cne ($expected -join ',')) {
             throw "unexpected unsigned-pe directory contents: $($actual -join ', ')"
@@ -883,6 +1391,7 @@ jobs:
             'secur32.dll', 'schannel.dll', 'wintrust.dll'
           )
           $caAllowed = @('msi.dll', 'kernel32.dll', 'user32.dll', 'advapi32.dll', 'imm32.dll', 'ntdll.dll')
+          $s1Allowed = @('kernel32.dll', 'user32.dll', 'gdi32.dll', 'advapi32.dll', 'ntdll.dll', 'comctl32.dll')
           $allowedProductNames = @('善解', '善解輸入法')
           $wantProduct = $env:PRODUCT_NAME
           if ($wantProduct -isnot [string] -or $allowedProductNames -cnotcontains $wantProduct) {
@@ -896,8 +1405,9 @@ jobs:
             $exports = Dump '/exports' $p
             if ($deps -match '(?i)vcruntime|msvcp|ucrtbase|api-ms-win-crt') { throw "$name imports CRT DLL" }
             if ($deps -match '(?i)delay load' -or $imports -match '(?i)delay load') { throw "$name has delay-load imports" }
-            if ($exports -match '\sSjMarkTiming$') { throw "$name exports SjMarkTiming" }
-            if ($exports -match '\sSjMarkUpdateTest$') { throw "$name exports SjMarkUpdateTest" }
+            if ($exports -match '\sSjMarkTiming(\s|$)') { throw "$name exports SjMarkTiming" }
+            if ($exports -match '\sSjMarkUpdateTest(\s|$)') { throw "$name exports SjMarkUpdateTest" }
+            if ($exports -match '\sSjMarkTestFail(\s|$)') { throw "$name exports SjMarkTestFail" }
             $dlls = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
             foreach ($line in @($deps) + @($imports)) {
               if ($line -match '(?i)^\s+(\S+\.dll)$') { $null = $dlls.Add($Matches[1].Trim().ToLowerInvariant()) }
@@ -909,19 +1419,30 @@ jobs:
                 throw "$name imports forbidden network DLL $d"
               }
             }
+            if ($name -ceq 'shanjie-maintain.exe') {
+              foreach ($d in $dlls) {
+                $okCoreApi = ($d -match '^api-ms-win-core-') -and ($d -notmatch '^api-ms-win-crt-|^api-ms-win-net-|^api-ms-win-.*winhttp')
+                if ($s1Allowed -notcontains $d -and -not $okCoreApi) { throw "shanjie-maintain.exe imports disallowed DLL $d (S1)" }
+              }
+            }
             if ($name -ceq 'installer-ca.dll') {
               foreach ($d in $dlls) {
                 if ($caAllowed -notcontains $d -and $d -notmatch '^api-ms-win-') { throw "installer-ca.dll imports disallowed DLL $d" }
               }
-              foreach ($sym in 'AskKeep', 'KillHost', 'DeleteSettings') {
-                if (-not ($exports -match "\s$sym$")) { throw "installer-ca.dll missing export $sym" }
+              foreach ($sym in 'AskKeep', 'KillHost', 'DeleteSettings', 'DeleteMemory') {
+                if (-not ($exports -match "\s$sym(\s|$)")) { throw "installer-ca.dll missing export $sym" }
               }
             } else {
-              if (-not ($exports -match '\sSjMarkReleaseIds$')) { throw "$name missing SjMarkReleaseIds export" }
+              if (-not ($exports -match '\sSjMarkReleaseIds(\s|$)')) { throw "$name missing SjMarkReleaseIds export" }
             }
-            if ($name -ceq 'shanjie-host.exe' -or $name -ceq 'shanjie-settings.exe') {
+            if ($name -ceq 'shanjie-host.exe' -or $name -ceq 'shanjie-settings.exe' -or $name -ceq 'shanjie-maintain.exe') {
               $hdrs = Dump '/headers' $p
               if (-not ($hdrs -match 'subsystem \(Windows GUI\)')) { throw "$name is not Windows GUI subsystem" }
+              if ($name -ceq 'shanjie-maintain.exe') {
+                if (-not ($hdrs -match 'Dynamic base') -or -not ($hdrs -match 'High entropy virtual addresses') -or -not ($hdrs -match 'NX compatible')) {
+                  throw 'shanjie-maintain.exe missing ASLR/DEP flags'
+                }
+              }
             }
             $vi = [Diagnostics.FileVersionInfo]::GetVersionInfo($p)
             $numF = "$($vi.FileMajorPart).$($vi.FileMinorPart).$($vi.FileBuildPart)"
@@ -932,22 +1453,22 @@ jobs:
             }
           }
 
-          # Verify shanjie-settings.exe embedded RT_MANIFEST ID 1 (asInvoker, uiAccess=false, ComCtl v6).
+          # Verify RT_MANIFEST ID 1 on shanjie-settings.exe and shanjie-maintain.exe, plus absence of RT_RCDATA ID 101 on shanjie-maintain.exe.
           Add-Type -TypeDefinition @'
           using System;
           using System.Runtime.InteropServices;
-          public static class RelManifestReader {
+          public static class RelResourceReader {
               [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr LoadLibraryExW(string p, IntPtr h, uint f);
               [DllImport("kernel32.dll")] private static extern bool FreeLibrary(IntPtr m);
               [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr FindResourceW(IntPtr m, IntPtr n, IntPtr t);
               [DllImport("kernel32.dll")] private static extern uint SizeofResource(IntPtr m, IntPtr r);
               [DllImport("kernel32.dll")] private static extern IntPtr LoadResource(IntPtr m, IntPtr r);
               [DllImport("kernel32.dll")] private static extern IntPtr LockResource(IntPtr d);
-              public static byte[] Read(string p) {
+              public static byte[] Read(string p, int resId, int resType) {
                   IntPtr m = LoadLibraryExW(p, IntPtr.Zero, 2);
                   if (m == IntPtr.Zero) return null;
                   try {
-                      IntPtr r = FindResourceW(m, new IntPtr(1), new IntPtr(24));
+                      IntPtr r = FindResourceW(m, new IntPtr(resId), new IntPtr(resType));
                       if (r == IntPtr.Zero) return null;
                       uint sz = SizeofResource(m, r);
                       if (sz == 0) return null;
@@ -962,21 +1483,33 @@ jobs:
               }
           }
           '@
-          $mb = [RelManifestReader]::Read((Join-Path $dir 'shanjie-settings.exe'))
-          if (-not $mb) { throw 'shanjie-settings.exe missing RT_MANIFEST ID 1' }
-          [xml]$mx = [Text.Encoding]::UTF8.GetString($mb).TrimStart([char]0xFEFF)
-          $exec = @($mx.SelectNodes("//*[local-name()='requestedExecutionLevel']"))
-          if ($exec.Count -ne 1 -or $exec[0].GetAttribute('level') -cne 'asInvoker' -or $exec[0].GetAttribute('uiAccess') -cne 'false') {
-            throw 'shanjie-settings.exe manifest does not specify asInvoker/false'
-          }
-          if (@($mx.SelectNodes("//*[local-name()='assemblyIdentity' and @name='Microsoft.Windows.Common-Controls' and @version='6.0.0.0']")).Count -lt 1) {
-            throw 'shanjie-settings.exe manifest missing Common-Controls 6.0.0.0'
+          foreach ($relExe in 'shanjie-settings.exe', 'shanjie-maintain.exe') {
+            $mb = [RelResourceReader]::Read((Join-Path $dir $relExe), 1, 24)
+            if (-not $mb) { throw "$relExe missing RT_MANIFEST ID 1" }
+            [xml]$mx = [Text.Encoding]::UTF8.GetString($mb).TrimStart([char]0xFEFF)
+            $exec = @($mx.SelectNodes("//*[local-name()='requestedExecutionLevel']"))
+            if ($exec.Count -ne 1 -or $exec[0].GetAttribute('level') -cne 'asInvoker' -or $exec[0].GetAttribute('uiAccess') -cne 'false') {
+              throw "$relExe manifest does not specify asInvoker/false"
+            }
+            if (@($mx.SelectNodes("//*[local-name()='assemblyIdentity' and @name='Microsoft.Windows.Common-Controls' and @version='6.0.0.0']")).Count -lt 1) {
+              throw "$relExe manifest missing Common-Controls 6.0.0.0"
+            }
+            if ($relExe -ceq 'shanjie-maintain.exe') {
+              $dpiNodes = @($mx.SelectNodes("//*[local-name()='dpiAwareness']"))
+              if ($dpiNodes.Count -ne 1 -or $dpiNodes[0].InnerText.Trim() -cne 'PerMonitorV2') {
+                throw 'shanjie-maintain.exe manifest missing PerMonitorV2'
+              }
+              if ($null -ne [RelResourceReader]::Read((Join-Path $dir $relExe), 101, 10)) {
+                throw 'shanjie-maintain.exe must NOT embed RT_RCDATA ID 101'
+              }
+            }
           }
 
           $map = @{
             'sha256-tip'      = 'shanjie_tip.dll'
             'sha256-host'     = 'shanjie-host.exe'
             'sha256-settings' = 'shanjie-settings.exe'
+            'sha256-maintain' = 'shanjie-maintain.exe'
             'sha256-ca'       = 'installer-ca.dll'
           }
           foreach ($k in $map.Keys) {
@@ -994,386 +1527,10 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  # Stage 2: protected SignPath signing of the 4 PEs. ZERO actions/checkout, ZERO repo scripts, ZERO macOS secrets.
-  sign-windows-binaries:
-    needs: build-windows
-    environment: release
-    runs-on: windows-2025
-    timeout-minutes: 90
-    permissions:
-      actions: read
-    defaults:
-      run:
-        shell: pwsh
-    outputs:
-      signed: ${{ steps.verify-signed.outputs.signed == 'true' && 'true' || 'false' }}
-      sha256-tip: ${{ steps.verify-signed.outputs.sha256-tip }}
-      sha256-host: ${{ steps.verify-signed.outputs.sha256-host }}
-      sha256-settings: ${{ steps.verify-signed.outputs.sha256-settings }}
-      sha256-ca: ${{ steps.verify-signed.outputs.sha256-ca }}
-    steps:
-      - name: Require a release ref
-        id: ref-gate
-        run: |
-          Set-StrictMode -Version Latest
-          $ErrorActionPreference = 'Stop'
-          if ($env:GITHUB_EVENT_NAME -ceq 'push' -and $env:GITHUB_REF -clike 'refs/tags/v*') {
-            'active=true' | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          } else {
-            Write-Host "Skipping Windows signing for $($env:GITHUB_EVENT_NAME) on $($env:GITHUB_REF) (tags v* only)."
-            'active=false' | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          }
-
-      - name: Check SignPath configuration (fail-closed)
-        id: cfg
-        if: steps.ref-gate.outputs.active == 'true'
-        env:
-          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
-          SIGNPATH_ORGANIZATION_ID: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
-          SIGNPATH_PROJECT_SLUG: ${{ vars.SIGNPATH_PROJECT_SLUG }}
-          SIGNPATH_SIGNING_POLICY_SLUG_BINARIES: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG_BINARIES }}
-          SIGNPATH_SIGNING_POLICY_SLUG_MSI: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG_MSI }}
-        run: |
-          Set-StrictMode -Version Latest
-          $ErrorActionPreference = 'Stop'
-          $names = @(
-            'SIGNPATH_API_TOKEN',
-            'SIGNPATH_ORGANIZATION_ID',
-            'SIGNPATH_PROJECT_SLUG',
-            'SIGNPATH_SIGNING_POLICY_SLUG_BINARIES',
-            'SIGNPATH_SIGNING_POLICY_SLUG_MSI'
-          )
-          $present = @($names | Where-Object { -not [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($_)) })
-          $missing = @($names | Where-Object { [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($_)) })
-          if ($present.Count -eq 0) {
-            Write-Host 'SignPath secrets/variables are not configured in the release Environment; skipping Windows signing without blocking macOS release.'
-            'enabled=false' | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-            exit 0
-          }
-          if ($missing.Count -gt 0) {
-            Write-Error "Incomplete SignPath configuration in release Environment; missing: $($missing -join ', ')"
-            exit 1
-          }
-          'enabled=true' | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-
-      - name: Download unsigned binaries
-        if: steps.ref-gate.outputs.active == 'true' && steps.cfg.outputs.enabled == 'true'
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: windows-unsigned-binaries
-          path: ${{ runner.temp }}/unsigned-pe
-
-      - name: Pre-sign inline verification
-        if: steps.ref-gate.outputs.active == 'true' && steps.cfg.outputs.enabled == 'true'
-        env:
-          VERSION: ${{ needs.build-windows.outputs.version }}
-          PRODUCT_NAME: ${{ needs.build-windows.outputs.product-name }}
-          SHA_TIP: ${{ needs.build-windows.outputs.sha256-tip }}
-          SHA_HOST: ${{ needs.build-windows.outputs.sha256-host }}
-          SHA_SETTINGS: ${{ needs.build-windows.outputs.sha256-settings }}
-          SHA_CA: ${{ needs.build-windows.outputs.sha256-ca }}
-        run: |
-          Set-StrictMode -Version Latest
-          $ErrorActionPreference = 'Stop'
-          $allowedProductNames = @('善解', '善解輸入法')
-          if ($env:PRODUCT_NAME -isnot [string] -or $allowedProductNames -cnotcontains $env:PRODUCT_NAME) {
-            throw "unexpected PRODUCT_NAME '$($env:PRODUCT_NAME)'"
-          }
-          $dir = Join-Path $env:RUNNER_TEMP 'unsigned-pe'
-          $want = [ordered]@{
-            'installer-ca.dll'     = $env:SHA_CA
-            'shanjie-host.exe'     = $env:SHA_HOST
-            'shanjie-settings.exe' = $env:SHA_SETTINGS
-            'shanjie_tip.dll'      = $env:SHA_TIP
-          }
-          $files = @(Get-ChildItem -LiteralPath $dir -Recurse | ForEach-Object { $_.Name } | Sort-Object)
-          if (($files -join ',') -cne (($want.Keys | Sort-Object) -join ',')) {
-            throw "unexpected unsigned-pe contents: $($files -join ', ')"
-          }
-          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
-          $dumpbin = @(& $vswhere -latest -products '*' -find 'VC/Tools/MSVC/**/bin/Hostx64/x64/dumpbin.exe') | Select-Object -First 1
-          if (-not $dumpbin) { throw 'dumpbin.exe not found' }
-          foreach ($name in $want.Keys) {
-            $p = Join-Path $dir $name
-            $got = (Get-FileHash -Algorithm SHA256 -LiteralPath $p).Hash.ToLowerInvariant()
-            if ($got -cne $want[$name]) { throw "$name SHA-256 mismatch: got $got, expected $($want[$name])" }
-            $vi = [Diagnostics.FileVersionInfo]::GetVersionInfo($p)
-            $numF = "$($vi.FileMajorPart).$($vi.FileMinorPart).$($vi.FileBuildPart)"
-            $numP = "$($vi.ProductMajorPart).$($vi.ProductMinorPart).$($vi.ProductBuildPart)"
-            if ($vi.ProductName -cne $env:PRODUCT_NAME -or $vi.ProductVersion -cne $env:VERSION -or $vi.FileVersion -cne $env:VERSION -or $numF -cne $env:VERSION -or $numP -cne $env:VERSION) {
-              throw "$name VERSIONINFO mismatch before signing"
-            }
-            $exports = @(& $dumpbin -nologo /exports $p | ForEach-Object { $_.TrimEnd("`r") })
-            if ($LASTEXITCODE -ne 0) { throw "dumpbin /exports failed for $name" }
-            if ($exports -match '\sSjMarkTiming$') { throw "$name exports SjMarkTiming" }
-            if ($exports -match '\sSjMarkUpdateTest$') { throw "$name exports SjMarkUpdateTest" }
-            if ($name -ceq 'installer-ca.dll') {
-              foreach ($sym in 'AskKeep', 'KillHost', 'DeleteSettings') {
-                if (-not ($exports -match "\s$sym$")) { throw "installer-ca.dll missing $sym" }
-              }
-            } elseif (-not ($exports -match '\sSjMarkReleaseIds$')) {
-              throw "$name missing SjMarkReleaseIds"
-            }
-          }
-
-      - name: Submit binary signing request to SignPath
-        if: steps.ref-gate.outputs.active == 'true' && steps.cfg.outputs.enabled == 'true'
-        uses: signpath/github-action-submit-signing-request@c92b958760219087e01f8d67a1669ed57afe2627 # v2
-        with:
-          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
-          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
-          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
-          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG_BINARIES }}
-          github-artifact-id: ${{ needs.build-windows.outputs.binaries-artifact-id }}
-          wait-for-completion: true
-          wait-for-completion-timeout-in-seconds: 3600
-          output-artifact-directory: ${{ runner.temp }}/signed-pe
-
-      - name: Post-sign inline verification
-        id: verify-signed
-        if: steps.ref-gate.outputs.active == 'true' && steps.cfg.outputs.enabled == 'true'
-        env:
-          VERSION: ${{ needs.build-windows.outputs.version }}
-          PRODUCT_NAME: ${{ needs.build-windows.outputs.product-name }}
-        run: |
-          Set-StrictMode -Version Latest
-          $ErrorActionPreference = 'Stop'
-          $allowedProductNames = @('善解', '善解輸入法')
-          if ($env:PRODUCT_NAME -isnot [string] -or $allowedProductNames -cnotcontains $env:PRODUCT_NAME) {
-            throw "unexpected PRODUCT_NAME '$($env:PRODUCT_NAME)'"
-          }
-          $dir = Join-Path $env:RUNNER_TEMP 'signed-pe'
-          $expected = @('installer-ca.dll', 'shanjie-host.exe', 'shanjie-settings.exe', 'shanjie_tip.dll')
-          $actual = @(Get-ChildItem -LiteralPath $dir -Recurse | ForEach-Object { $_.Name } | Sort-Object)
-          if (($actual -join ',') -cne ($expected -join ',')) {
-            throw "unexpected signed-pe contents: $($actual -join ', ')"
-          }
-          foreach ($name in $expected) {
-            $p = Join-Path $dir $name
-            $sig = Get-AuthenticodeSignature -LiteralPath $p
-            if ($sig.Status -ne 'Valid') { throw "$name Authenticode status is $($sig.Status)" }
-            if ($null -eq $sig.TimeStamperCertificate) { throw "$name has no RFC3161 timestamp certificate" }
-            $subj = if ($null -ne $sig.SignerCertificate) { $sig.SignerCertificate.Subject } else { '<null>' }
-            if ($null -eq $sig.SignerCertificate -or $subj -notmatch 'SignPath Foundation') {
-              throw "$name signer subject mismatch: $subj"
-            }
-            $vi = [Diagnostics.FileVersionInfo]::GetVersionInfo($p)
-            $numF = "$($vi.FileMajorPart).$($vi.FileMinorPart).$($vi.FileBuildPart)"
-            $numP = "$($vi.ProductMajorPart).$($vi.ProductMinorPart).$($vi.ProductBuildPart)"
-            if ($vi.ProductName -cne $env:PRODUCT_NAME -or $vi.ProductVersion -cne $env:VERSION -or $vi.FileVersion -cne $env:VERSION -or $numF -cne $env:VERSION -or $numP -cne $env:VERSION) {
-              throw "$name VERSIONINFO changed after signing"
-            }
-          }
-          $map = @{
-            'sha256-tip'      = 'shanjie_tip.dll'
-            'sha256-host'     = 'shanjie-host.exe'
-            'sha256-settings' = 'shanjie-settings.exe'
-            'sha256-ca'       = 'installer-ca.dll'
-          }
-          foreach ($k in $map.Keys) {
-            $h = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $dir $map[$k])).Hash.ToLowerInvariant()
-            Write-Host "$h  $($map[$k]) (signed)"
-            "$k=$h" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          }
-          'signed=true' | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-
-      - name: Upload signed Windows binaries
-        if: steps.verify-signed.outputs.signed == 'true'
+      - name: Upload unsigned Windows release installers
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: windows-signed-binaries
-          path: ${{ runner.temp }}/signed-pe
-          if-no-files-found: error
-          retention-days: 1
-
-  # Stage 3: pack MSI from ONLY windows-signed-binaries (zero secrets; never downloads unsigned binaries).
-  pack-windows-msi:
-    needs: [build-windows, sign-windows-binaries]
-    if: needs.sign-windows-binaries.outputs.signed == 'true'
-    runs-on: windows-2025
-    timeout-minutes: 45
-    permissions:
-      contents: read
-    defaults:
-      run:
-        shell: pwsh
-    outputs:
-      msi-artifact-id: ${{ steps.upload-msi.outputs.artifact-id }}
-      msi-sha256: ${{ steps.pack.outputs.msi-sha256 }}
-      msi-name: ${{ steps.pack.outputs.msi-name }}
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          persist-credentials: false
-
-      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067 # master
-        with:
-          toolchain: 1.97.1
-
-      - name: Fetch the language model
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: scripts/fetch-models.sh
-
-      - name: Download signed binaries
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: windows-signed-binaries
-          path: build/win/signed-bin
-
-      - name: Verify signed binaries, rebuild lexicon-core.sjlx, pack and check MSI
-        id: pack
-        env:
-          SHANJIE_VERSION: ${{ needs.build-windows.outputs.version }}
-          SHA_TIP: ${{ needs.sign-windows-binaries.outputs.sha256-tip }}
-          SHA_HOST: ${{ needs.sign-windows-binaries.outputs.sha256-host }}
-          SHA_SETTINGS: ${{ needs.sign-windows-binaries.outputs.sha256-settings }}
-          SHA_CA: ${{ needs.sign-windows-binaries.outputs.sha256-ca }}
-        run: |
-          Set-StrictMode -Version Latest
-          $ErrorActionPreference = 'Stop'
-          $binDir = 'build/win/signed-bin'
-          $want = [ordered]@{
-            'installer-ca.dll'     = $env:SHA_CA
-            'shanjie-host.exe'     = $env:SHA_HOST
-            'shanjie-settings.exe' = $env:SHA_SETTINGS
-            'shanjie_tip.dll'      = $env:SHA_TIP
-          }
-          $files = @(Get-ChildItem -LiteralPath $binDir -Recurse | ForEach-Object { $_.Name } | Sort-Object)
-          if (($files -join ',') -cne (($want.Keys | Sort-Object) -join ',')) {
-            throw "unexpected signed-bin contents: $($files -join ', ')"
-          }
-          foreach ($name in $want.Keys) {
-            $p = Join-Path $binDir $name
-            $got = (Get-FileHash -Algorithm SHA256 -LiteralPath $p).Hash.ToLowerInvariant()
-            if ($got -cne $want[$name]) { throw "$name signed SHA-256 mismatch: got $got, expected $($want[$name])" }
-            $sig = Get-AuthenticodeSignature -LiteralPath $p
-            if ($sig.Status -ne 'Valid' -or $null -eq $sig.TimeStamperCertificate -or $null -eq $sig.SignerCertificate -or $sig.SignerCertificate.Subject -notmatch 'SignPath Foundation') {
-              throw "$name failed Authenticode verification before MSI packing"
-            }
-          }
-          cargo build --release --locked -p cli --bin shanjie-eval
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { 'target' }
-          & (Join-Path $target 'release\shanjie-eval.exe') lexbin build --lexicon 'data\lexicon' --out (Join-Path $binDir 'lexicon-core.sjlx')
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-          $msiName = "bopomola-$($env:SHANJIE_VERSION)-x64.msi"
-          $msiPath = Join-Path 'build/win/unsigned-msi' $msiName
-          ./scripts/windows/build-msi.ps1 msi -Bin $binDir -Variant A -Out $msiPath
-          ./scripts/windows/check-msi.ps1 -Msi $msiPath
-          $msiSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $msiPath).Hash.ToLowerInvariant()
-          Write-Host "$msiSha  $msiName (unsigned MSI)"
-          "msi-name=$msiName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          "msi-sha256=$msiSha" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-
-      - name: Upload unsigned MSI
-        id: upload-msi
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: windows-unsigned-msi
-          path: build/win/unsigned-msi/${{ steps.pack.outputs.msi-name }}
-          if-no-files-found: error
-          retention-days: 1
-
-  # Stage 4: protected SignPath signing of the MSI. ZERO actions/checkout, ZERO repo scripts, ZERO macOS secrets.
-  sign-windows-msi:
-    needs: [build-windows, sign-windows-binaries, pack-windows-msi]
-    if: needs.sign-windows-binaries.outputs.signed == 'true'
-    environment: release
-    runs-on: windows-2025
-    timeout-minutes: 90
-    permissions:
-      actions: read
-    defaults:
-      run:
-        shell: pwsh
-    steps:
-      - name: Require a release ref
-        run: |
-          Set-StrictMode -Version Latest
-          $ErrorActionPreference = 'Stop'
-          if (-not ($env:GITHUB_EVENT_NAME -ceq 'push' -and $env:GITHUB_REF -clike 'refs/tags/v*')) {
-            throw "error: MSI signing refused for $($env:GITHUB_EVENT_NAME) on $($env:GITHUB_REF)"
-          }
-
-      - name: Require SignPath MSI configuration
-        env:
-          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
-          SIGNPATH_ORGANIZATION_ID: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
-          SIGNPATH_PROJECT_SLUG: ${{ vars.SIGNPATH_PROJECT_SLUG }}
-          SIGNPATH_SIGNING_POLICY_SLUG_MSI: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG_MSI }}
-        run: |
-          Set-StrictMode -Version Latest
-          $ErrorActionPreference = 'Stop'
-          foreach ($n in 'SIGNPATH_API_TOKEN', 'SIGNPATH_ORGANIZATION_ID', 'SIGNPATH_PROJECT_SLUG', 'SIGNPATH_SIGNING_POLICY_SLUG_MSI') {
-            if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($n))) {
-              throw "error: $n is empty in the release Environment"
-            }
-          }
-
-      - name: Download unsigned MSI
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: windows-unsigned-msi
-          path: ${{ runner.temp }}/unsigned-msi
-
-      - name: Pre-sign inline MSI verification
-        env:
-          MSI_NAME: ${{ needs.pack-windows-msi.outputs.msi-name }}
-          MSI_SHA: ${{ needs.pack-windows-msi.outputs.msi-sha256 }}
-        run: |
-          Set-StrictMode -Version Latest
-          $ErrorActionPreference = 'Stop'
-          $dir = Join-Path $env:RUNNER_TEMP 'unsigned-msi'
-          $items = @(Get-ChildItem -LiteralPath $dir -Recurse)
-          if ($items.Count -ne 1 -or $items[0].Name -cne $env:MSI_NAME) {
-            throw "unexpected unsigned-msi contents: $(($items | ForEach-Object Name) -join ', ')"
-          }
-          $got = (Get-FileHash -Algorithm SHA256 -LiteralPath $items[0].FullName).Hash.ToLowerInvariant()
-          if ($got -cne $env:MSI_SHA) { throw "MSI SHA-256 mismatch before signing: got $got, expected $($env:MSI_SHA)" }
-
-      - name: Submit MSI signing request to SignPath
-        uses: signpath/github-action-submit-signing-request@c92b958760219087e01f8d67a1669ed57afe2627 # v2
-        with:
-          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
-          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
-          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
-          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG_MSI }}
-          github-artifact-id: ${{ needs.pack-windows-msi.outputs.msi-artifact-id }}
-          wait-for-completion: true
-          wait-for-completion-timeout-in-seconds: 3600
-          output-artifact-directory: ${{ runner.temp }}/signed-msi
-
-      - name: Post-sign inline MSI verification and SHA-256
-        env:
-          MSI_NAME: ${{ needs.pack-windows-msi.outputs.msi-name }}
-        run: |
-          Set-StrictMode -Version Latest
-          $ErrorActionPreference = 'Stop'
-          $dir = Join-Path $env:RUNNER_TEMP 'signed-msi'
-          $items = @(Get-ChildItem -LiteralPath $dir -Recurse)
-          if ($items.Count -ne 1 -or $items[0].Name -cne $env:MSI_NAME) {
-            throw "unexpected signed-msi contents: $(($items | ForEach-Object Name) -join ', ')"
-          }
-          $p = $items[0].FullName
-          $sig = Get-AuthenticodeSignature -LiteralPath $p
-          if ($sig.Status -ne 'Valid') { throw "MSI Authenticode status is $($sig.Status)" }
-          if ($null -eq $sig.TimeStamperCertificate) { throw 'MSI has no RFC3161 timestamp certificate' }
-          $subj = if ($null -ne $sig.SignerCertificate) { $sig.SignerCertificate.Subject } else { '<null>' }
-          if ($null -eq $sig.SignerCertificate -or $subj -notmatch 'SignPath Foundation') {
-            throw "MSI signer subject mismatch: $subj"
-          }
-          $sha = (Get-FileHash -Algorithm SHA256 -LiteralPath $p).Hash.ToLowerInvariant()
-          $line = "$sha  $($env:MSI_NAME)"
-          Write-Host "$line (signed MSI)"
-          [IO.File]::WriteAllText((Join-Path $dir "$($env:MSI_NAME).sha256"), "$line`n", [Text.UTF8Encoding]::new($false))
-
-      - name: Upload signed Windows MSI
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: windows-signed-msi
-          path: ${{ runner.temp }}/signed-msi
+          name: windows-release
+          path: build/win/release
           if-no-files-found: error
           retention-days: 1

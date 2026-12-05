@@ -615,15 +615,15 @@ fn vertical_expand_reclamped_on_cmd_backspace() {
     let forget = Key { kind: KeyKind::Backspace, ch: '\0', modifiers: MOD_COMMAND };
 
     for (hao_count, expect_expanded_after) in [(8usize, false), (26usize, true)] {
-        let ni = char::from_u32(0x7000).unwrap();
-        let ni2 = char::from_u32(0x7001).unwrap();
+        let hao1 = char::from_u32(0x7000).unwrap();
+        let hao2 = char::from_u32(0x7001).unwrap();
         let two_w: String = [char::from_u32(0x7050).unwrap(), char::from_u32(0x7051).unwrap()].into_iter().collect();
-        let mut lex_text = format!("ㄋㄧˇ {ni} -7.0\nㄋㄧˇ {ni2} -7.5\nㄋㄧˇ-ㄏㄠˇ {two_w} -20.0\n");
-        let mut hao_chars = Vec::new();
+        let mut lex_text = format!("ㄏㄠˇ {hao1} -7.0\nㄏㄠˇ {hao2} -7.5\nㄋㄧˇ-ㄏㄠˇ {two_w} -20.0\n");
+        let mut ni_chars = Vec::new();
         for i in 0..hao_count {
             let ch = char::from_u32(0x7010 + i as u32).unwrap();
-            hao_chars.push(ch);
-            lex_text.push_str(&format!("ㄏㄠˇ {ch} {:.1}\n", -7.0 - 0.1 * i as f64));
+            ni_chars.push(ch);
+            lex_text.push_str(&format!("ㄋㄧˇ {ch} {:.1}\n", -7.0 - 0.1 * i as f64));
         }
         let lex = Arc::new(Lexicon::parse(&lex_text).unwrap());
         let capped = Arc::new(CappedLexicon::new(lex.clone(), "", &lm, None).unwrap());
@@ -632,11 +632,11 @@ fn vertical_expand_reclamped_on_cmd_backspace() {
         e.set_prediction(false).unwrap();
         e.set_learning(true);
 
-        // Teach "<ni><hao_chars[1]>" as a new word under ["ㄋㄧˇ", "ㄏㄠˇ"].
+        // Teach "<ni_chars[1]><hao1>" as a new word under ["ㄋㄧˇ", "ㄏㄠˇ"].
         typ(&mut e, "su3cl3");
-        kk(&mut e, KeyKind::Space);
-        let target_word = hao_chars[1].to_string();
-        let mut o = kk(&mut e, KeyKind::Down);
+        kk(&mut e, KeyKind::Home);
+        let target_word = ni_chars[1].to_string();
+        let mut o = kk(&mut e, KeyKind::Space);
         for _ in 0..40 {
             if o.candidates[o.selected.unwrap()] == target_word {
                 break;
@@ -645,14 +645,15 @@ fn vertical_expand_reclamped_on_cmd_backspace() {
         }
         assert_eq!(o.candidates[o.selected.unwrap()], target_word);
         kk(&mut e, KeyKind::Enter);
-        let taught = format!("{ni}{}", hao_chars[1]);
+        let taught = format!("{}{hao1}", ni_chars[1]);
         assert_eq!(kk(&mut e, KeyKind::Enter).commit, taught);
 
-        // Now open vertical scheme-1 window with vertical_expand = true.
+        // Now open vertical scheme-1 window with vertical_expand = true at sentence start (Home).
         e.set_candidate_vertical(true).unwrap();
         e.set_key_scheme(1).unwrap();
         e.set_vertical_expand(true).unwrap();
         typ(&mut e, "su3cl3");
+        kk(&mut e, KeyKind::Home);
         let mut w = kk(&mut e, KeyKind::Down);
         assert_eq!(w.total as usize, hao_count + 2); // new word + two_w + hao_count
         for _ in 0..(hao_count + 2) {

@@ -1,4 +1,7 @@
 //! docs/spec/keys-and-composition.md §10: replay the 302 rows of `--set dev --limit 302` as key presses, both layouts.
+#[path = "common/key_budget.rs"]
+mod key_budget;
+
 use core::engine::*;
 use core::eval::{parse_rows, usable};
 use core::{decode_beam, NoLearning, BEAM_S1};
@@ -77,7 +80,7 @@ fn replay(layout: Layout, english: bool, switches: bool) {
     let p95 = times[times.len() * 95 / 100];
     println!("keys {} p95 {:?} max {:?}", times.len(), p95, times[times.len() - 1]);
     #[cfg(not(debug_assertions))]
-    assert!(p95 < std::time::Duration::from_millis(16), "p95 over 16 ms");
+    assert!(p95 < key_budget::key_budget(), "p95 over the key budget (common/key_budget.rs)");
 }
 
 #[test]
@@ -179,5 +182,5 @@ fn digits_replay(app: bool) {
     let p95 = times[times.len() * 95 / 100];
     println!("digits on: keys {} p95 {:?} max {:?}", times.len(), p95, times[times.len() - 1]);
     #[cfg(not(debug_assertions))]
-    assert!(p95 < std::time::Duration::from_millis(16), "p95 over 16 ms");
+    assert!(p95 < key_budget::key_budget(), "p95 over the key budget (common/key_budget.rs)");
 }

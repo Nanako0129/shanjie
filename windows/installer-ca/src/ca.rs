@@ -1,38 +1,57 @@
-//! The three exports and their Windows calls. Every export runs inside `guarded`: a silent panic hook installed on first entry (not in `DllMain`,
-//! which this DLL does not define), `catch_unwind`, and the export's own failure value. Nothing here prints; what each action did goes to the
-//! MSI log (`log`), in plain ASCII words and numbers.
+//! The four exports and their Windows calls (`AskKeep`, `KillHost`, `DeleteSettings`, `DeleteMemory`).
+//! Every export runs inside `guarded`: a silent panic hook installed on first entry (not in `DllMain`,
+//! which this DLL does not define), `catch_unwind`, and the export's own failure value. Nothing here prints;
+//! what each action did goes to the MSI log (`log`), in fixed ASCII words and numbers (never paths or usernames).
 //!
-//! Imports: msi, kernel32, user32, advapi32, imm32 and ntdll (scripts/windows/check-msi.ps1 holds the list). No `HRESULT::ok()`/`?` on an
-//! `HRESULT`: the `windows` crate turns that into an `Error` that asks oleaut32 for `IErrorInfo`, a DLL outside the list. `SetDefaultDllDirectories`
-//! is never called (it would change the whole custom action server process).
-use crate::{answer, is_host_path, parse_pid, same_path, settings_layers, token, Answer, CANCEL_BUTTON, UNINSTALL_BUTTON};
+//! Imports: strictly the 6-DLL allowlist `msi, kernel32, user32, advapi32, imm32, ntdll` (scripts/windows/check-msi.ps1).
+//! No `shell32.dll`, no `ole32.dll`, no `comctl32.dll`, and no `HRESULT::ok()`/`?` on an `HRESULT` (which asks
+//! `oleaut32.dll` for `IErrorInfo`). `SetDefaultDllDirectories` is never called (it would affect the CA host process).
+use crate::{
+    answer, build_ask_keep_template, expand_profile_image_path, is_host_path, memory_timing_dir, parse_pid, same_path, settings_layers, token, Answer, CANCEL_BUTTON, ID_KEEP_MEMORY,
+    ID_KEEP_SETTINGS, UNINSTALL_BUTTON,
+};
+use std::cell::RefCell;
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::ptr;
 use std::sync::Once;
-use windows::core::{s, w, BOOL, HRESULT, PCWSTR, PWSTR};
+use windows::core::{w, HRESULT, PCWSTR, PWSTR};
+use windows::Wdk::Foundation::OBJECT_ATTRIBUTES;
+use windows::Wdk::Storage::FileSystem::{NtOpenFile, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT};
 use windows::Wdk::System::Registry::NtDeleteKey;
 use windows::Win32::Foundation::{
-    CloseHandle, FreeLibrary, ERROR_INSTALL_USEREXIT, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_NO_TOKEN, ERROR_SUCCESS, HANDLE, HINSTANCE, HMODULE, HWND, LPARAM, S_OK, WIN32_ERROR,
-    WPARAM,
+    CloseHandle, LocalFree, ERROR_INSTALL_USEREXIT, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, ERROR_NOT_SUPPORTED, ERROR_NO_MORE_ITEMS, ERROR_NO_TOKEN, ERROR_SUCCESS,
+    HANDLE, HINSTANCE, HLOCAL, HMODULE, HWND, LPARAM, NTSTATUS, OBJ_CASE_INSENSITIVE, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND, UNICODE_STRING, WIN32_ERROR, WPARAM,
 };
-use windows::Win32::Security::TOKEN_QUERY;
+use windows::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
+use windows::Win32::Security::{OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, TOKEN_QUERY};
+use windows::Win32::Storage::FileSystem::{
+    FileDispositionInfo, FileDispositionInfoEx, GetFileInformationByHandle, GetFileType, SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE as FILE_DELETE,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_DISPOSITION_INFO_EX_FLAGS,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK, READ_CONTROL, SYNCHRONIZE,
+};
 use windows::Win32::System::ApplicationInstallationAndServicing::{
     ActivateActCtx, CreateActCtxW, DeactivateActCtx, MsiCloseHandle, MsiCreateRecord, MsiGetPropertyW, MsiProcessMessage, MsiRecordSetStringW, MsiSetPropertyW, ReleaseActCtx, ACTCTXW,
     INSTALLMESSAGE_INFO, MSIHANDLE,
 };
 use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
-use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleExW, GetProcAddress, LoadLibraryW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT};
-use windows::Win32::System::Registry::{RegCloseKey, RegEnumKeyExW, RegOpenCurrentUser, RegOpenKeyExW, HKEY, KEY_ENUMERATE_SUB_KEYS, KEY_QUERY_VALUE, KEY_READ, REG_OPTION_OPEN_LINK, REG_SAM_FLAGS};
-use windows::Win32::System::StationsAndDesktops::{GetProcessWindowStation, GetUserObjectInformationW, UOI_FLAGS, USEROBJECTFLAGS};
-use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId, GetCurrentProcessId, GetCurrentThread, OpenProcess, OpenThreadToken, QueryFullProcessImageNameW, TerminateProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE};
-use windows::Win32::System::WindowsProgramming::{ACTCTX_FLAG_HMODULE_VALID, ACTCTX_FLAG_RESOURCE_NAME_VALID};
-use windows::Win32::UI::Controls::{
-    TASKDIALOGCONFIG, TASKDIALOGCONFIG_0, TASKDIALOGCONFIG_1, TASKDIALOG_BUTTON, TASKDIALOG_COMMON_BUTTON_FLAGS, TASKDIALOG_NOTIFICATIONS, TDF_ALLOW_DIALOG_CANCELLATION, TDF_CALLBACK_TIMER, TDF_VERIFICATION_FLAG_CHECKED,
-    TDN_CREATED, TDN_TIMER,
+use windows::Win32::System::IO::IO_STATUS_BLOCK;
+use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT};
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenCurrentUser, RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE, KEY_ENUMERATE_SUB_KEYS, KEY_QUERY_VALUE, KEY_READ, REG_OPTION_OPEN_LINK,
+    REG_SAM_FLAGS, RRF_NOEXPAND, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
 };
+use windows::Win32::System::StationsAndDesktops::{GetProcessWindowStation, GetUserObjectInformationW, UOI_FLAGS, USEROBJECTFLAGS};
+use windows::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
+use windows::Win32::System::Threading::{
+    AttachThreadInput, GetCurrentProcessId, GetCurrentThread, GetCurrentThreadId, OpenProcess, OpenThreadToken, QueryFullProcessImageNameW, TerminateProcess, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+};
+use windows::Win32::System::WindowsProgramming::{ACTCTX_FLAG_HMODULE_VALID, ACTCTX_FLAG_RESOURCE_NAME_VALID};
+use windows::Win32::UI::Controls::{CheckDlgButton, IsDlgButtonChecked, BST_CHECKED};
 use windows::Win32::UI::Input::Ime::{ImmAssociateContextEx, HIMC, IACE_CHILDREN};
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, SendMessageTimeoutW, SetForegroundWindow, SetWindowPos, HWND_TOPMOST, SMTO_ABORTIFHUNG,
-    SMTO_BLOCK, SWP_NOMOVE, SWP_NOSIZE, WM_NULL, WSF_VISIBLE,
+    BringWindowToTop, DialogBoxIndirectParamW, EndDialog, GetForegroundWindow, GetWindowThreadProcessId, KillTimer, SendMessageTimeoutW, SetForegroundWindow, SetTimer, SetWindowPos, BN_CLICKED,
+    DLGTEMPLATE, HWND_TOPMOST, SMTO_ABORTIFHUNG, SMTO_BLOCK, SWP_NOMOVE, SWP_NOSIZE, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_INITDIALOG, WM_NULL, WM_TIMER, WSF_VISIBLE,
 };
 
 /// The manifest resource build.rs embeds (ISOLATIONAWARE_MANIFEST_RESOURCE_ID).
@@ -45,6 +64,11 @@ const MAX_DEPTH: usize = 32;
 const MAX_CHILDREN: u32 = 4096;
 /// The longest property value read (`KillHost`'s CustomActionData is one path).
 const MAX_PROPERTY: usize = 32768;
+/// One-shot timer ID in `AskKeep`'s native dialog for bringing the visible window to the foreground.
+const ASK_FRONT_TIMER: usize = 1;
+const ASK_FRONT_DELAY_MS: u32 = 150;
+/// How long the foreground window has to answer WM_NULL before the attach.
+const FRONT_PROBE_MS: u32 = 500;
 
 fn install_hook() {
     static ONCE: Once = Once::new();
@@ -63,7 +87,7 @@ fn guarded(h: MSIHANDLE, name: &str, fail: u32, f: impl FnOnce(MSIHANDLE) -> u32
     }
 }
 
-/// One INFO line in the MSI log. The text has no `[` or `{` (record formatting).
+/// One INFO line in the MSI log. The text has no `[` or `{` (record formatting), and never paths or usernames.
 fn log(h: MSIHANDLE, text: &str) {
     let wide: Vec<u16> = format!("shanjie-ca {text}").encode_utf16().chain([0]).collect();
     // SAFETY: `wide` is NUL-terminated and outlives the calls; the record is closed here.
@@ -130,6 +154,25 @@ fn tokens_are_a_users(extra: impl Fn(&token::Facts) -> bool) -> bool {
     }
 }
 
+/// Returns the uninstalling user's `TokenUser` SID bytes iff neither process nor thread token is a
+/// service account (SYSTEM/LocalService/NetworkService), both are readable, and (when a thread token
+/// is present) its user SID matches the process token's user SID.
+fn effective_user_sid() -> Option<Vec<u8>> {
+    let p = token::process_facts()?;
+    if token::is_service_account(&p.user) {
+        return None;
+    }
+    match thread_facts()? {
+        Some(t) => {
+            if token::is_service_account(&t.user) || t.user != p.user {
+                return None;
+            }
+            Some(t.user)
+        }
+        None => Some(p.user),
+    }
+}
+
 /// The process's window station is the interactive one (WSF_VISIBLE).
 fn interactive_station() -> bool {
     // SAFETY: the station handle belongs to the process and is not closed; `flags` is the buffer of its size.
@@ -143,10 +186,11 @@ fn interactive_station() -> bool {
     }
 }
 
-// ---- AskKeep ----
+// ---- AskKeep (WIN-W4 §1.5, F10: pure-Rust DLGTEMPLATE + DialogBoxIndirectParamW) ----
 
-/// Immediate action, basic or reduced UI uninstall (the sequence's condition). Shows the question when this is a user's process on the
-/// interactive desktop (not a service account, not session 0); otherwise, or when the dialog fails, leaves `KEEPSETTINGS` alone (both kept).
+/// Immediate action, basic or reduced UI uninstall (the sequence's condition). Shows the dual-checkbox native
+/// dialog when this is a user's process on the interactive desktop (not a service account, not session 0);
+/// otherwise, or when the dialog fails/panics, leaves `KEEPSETTINGS` and `KEEPMEMORY` alone (both kept fail-closed).
 /// Returns ERROR_INSTALL_USEREXIT only when the user cancels.
 #[no_mangle]
 pub extern "system" fn AskKeep(h: MSIHANDLE) -> u32 {
@@ -158,16 +202,17 @@ fn ask_keep(h: MSIHANDLE) -> u32 {
         log(h, "AskKeep: no interactive user desktop, nothing asked, both kept");
         return ERROR_SUCCESS.0;
     }
-    let (shown, button, checked) = ask(h);
-    match answer(shown, button, checked) {
+    let (shown, button, keep_settings, keep_memory) = ask(h);
+    match answer(shown, button, keep_settings, keep_memory) {
         Answer::Cancel => {
             log(h, "AskKeep: cancelled");
             ERROR_INSTALL_USEREXIT.0
         }
-        Answer::Keep(keep) => {
+        Answer::Keep { settings, memory } => {
             // SAFETY: literal NUL-terminated strings.
-            let r = unsafe { MsiSetPropertyW(h, w!("KEEPSETTINGS"), if keep { w!("1") } else { w!("0") }) };
-            log(h, &format!("AskKeep: KEEPSETTINGS {} rc {r}", u8::from(keep)));
+            let r1 = unsafe { MsiSetPropertyW(h, w!("KEEPSETTINGS"), if settings { w!("1") } else { w!("0") }) };
+            let r2 = unsafe { MsiSetPropertyW(h, w!("KEEPMEMORY"), if memory { w!("1") } else { w!("0") }) };
+            log(h, &format!("AskKeep: KEEPSETTINGS {} KEEPMEMORY {} rc {} {}", u8::from(settings), u8::from(memory), r1, r2));
             ERROR_SUCCESS.0
         }
         Answer::AsIfNoDialog => {
@@ -207,7 +252,7 @@ fn module_path(m: HMODULE) -> Option<Vec<u16>> {
     }
 }
 
-/// The activation context of this DLL's manifest, active from `activate` until drop (also on unwind).
+/// The activation context of this DLL's ComCtl v6 manifest, active from `activate` until drop (also on unwind).
 struct ActCtx {
     ctx: HANDLE,
     cookie: Option<usize>,
@@ -259,155 +304,211 @@ impl Drop for ActCtx {
     }
 }
 
-type TaskDialogIndirectFn = unsafe extern "system" fn(*const TASKDIALOGCONFIG, *mut i32, *mut i32, *mut BOOL) -> HRESULT;
+struct AskState {
+    msi: MSIHANDLE,
+    hwnd: Option<HWND>,
+    front_done: bool,
+    keep_settings: bool,
+    keep_memory: bool,
+}
 
-/// The dialog, inside this DLL's activation context, so `comctl32.dll` resolves to version 6 (the only version with `TaskDialogIndirect`)
-/// and the call does not depend on the custom action server's own manifest. Returns (shown, button, keep checked).
-fn ask(h: MSIHANDLE) -> (bool, i32, bool) {
+thread_local! {
+    /// Active modal `AskKeep` dialog state on this thread, matched strictly by `HWND` (zero raw pointers in dialog userdata).
+    static ASK_STATE: RefCell<Option<AskState>> = const { RefCell::new(None) };
+}
+
+struct AskStateGuard;
+
+impl Drop for AskStateGuard {
+    fn drop(&mut self) {
+        ASK_STATE.with(|cell| {
+            if let Ok(mut g) = cell.try_borrow_mut() {
+                *g = None;
+            }
+        });
+    }
+}
+
+/// Shows the native Win32 dual-checkbox dialog inside this DLL's ComCtl v6 activation context.
+/// Returns `(shown, button, keep_settings, keep_memory)`. Fail-closed keeps both on any error.
+fn ask(h: MSIHANDLE) -> (bool, i32, bool, bool) {
     let Some(_ctx) = ActCtx::activate(h) else {
-        return (false, 0, false);
+        return (false, 0, true, true);
     };
-    // SAFETY: the one run-time load, by the bare name inside the active context (the measured probe did the same and got version 6 from
-    // WinSxS). Without the redirection the search would reach System32's version 5 first, which has no TaskDialogIndirect: the question is
-    // then not asked and both are kept.
-    let cc = match unsafe { LoadLibraryW(w!("comctl32.dll")) } {
-        Ok(m) => m,
-        Err(e) => {
-            log(h, &format!("AskKeep: comctl32 load error {:#x}", e.code().0));
-            return (false, 0, false);
-        }
-    };
-    // SAFETY: the export's documented signature.
-    let result = match unsafe { GetProcAddress(cc, s!("TaskDialogIndirect")) } {
-        Some(p) => unsafe { show(h, std::mem::transmute::<unsafe extern "system" fn() -> isize, TaskDialogIndirectFn>(p)) },
-        None => {
-            log(h, "AskKeep: no TaskDialogIndirect");
-            (false, 0, false)
-        }
-    };
-    // SAFETY: loaded above; the dialog has returned.
-    unsafe {
-        let _ = FreeLibrary(cc);
+    let hinst = this_module().map(|m| HINSTANCE(m.0));
+    let template = build_ask_keep_template();
+
+    ASK_STATE.with(|cell| {
+        *cell.borrow_mut() = Some(AskState {
+            msi: h,
+            hwnd: None,
+            front_done: false,
+            keep_settings: true,
+            keep_memory: true,
+        });
+    });
+    let _guard = AskStateGuard;
+
+    // SAFETY: `template` is 4-byte aligned (`Vec<u32>`) and outlives the modal `DialogBoxIndirectParamW` call;
+    // `ask_dlg_proc` catches all panics and never unwinds across FFI.
+    let ret = unsafe { DialogBoxIndirectParamW(hinst, template.as_ptr().cast::<DLGTEMPLATE>(), None, Some(ask_dlg_proc), LPARAM(0)) };
+    if ret <= 0 {
+        log(h, &format!("AskKeep: DialogBoxIndirectParamW returned {ret}"));
+        return (false, 0, true, true);
     }
-    result
+    let (ks, km) = ASK_STATE.with(|cell| cell.borrow().as_ref().map_or((true, true), |s| (s.keep_settings, s.keep_memory)));
+    (true, ret as i32, ks, km)
 }
 
-/// # Safety
-/// `tdi` is comctl32's `TaskDialogIndirect`.
-unsafe fn show(h: MSIHANDLE, tdi: TaskDialogIndirectFn) -> (bool, i32, bool) {
-    let buttons = [
-        TASKDIALOG_BUTTON { nButtonID: UNINSTALL_BUTTON, pszButtonText: w!("解除安裝") },
-        TASKDIALOG_BUTTON { nButtonID: CANCEL_BUTTON, pszButtonText: w!("取消") },
-    ];
-    // Fixed text, one check box, two buttons: no links, no expanded area, no footer, no help button, no owner window.
-    let config = TASKDIALOGCONFIG {
-        cbSize: std::mem::size_of::<TASKDIALOGCONFIG>() as u32,
-        hwndParent: HWND::default(),
-        hInstance: HINSTANCE::default(),
-        dwFlags: TDF_ALLOW_DIALOG_CANCELLATION | TDF_VERIFICATION_FLAG_CHECKED | TDF_CALLBACK_TIMER,
-        dwCommonButtons: TASKDIALOG_COMMON_BUTTON_FLAGS(0),
-        pszWindowTitle: w!("善解"),
-        Anonymous1: TASKDIALOGCONFIG_0 { pszMainIcon: PCWSTR::null() },
-        pszMainInstruction: w!("要解除安裝善解嗎？"),
-        pszContent: w!("開著的 App 如果還在用善解，要等那些 App 重新開啟之後，善解才會完全移除。"),
-        cButtons: buttons.len() as u32,
-        pButtons: buttons.as_ptr(),
-        nDefaultButton: UNINSTALL_BUTTON,
-        cRadioButtons: 0,
-        pRadioButtons: std::ptr::null(),
-        nDefaultRadioButton: 0,
-        pszVerificationText: w!("保留設定"),
-        pszExpandedInformation: PCWSTR::null(),
-        pszExpandedControlText: PCWSTR::null(),
-        pszCollapsedControlText: PCWSTR::null(),
-        Anonymous2: TASKDIALOGCONFIG_1 { pszFooterIcon: PCWSTR::null() },
-        pszFooter: PCWSTR::null(),
-        pfCallback: Some(on_notify),
-        lpCallbackData: h.0 as isize, // on_notify's MSI handle: its log line and the CLIENTPROCESSID property (this thread, during the modal call)
-        cxWidth: 0,
-    };
-    let (mut button, mut checked) = (0i32, BOOL(0));
-    // SAFETY: `config` and `buttons` outlive the modal call; the out pointers are live.
-    let hr = unsafe { tdi(&config, &mut button, std::ptr::null_mut(), &mut checked) };
-    if hr.is_err() {
-        log(h, &format!("AskKeep: TaskDialogIndirect error {:#x}", hr.0));
-        return (false, 0, false);
-    }
-    (true, button, checked.as_bool())
+unsafe extern "system" fn ask_dlg_proc(hwnd: HWND, msg: u32, wparam: WPARAM, _lparam: LPARAM) -> isize {
+    catch_unwind(AssertUnwindSafe(|| handle_ask_msg(hwnd, msg, wparam))).unwrap_or(0)
 }
 
-/// On creation: no input method for the dialog's controls (with Zhuyin in Chinese mode the space bar would not reach the check box), then
-/// topmost and a request for the foreground.
-///
-/// On the first timer tick (TDF_CALLBACK_TIMER; the dialog is visible by then, it is not yet at TDN_CREATED), once: if the dialog still
-/// is not the foreground window, its thread attaches its input to the foreground window's thread for the one call that brings it to
-/// the front, then detaches. Measured on the test VM (2026-11-12): after Windows Installer's files-in-use dialog had been answered, the
-/// request at creation left the dialog topmost but without the keyboard (the foreground stayed with the client msiexec's progress
-/// window). The foreground window is taken as it is (GetForegroundWindow): no window is looked up by class or title, and the attach is
-/// made only when that window belongs to this installation's client process (Windows Installer's CLIENTPROCESSID: msiexec.exe from the
-/// command line or the Settings page, explorer.exe from Programs and Features); any other program's window gets only the plain request.
-/// Before the attach the foreground window must answer WM_NULL within FRONT_PROBE_MS (SMTO_ABORTIFHUNG): with the input attached, the
-/// activation change is sent to its thread synchronously, and a thread that does not pump (for example explorer's thread waiting in
-/// MsiConfigureProduct) would block the uninstall. One log line says what was done and why not (fg=none: no foreground window; client=none: no client process id;
-/// client=other: the foreground is another program; busy: the probe failed). Known limit: a thread that stops pumping right after the
-/// probe can still block it.
-/// How long the foreground window has to answer WM_NULL before the attach (it answers at once when its thread pumps messages).
-const FRONT_PROBE_MS: u32 = 500;
-
-unsafe extern "system" fn on_notify(hwnd: HWND, msg: TASKDIALOG_NOTIFICATIONS, _: WPARAM, _: LPARAM, data: isize) -> HRESULT {
-    static FRONT_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let h = MSIHANDLE(data as u32);
-    if msg == TDN_CREATED {
-        FRONT_DONE.store(false, std::sync::atomic::Ordering::SeqCst);
-        // A panic may not unwind into comctl32.
-        let _ = catch_unwind(|| {
-            // SAFETY: the dialog's own window, alive during the notification.
+fn handle_ask_msg(hwnd: HWND, msg: u32, wparam: WPARAM) -> isize {
+    match msg {
+        WM_INITDIALOG => {
+            let claimed = ASK_STATE.with(|cell| {
+                let Ok(mut g) = cell.try_borrow_mut() else { return false };
+                let Some(st) = g.as_mut() else { return false };
+                if st.hwnd.is_none() {
+                    st.hwnd = Some(hwnd);
+                    true
+                } else {
+                    false
+                }
+            });
+            if !claimed {
+                return 0;
+            }
+            // SAFETY: live dialog window; zero `ASK_STATE` borrow held.
             unsafe {
+                let _ = CheckDlgButton(hwnd, i32::from(ID_KEEP_SETTINGS), BST_CHECKED);
+                let _ = CheckDlgButton(hwnd, i32::from(ID_KEEP_MEMORY), BST_CHECKED);
+                // Disable IME on dialog controls so space toggles checkboxes cleanly even when Zhuyin is active.
                 let _ = ImmAssociateContextEx(hwnd, HIMC::default(), IACE_CHILDREN);
                 let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
                 let _ = SetForegroundWindow(hwnd);
+                let _ = SetTimer(Some(hwnd), ASK_FRONT_TIMER, ASK_FRONT_DELAY_MS, None);
             }
-        });
-    } else if msg == TDN_TIMER && !FRONT_DONE.swap(true, std::sync::atomic::Ordering::SeqCst) {
-        let _ = catch_unwind(|| {
-            // SAFETY: the dialog's own window, alive during the notification; the attach is undone before returning.
+            1
+        }
+        WM_TIMER if wparam.0 == ASK_FRONT_TIMER => {
+            let msi = ASK_STATE.with(|cell| {
+                let Ok(mut g) = cell.try_borrow_mut() else { return None };
+                let st = g.as_mut()?;
+                if st.hwnd != Some(hwnd) || st.front_done {
+                    return None;
+                }
+                st.front_done = true;
+                Some(st.msi)
+            });
+            // SAFETY: dialog's own timer.
             unsafe {
-                let client = property(h, w!("CLIENTPROCESSID")).and_then(|v| parse_pid(&v));
-                let fg = GetForegroundWindow();
-                if fg == hwnd {
-                    log(h, "AskKeep: front already");
-                    return;
-                }
-                let mut fg_pid = 0u32;
-                let fg_thread = GetWindowThreadProcessId(fg, Some(&mut fg_pid));
-                let me = GetCurrentThreadId();
-                let why = if fg.0.is_null() {
-                    Some("fg=none") // no foreground window at this moment (an activation in progress): only the plain request
-                } else if client.is_none() {
-                    Some("client=none")
-                } else if fg_thread == 0 || fg_thread == me || client != Some(fg_pid) {
-                    Some("client=other")
-                } else if SendMessageTimeoutW(fg, WM_NULL, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG | SMTO_BLOCK, FRONT_PROBE_MS, None).0 == 0 {
-                    Some("busy")
-                } else {
-                    None
-                };
-                if let Some(why) = why {
-                    let set = SetForegroundWindow(hwnd).as_bool();
-                    log(h, &format!("AskKeep: front attach=0 {why} set={}", set as u8));
-                    return;
-                }
-                let attached = AttachThreadInput(me, fg_thread, true).as_bool();
-                let _ = BringWindowToTop(hwnd);
-                let set = SetForegroundWindow(hwnd).as_bool();
-                if attached {
-                    let _ = AttachThreadInput(me, fg_thread, false);
-                }
-                log(h, &format!("AskKeep: front attach={} set={}", attached as u8, set as u8));
+                let _ = KillTimer(Some(hwnd), ASK_FRONT_TIMER);
             }
-        });
+            if let Some(h) = msi {
+                bring_ask_front(h, hwnd);
+            }
+            1
+        }
+        WM_COMMAND => {
+            let ours = ASK_STATE.with(|cell| cell.try_borrow().ok().is_some_and(|g| g.as_ref().is_some_and(|s| s.hwnd == Some(hwnd))));
+            if !ours {
+                return 0;
+            }
+            let id = (wparam.0 & 0xFFFF) as i32;
+            let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
+            if id == UNINSTALL_BUTTON && code == BN_CLICKED {
+                // SAFETY: live dialog controls; zero `ASK_STATE` borrow held.
+                let (ks, km) = unsafe {
+                    (
+                        IsDlgButtonChecked(hwnd, i32::from(ID_KEEP_SETTINGS)) == BST_CHECKED.0,
+                        IsDlgButtonChecked(hwnd, i32::from(ID_KEEP_MEMORY)) == BST_CHECKED.0,
+                    )
+                };
+                ASK_STATE.with(|cell| {
+                    if let Ok(mut g) = cell.try_borrow_mut() {
+                        if let Some(st) = g.as_mut().filter(|s| s.hwnd == Some(hwnd)) {
+                            st.keep_settings = ks;
+                            st.keep_memory = km;
+                        }
+                    }
+                });
+                // SAFETY: live modal dialog.
+                unsafe {
+                    let _ = EndDialog(hwnd, UNINSTALL_BUTTON as isize);
+                }
+                return 1;
+            }
+            if id == CANCEL_BUTTON {
+                // SAFETY: live modal dialog (Cancel button or Esc).
+                unsafe {
+                    let _ = EndDialog(hwnd, CANCEL_BUTTON as isize);
+                }
+                return 1;
+            }
+            0
+        }
+        WM_CLOSE => {
+            let ours = ASK_STATE.with(|cell| cell.try_borrow().ok().is_some_and(|g| g.as_ref().is_some_and(|s| s.hwnd == Some(hwnd))));
+            if !ours {
+                return 0;
+            }
+            // SAFETY: live modal dialog.
+            unsafe {
+                let _ = EndDialog(hwnd, CANCEL_BUTTON as isize);
+            }
+            1
+        }
+        WM_DESTROY => {
+            // SAFETY: dialog's own timer.
+            unsafe {
+                let _ = KillTimer(Some(hwnd), ASK_FRONT_TIMER);
+            }
+            0
+        }
+        _ => 0,
     }
-    S_OK
+}
+
+/// Brings the visible `AskKeep` dialog to the foreground using `CLIENTPROCESSID` + 500 ms `WM_NULL` probe
+/// before `AttachThreadInput`, matching the measured VM workaround for files-in-use dialogs.
+fn bring_ask_front(h: MSIHANDLE, hwnd: HWND) {
+    // SAFETY: `hwnd` is our live dialog; any attach is immediately detached before returning.
+    unsafe {
+        let client = property(h, w!("CLIENTPROCESSID")).and_then(|v| parse_pid(&v));
+        let fg = GetForegroundWindow();
+        if fg == hwnd {
+            log(h, "AskKeep: front already");
+            return;
+        }
+        let mut fg_pid = 0u32;
+        let fg_thread = GetWindowThreadProcessId(fg, Some(&mut fg_pid));
+        let me = GetCurrentThreadId();
+        let why = if fg.0.is_null() {
+            Some("fg=none")
+        } else if client.is_none() {
+            Some("client=none")
+        } else if fg_thread == 0 || fg_thread == me || client != Some(fg_pid) {
+            Some("client=other")
+        } else if SendMessageTimeoutW(fg, WM_NULL, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG | SMTO_BLOCK, FRONT_PROBE_MS, None).0 == 0 {
+            Some("busy")
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            let set = SetForegroundWindow(hwnd).as_bool();
+            log(h, &format!("AskKeep: front attach=0 {why} set={}", set as u8));
+            return;
+        }
+        let attached = AttachThreadInput(me, fg_thread, true).as_bool();
+        let _ = BringWindowToTop(hwnd);
+        let set = SetForegroundWindow(hwnd).as_bool();
+        if attached {
+            let _ = AttachThreadInput(me, fg_thread, false);
+        }
+        log(h, &format!("AskKeep: front attach={} set={}", attached as u8, set as u8));
+    }
 }
 
 // ---- KillHost ----
@@ -598,4 +699,346 @@ fn delete_key(key: HKEY, depth: usize) -> bool {
     }
     // SAFETY: a registry handle opened with DELETE; a key with subkeys left is not deleted (the call fails).
     unsafe { NtDeleteKey(HANDLE(key.0)) }.is_ok()
+}
+
+// ---- DeleteMemory (WIN-W4 §1.5, F1, F12) ----
+
+struct OwnedHandle(HANDLE);
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: handle opened by `NtOpenFile` in this module, closed once.
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// Deferred, impersonated, `TerminalServerAware="yes"`, `Return="ignore"`, scheduled `DeleteSettings > DeleteMemory > InstallFinalize`
+/// when `REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE AND KEEPMEMORY="0"`.
+/// Zero `shell32`/`ole32` imports: resolves `HKLM\...\ProfileList\<user_sid>\ProfileImagePath`, expands ONLY leading
+/// `%SystemDrive%` via `GetSystemWindowsDirectoryW`, walks `\??\<profile_root>\AppData\Local\Shanjie\learning`
+/// layer-by-layer with `NtOpenFile` (`FILE_OPEN_REPARSE_POINT`), verifies `!REPARSE_POINT` on every layer and strict
+/// `Owner == user_sid` (`TokenUser` ONLY) on `Shanjie`, `learning`, and the 4 whitelisted files, then handle-relative deletes them.
+/// MSI log contains ONLY fixed ASCII status codes (zero paths, zero usernames, zero SIDs).
+#[no_mangle]
+pub extern "system" fn DeleteMemory(h: MSIHANDLE) -> u32 {
+    guarded(h, "DeleteMemory", ERROR_SUCCESS.0, delete_memory)
+}
+
+fn read_profile_image_path_nt(user_sid: &[u8]) -> Option<Vec<u16>> {
+    let sid_str = token::sid_string(user_sid)?;
+    if sid_str.is_empty() || !sid_str.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        return None;
+    }
+    let subkey: Vec<u16> = format!(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\{sid_str}")
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    let flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND;
+    let mut cb = 0u32;
+    // SAFETY: size query on HKLM ProfileList key with `RRF_NOEXPAND`.
+    let rc = unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, PCWSTR(subkey.as_ptr()), w!("ProfileImagePath"), flags, None, None, Some(&mut cb)) };
+    if rc != ERROR_SUCCESS || cb < 2 || cb as usize > 65_536 || cb % 2 != 0 {
+        return None;
+    }
+    let mut raw = vec![0u16; (cb as usize) / 2];
+    // SAFETY: `raw` holds `cb` bytes.
+    let rc2 = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(subkey.as_ptr()),
+            w!("ProfileImagePath"),
+            flags,
+            None,
+            Some(raw.as_mut_ptr().cast()),
+            Some(&mut cb),
+        )
+    };
+    if rc2 != ERROR_SUCCESS {
+        return None;
+    }
+    raw.truncate((cb as usize) / 2);
+
+    let mut sys_win = vec![0u16; 512];
+    // SAFETY: `sys_win` holds 512 UTF-16 code units.
+    let n = unsafe { GetSystemWindowsDirectoryW(Some(&mut sys_win)) } as usize;
+    if n < 2 || n >= sys_win.len() {
+        return None;
+    }
+    expand_profile_image_path(&raw, &sys_win[..n])
+}
+
+fn nt_open_rel(root: HANDLE, name_utf16: &[u16], access: u32, share: u32, options: u32) -> Result<OwnedHandle, NTSTATUS> {
+    let byte_len = name_utf16.len().checked_mul(2).and_then(|n| u16::try_from(n).ok()).ok_or(STATUS_OBJECT_PATH_NOT_FOUND)?;
+    let mut buf = name_utf16.to_vec();
+    let us = UNICODE_STRING {
+        Length: byte_len,
+        MaximumLength: byte_len,
+        Buffer: PWSTR(buf.as_mut_ptr()),
+    };
+    let oa = OBJECT_ATTRIBUTES {
+        Length: std::mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: root,
+        ObjectName: &us,
+        Attributes: OBJ_CASE_INSENSITIVE,
+        SecurityDescriptor: ptr::null(),
+        SecurityQualityOfService: ptr::null(),
+    };
+    let mut iosb = IO_STATUS_BLOCK::default();
+    let mut h = HANDLE::default();
+    // SAFETY: `us`, `buf`, `oa`, `iosb` stay alive for the synchronous `NtOpenFile` call; returned handle closed by `OwnedHandle`.
+    let st = unsafe { NtOpenFile(&mut h, access, &oa, &mut iosb, share, options) };
+    if st.is_ok() && !h.is_invalid() {
+        Ok(OwnedHandle(h))
+    } else {
+        Err(st)
+    }
+}
+
+fn handle_file_info(h: HANDLE) -> Option<BY_HANDLE_FILE_INFORMATION> {
+    // SAFETY: live handle from `NtOpenFile`.
+    if unsafe { GetFileType(h) } != FILE_TYPE_DISK {
+        return None;
+    }
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: valid out struct.
+    unsafe { GetFileInformationByHandle(h, &mut info) }.ok()?;
+    Some(info)
+}
+
+fn handle_owner_sid(h: HANDLE) -> Option<Vec<u8>> {
+    let mut owner = PSID::default();
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    // SAFETY: valid out pointers; LocalAlloc SD freed after copying SID bytes.
+    unsafe {
+        if GetSecurityInfo(h, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, Some(&mut owner), None, None, None, Some(&mut sd)) != ERROR_SUCCESS {
+            return None;
+        }
+        let sid = token::sid_bytes(owner);
+        let _ = LocalFree(Some(HLOCAL(sd.0)));
+        sid
+    }
+}
+
+fn verify_dir(h: HANDLE, require_user_sid: Option<&[u8]>) -> bool {
+    let Some(info) = handle_file_info(h) else {
+        return false;
+    };
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) == 0 || (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+        return false;
+    }
+    if let Some(expected_user) = require_user_sid {
+        // Strict `Owner == user_sid` (`TokenUser` ONLY: spares SYSTEM and BUILTIN\Administrators objects!).
+        if handle_owner_sid(h).as_deref() != Some(expected_user) {
+            return false;
+        }
+    }
+    true
+}
+
+fn mark_delete(h: HANDLE) -> bool {
+    let ex = FILE_DISPOSITION_INFO_EX {
+        Flags: FILE_DISPOSITION_INFO_EX_FLAGS(FILE_DISPOSITION_FLAG_DELETE.0 | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS.0),
+    };
+    // SAFETY: valid handle with `FILE_DELETE` access.
+    match unsafe {
+        SetFileInformationByHandle(
+            h,
+            FileDispositionInfoEx,
+            (&ex as *const FILE_DISPOSITION_INFO_EX).cast(),
+            std::mem::size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
+        )
+    } {
+        Ok(()) => true,
+        Err(e) => {
+            let c = e.code();
+            if c == HRESULT::from_win32(ERROR_INVALID_FUNCTION.0)
+                || c == HRESULT::from_win32(ERROR_NOT_SUPPORTED.0)
+                || c == HRESULT::from_win32(ERROR_INVALID_PARAMETER.0)
+            {
+                let legacy = FILE_DISPOSITION_INFO { DeleteFile: true };
+                // SAFETY: fallback on filesystems without POSIX disposition semantics.
+                unsafe {
+                    SetFileInformationByHandle(
+                        h,
+                        FileDispositionInfo,
+                        (&legacy as *const FILE_DISPOSITION_INFO).cast(),
+                        std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+                    )
+                }
+                .is_ok()
+            } else {
+                false
+            }
+        }
+    }
+}
+
+enum FileDel {
+    Deleted,
+    Absent,
+    Rejected,
+    Skipped,
+}
+
+fn delete_file_rel(parent: HANDLE, name: &str, user_sid: &[u8]) -> FileDel {
+    let name_w: Vec<u16> = name.encode_utf16().collect();
+    let access = (FILE_DELETE | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE).0;
+    let share = (FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0;
+    let opts = (FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT).0;
+    let fh = match nt_open_rel(parent, &name_w, access, share, opts) {
+        Ok(h) => h,
+        Err(st) if st == STATUS_OBJECT_NAME_NOT_FOUND || st == STATUS_OBJECT_PATH_NOT_FOUND => return FileDel::Absent,
+        Err(_) => return FileDel::Skipped,
+    };
+    let Some(info) = handle_file_info(fh.0) else {
+        return FileDel::Rejected;
+    };
+    // Strict checks: disk file, not directory, not reparse point, single link, Owner == TokenUser ONLY.
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0
+        || (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
+        || info.nNumberOfLinks != 1
+        || handle_owner_sid(fh.0).as_deref() != Some(user_sid)
+    {
+        return FileDel::Rejected;
+    }
+    if mark_delete(fh.0) {
+        FileDel::Deleted
+    } else {
+        FileDel::Skipped
+    }
+}
+
+fn delete_memory(h: MSIHANDLE) -> u32 {
+    let Some(user_sid) = effective_user_sid() else {
+        log(h, "DeleteMemory: bad-token");
+        return ERROR_SUCCESS.0;
+    };
+    let Some(profile_nt) = read_profile_image_path_nt(&user_sid) else {
+        log(h, "DeleteMemory: bad-profile");
+        return ERROR_SUCCESS.0;
+    };
+
+    let dir_opts = (FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT).0;
+    let traverse_access = (FILE_READ_ATTRIBUTES | SYNCHRONIZE).0;
+    let traverse_share = (FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0;
+    // Pinned handles for `Shanjie` and `learning`: `DELETE`, NO `FILE_SHARE_DELETE`.
+    let pin_access = (FILE_DELETE | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE).0;
+    let pin_share = (FILE_SHARE_READ | FILE_SHARE_WRITE).0;
+
+    // Layer 1: `\??\<profile_root>`
+    let profile_h = match nt_open_rel(HANDLE::default(), &profile_nt, traverse_access, traverse_share, dir_opts) {
+        Ok(h) => h,
+        Err(st) if st == STATUS_OBJECT_NAME_NOT_FOUND || st == STATUS_OBJECT_PATH_NOT_FOUND => {
+            log(h, "DeleteMemory: absent");
+            return ERROR_SUCCESS.0;
+        }
+        Err(_) => {
+            log(h, "DeleteMemory: open-profile-err");
+            return ERROR_SUCCESS.0;
+        }
+    };
+    if !verify_dir(profile_h.0, None) {
+        log(h, "DeleteMemory: rejected-profile");
+        return ERROR_SUCCESS.0;
+    }
+
+    // Layer 2: `AppData`
+    let appdata_w: Vec<u16> = "AppData".encode_utf16().collect();
+    let appdata_h = match nt_open_rel(profile_h.0, &appdata_w, traverse_access, traverse_share, dir_opts) {
+        Ok(h) => h,
+        Err(st) if st == STATUS_OBJECT_NAME_NOT_FOUND || st == STATUS_OBJECT_PATH_NOT_FOUND => {
+            log(h, "DeleteMemory: absent");
+            return ERROR_SUCCESS.0;
+        }
+        Err(_) => {
+            log(h, "DeleteMemory: open-appdata-err");
+            return ERROR_SUCCESS.0;
+        }
+    };
+    if !verify_dir(appdata_h.0, None) {
+        log(h, "DeleteMemory: rejected-appdata");
+        return ERROR_SUCCESS.0;
+    }
+
+    // Layer 3: `Local`
+    let local_w: Vec<u16> = "Local".encode_utf16().collect();
+    let local_h = match nt_open_rel(appdata_h.0, &local_w, traverse_access, traverse_share, dir_opts) {
+        Ok(h) => h,
+        Err(st) if st == STATUS_OBJECT_NAME_NOT_FOUND || st == STATUS_OBJECT_PATH_NOT_FOUND => {
+            log(h, "DeleteMemory: absent");
+            return ERROR_SUCCESS.0;
+        }
+        Err(_) => {
+            log(h, "DeleteMemory: open-local-err");
+            return ERROR_SUCCESS.0;
+        }
+    };
+    if !verify_dir(local_h.0, None) {
+        log(h, "DeleteMemory: rejected-local");
+        return ERROR_SUCCESS.0;
+    }
+
+    // Layer 4: `Shanjie` (pinned, no `FILE_SHARE_DELETE`, strict `Owner == user_sid`)
+    let shanjie_w: Vec<u16> = memory_timing_dir().encode_utf16().collect();
+    let shanjie_h = match nt_open_rel(local_h.0, &shanjie_w, pin_access, pin_share, dir_opts) {
+        Ok(h) => h,
+        Err(st) if st == STATUS_OBJECT_NAME_NOT_FOUND || st == STATUS_OBJECT_PATH_NOT_FOUND => {
+            log(h, "DeleteMemory: absent");
+            return ERROR_SUCCESS.0;
+        }
+        Err(_) => {
+            log(h, "DeleteMemory: open-shanjie-err");
+            return ERROR_SUCCESS.0;
+        }
+    };
+    if !verify_dir(shanjie_h.0, Some(&user_sid)) {
+        log(h, "DeleteMemory: rejected-shanjie");
+        return ERROR_SUCCESS.0;
+    }
+
+    let (mut del, mut absent, mut rejected, mut skipped) = (0u32, 0u32, 0u32, 0u32);
+    let mut count = |r: FileDel| match r {
+        FileDel::Deleted => del += 1,
+        FileDel::Absent => absent += 1,
+        FileDel::Rejected => rejected += 1,
+        FileDel::Skipped => skipped += 1,
+    };
+
+    // Layer 5: `learning` (pinned, no `FILE_SHARE_DELETE`, strict `Owner == user_sid`)
+    let learning_w: Vec<u16> = "learning".encode_utf16().collect();
+    let mut learning_ok = true;
+    match nt_open_rel(shanjie_h.0, &learning_w, pin_access, pin_share, dir_opts) {
+        Ok(learning_h) => {
+            if !verify_dir(learning_h.0, Some(&user_sid)) {
+                log(h, "DeleteMemory: rejected-learning");
+                return ERROR_SUCCESS.0;
+            }
+            for name in ["learning.tsv", "learning.tsv.tmp", "learning.tsv.corrupt"] {
+                count(delete_file_rel(learning_h.0, name, &user_sid));
+            }
+            // Try removing `learning` via its pinned handle (succeeds only if empty).
+            let _ = mark_delete(learning_h.0);
+            drop(learning_h);
+        }
+        Err(st) if st == STATUS_OBJECT_NAME_NOT_FOUND || st == STATUS_OBJECT_PATH_NOT_FOUND => {}
+        Err(_) => {
+            learning_ok = false;
+        }
+    }
+
+    // Whitelisted file 4: `Shanjie\host.lock` (handle-relative to pinned `shanjie_h`).
+    count(delete_file_rel(shanjie_h.0, "host.lock", &user_sid));
+
+    // Try removing empty `Shanjie` via its pinned handle (only if `learning` did not fail unexpectedly).
+    if learning_ok {
+        let _ = mark_delete(shanjie_h.0);
+    }
+    drop(shanjie_h);
+
+    log(h, &format!("DeleteMemory: done del={del} absent={absent} rejected={rejected} skipped={skipped}"));
+    ERROR_SUCCESS.0
 }

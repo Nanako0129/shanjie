@@ -30,9 +30,9 @@ const PADDING: i32 = 4;
 const ROW: i32 = 32;
 /// §4.3 "選取列的底色塊": 28 px high at 100%, 42 px at 150% (2 above and 2 below inside its row).
 const BLOCK_H: i32 = 28;
-/// §4.3 "選取條": 3 px wide and 14 px high at 100%, centred in the block.
+/// §4.3 "選取條": 3 px wide and 16 px high at 100% (1:1 measured on Win11 25H2 Microsoft Bopomofo: rel_y=27..42 = 16 px), centred in the block.
 const BAR_W: i32 = 3;
-const BAR_H: i32 = 14;
+const BAR_H: i32 = 16;
 /// Selection block corner radius at 100% (unmeasured in §4.3; matches Fluent control corners).
 const BLOCK_RADIUS: i32 = 4;
 /// §4.3 "外框圓角": about 8 px at 100%.
@@ -51,17 +51,18 @@ const FOOTER_MARGIN_X: i32 = 6;
 const SCROLL_RAIL_W: i32 = 8;
 const SCROLL_DOT_R: i32 = 2;
 const SCROLL_DOT_STEP: i32 = 8;
-/// Number and text X offsets inside a vertical cell block at 100%.
+/// Number and text X offsets inside a vertical cell block at 100%
+/// (1:1 measured on Win11 25H2 Microsoft Bopomofo: digit rel_x=17..22, Han rel_x=34..45 with 5 px inset -> NUMBER_X=12, TEXT_X=28).
 const NUMBER_X: i32 = 12;
-const TEXT_X: i32 = 36;
+const TEXT_X: i32 = 28;
 const TEXT_PAD_RIGHT: i32 = 12;
 /// Compact horizontal-inside-column offsets for 3×9 expanded vertical columns (3 cols in 306 px => ~98 px per col).
 const EXPAND_COL_GAP: i32 = 4;
 const EXPAND_NUMBER_X: i32 = 8;
 const EXPAND_TEXT_X: i32 = 24;
 const EXPAND_TEXT_PAD_RIGHT: i32 = 8;
-/// Font sizes at 100%.
-const FONT_PX: i32 = 16;
+/// Font sizes at 100% (1:1 measured on Win11 25H2 Microsoft Bopomofo: Han glyph height 12-13 px = 14 px Microsoft JhengHei UI, matching digit height).
+const FONT_PX: i32 = 14;
 const NUMBER_FONT_PX: i32 = 14;
 /// Horizontal bar cell metrics at 100% (scaled with DPI).
 const HORIZ_CELL_PAD_X: i32 = 8;
@@ -332,6 +333,21 @@ impl Metrics {
     /// The height of a horizontal single-row bar: symmetric inset on top and bottom around `block_h`.
     pub fn horiz_height(&self) -> i32 {
         self.inset().saturating_mul(2).saturating_add(self.block_h)
+    }
+
+    /// Compact single-line hint bar size (`"空白：英文斷開"`) at this DPI, bounded to half the work area width and `MAX_FRAME_DIM`.
+    pub fn hint_size(&self, text_w: i32, work_w: i32) -> (i32, i32) {
+        let h_pad = self.inset().saturating_mul(2).saturating_add(self.text_pad_right.saturating_mul(2));
+        let half_work = (work_w / 2).max(1);
+        let w = clamp_frame_dim(h_pad.saturating_add(text_w.max(0)).min(half_work), work_w);
+        let h = self.border.saturating_mul(2).saturating_add(self.block_h).clamp(1, MAX_FRAME_DIM);
+        (w, h)
+    }
+
+    /// Compact square size for the `"英"` / `"注"` mode hint popup at this DPI (`28 x 28` at 100%).
+    pub fn mode_hint_size(&self) -> (i32, i32) {
+        let side = self.block_h.clamp(1, MAX_FRAME_DIM);
+        (side, side)
     }
 }
 
@@ -779,6 +795,93 @@ pub fn wheel_step(accum: i32, delta_raw: i16) -> (i32, Option<i8>) {
     }
 }
 
+fn first_scalar_at(pre: &[u16], start: usize, max_end: usize) -> Option<(u32, u32)> {
+    if start >= max_end || max_end > pre.len() {
+        return None;
+    }
+    let is_high = (0xD800..=0xDBFF).contains(&pre[start]);
+    let len = if is_high && start + 1 < max_end && (0xDC00..=0xDFFF).contains(&pre[start + 1]) {
+        2
+    } else {
+        1
+    };
+    Some((u32::try_from(start).ok()?, len))
+}
+
+/// Returns the UTF-16 `(start, len)` of the Unicode scalar at or immediately before `cursor_utf16`.
+///
+/// - When `cur < pre.len()` (sentence start or mid-composition): returns the scalar starting at `cur`.
+/// - When `cur == pre.len()` and `pre` is non-empty (end of composition / while typing): returns the
+///   scalar immediately before `cur` without splitting a UTF-16 surrogate pair.
+/// - Returns `None` when `pre` is empty.
+fn cursor_scalar(pre: &[u16], cursor_utf16: u32) -> Option<(u32, u32)> {
+    if pre.is_empty() {
+        return None;
+    }
+    let cur = (cursor_utf16 as usize).min(pre.len());
+    if cur < pre.len() {
+        first_scalar_at(pre, cur, pre.len())
+    } else {
+        let mut s = cur - 1;
+        let len = if s > 0 && (0xDC00..=0xDFFF).contains(&pre[s]) && (0xD800..=0xDBFF).contains(&pre[s - 1]) {
+            s -= 1;
+            2
+        } else {
+            1
+        };
+        Some((u32::try_from(s).ok()?, len))
+    }
+}
+
+/// Returns the UTF-16 `(start, len)` sub-range of the single Unicode scalar (`len` is `1` or `2` UTF-16 code units)
+/// at the anchor position so `GetTextExt` aligns the popup's left edge without wrapping across lines or
+/// splitting a UTF-16 surrogate pair.
+///
+/// For passive prediction strips (`candidate_selected < 0`) and entered vertical prediction rows
+/// (`candidate_vertical == 2`), returns `cursor_scalar(preedit, cursor_utf16)` directly so the left edge
+/// tracks the cursor without jumping back to `active_span_utf16_*` or `english_run_utf16_*` and entering
+/// `VerticalPred` on `Tab` produces zero horizontal jump.
+///
+/// For regular candidate windows (`candidate_selected >= 0 && candidate_vertical != 2`), priority is:
+/// 1. First scalar of `active_span_utf16_*` when non-empty and within `preedit`.
+/// 2. First scalar of `english_run_utf16_*` when non-empty and within `preedit`.
+/// 3. `cursor_scalar(preedit, cursor_utf16)`.
+///
+/// Returns `None` when `preedit` is empty.
+pub fn anchor_span(out: &shanjie_win_proto::Out) -> Option<(u32, u32)> {
+    let pre = out.preedit.as_slice();
+    if pre.is_empty() {
+        return None;
+    }
+    if out.candidate_selected < 0 || out.candidate_vertical == 2 {
+        return cursor_scalar(pre, out.cursor_utf16);
+    }
+    let valid_span_first = |start: u32, len: u32| -> Option<(u32, u32)> {
+        if len == 0 {
+            return None;
+        }
+        let end = u64::from(start) + u64::from(len);
+        if end > pre.len() as u64 {
+            return None;
+        }
+        first_scalar_at(pre, start as usize, end as usize)
+    };
+    if let Some(span) = valid_span_first(out.active_span_utf16_start, out.active_span_utf16_len) {
+        return Some(span);
+    }
+    if let Some(span) = valid_span_first(out.english_run_utf16_start, out.english_run_utf16_len) {
+        return Some(span);
+    }
+    cursor_scalar(pre, out.cursor_utf16)
+}
+
+/// Returns `true` when a `GetTextExt` anchor rectangle has non-degenerate vertical extent (`bottom > top`).
+/// Single-character anchors may have zero width in degenerate hosts, so `left`/`right` are not required to differ.
+pub fn rect_usable(left: i32, top: i32, right: i32, bottom: i32) -> bool {
+    let _ = (left, right);
+    bottom > top
+}
+
 /// Where the window's top-left corner goes: at the bottom-left of the composition `comp`; when it does not fit below inside `work` (the work area of
 /// the monitor), above the composition, its bottom at the composition's top; never above the top of `work`; pushed left when it runs out on the
 /// right, then right when out on the left, so it starts inside `work` (the left edge wins when the window is wider than the work area).
@@ -800,7 +903,8 @@ mod tests {
     #[test]
     fn the_sizes_at_100_and_150_percent_are_the_measured_ones() {
         let m = Metrics::new(96);
-        assert!((m.border, m.padding, m.row, m.block_h, m.bar_w, m.window_radius) == (1, 4, 32, 28, 3, 8));
+        assert!((m.border, m.padding, m.row, m.block_h, m.bar_w, m.bar_h, m.window_radius) == (1, 4, 32, 28, 3, 16, 8));
+        assert!((m.number_x, m.text_x, m.font_px, m.number_font_px) == (12, 28, 14, 14));
         assert!(m.height(9) == 294 && m.min_width == 142, "142 x 294 without the bottom row");
         assert!(m.height_with_footer(9) == 323 && m.expand_min_width == 306, "§4.3 100%: 142x323 collapsed, 306x323 expanded");
         let m150 = Metrics::new(144);
@@ -830,7 +934,7 @@ mod tests {
     fn the_width_follows_the_text_between_the_measured_width_and_half_the_work_area() {
         let m = Metrics::new(96);
         assert!(m.width(0, 1920) == 142 && m.width(40, 1920) == 142, "short text keeps the measured width");
-        assert!(m.width(200, 1920) == 10 + 36 + 200 + 12);
+        assert!(m.width(200, 1920) == 10 + 28 + 200 + 12);
         assert!(m.width(5000, 1920) == 960, "half of the work area");
         assert!(m.width(i32::MAX, 1920) == 960 && m.width(-5, 1920) == 142);
         assert!(m.width(40, 0) == 1 && m.width(40, i32::MIN) == 1, "a broken work area never gives zero or less");
@@ -1068,5 +1172,238 @@ mod tests {
         let (cw, _, ccells) = layout_horizontal(&m, &[2000, 32, 2000], true, 1920);
         assert!(cw <= 1920 * 3 / 4);
         assert_eq!(ccells[1].text_w, 32, "short candidate keeps its full width under water-filling");
+    }
+
+    #[test]
+    fn hint_and_mode_hint_sizes_scale_and_saturate() {
+        let m96 = Metrics::new(96);
+        assert_eq!(m96.mode_hint_size(), (28, 28));
+        assert_eq!(m96.hint_size(100, 1920), (134, 30));
+        assert_eq!(m96.hint_size(5000, 1920), (960, 30));
+        assert_eq!(m96.hint_size(-10, 0), (1, 30));
+        let (huge_w, huge_h) = m96.hint_size(100_000, 100_000);
+        assert!(huge_w <= MAX_FRAME_DIM && huge_h <= MAX_FRAME_DIM && huge_w >= 1 && huge_h >= 1);
+
+        let m144 = Metrics::new(144);
+        assert_eq!(m144.mode_hint_size(), (42, 42));
+    }
+
+    fn test_out(preedit: &[u16], cursor_utf16: u32) -> shanjie_win_proto::Out {
+        shanjie_win_proto::Out {
+            config_gen: 1,
+            ran: true,
+            core_error: false,
+            took_over: false,
+            handled: true,
+            pending: false,
+            pred_pending: false,
+            commit: vec![],
+            preedit: preedit.to_vec(),
+            cursor_utf16,
+            candidate_selected: 0,
+            candidate_first: 0,
+            candidate_total: 1,
+            candidate_vertical: 1,
+            candidate_columns: 0,
+            english_run_utf16_start: 0,
+            english_run_utf16_len: 0,
+            active_span_utf16_start: 0,
+            active_span_utf16_len: 0,
+            candidates: vec![vec![0x597D]],
+        }
+    }
+
+    #[test]
+    fn anchor_span_selects_first_scalar_of_active_span_and_falls_back() {
+        // Empty preedit -> None.
+        let empty = test_out(&[], 0);
+        assert_eq!(anchor_span(&empty), None);
+
+        // Single-char active_span at end of "他很喜歡".
+        let pre: Vec<u16> = "他很喜歡".encode_utf16().collect();
+        let mut o = test_out(&pre, 4);
+        o.active_span_utf16_start = 3;
+        o.active_span_utf16_len = 1;
+        assert_eq!(anchor_span(&o), Some((3, 1)));
+
+        // Multi-char word active_span ("喜歡", start=2, len=2) -> first scalar only (2, 1).
+        o.cursor_utf16 = 2;
+        o.active_span_utf16_start = 2;
+        o.active_span_utf16_len = 2;
+        assert_eq!(anchor_span(&o), Some((2, 1)));
+
+        // Unfinished Zhuyin active_span ("她ㄏㄣ", active_span at "ㄏㄣ" start=1, len=2) -> (1, 1).
+        let zh: Vec<u16> = "她ㄏㄣ".encode_utf16().collect();
+        let mut oz = test_out(&zh, 3);
+        oz.active_span_utf16_start = 1;
+        oz.active_span_utf16_len = 2;
+        assert_eq!(anchor_span(&oz), Some((1, 1)));
+
+        // Mid-sentence cursor with active_span on "很" (start=1, len=1) -> (1, 1).
+        o.cursor_utf16 = 2;
+        o.active_span_utf16_start = 1;
+        o.active_span_utf16_len = 1;
+        assert_eq!(anchor_span(&o), Some((1, 1)));
+
+        // Fallback to english_run when active_span is (0, 0).
+        let mix: Vec<u16> = "他hello".encode_utf16().collect();
+        let mut om = test_out(&mix, 6);
+        om.english_run_utf16_start = 1;
+        om.english_run_utf16_len = 5;
+        assert_eq!(anchor_span(&om), Some((1, 1)));
+
+        // Fallback to cursor_scalar when both active_span and english_run are empty or out-of-bounds.
+        // At mid-composition cursor_utf16 = 3 in "他很喜歡" (len 4), cursor_scalar returns index 3 ('歡').
+        let mut ofb = test_out(&pre, 3);
+        assert_eq!(anchor_span(&ofb), Some((3, 1)));
+        ofb.active_span_utf16_start = u32::MAX;
+        ofb.active_span_utf16_len = 2;
+        ofb.english_run_utf16_start = 2;
+        ofb.english_run_utf16_len = 10;
+        assert_eq!(anchor_span(&ofb), Some((3, 1)));
+
+        // Mid-composition cursor_utf16 = 2 -> scalar at index 2 ('喜').
+        ofb.cursor_utf16 = 2;
+        assert_eq!(anchor_span(&ofb), Some((2, 1)));
+
+        // End-of-preedit cursor_utf16 = 4 or out-of-bounds clamps to preedit.len() -> last scalar (3, 1).
+        ofb.cursor_utf16 = 4;
+        assert_eq!(anchor_span(&ofb), Some((3, 1)));
+        ofb.cursor_utf16 = 999;
+        assert_eq!(anchor_span(&ofb), Some((3, 1)));
+
+        // cursor_utf16 == 0 fallback -> char 0.
+        ofb.cursor_utf16 = 0;
+        assert_eq!(anchor_span(&ofb), Some((0, 1)));
+
+        // Horizontal candidate window (candidate_selected == 0, candidate_vertical == 0) still prioritizes active_span.
+        let mut oh = test_out(&pre, 4);
+        oh.candidate_vertical = 0;
+        oh.active_span_utf16_start = 1;
+        oh.active_span_utf16_len = 3;
+        assert_eq!(anchor_span(&oh), Some((1, 1)));
+    }
+
+    #[test]
+    fn anchor_span_passive_and_vertical_prediction_follow_cursor_without_jump() {
+        // Empty preedit -> None even in passive / vertical prediction mode.
+        let mut empty = test_out(&[], 0);
+        empty.candidate_selected = -1;
+        assert_eq!(anchor_span(&empty), None);
+        empty.candidate_selected = 0;
+        empty.candidate_vertical = 2;
+        assert_eq!(anchor_span(&empty), None);
+
+        // Helper asserting both passive pred (selected == -1, vertical 0 or 2) and entered VerticalPred
+        // (vertical == 2, selected == 0) anchor identically to `expected`.
+        let assert_pred_anchor = |pre: &[u16], cur: u32, active: (u32, u32), english: (u32, u32), expected: (u32, u32)| {
+            let mut passive_h = test_out(pre, cur);
+            passive_h.candidate_selected = -1;
+            passive_h.candidate_vertical = 0;
+            passive_h.active_span_utf16_start = active.0;
+            passive_h.active_span_utf16_len = active.1;
+            passive_h.english_run_utf16_start = english.0;
+            passive_h.english_run_utf16_len = english.1;
+
+            let mut passive_v = passive_h.clone();
+            passive_v.candidate_vertical = 2;
+
+            let mut entered_v = passive_v.clone();
+            entered_v.candidate_selected = 0;
+
+            let mut entered_v_next = passive_v.clone();
+            entered_v_next.candidate_selected = 1;
+
+            assert_eq!(anchor_span(&passive_h), Some(expected));
+            assert_eq!(anchor_span(&passive_v), Some(expected));
+            assert_eq!(anchor_span(&entered_v), Some(expected), "Tab into VerticalPred must not jump");
+            assert_eq!(anchor_span(&entered_v_next), Some(expected));
+        };
+
+        // 1. Completed word at end: "他很喜歡", cur=4, active_span=(1, 3) -> '歡' (3, 1), NOT '很' (1, 1).
+        let completed: Vec<u16> = "他很喜歡".encode_utf16().collect();
+        assert_pred_anchor(&completed, 4, (1, 3), (0, 2), (3, 1));
+
+        // 2. Unfinished Zhuyin at end: "他在家裡在ㄗㄞ", cur=7, active_span=(5, 2) -> 'ㄞ' (6, 1), NOT 'ㄗ' (5, 1).
+        let zhuyin: Vec<u16> = "他在家裡在ㄗㄞ".encode_utf16().collect();
+        assert_eq!(zhuyin.len(), 7);
+        assert_pred_anchor(&zhuyin, 7, (5, 2), (0, 0), (6, 1));
+
+        // 3. Mid-composition cursor: "他很喜歡", cur=2, active_span=(1, 3) -> '喜' (2, 1).
+        assert_pred_anchor(&completed, 2, (1, 3), (0, 0), (2, 1));
+
+        // 4. Sentence start cursor: "他很喜歡", cur=0, active_span=(0, 1) -> '他' (0, 1).
+        assert_pred_anchor(&completed, 0, (0, 1), (0, 0), (0, 1));
+
+        // 5. Surrogate pair (4-byte emoji) at cur < len and cur == len: never splits surrogate pair.
+        let emoji_mid: Vec<u16> = "他\u{1F600}好".encode_utf16().collect();
+        assert_eq!(emoji_mid.len(), 4);
+        assert_pred_anchor(&emoji_mid, 1, (0, 4), (0, 0), (1, 2));
+
+        let emoji_end: Vec<u16> = "他好\u{1F600}".encode_utf16().collect();
+        assert_eq!(emoji_end.len(), 4);
+        assert_pred_anchor(&emoji_end, 4, (0, 4), (0, 0), (2, 2));
+    }
+
+    #[test]
+    fn anchor_span_never_splits_utf16_surrogate_pairs() {
+        // U+20000 (Extension B Han, 2 UTF-16 units) + "好" (1 UTF-16 unit) + U+1F600 (emoji, 2 UTF-16 units).
+        let pre: Vec<u16> = "\u{20000}好\u{1F600}".encode_utf16().collect();
+        assert_eq!(pre.len(), 5);
+
+        // Surrogate pair in active_span -> len == 2.
+        let mut o = test_out(&pre, 5);
+        o.active_span_utf16_start = 0;
+        o.active_span_utf16_len = 3; // covers U+20000 + '好'
+        assert_eq!(anchor_span(&o), Some((0, 2)));
+
+        o.active_span_utf16_start = 3;
+        o.active_span_utf16_len = 2; // covers U+1F600
+        assert_eq!(anchor_span(&o), Some((3, 2)));
+
+        // Surrogate pairs in cursor_scalar fallback (cur < len and cur == len) -> never splits!
+        let mut o0 = test_out(&pre, 0);
+        assert_eq!(anchor_span(&o0), Some((0, 2))); // U+20000 at cur=0 < 5
+        o0.cursor_utf16 = 2;
+        assert_eq!(anchor_span(&o0), Some((2, 1))); // BMP '好' at cur=2 < 5
+        o0.cursor_utf16 = 3;
+        assert_eq!(anchor_span(&o0), Some((3, 2))); // U+1F600 at cur=3 < 5
+        o0.cursor_utf16 = 5;
+        assert_eq!(anchor_span(&o0), Some((3, 2))); // U+1F600 immediately before cur=5 == pre.len()
+
+        // Unpaired surrogates degrade safely to len == 1 without panic.
+        let unpaired = [0xD800u16, 0x0041, 0xDC00u16];
+        let mut ou = test_out(&unpaired, 0);
+        assert_eq!(anchor_span(&ou), Some((0, 1)));
+        ou.cursor_utf16 = 3;
+        assert_eq!(anchor_span(&ou), Some((2, 1)));
+    }
+
+    #[test]
+    fn rect_usable_checks_vertical_extent_including_negative_monitors() {
+        assert!(rect_usable(100, 200, 116, 224));
+        assert!(rect_usable(100, 200, 100, 224)); // zero width still usable
+        assert!(!rect_usable(100, 200, 116, 200)); // bottom == top
+        assert!(!rect_usable(100, 224, 116, 200)); // bottom < top
+        assert!(rect_usable(-500, -200, -484, -180)); // negative multi-monitor coords
+        assert!(!rect_usable(-500, -180, -484, -200));
+    }
+
+    #[test]
+    fn place_with_single_char_anchor_at_window_and_work_area_edges() {
+        let work = r(0, 0, 1920, 1032);
+        let (w, h) = (142, 323);
+
+        // Near Notepad right edge [40, 560], well inside work area -> unclamped (allowed past editor border).
+        assert_eq!(place(r(496, 100, 512, 124), w, h, work), (496, 124));
+
+        // Near screen work-area right edge -> clamped left to work.right - w.
+        assert_eq!(place(r(1856, 100, 1872, 124), w, h, work), (1920 - w, 124));
+
+        // Near left edge -> clamped right to work.left.
+        assert_eq!(place(r(-12, 100, 4, 124), w, h, work), (0, 124));
+
+        // Near bottom edge -> flips above to anchor.top - h.
+        assert_eq!(place(r(496, 800, 512, 824), w, h, work), (496, 800 - h));
     }
 }

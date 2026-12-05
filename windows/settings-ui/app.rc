@@ -1,0 +1,77 @@
+#pragma code_page(65001)
+#include <winresrc.h>
+#include "resource.h"
+
+#define SJ_STR_IMPL(x) #x
+#define SJ_STR(x) SJ_STR_IMPL(x)
+
+#ifndef SHANJIE_VER_MAJOR
+#define SHANJIE_VER_MAJOR 0
+#endif
+#ifndef SHANJIE_VER_MINOR
+#define SHANJIE_VER_MINOR 0
+#endif
+#ifndef SHANJIE_VER_PATCH
+#define SHANJIE_VER_PATCH 0
+#endif
+#ifndef SHANJIE_VER_BUILD
+#define SHANJIE_VER_BUILD 0
+#endif
+
+#ifndef SHANJIE_VER_STR
+#ifdef SHANJIE_VER_NUM
+#define SHANJIE_VER_STR SJ_STR(SHANJIE_VER_NUM)
+#else
+#define SHANJIE_VER_STR "0.0.0"
+#endif
+#endif
+
+#ifndef SHANJIE_RELEASE_IDS
+#define SHANJIE_RELEASE_IDS 0
+#endif
+
+#if SHANJIE_RELEASE_IDS
+#define SJ_PRODUCT_NAME "善解輸入法"
+#else
+#define SJ_PRODUCT_NAME "善解輸入法（開發版）"
+#endif
+
+IDI_APPICON ICON "..\\assets\\shanjie.ico"
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION SHANJIE_VER_MAJOR,SHANJIE_VER_MINOR,SHANJIE_VER_PATCH,SHANJIE_VER_BUILD
+ PRODUCTVERSION SHANJIE_VER_MAJOR,SHANJIE_VER_MINOR,SHANJIE_VER_PATCH,SHANJIE_VER_BUILD
+ FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
+ FILEFLAGS 0x0L
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_APP
+ FILESUBTYPE VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName", "善解輸入法"
+            VALUE "FileDescription", "善解輸入法設定"
+            VALUE "FileVersion", SHANJIE_VER_STR
+            VALUE "InternalName", "shanjie-settings.exe"
+            VALUE "OriginalFilename", "shanjie-settings.exe"
+            VALUE "ProductName", SJ_PRODUCT_NAME
+            VALUE "ProductVersion", SHANJIE_VER_STR
+        END
+        BLOCK "040404B0"
+        BEGIN
+            VALUE "CompanyName", "善解輸入法"
+            VALUE "FileDescription", "善解輸入法設定"
+            VALUE "FileVersion", SHANJIE_VER_STR
+            VALUE "InternalName", "shanjie-settings.exe"
+            VALUE "OriginalFilename", "shanjie-settings.exe"
+            VALUE "ProductName", SJ_PRODUCT_NAME
+            VALUE "ProductVersion", SHANJIE_VER_STR
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200, 0x0404, 1200
+    END
+END

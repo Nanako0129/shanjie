@@ -11,8 +11,8 @@
 //! - Old engines (`EngineBox`) are ALWAYS dropped AFTER releasing `SHARED`.
 //! - `catch_up()` and `key()` NEVER hold a raw `*mut ShanjieEngine` across `drop(g)`: after re-acquiring
 //!   `SHARED`, they check `g.eng_gen` and re-read `g.eng`.
-//! - Lock order is always `SHARED` -> `RR` and `SHARED` -> `PRED`; `SHARED` is never taken while
-//!   `RR` or `PRED` is held, and `RR` and `PRED` are never nested.
+//! - Lock order is always `SHARED` -> `RR`, `SHARED` -> `PRED`, and `SHARED` -> `CONFIG_CACHE`;
+//!   `SHARED` is never taken while `RR`, `PRED`, or `CONFIG_CACHE` is held, and `RR` and `PRED` are never nested.
 
 use crate::guard;
 use crate::pred::{self, PredJob};
@@ -23,7 +23,7 @@ use crate::startup::{exit, EXIT_POISONED, EXIT_RERANK};
 use crate::timing;
 use shanjie_core::ffi::{self as core_ffi, ShanjieEngine, ShanjieKey, ShanjieOutput, ShanjiePredJob, ShanjieRerankJob, ShanjieShared};
 use shanjie_win_proto::settings::{self, Settings};
-use shanjie_win_proto::{ClientConfig, Key, Out, PollResult, Polled, LEARNING_STATUS_UNAVAILABLE};
+use shanjie_win_proto::{ClientConfig, Key, Out, PollResult, Polled, LEARNING_STATUS_CANNOT_SAVE, LEARNING_STATUS_UNAVAILABLE};
 /// Full 5-pack mask enabled in W6 (`SHANJIE_PACK_ACG | SHANJIE_PACK_QUOTES | SHANJIE_PACK_IT | SHANJIE_PACK_MEME | SHANJIE_PACK_BEAUTY`).
 pub const PACK_ALL: u32 = 0x1F;
 const _: () = assert!(
@@ -39,18 +39,19 @@ const _: () = assert!(
 pub fn active_packs_mask(settings: &Settings) -> u32 {
     settings.packs_mask() & PACK_ALL
 }
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::{CStr, CString};
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard, TryLockError};
+use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, RwLock, TryLockError};
 use std::time::{Duration, Instant};
 
 /// Owned engine handle; freed on drop (ALWAYS outside the `SHARED` lock).
 pub struct EngineBox {
     ptr: *mut ShanjieEngine,
     layout: u8,
+    loaded_packs_mask: u8,
 }
 const _: () = {
     fn assert_send<T: Send>() {}
@@ -64,21 +65,31 @@ const _: () = {
 unsafe impl Send for EngineBox {}
 
 impl EngineBox {
-    /// Wraps a raw handle returned by `load` / `warmed` / `rebuild_from_shared` together with its `layout` (0 or 1).
+    /// Wraps a raw handle returned by `load` / `warmed` / `rebuild_from_shared` together with its `layout` (0 or 1)
+    /// and loaded 5-pack mask (`0..=0x1F`).
+    ///
+    /// # Safety
+    /// `p` must be a live, uniquely owned `ShanjieEngine` handle created with `layout.min(1)` and `loaded_packs_mask & 0x1F`.
+    pub unsafe fn from_raw_layout_packs(p: *mut ShanjieEngine, layout: u8, loaded_packs_mask: u8) -> Self {
+        Self { ptr: p, layout: layout.min(1), loaded_packs_mask: loaded_packs_mask & shanjie_win_proto::LOADED_PACKS_MAX_MASK }
+    }
+
+    /// Wraps a raw handle with `layout` and default pack mask (`0`).
     ///
     /// # Safety
     /// `p` must be a live, uniquely owned `ShanjieEngine` handle created with `layout.min(1)`.
+    #[allow(dead_code)]
     pub unsafe fn from_raw_layout(p: *mut ShanjieEngine, layout: u8) -> Self {
-        Self { ptr: p, layout: layout.min(1) }
+        Self { ptr: p, layout: layout.min(1), loaded_packs_mask: 0 }
     }
 
-    /// Wraps a raw handle with default layout `0`.
+    /// Wraps a raw handle with default layout `0` and pack mask `0`.
     ///
     /// # Safety
     /// `p` must be a live, uniquely owned `ShanjieEngine` handle from the core C ABI.
     #[allow(dead_code)]
     pub unsafe fn from_raw(p: *mut ShanjieEngine) -> Self {
-        Self { ptr: p, layout: 0 }
+        Self { ptr: p, layout: 0, loaded_packs_mask: 0 }
     }
 
     pub fn as_ptr(&self) -> *mut ShanjieEngine {
@@ -87,6 +98,10 @@ impl EngineBox {
 
     pub fn layout(&self) -> u8 {
         self.layout
+    }
+
+    pub fn loaded_packs_mask(&self) -> u8 {
+        self.loaded_packs_mask
     }
 }
 
@@ -149,6 +164,10 @@ pub struct Shared {
     eng: Option<EngineBox>,
     /// Keyboard layout (`0` or `1`) of the currently installed live `eng` (never reflects a parked `pending_eng`).
     live_layout: u8,
+    /// 5-bit pack mask actually loaded in the currently installed live `eng` (never reflects a parked `pending_eng`).
+    live_packs_mask: u8,
+    /// Validated newer release version from `HKCU\<IDS.settings_key>\Update`, or `(0, 0, 0)` when none (WIN-W12 S5).
+    update_avail: (u16, u16, u16),
     /// Rebuilt engine parked while an active composition owns `eng`; promoted at the next idle boundary.
     pending_eng: Option<PendingEngine>,
     /// Monotonic counter incremented every time `eng` is replaced, so `catch_up()` detects swaps across `drop(g)`.
@@ -175,6 +194,14 @@ pub struct Shared {
     config_gen: u64,
     /// Latest wire `ClientConfig` served in `Welcome` and `T_CONFIG` (`layout` strictly matches live `eng`).
     client_config: ClientConfig,
+    /// Active learning directory (UTF-8 CString) iff this host holds `host.lock` and opened learning.
+    learning_dir: Option<CString>,
+    /// True when `host.lock` was not acquired or `shanjie_engine_learning_open` failed (bit0 of `learning_status_flags`).
+    learning_unavailable: bool,
+    /// Whether the active owner's composition permits learning writes on subsequent mouse `pick` calls.
+    /// Set to `auth.write` in `key_with_context_and_auth`; cleared unconditionally on `own(...)`, engine install/swap,
+    /// composition end, `release`, `drop_connection`, and core errors.
+    ctx_allow_learning: bool,
 }
 
 const DEFAULT_CLIENT_CONFIG: ClientConfig = ClientConfig {
@@ -184,8 +211,6 @@ const DEFAULT_CLIENT_CONFIG: ClientConfig = ClientConfig {
     punct_layout: 0,
     half_punct_mask: 0,
     english: true,
-    shift_toggle: false,
-    shift_side: 0,
     cjk_spacing: false,
     prediction: true,
     browser_first_syllable: false,
@@ -195,11 +220,18 @@ const DEFAULT_CLIENT_CONFIG: ClientConfig = ClientConfig {
     diag_log: true,
     rerank_levels_mask: 0,
     learning_status_flags: LEARNING_STATUS_UNAVAILABLE,
+    demote_sensitive: true,
+    rerank: true,
+    loaded_packs_mask: 0,
+    app_chat_state: shanjie_win_proto::APP_CHAT_HIDDEN,
+    update_avail: (0, 0, 0),
 };
 
 static SHARED: Mutex<Shared> = Mutex::new(Shared {
     eng: None,
     live_layout: 0,
+    live_packs_mask: 0,
+    update_avail: (0, 0, 0),
     pending_eng: None,
     eng_gen: 0,
     owner: None,
@@ -213,6 +245,9 @@ static SHARED: Mutex<Shared> = Mutex::new(Shared {
     rerank_levels_mask: 0,
     config_gen: 0,
     client_config: DEFAULT_CLIENT_CONFIG,
+    learning_dir: None,
+    learning_unavailable: true,
+    ctx_allow_learning: false,
 });
 /// The rerank lock: taken after `SHARED` or alone, never before it.
 static RR: Mutex<Slots<Job>> = Mutex::new(Slots::new());
@@ -234,6 +269,44 @@ static READY: AtomicBool = AtomicBool::new(false);
 /// Lock-free copy of the active `key_scheme` (0 or 1).
 static KEY_SCHEME: AtomicU8 = AtomicU8::new(1);
 
+/// Lock-free-from-`SHARED` config snapshot for `Welcome`, `T_GET_CONFIG`, and `T_MENU_ACTION` responses.
+/// Strict lock order: `SHARED -> CONFIG_CACHE` (never acquire `SHARED` while holding `CONFIG_CACHE`,
+/// and never hold `CONFIG_CACHE` write lock across core FFI calls).
+struct ConfigCache {
+    client_config: ClientConfig,
+    profile_mode: u8,
+    app_profiles_hashed: Option<HashMap<u64, u8>>,
+}
+
+static CONFIG_CACHE: OnceLock<RwLock<ConfigCache>> = OnceLock::new();
+
+fn config_cache() -> &'static RwLock<ConfigCache> {
+    CONFIG_CACHE.get_or_init(|| {
+        RwLock::new(ConfigCache {
+            client_config: DEFAULT_CLIENT_CONFIG,
+            profile_mode: 0,
+            app_profiles_hashed: None,
+        })
+    })
+}
+
+/// Refreshes `CONFIG_CACHE` from `Shared` (MUST be called strictly under `SHARED`).
+fn sync_config_cache(g: &Shared) {
+    let mut cache = config_cache().write().unwrap_or_else(|_| exit(EXIT_POISONED));
+    cache.client_config = g.client_config;
+    cache.profile_mode = g.settings.as_ref().map_or(0, |s| s.profile_mode);
+    cache.app_profiles_hashed = g.app_profiles_hashed.clone();
+}
+
+/// Refreshes `learning_status_flags` and `CONFIG_CACHE` iff the live core status changed (MUST be called under `SHARED`).
+fn sync_learning_flags_if_changed(g: &mut Shared) {
+    let flags = compute_learning_status_flags(g);
+    if flags != g.client_config.learning_status_flags {
+        g.client_config.learning_status_flags = flags;
+        sync_config_cache(g);
+    }
+}
+
 pub fn ready() -> bool {
     READY.load(Ordering::Acquire)
 }
@@ -247,6 +320,7 @@ fn rr() -> MutexGuard<'static, Slots<Job>> {
 }
 
 /// The active key scheme (0 or 1).
+#[cfg(test)]
 pub fn key_scheme() -> u8 {
     KEY_SCHEME.load(Ordering::Acquire)
 }
@@ -256,9 +330,196 @@ pub fn config_gen() -> u64 {
     CONFIG_GEN.load(Ordering::Acquire)
 }
 
-/// Current wire `ClientConfig` snapshot (for `Welcome` and `T_CONFIG`).
+/// Per-key learning read/write authority derived strictly from the verified client token and narrowed by
+/// `ClientMsg::Key.allow_learning` (WIN-W4 §1.2, F3, F4, F6, F7).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct LearnAuth {
+    pub write: bool,
+    pub read: bool,
+}
+
+/// Computes live `ClientConfig.learning_status_flags` under `SHARED` (WIN-W4 §1.2):
+/// bit0 = `learning_unavailable`, bit1 = `(shanjie_engine_learning_status(e, &flags) & 1 != 0)`.
+fn compute_learning_status_flags(g: &Shared) -> u8 {
+    let mut out = if g.learning_unavailable { LEARNING_STATUS_UNAVAILABLE } else { 0 };
+    if !g.learning_unavailable {
+        if let Some(eng) = g.eng.as_ref() {
+            let mut flags = 0u32;
+            // SAFETY: live engine under `SHARED`; `flags` is a valid out pointer.
+            let rc = unsafe { core_ffi::shanjie_engine_learning_status(eng.as_ptr(), &mut flags) };
+            if rc == 0 && (flags & 1 != 0) {
+                out |= LEARNING_STATUS_CANNOT_SAVE;
+            }
+        }
+    }
+    out
+}
+
+fn resolve_app_chat_state(cache: &ConfigCache, identity: Option<profile::AppIdentity>) -> u8 {
+    let Some(id) = identity else {
+        return shanjie_win_proto::APP_CHAT_HIDDEN;
+    };
+    if id.app_id_hash.is_none() {
+        return shanjie_win_proto::APP_CHAT_HIDDEN;
+    }
+    let policy = ClientPolicy { allow_left_context: false, is_app_container: false, identity: id };
+    let resolved = profile::resolve_profile_opt(cache.profile_mode, cache.app_profiles_hashed.as_ref(), policy);
+    if resolved == profile::PROFILE_CHAT {
+        shanjie_win_proto::APP_CHAT_CHAT
+    } else {
+        shanjie_win_proto::APP_CHAT_FORMAL
+    }
+}
+
+/// Current wire `ClientConfig` snapshot read strictly from `CONFIG_CACHE` (never locks `SHARED`).
 pub fn client_config() -> ClientConfig {
-    lock_wait().client_config
+    config_cache().read().unwrap_or_else(|_| exit(EXIT_POISONED)).client_config
+}
+
+/// Updates `ClientConfig.update_avail` under `SHARED` without touching any engine handle or setter (WIN-W12 §1.3, S5).
+/// Bumps `config_gen` and returns `true` iff `update_avail` changed.
+pub fn set_update_avail(avail: (u16, u16, u16)) -> bool {
+    let mut g = lock_wait();
+    if g.update_avail == avail && g.client_config.update_avail == avail {
+        return false;
+    }
+    g.update_avail = avail;
+    g.client_config.update_avail = avail;
+    g.config_gen = g.config_gen.wrapping_add(1).max(1);
+    g.client_config.config_gen = g.config_gen;
+    CONFIG_GEN.store(g.config_gen, Ordering::Release);
+    sync_config_cache(&g);
+    true
+}
+
+/// Computes the per-connection `ClientConfig.app_chat_state` overlay strictly from `CONFIG_CACHE` (never locks `SHARED`; WIN-W12 §1.3, S3):
+/// returns `0` (`APP_CHAT_HIDDEN`) when `identity` is `None` or unhashed; otherwise resolves the effective
+/// profile for `identity` against cached `profile_mode` + `app_profiles_hashed` (`1` formal / `2` chat).
+#[cfg(test)]
+pub fn app_chat_state_for(identity: Option<profile::AppIdentity>) -> u8 {
+    let Some(id) = identity else {
+        return shanjie_win_proto::APP_CHAT_HIDDEN;
+    };
+    if id.app_id_hash.is_none() {
+        return shanjie_win_proto::APP_CHAT_HIDDEN;
+    }
+    let cache = config_cache().read().unwrap_or_else(|_| exit(EXIT_POISONED));
+    resolve_app_chat_state(&cache, Some(id))
+}
+
+/// Returns a consistent `ClientConfig` snapshot with per-connection `app_chat_state` overlaid from ONE
+/// `CONFIG_CACHE` read guard (never locks `SHARED`).
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub fn client_config_for(identity: Option<profile::AppIdentity>) -> ClientConfig {
+    let cache = config_cache().read().unwrap_or_else(|_| exit(EXIT_POISONED));
+    let mut cfg = cache.client_config;
+    cfg.app_chat_state = resolve_app_chat_state(&cache, identity);
+    cfg
+}
+
+/// Applies an in-place single-field mutation to the live `Settings` without touching `SharedHandle` (WIN-W12 S7).
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub fn update_in_place_field(mutate: impl FnOnce(&mut Settings)) -> u64 {
+    let mut updated = {
+        let g = lock_wait();
+        g.settings.clone().unwrap_or_default()
+    };
+    mutate(&mut updated);
+    if updated.rerank {
+        ensure_rerank_thread();
+    }
+    if updated.prediction {
+        pred::ensure_pred_thread();
+    }
+    let mut g = lock_wait();
+    let old = g.settings.clone().unwrap_or_default();
+    let setters_changed = affects_in_place_setter(&old, &updated);
+    let flags = compute_learning_status_flags(&g);
+    let mut next_cfg = updated.to_client_config(g.client_config.config_gen, g.rerank_levels_mask, flags);
+    next_cfg.layout = g.live_layout;
+    next_cfg.loaded_packs_mask = g.live_packs_mask;
+    next_cfg.update_avail = g.update_avail;
+    let cfg_changed = next_cfg != g.client_config;
+    if setters_changed {
+        if let Some(eng) = g.eng.as_ref() {
+            // SAFETY: live engine under `SHARED`.
+            unsafe { apply_changed_setters_raw(eng.as_ptr(), &old, &updated) };
+        }
+        if let Some(pending) = g.pending_eng.as_ref() {
+            // SAFETY: live parked engine under `SHARED`.
+            unsafe { apply_changed_setters_raw(pending.eng.as_ptr(), &old, &updated) };
+        }
+        // Re-read after setters: `set_english(false)` / `set_abbreviation(true)` can flush an open run and rewrite the learning store.
+        next_cfg.learning_status_flags = compute_learning_status_flags(&g);
+        if !updated.rerank {
+            drop(rr().discard());
+            RR_CHANGED.notify_all();
+        }
+        if !updated.prediction {
+            pred::discard();
+            if g.snap.as_ref().is_some_and(|s| !s.from_rerank) {
+                g.snap = None;
+            }
+        }
+    }
+    g.settings = Some(strip_plaintext_profiles(&updated));
+    if setters_changed || cfg_changed {
+        g.config_gen = g.config_gen.wrapping_add(1).max(1);
+        next_cfg.config_gen = g.config_gen;
+        g.client_config = next_cfg;
+        CONFIG_GEN.store(g.config_gen, Ordering::Release);
+        KEY_SCHEME.store(g.client_config.key_scheme, Ordering::Release);
+        RERANK.store(updated.rerank, Ordering::Release);
+    }
+    sync_config_cache(&g);
+    g.config_gen
+}
+
+/// Refreshes per-boot hashed `AppProfiles` in place without touching `SharedHandle` or other settings (WIN-W12 S3/S7).
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub fn update_app_profiles(app_profiles: BTreeMap<String, u8>) -> u64 {
+    let new_hashed = profile::build_hashed_profiles(&app_profiles);
+    let mut g = lock_wait();
+    let changed = g.app_profiles_hashed.as_ref().map_or(!new_hashed.is_empty(), |old_h| *old_h != new_hashed);
+    g.app_profiles_hashed = Some(new_hashed);
+    if changed {
+        g.config_gen = g.config_gen.wrapping_add(1).max(1);
+        g.client_config.config_gen = g.config_gen;
+        CONFIG_GEN.store(g.config_gen, Ordering::Release);
+        sync_config_cache(&g);
+    }
+    g.config_gen
+}
+
+/// Opens `learning_dir` on a freshly warmed, unexposed engine before `install_with_learning` (WIN-W4 §1.1).
+/// Returns `Some(CString)` on success, or `None` on failure (host stays memory-only, `learning_unavailable = true`).
+///
+/// # Safety
+/// `e` is a live, uniquely owned engine handle not yet shared with any other thread.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub unsafe fn open_learning_raw(e: *mut ShanjieEngine, learning_dir: &Path) -> Option<CString> {
+    let cdir = CString::new(learning_dir.to_str()?).ok()?;
+    // SAFETY: caller contract; `cdir` is NUL-terminated UTF-8.
+    let rc = unsafe { core_ffi::shanjie_engine_learning_open(e, cdir.as_ptr()) };
+    if rc == 0 {
+        Some(cdir)
+    } else {
+        None
+    }
+}
+
+/// Clears learned choice memory (memory, pending learns, and files on disk) under `SHARED` (WIN-W4 §1.2, F3).
+/// Returns `true` iff `shanjie_engine_learning_clear` returned 0.
+pub fn clear_learning() -> bool {
+    let mut g = lock_wait();
+    let Some(e) = g.eng.as_ref().map(EngineBox::as_ptr) else {
+        return false;
+    };
+    // SAFETY: live engine under `SHARED`.
+    let ok = unsafe { core_ffi::shanjie_engine_learning_clear(e) == 0 };
+    g.client_config.learning_status_flags = compute_learning_status_flags(&g);
+    sync_config_cache(&g);
+    ok
 }
 
 /// Lazy one-time spawn of the background rerank thread (called at initial install when `rerank` is on,
@@ -315,37 +576,48 @@ fn strip_plaintext_profiles(settings: &Settings) -> Settings {
     s
 }
 
-/// Puts a loaded engine in place with `settings`; from now on clients are welcome.
-pub fn install_with_settings(e: *mut ShanjieEngine, settings: &Settings) {
+/// Puts a loaded engine in place with `settings` and optional opened `learning_dir` (WIN-W4 §1.1);
+/// from now on clients are welcome.
+pub fn install_with_learning(e: *mut ShanjieEngine, settings: &Settings, learning_dir: Option<CString>) {
     if settings.rerank {
         ensure_rerank_thread();
     }
     let layout = settings.layout.min(1);
+    let packs_mask = active_packs_mask(settings) as u8;
     if settings.prediction {
         pred::ensure_pred_thread();
     }
     // SAFETY: `e` is not yet shared with any other thread.
     let levels_mask = unsafe { query_rerank_levels(e) };
     let hashed_profiles = profile::build_hashed_profiles(&settings.app_profiles);
-    // SAFETY: uniquely owned handle from `load_with_settings` / `warmed_with_settings`, created with `layout`.
-    let eng_box = unsafe { EngineBox::from_raw_layout(e, layout) };
+    // SAFETY: uniquely owned handle from `load_with_settings` / `warmed_with_settings`, created with `layout` and `packs_mask`.
+    let eng_box = unsafe { EngineBox::from_raw_layout_packs(e, layout, packs_mask) };
     let (old, old_pending) = {
         let mut g = lock_wait();
         let old_pending = g.pending_eng.take().map(|p| p.eng);
         g.live_layout = layout;
+        g.live_packs_mask = packs_mask;
         // New core engine always starts at profile 0 (chat); reset tracker so next key re-applies formal if needed.
         g.profile = 0;
+        g.ctx_allow_learning = false;
         g.rerank_levels_mask = levels_mask;
         g.config_gen = g.config_gen.wrapping_add(1).max(1);
-        g.client_config = settings.to_client_config(g.config_gen, levels_mask, LEARNING_STATUS_UNAVAILABLE);
+        g.learning_unavailable = learning_dir.is_none();
+        g.learning_dir = learning_dir;
+        g.eng_gen = g.eng_gen.wrapping_add(1);
+        let old = g.eng.replace(eng_box);
+        let flags = compute_learning_status_flags(&g);
+        g.client_config = settings.to_client_config(g.config_gen, levels_mask, flags);
         g.client_config.layout = layout;
+        g.client_config.loaded_packs_mask = packs_mask;
+        g.client_config.update_avail = g.update_avail;
         g.settings = Some(strip_plaintext_profiles(settings));
         g.app_profiles_hashed = Some(hashed_profiles);
         CONFIG_GEN.store(g.config_gen, Ordering::Release);
         KEY_SCHEME.store(g.client_config.key_scheme, Ordering::Release);
         RERANK.store(settings.rerank, Ordering::Release);
-        g.eng_gen = g.eng_gen.wrapping_add(1);
-        (g.eng.replace(eng_box), old_pending)
+        sync_config_cache(&g);
+        (old, old_pending)
     };
     // Old engines (if any, e.g. in tests) dropped strictly OUTSIDE `SHARED`.
     drop(old);
@@ -353,7 +625,14 @@ pub fn install_with_settings(e: *mut ShanjieEngine, settings: &Settings) {
     READY.store(true, Ordering::Release);
 }
 
+/// Puts a loaded engine in place with `settings` (no persistent learning store); from now on clients are welcome.
+#[cfg(test)]
+pub fn install_with_settings(e: *mut ShanjieEngine, settings: &Settings) {
+    install_with_learning(e, settings, None);
+}
+
 /// Compatibility wrapper for W0/W1 tests (`scheme`, `rerank`, `prediction = false`).
+#[cfg(test)]
 pub fn install(e: *mut ShanjieEngine, scheme: u32, rerank: bool) {
     let s = Settings { key_scheme: (scheme as u8).min(1), rerank, prediction: false, ..Settings::default() };
     install_with_settings(e, &s);
@@ -365,7 +644,15 @@ pub(crate) fn affects_rebuild(a: &Settings, b: &Settings) -> bool {
     active_packs_mask(a) != active_packs_mask(b) || a.layout.min(1) != b.layout.min(1)
 }
 
-/// Whether `a` and `b` differ in any in-place engine setter active in WIN-W2 / WIN-W7 / WIN-W8.
+/// Whether any W3-active English engine setter changed (`English`, `EnglishReversalGuard`, `EnglishKeyOrder`, `EnglishOverwrite`).
+pub(crate) fn affects_w3_english_setter(old: &Settings, new: &Settings) -> bool {
+    old.english != new.english
+        || old.english_reversal_guard != new.english_reversal_guard
+        || old.english_key_order != new.english_key_order
+        || old.english_overwrite != new.english_overwrite
+}
+
+/// Whether `a` and `b` differ in any in-place engine setter active in WIN-W1/W2/W3/W7/W8.
 pub(crate) fn affects_in_place_setter(a: &Settings, b: &Settings) -> bool {
     a.affects_w1_engine_setter(b)
         || a.prediction != b.prediction
@@ -375,20 +662,31 @@ pub(crate) fn affects_in_place_setter(a: &Settings, b: &Settings) -> bool {
         || a.abbreviation != b.abbreviation
         || a.punct_layout.min(1) != b.punct_layout.min(1)
         || a.effective_half_punct_mask() != b.effective_half_punct_mask()
+        || affects_w3_english_setter(a, b)
 }
 
-/// Whether any WIN-W2 / WIN-W7 / WIN-W8-relevant setting (engine setter, rebuild setting, `ClientConfig`, or diagnostics) changed.
+/// Whether any host-relevant setting (rebuild setting, in-place engine setters, `ClientConfig`, or diagnostics) changed.
 #[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) fn affects_w7_anything(a: &Settings, b: &Settings) -> bool {
+pub(crate) fn affects_anything(a: &Settings, b: &Settings) -> bool {
     affects_rebuild(a, b) || affects_in_place_setter(a, b) || a.affects_client_config(b) || a.diag_log != b.diag_log
 }
 
-/// Applies all W2, W7 & W8-active in-place setters (`KeyScheme`, `DemoteSensitive`, `Rerank`, `RerankLevel`,
-/// `Prediction`, `CandidateVertical`, `FuzzyFlags`, `Tone3Sandhi`, `Abbreviation`, `PunctLayout`, `HalfPunct`/`HalfPunctMask`) to a single engine.
+/// Resets core `self.ascii` to 0 under `SHARED` so a subsequent owner or session never inherits `ascii = 1`.
+///
+/// # Safety
+/// `e` is a live engine handle under `SHARED` or exclusively owned before install.
+unsafe fn reset_ascii_raw(e: *mut ShanjieEngine) {
+    // SAFETY: caller contract; snapshot freed at once.
+    let _ = unsafe { snap(|o| core_ffi::shanjie_engine_set_ascii(e, 0, o)) };
+}
+
+/// Applies all active in-place setters (`KeyScheme`, `DemoteSensitive`, `Rerank`, `RerankLevel`,
+/// `Prediction`, `CandidateVertical`, `FuzzyFlags`, `Tone3Sandhi`, `Abbreviation`, `PunctLayout`, `HalfPunct`/`HalfPunctMask`,
+/// `English`, `EnglishReversalGuard`, `EnglishKeyOrder`, `EnglishOverwrite`) to a single engine.
 ///
 /// # Safety
 /// `e` is a live engine handle, used exclusively on the calling thread or under `SHARED`.
-unsafe fn apply_w7_setters_raw(e: *mut ShanjieEngine, s: &Settings) -> bool {
+unsafe fn apply_active_setters_raw(e: *mut ShanjieEngine, s: &Settings) -> bool {
     let scheme = u32::from(s.key_scheme.min(1));
     let demote = u32::from(s.demote_sensitive);
     let rerank = u32::from(s.rerank);
@@ -400,6 +698,10 @@ unsafe fn apply_w7_setters_raw(e: *mut ShanjieEngine, s: &Settings) -> bool {
     let abbr = u32::from(s.abbreviation);
     let punct_layout = u32::from(s.punct_layout.min(1));
     let half_punct = s.effective_half_punct_mask();
+    let english = u32::from(s.english);
+    let rev_guard = u32::from(s.english_reversal_guard);
+    let key_order = u32::from(s.english_key_order);
+    let overwrite = u32::from(s.english_overwrite);
     // SAFETY: caller contract; snapshots returned by setters are freed immediately by `snap`.
     unsafe {
         snap(|o| core_ffi::shanjie_engine_set_demote(e, demote, o))
@@ -413,6 +715,10 @@ unsafe fn apply_w7_setters_raw(e: *mut ShanjieEngine, s: &Settings) -> bool {
             && snap(|o| core_ffi::shanjie_engine_set_abbreviation(e, abbr, o))
             && snap(|o| core_ffi::shanjie_engine_set_punct_layout(e, punct_layout, o))
             && snap(|o| core_ffi::shanjie_engine_set_half_punct(e, half_punct, o))
+            && snap(|o| core_ffi::shanjie_engine_set_english(e, english, o))
+            && snap(|o| core_ffi::shanjie_engine_set_english_reversal_guard(e, rev_guard, o))
+            && snap(|o| core_ffi::shanjie_engine_set_english_key_order(e, key_order, o))
+            && snap(|o| core_ffi::shanjie_engine_set_english_overwrite(e, overwrite, o))
     }
 }
 
@@ -490,7 +796,7 @@ pub unsafe fn apply_windows_punctuation_raw(e: *mut ShanjieEngine) -> bool {
     unsafe { core_ffi::shanjie_engine_set_punctuation(e, WINDOWS_PUNCT_TABLE_CSTR.as_ptr()) == 0 }
 }
 
-/// Applies async prediction, vertical expand, fixed engine defaults, active W2/W6/W7/W8 settings,
+/// Applies async prediction, vertical expand, active W1/W2/W3/W6/W7/W8 settings, ascii=0,
 /// learning off, and the built-in Windows punctuation candidate table to a newly created engine handle.
 ///
 /// # Safety
@@ -499,19 +805,19 @@ unsafe fn configure_engine_raw(e: *mut ShanjieEngine, settings: &Settings) -> bo
     // SAFETY: caller contract; snapshots returned by setters are freed immediately by `snap`.
     unsafe {
         core_ffi::shanjie_engine_set_pred_async(e, 1) == 0
-            && snap(|o| core_ffi::shanjie_engine_set_english(e, 0, o))
             && snap(|o| core_ffi::shanjie_engine_set_vertical_expand(e, 1, o))
-            && apply_w7_setters_raw(e, settings)
+            && apply_active_setters_raw(e, settings)
+            && snap(|o| core_ffi::shanjie_engine_set_ascii(e, 0, o))
             && core_ffi::shanjie_engine_set_learning(e, 0) == 0
             && apply_windows_punctuation_raw(e)
     }
 }
 
-/// Applies only the W2, W7 & W8-active in-place setters that differ between `old` and `new` to a single live engine.
+/// Applies only the active in-place setters that differ between `old` and `new` to a single live engine.
 ///
 /// # Safety
 /// `e` is a live engine handle under `SHARED`.
-unsafe fn apply_changed_w7_setters_raw(e: *mut ShanjieEngine, old: &Settings, new: &Settings) {
+unsafe fn apply_changed_setters_raw(e: *mut ShanjieEngine, old: &Settings, new: &Settings) {
     // SAFETY: caller contract; snapshots returned by setters are freed immediately by `snap`.
     unsafe {
         if old.demote_sensitive != new.demote_sensitive {
@@ -551,13 +857,26 @@ unsafe fn apply_changed_w7_setters_raw(e: *mut ShanjieEngine, old: &Settings, ne
         if old_hp != new_hp {
             let _ = snap(|o| core_ffi::shanjie_engine_set_half_punct(e, new_hp, o));
         }
+        if old.english != new.english {
+            let _ = snap(|o| core_ffi::shanjie_engine_set_english(e, u32::from(new.english), o));
+        }
+        if old.english_reversal_guard != new.english_reversal_guard {
+            let _ = snap(|o| core_ffi::shanjie_engine_set_english_reversal_guard(e, u32::from(new.english_reversal_guard), o));
+        }
+        if old.english_key_order != new.english_key_order {
+            let _ = snap(|o| core_ffi::shanjie_engine_set_english_key_order(e, u32::from(new.english_key_order), o));
+        }
+        if old.english_overwrite != new.english_overwrite {
+            let _ = snap(|o| core_ffi::shanjie_engine_set_english_overwrite(e, u32::from(new.english_overwrite), o));
+        }
     }
 }
 
-/// Hot-applies non-rebuild settings changes in place (WIN-W1 §1.3, WIN-W2 §1.1, WIN-W5 §1.3, WIN-W7 §1.1, WIN-W8 §1.1).
+/// Hot-applies non-rebuild settings changes in place (WIN-W1 §1.3, WIN-W2 §1.1, WIN-W3 §1.1–1.2, WIN-W5 §1.3, WIN-W7 §1.1, WIN-W8 §1.1).
 /// Starts `rerank_thread` / `pred_thread` lazily via `Once` when `Rerank` / `Prediction` flips `0 -> 1`.
 /// Updates BOTH `g.eng` and `g.pending_eng` (if queued) so a pending swap never reverts settings,
-/// and refreshes per-boot hashed `AppProfiles` immediately for live open connections.
+/// and refreshes per-boot hashed `AppProfiles` immediately for live open connections
+/// (while leaving per-document ASCII mode untouched; WIN-W12 §1.1).
 /// Invariant (b): `ClientConfig.layout` strictly preserves `g.live_layout` (never changes while `pending_eng` is parked).
 /// Increments `config_gen` only when `ClientConfig` (at `g.live_layout`) or active engine setters changed.
 pub fn apply_settings_in_place(new: &Settings) -> u64 {
@@ -571,9 +890,12 @@ pub fn apply_settings_in_place(new: &Settings) -> u64 {
     let mut g = lock_wait();
     let old = g.settings.clone().unwrap_or_default();
     let setters_changed = affects_in_place_setter(&old, new);
-    let mut next_cfg = new.to_client_config(g.client_config.config_gen, g.rerank_levels_mask, LEARNING_STATUS_UNAVAILABLE);
-    // Invariant (b): `ClientConfig.layout` always reflects the currently installed `g.eng`.
+    let flags = compute_learning_status_flags(&g);
+    let mut next_cfg = new.to_client_config(g.client_config.config_gen, g.rerank_levels_mask, flags);
+    // Invariant (b): `ClientConfig.layout` and `loaded_packs_mask` always reflect the currently installed `g.eng`.
     next_cfg.layout = g.live_layout;
+    next_cfg.loaded_packs_mask = g.live_packs_mask;
+    next_cfg.update_avail = g.update_avail;
     let cfg_changed = next_cfg != g.client_config;
     let profiles_changed = g.app_profiles_hashed.as_ref().map_or(!new_hashed.is_empty(), |old_h| *old_h != new_hashed);
     if !setters_changed && !cfg_changed && !profiles_changed {
@@ -583,12 +905,14 @@ pub fn apply_settings_in_place(new: &Settings) -> u64 {
     if setters_changed {
         if let Some(eng) = g.eng.as_ref() {
             // SAFETY: live engine under `SHARED`.
-            unsafe { apply_changed_w7_setters_raw(eng.as_ptr(), &old, new) };
+            unsafe { apply_changed_setters_raw(eng.as_ptr(), &old, new) };
         }
         if let Some(pending) = g.pending_eng.as_ref() {
             // SAFETY: live parked engine under `SHARED`.
-            unsafe { apply_changed_w7_setters_raw(pending.eng.as_ptr(), &old, new) };
+            unsafe { apply_changed_setters_raw(pending.eng.as_ptr(), &old, new) };
         }
+        // Re-read after setters: `set_english(false)` / `set_abbreviation(true)` can flush an open run and rewrite the learning store.
+        next_cfg.learning_status_flags = compute_learning_status_flags(&g);
         if !new.rerank {
             drop(rr().discard());
             RR_CHANGED.notify_all();
@@ -610,11 +934,12 @@ pub fn apply_settings_in_place(new: &Settings) -> u64 {
         KEY_SCHEME.store(g.client_config.key_scheme, Ordering::Release);
         RERANK.store(new.rerank, Ordering::Release);
     }
+    sync_config_cache(&g);
     g.config_gen
 }
 
-/// Builds a replacement engine from `shared` OUTSIDE the `SHARED` lock (WIN-W1 §1.3, W1-04; WIN-W2 §1.1; WIN-W6; WIN-W7 §1.1).
-/// Uses `settings.layout.min(1)` and full 5-pack mask (`active_packs_mask(settings) & 0x1F`), then applies all W2/W7 settings
+/// Builds a replacement engine from `shared` OUTSIDE the `SHARED` lock (WIN-W1 §1.3, W1-04; WIN-W2 §1.1; WIN-W3; WIN-W6; WIN-W7 §1.1).
+/// Uses `settings.layout.min(1)` and full 5-pack mask (`active_packs_mask(settings) & 0x1F`), then applies all active settings
 /// and enables async prediction (`set_pred_async(1)`). Returns `None` on any failure without affecting the live engine.
 pub fn rebuild_from_shared(shared: &SharedHandle, dir: &Path, settings: &Settings) -> Option<EngineBox> {
     let packs_dir = CString::new(dir.join("data").join("packs").to_str()?).ok()?;
@@ -633,13 +958,38 @@ pub fn rebuild_from_shared(shared: &SharedHandle, dir: &Path, settings: &Setting
         unsafe { core_ffi::shanjie_engine_free(e) };
         return None;
     }
-    // SAFETY: live, uniquely owned engine handle created with `layout`.
-    Some(unsafe { EngineBox::from_raw_layout(e, layout) })
+    // SAFETY: live, uniquely owned engine handle created with `layout` and `packs`.
+    Some(unsafe { EngineBox::from_raw_layout_packs(e, layout, packs as u8) })
 }
 
-/// Installs a rebuilt engine non-blockingly (WIN-W1 §1.3, WIN-W2 §1.1, WIN-W7 §1.1, WIN-W8 §1.1):
-/// - If `g.owner.is_none() || !g.composing`, swaps into `g.eng` at once, updates `ClientConfig.layout` and `config_gen` atomically, and discards rerank/pred/snap state.
-/// - If `g.owner.is_some() && g.composing`, parks it in `g.pending_eng` (replacing any earlier parked engine) while keeping `ClientConfig.layout` at `g.live_layout`!
+/// Single unified engine swap helper executed strictly under `SHARED` (WIN-W4 §1.1):
+/// covers BOTH immediate idle replacement (`install_rebuilt`) and deferred replacement (`promote_pending`).
+/// If this host holds `host.lock` (`g.learning_dir` is `Some`), opens learning on the unexposed `new_eng`
+/// INSIDE `SHARED` BEFORE publishing it via `g.eng.replace(new_eng)`. Displaced `old` engine is returned
+/// so the caller drops it strictly OUTSIDE `SHARED`.
+fn swap_engine_locked(g: &mut Shared, new_eng: EngineBox) -> Option<EngineBox> {
+    if let Some(dir) = g.learning_dir.as_ref() {
+        // SAFETY: `new_eng` is uniquely owned and not yet exposed in `g.eng`; `dir` is NUL-terminated UTF-8.
+        // `WIN-W4-CORE` `LearnStore` pins `learning` with `FILE_SHARE_READ | FILE_SHARE_WRITE` and closes
+        // `learning.tsv` before returning, so idle `old` poses no lock conflict.
+        let rc = unsafe { core_ffi::shanjie_engine_learning_open(new_eng.as_ptr(), dir.as_ptr()) };
+        g.learning_unavailable = rc != 0;
+    }
+    // Fail-closed: freshly swapped engine starts with learning write off until an authorized key runs.
+    g.ctx_allow_learning = false;
+    // SAFETY: `new_eng` is live under `SHARED`.
+    unsafe {
+        let _ = core_ffi::shanjie_engine_set_learning(new_eng.as_ptr(), 0);
+    }
+    g.eng_gen = g.eng_gen.wrapping_add(1);
+    g.eng.replace(new_eng)
+}
+
+/// Installs a rebuilt engine non-blockingly (WIN-W1 §1.3, W1-04; WIN-W2 §1.1; WIN-W3; WIN-W4 §1.1; WIN-W7 §1.1; WIN-W8 §1.1):
+/// - If `g.owner.is_none() || !g.composing`, opens learning on `new_eng` inside `SHARED` via `swap_engine_locked`
+///   and swaps into `g.eng` at once, updates `ClientConfig.layout` and `config_gen` atomically, and discards rerank/pred/snap state.
+/// - If `g.owner.is_some() && g.composing`, parks it in `g.pending_eng` (replacing any earlier parked engine)
+///   while keeping `ClientConfig.layout` at `g.live_layout`, to be promoted via `promote_pending` -> `swap_engine_locked`.
 /// - Old engines (swapped-out `eng` or superseded `pending_eng`) are ALWAYS dropped AFTER releasing `SHARED`.
 pub fn install_rebuilt(new_eng: EngineBox, settings: &Settings) -> u64 {
     if settings.rerank {
@@ -651,6 +1001,7 @@ pub fn install_rebuilt(new_eng: EngineBox, settings: &Settings) -> u64 {
     // SAFETY: `new_eng` is uniquely owned before entering `SHARED`.
     let levels_mask = unsafe { query_rerank_levels(new_eng.as_ptr()) };
     let new_layout = new_eng.layout();
+    let new_packs_mask = new_eng.loaded_packs_mask();
     let hashed_profiles = profile::build_hashed_profiles(&settings.app_profiles);
     let (config_gen, old_a, old_b) = {
         let mut g = lock_wait();
@@ -659,28 +1010,32 @@ pub fn install_rebuilt(new_eng: EngineBox, settings: &Settings) -> u64 {
             own(&mut g, None);
             let old_pending = g.pending_eng.take().map(|p| p.eng);
             g.live_layout = new_layout;
+            g.live_packs_mask = new_packs_mask;
             // Fresh rebuilt engine starts at core default profile 0 (chat); reset so next key re-applies formal if needed (WIN-W5 §1.3).
             g.profile = 0;
             g.rerank_levels_mask = levels_mask;
-            g.eng_gen = g.eng_gen.wrapping_add(1);
-            let old_eng = g.eng.replace(new_eng);
+            let old_eng = swap_engine_locked(&mut g, new_eng);
             g.config_gen = g.config_gen.wrapping_add(1).max(1);
-            g.client_config = settings.to_client_config(g.config_gen, levels_mask, LEARNING_STATUS_UNAVAILABLE);
+            let flags = compute_learning_status_flags(&g);
+            g.client_config = settings.to_client_config(g.config_gen, levels_mask, flags);
             g.client_config.layout = g.live_layout;
+            g.client_config.loaded_packs_mask = g.live_packs_mask;
+            g.client_config.update_avail = g.update_avail;
             g.settings = Some(strip_plaintext_profiles(settings));
             g.app_profiles_hashed = Some(hashed_profiles);
             CONFIG_GEN.store(g.config_gen, Ordering::Release);
             KEY_SCHEME.store(g.client_config.key_scheme, Ordering::Release);
             RERANK.store(settings.rerank, Ordering::Release);
+            sync_config_cache(&g);
             (g.config_gen, old_eng, old_pending)
         } else {
             // While active composition keeps `g.eng` live, sync any changed non-rebuild setters onto `g.eng`
-            // without changing `ClientConfig.layout` (Invariant (b)).
+            // without changing `ClientConfig.layout` or `loaded_packs_mask` (Invariant (b)).
             let setters_changed = affects_in_place_setter(&old_settings, settings);
             if setters_changed {
                 if let Some(eng) = g.eng.as_ref() {
                     // SAFETY: live engine under `SHARED`.
-                    unsafe { apply_changed_w7_setters_raw(eng.as_ptr(), &old_settings, settings) };
+                    unsafe { apply_changed_setters_raw(eng.as_ptr(), &old_settings, settings) };
                 }
                 if !settings.rerank {
                     drop(rr().discard());
@@ -693,8 +1048,11 @@ pub fn install_rebuilt(new_eng: EngineBox, settings: &Settings) -> u64 {
                     }
                 }
             }
-            let mut next_cfg = settings.to_client_config(g.client_config.config_gen, g.rerank_levels_mask, LEARNING_STATUS_UNAVAILABLE);
+            let flags = compute_learning_status_flags(&g);
+            let mut next_cfg = settings.to_client_config(g.client_config.config_gen, g.rerank_levels_mask, flags);
             next_cfg.layout = g.live_layout;
+            next_cfg.loaded_packs_mask = g.live_packs_mask;
+            next_cfg.update_avail = g.update_avail;
             let cfg_changed = next_cfg != g.client_config;
             if setters_changed || cfg_changed {
                 g.config_gen = g.config_gen.wrapping_add(1).max(1);
@@ -706,6 +1064,7 @@ pub fn install_rebuilt(new_eng: EngineBox, settings: &Settings) -> u64 {
             }
             g.app_profiles_hashed = Some(hashed_profiles);
             g.settings = Some(strip_plaintext_profiles(settings));
+            sync_config_cache(&g);
             let old_pending = g.pending_eng.replace(PendingEngine { eng: new_eng, levels_mask }).map(|p| p.eng);
             (g.config_gen, old_pending, None)
         }
@@ -716,7 +1075,7 @@ pub fn install_rebuilt(new_eng: EngineBox, settings: &Settings) -> u64 {
     config_gen
 }
 
-/// Promotes `g.pending_eng` into `g.eng` when no owner holds an active composition.
+/// Promotes `g.pending_eng` into `g.eng` via `swap_engine_locked` when no owner holds an active composition.
 /// Invariant (b): atomically updates `ClientConfig.layout` and `config_gen` inside `SHARED` at the exact swap.
 /// Invariant (c): re-applies the latest `g.settings` non-rebuild setters onto `pending.eng` before swap.
 /// Resets `g.profile = 0` and refreshes `rerank_levels_mask` from the newly promoted engine (WIN-W5 §1.3).
@@ -735,15 +1094,19 @@ fn promote_pending(g: &mut Shared) -> Option<EngineBox> {
     let s = g.settings.clone().unwrap_or_default();
     // SAFETY: `pending.eng` is uniquely owned and being installed under `SHARED`.
     unsafe {
-        let _ = apply_w7_setters_raw(pending.eng.as_ptr(), &s);
+        let _ = apply_active_setters_raw(pending.eng.as_ptr(), &s);
     }
     let new_layout = pending.eng.layout();
+    let new_packs_mask = pending.eng.loaded_packs_mask();
     g.live_layout = new_layout;
+    g.live_packs_mask = new_packs_mask;
     g.rerank_levels_mask = pending.levels_mask;
-    g.eng_gen = g.eng_gen.wrapping_add(1);
-    let old = g.eng.replace(pending.eng);
-    let mut next_cfg = s.to_client_config(g.config_gen, g.rerank_levels_mask, LEARNING_STATUS_UNAVAILABLE);
+    let old = swap_engine_locked(g, pending.eng);
+    let flags = compute_learning_status_flags(g);
+    let mut next_cfg = s.to_client_config(g.config_gen, g.rerank_levels_mask, flags);
     next_cfg.layout = new_layout;
+    next_cfg.loaded_packs_mask = new_packs_mask;
+    next_cfg.update_avail = g.update_avail;
     if next_cfg != g.client_config {
         g.config_gen = g.config_gen.wrapping_add(1).max(1);
         next_cfg.config_gen = g.config_gen;
@@ -752,25 +1115,14 @@ fn promote_pending(g: &mut Shared) -> Option<EngineBox> {
         KEY_SCHEME.store(g.client_config.key_scheme, Ordering::Release);
         RERANK.store(s.rerank, Ordering::Release);
     }
+    sync_config_cache(g);
     old
 }
 
 // ---- the rerank thread ----
 
-#[cfg(windows)]
-fn below_normal() {
-    use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
-    // SAFETY: the pseudo handle of this thread; a failure leaves the normal priority.
-    unsafe {
-        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-    }
-}
-#[cfg(not(windows))]
-fn below_normal() {}
-
-/// The one rerank thread: takes the waiting job, runs it with no lock held, and puts it back as finished, or frees it when unwanted.
+/// The one rerank thread: takes the waiting job, runs it with no lock held, and puts it back as finished, or frees it when unwanted. Runs at `THREAD_PRIORITY_NORMAL`.
 fn rerank_thread() -> ! {
-    below_normal();
     loop {
         let (token, job) = {
             let mut s = rr();
@@ -812,10 +1164,11 @@ unsafe fn snap(f: impl FnOnce(*mut *mut ShanjieOutput) -> i32) -> bool {
     rc == 0
 }
 
-/// Loads the engine of `dir/data` using all WIN-W2, WIN-W6, WIN-W7 & WIN-W8 active settings (`Layout`, `KeyScheme`, `DemoteSensitive`,
-/// `Rerank`, `RerankLevel`, `Prediction`, `CandidateVertical`, `FuzzyFlags`, `Tone3Sandhi`, `Abbreviation`, `PunctLayout`, `HalfPunct`/`HalfPunctMask`, `Packs & 0x1F`)
-/// with async prediction (`set_pred_async(1)`) and vertical 3-column expand (`set_vertical_expand(1)`) enabled,
-/// while holding W3–W5 settings fixed (`English = 0`, `Learning = 0`).
+/// Loads the engine of `dir/data` using all active settings (`Layout`, `KeyScheme`, `DemoteSensitive`,
+/// `Rerank`, `RerankLevel`, `Prediction`, `CandidateVertical`, `FuzzyFlags`, `Tone3Sandhi`, `Abbreviation`,
+/// `PunctLayout`, `HalfPunct`/`HalfPunctMask`, `Packs & 0x1F`, `English`, `EnglishReversalGuard`,
+/// `EnglishKeyOrder`, `EnglishOverwrite` [default 0]) with async prediction (`set_pred_async(1)`),
+/// vertical 3-column expand (`set_vertical_expand(1)`), `ascii = 0`, and `Learning = 0`.
 pub fn load_with_settings(dir: &Path, settings: &Settings) -> Option<*mut ShanjieEngine> {
     fn c(p: PathBuf) -> Option<CString> {
         CString::new(p.to_str()?).ok()
@@ -844,6 +1197,7 @@ pub fn load_with_settings(dir: &Path, settings: &Settings) -> Option<*mut Shanji
 }
 
 /// Compatibility wrapper used by existing tests (`scheme`, `rerank`, `prediction = false`, default W6 packs `ACG | IT | MEME | BEAUTY = 29`).
+#[cfg(test)]
 pub fn load(dir: &Path, scheme: u32, rerank: bool) -> Option<*mut ShanjieEngine> {
     let s = Settings { key_scheme: (scheme as u8).min(1), rerank, prediction: false, ..Settings::default() };
     load_with_settings(dir, &s)
@@ -1024,7 +1378,7 @@ pub enum Answer {
     Out(Out),
 }
 
-/// Empty valid PROTO 5 `Out` for W1 stubs (`T_PICK`, `T_SET_ASCII`, `T_PAGE`).
+/// Empty valid PROTO 5 `Out` for W1 stubs (`T_PICK`, `T_PAGE`).
 pub fn empty_out(handled: bool) -> Out {
     Out {
         config_gen: config_gen(),
@@ -1099,7 +1453,8 @@ fn wire(config_gen: u64, took_over: bool, out: Option<CoreOut>, pending: bool, p
     }
 }
 
-/// Changes the owner under `SHARED`.
+/// Changes the owner under `SHARED`. Unconditionally clears `ctx_allow_learning` and, whenever clearing the
+/// owner (`None`), resets core `self.ascii` to `0` and `set_learning(0)` fail-closed (W3 / W4 F4).
 fn own(g: &mut Shared, owner: Option<Owner>) {
     g.owner = owner;
     OWNER_CTX.store(owner.map_or(0, |o| o.ctx), Ordering::SeqCst);
@@ -1107,6 +1462,16 @@ fn own(g: &mut Shared, owner: Option<Owner>) {
     g.composing = false;
     g.window = false;
     g.snap = None;
+    g.ctx_allow_learning = false;
+    if owner.is_none() {
+        if let Some(eng) = g.eng.as_ref() {
+            // SAFETY: live engine under `SHARED`.
+            unsafe {
+                reset_ascii_raw(eng.as_ptr());
+                let _ = core_ffi::shanjie_engine_set_learning(eng.as_ptr(), 0);
+            }
+        }
+    }
     drop(rr().discard());
     RR_CHANGED.notify_all();
     pred::discard();
@@ -1231,10 +1596,13 @@ unsafe fn take_jobs_after_engine_call(g: &mut Shared, e: *mut ShanjieEngine, me:
         return (false, displaced);
     }
     if ended {
-        // Composition ended cleanly: clear left context before any pending swap (F4).
+        // Composition ended cleanly: reset ascii, clear left context and learning write authority before any pending swap (W3/W4/W5 F4).
+        g.ctx_allow_learning = false;
         // SAFETY: `e` is still the live `g.eng` under `SHARED`.
         unsafe {
+            reset_ascii_raw(e);
             let _ = core_ffi::shanjie_engine_set_left_context(e, ptr::null());
+            let _ = core_ffi::shanjie_engine_set_learning(e, 0);
         }
         if g.pending_eng.is_some() {
             own(g, None);
@@ -1295,9 +1663,21 @@ fn catch_up(mut g: MutexGuard<'static, Shared>, me: Owner) -> (MutexGuard<'stati
     (g, old)
 }
 
-/// One key for `me` with per-connection profile/left-context policy (WIN-W5 §1.3, F1, F2, F4, F7, F10, F11).
-/// Never holds a raw `*mut ShanjieEngine` across `drop(g)` and drops any displaced engine strictly AFTER releasing `SHARED`.
-pub fn key_with_context(me: Owner, k: Key, policy: ClientPolicy, left_context: &[u16]) -> Answer {
+/// One key for `me` with per-connection profile/left-context policy (WIN-W5 §1.3, F1, F2, F4, F7, F10, F11)
+/// and verified per-key learning authority (WIN-W4 §1.2, F2, F4, F6, F7).
+/// Never holds a raw `*mut ShanjieEngine` across `drop(g)`, sanitizes `modifiers` to the allowlist,
+/// sets `set_learning_read` and `set_learning` AFTER `catch_up()`, `took_over` `reset(e)`, and `set_profile`
+/// immediately before `send(e, k)` inside the same `SHARED` lock hold, and drops any displaced engine
+/// strictly AFTER releasing `SHARED`.
+pub fn key_with_context_and_auth(
+    me: Owner,
+    k: Key,
+    policy: ClientPolicy,
+    left_context: &[u16],
+    auth: LearnAuth,
+) -> Answer {
+    // F2: strip all non-allowlisted modifier bits (notably MOD_COMMAND) before touching the core.
+    let k = Key { modifiers: crate::startup::sanitize_modifiers(k.modifiers), ..k };
     let mut g = match SHARED.try_lock() {
         Ok(g) => g,
         Err(TryLockError::WouldBlock) => return Answer::Busy,
@@ -1321,9 +1701,12 @@ pub fn key_with_context(me: Owner, k: Key, policy: ClientPolicy, left_context: &
     };
     let took_over = g.owner != Some(me);
     if took_over {
-        // F4: unconditional `reset(e)` on owner change even if previous `g.owner` was `None`.
+        // F4: unconditional `reset(e)` and `reset_ascii_raw(e)` on owner change even if previous `g.owner` was `None`.
         // SAFETY: `e` was just read from `g.eng` under `SHARED`.
-        unsafe { reset(e) };
+        unsafe {
+            reset(e);
+            reset_ascii_raw(e);
+        }
         own(&mut g, Some(me));
     }
     // F7 & F10: synchronize profile under `SHARED` against live `Settings.profile_mode` + hashed `AppProfiles`.
@@ -1339,7 +1722,7 @@ pub fn key_with_context(me: Owner, k: Key, policy: ClientPolicy, left_context: &
                 pred::discard();
             }
         } else {
-            // Failure leaves `g.profile` unchanged, clears left context and owner.
+            // Failure leaves `g.profile` unchanged, clears left context and owner (and learning write off).
             // SAFETY: `e` is the live `g.eng` under `SHARED`.
             unsafe {
                 let _ = core_ffi::shanjie_engine_set_left_context(e, ptr::null());
@@ -1381,10 +1764,19 @@ pub fn key_with_context(me: Owner, k: Key, policy: ClientPolicy, left_context: &
         timing::record(timing::EV_LEFT_CTX, 0, 0);
     }
 
+    // F4/F6/F7: race-free per-key learning read/write gate in the same `SHARED` lock hold as `send(e, k)`.
+    g.ctx_allow_learning = auth.write;
+    // SAFETY: `e` is the live `g.eng` under `SHARED`.
+    unsafe {
+        let _ = core_ffi::shanjie_engine_set_learning_read(e, u32::from(auth.read));
+        let _ = core_ffi::shanjie_engine_set_learning(e, u32::from(auth.write));
+    }
+
     // SAFETY: `e` is the live `g.eng` under `SHARED`.
     let out = unsafe { send(e, k) };
+    sync_learning_flags_if_changed(&mut g);
     let Some(o) = out else {
-        // F4 & F11: core returned non-zero — immediately clear left context, owner, and residual rerank/pred jobs.
+        // F4 & F11: core returned non-zero — immediately clear left context, learning write, owner, and residual rerank/pred jobs.
         // SAFETY: `e` is the live `g.eng` under `SHARED`.
         unsafe {
             let _ = core_ffi::shanjie_engine_set_left_context(e, ptr::null());
@@ -1411,16 +1803,31 @@ pub fn key_with_context(me: Owner, k: Key, policy: ClientPolicy, left_context: &
     Answer::Out(wire(cfg_gen, took_over, Some(o), pending, pred_pending))
 }
 
-/// Test convenience wrapper for pre-W5 chat-profile tests (no left context).
+/// Test convenience wrapper for W5 profile/left-context tests (fail-closed learning write = false, read = true).
 #[cfg(test)]
-pub fn key(me: Owner, k: Key) -> Answer {
-    key_with_context(me, k, ClientPolicy::chat_desktop(), &[])
+pub fn key_with_context(me: Owner, k: Key, policy: ClientPolicy, left_context: &[u16]) -> Answer {
+    key_with_context_and_auth(me, k, policy, left_context, LearnAuth { write: false, read: true })
 }
 
-/// Mouse pick of index `index` for `me` (WIN-W2 §1.1):
+/// Test convenience wrapper for W4 Windows learning-authority tests (chat desktop policy, no left context).
+#[cfg(all(windows, test))]
+pub fn key_with_auth(me: Owner, k: Key, auth: LearnAuth) -> Answer {
+    key_with_context_and_auth(me, k, ClientPolicy::chat_desktop(), &[], auth)
+}
+
+/// Test convenience wrapper for pre-W5 chat-profile tests (no left context, fail-closed learning write = false).
+#[cfg(test)]
+pub fn key(me: Owner, k: Key) -> Answer {
+    key_with_context_and_auth(me, k, ClientPolicy::chat_desktop(), &[], LearnAuth { write: false, read: true })
+}
+
+/// Mouse pick of index `index` for `me` with verified learning authority (WIN-W2 §1.1, WIN-W4 §1.2):
 /// - If `g.owner != Some(me)`: touches nothing and returns `Out { ran: true, core_error: true, took_over: true, handled: false, .. }`.
-/// - If `g.owner == Some(me)`: NEVER calls `catch_up()`; clears `g.snap = None` and calls `shanjie_engine_pick` directly under `SHARED`.
-pub fn pick(me: Owner, index: u32) -> Answer {
+/// - If `g.owner == Some(me)`: NEVER calls `catch_up()`; enforces `set_learning_read(auth.read)` and
+///   `set_learning(auth.write && g.ctx_allow_learning)` immediately before `shanjie_engine_pick` under `SHARED`
+///   so clicking a candidate in a `PRIVATE_ONLY` field (`ctx_allow_learning == false`) NEVER persists to `learning.tsv`.
+/// - Clears `ctx_allow_learning` and `set_learning(0)` on composition end (`take_jobs_after_engine_call`) or core error (`own(None)`).
+pub fn pick_with_auth(me: Owner, index: u32, auth: LearnAuth) -> Answer {
     let mut g = match SHARED.try_lock() {
         Ok(g) => g,
         Err(TryLockError::WouldBlock) => return Answer::Busy,
@@ -1440,11 +1847,18 @@ pub fn pick(me: Owner, index: u32) -> Answer {
     let Some(e) = g.eng.as_ref().map(EngineBox::as_ptr) else {
         return Answer::NotReady;
     };
+    let allow_write = auth.write && g.ctx_allow_learning;
+    // SAFETY: `e` is the live `g.eng` under `SHARED`.
+    unsafe {
+        let _ = core_ffi::shanjie_engine_set_learning_read(e, u32::from(auth.read));
+        let _ = core_ffi::shanjie_engine_set_learning(e, u32::from(allow_write));
+    }
     let mut o_ptr: *mut ShanjieOutput = ptr::null_mut();
     // SAFETY: `e` is the live `g.eng` under `SHARED`; `o_ptr` is a valid out pointer.
     let rc = unsafe { core_ffi::shanjie_engine_pick(e, index, &mut o_ptr) };
     // SAFETY: output of the call above, copied and freed once.
     let out = unsafe { copy_out(o_ptr) };
+    sync_learning_flags_if_changed(&mut g);
     match rc {
         0 => {
             if let Some(o) = &out {
@@ -1477,7 +1891,7 @@ pub fn pick(me: Owner, index: u32) -> Answer {
             Answer::Out(wire(cfg_gen, false, None, pending, pred_pending))
         }
         _ => {
-            // Core returned 4 (or unexpected error) and reset itself in discard mode; clear left context defensively (F4).
+            // Core returned 4 (or unexpected error) and reset itself in discard mode; clear left context and learning write defensively (F4).
             // SAFETY: `e` is live under `SHARED`.
             unsafe {
                 let _ = core_ffi::shanjie_engine_set_left_context(e, ptr::null());
@@ -1492,15 +1906,24 @@ pub fn pick(me: Owner, index: u32) -> Answer {
     }
 }
 
-/// Candidate page turn (`delta` ∈ {-1, +1}) for `me` (WIN-W8 §1.1, W8-05):
+/// Test convenience wrapper for pre-W4 `pick` tests (fail-closed learning write = false, read = true).
+#[cfg(test)]
+pub fn pick(me: Owner, index: u32) -> Answer {
+    pick_with_auth(me, index, LearnAuth { write: false, read: true })
+}
+
+/// Candidate page turn (`delta` ∈ {-1, +1}) for `me` with verified learning authority (WIN-W8 §1.1, W8-05, WIN-W4 §1.2):
 /// - First verifies `g.owner == Some(me)`: a non-owner touches NOTHING (neither `g.snap`, `RR`, `PRED` nor engine)
 ///   and returns the fixed empty `Out { ran: true, core_error: true, took_over: true, handled: false, pending: false, pred_pending: false, candidate_selected: -1, .. }`.
 /// - Defensively verifies `delta ∈ {-1, 1}` (invalid returns `core_error: true, handled: false` without resetting).
 /// - NEVER calls `catch_up()`, NEVER clears in-flight `RR`/`PRED` on valid or `rc == 2` calls.
+/// - Enforces `set_learning_read(auth.read)` and `set_learning(auth.write && g.ctx_allow_learning)` before `shanjie_engine_page`
+///   (`shanjie_engine_page` never writes to `LearnStore`, while enforcing `0` on any unauthorized/private context without
+///   corrupting `paused`/`fixed.pre` of an active authorized composition).
 /// - `rc == 0`: when `handled`, updates `g.composing`/`g.window` and clears `g.snap = None`; returns `Out` truthfully.
 /// - `rc == 2`: never resets engine; returns `core_error: true, handled: false`.
-/// - `rc == 4` (or other): calls `own(&mut g, None)` (clears `RR`/`PRED`/`g.snap`) and promotes `pending_eng` outside `SHARED`.
-pub fn page(me: Owner, delta: i8) -> Answer {
+/// - `rc == 4` (or other): calls `own(&mut g, None)` (clears `RR`/`PRED`/`g.snap`/`ctx_allow_learning`/`set_learning(0)`) and promotes `pending_eng` outside `SHARED`.
+pub fn page_with_auth(me: Owner, delta: i8, auth: LearnAuth) -> Answer {
     let mut g = match SHARED.try_lock() {
         Ok(g) => g,
         Err(TryLockError::WouldBlock) => return Answer::Busy,
@@ -1525,11 +1948,18 @@ pub fn page(me: Owner, delta: i8) -> Answer {
     let Some(e) = g.eng.as_ref().map(EngineBox::as_ptr) else {
         return Answer::NotReady;
     };
+    let allow_write = auth.write && g.ctx_allow_learning;
+    // SAFETY: `e` is the live `g.eng` under `SHARED`.
+    unsafe {
+        let _ = core_ffi::shanjie_engine_set_learning_read(e, u32::from(auth.read));
+        let _ = core_ffi::shanjie_engine_set_learning(e, u32::from(allow_write));
+    }
     let mut o_ptr: *mut ShanjieOutput = ptr::null_mut();
     // SAFETY: `e` is the live `g.eng` under `SHARED`; `o_ptr` is a valid out pointer.
     let rc = unsafe { core_ffi::shanjie_engine_page(e, i32::from(delta), &mut o_ptr) };
     // SAFETY: output of the call above, copied and freed once.
     let out = unsafe { copy_out(o_ptr) };
+    sync_learning_flags_if_changed(&mut g);
     match rc {
         0 => {
             if let Some(o) = &out {
@@ -1556,7 +1986,7 @@ pub fn page(me: Owner, delta: i8) -> Answer {
             Answer::Out(wire(cfg_gen, false, None, pending, pred_pending))
         }
         _ => {
-            // Core returned 4 (or unexpected error) and reset itself in discard mode; clear left context defensively (F4).
+            // Core returned 4 (or unexpected error) and reset itself in discard mode; clear left context and learning write defensively (F4).
             // SAFETY: `e` is live under `SHARED`.
             unsafe {
                 let _ = core_ffi::shanjie_engine_set_left_context(e, ptr::null());
@@ -1569,6 +1999,122 @@ pub fn page(me: Owner, delta: i8) -> Answer {
             Answer::Out(wire(cfg_gen, false, None, false, false))
         }
     }
+}
+
+/// Handles `T_SET_ASCII { ctx, on }` for `me` with verified learning authority (WIN-W3 §1.2, WIN-W4 §1.2, WIN-W5 F4):
+/// - Non-owner (`g.owner != Some(me)`): leaves current owner and engine untouched and returns
+///   `Out { ran: true, core_error: true, took_over: true, handled: false, .. }`.
+/// - Owner (`g.owner == Some(me)`): enforces `set_learning_read(auth.read)` and
+///   `set_learning(auth.write && g.ctx_allow_learning)` immediately before the core call under `SHARED`;
+///   when `effective_on && !(layout == 0 && !abbreviation)`, runs `shanjie_engine_reset(e, 2, ...)`
+///   to discard unfinished syllables and commit completed ones (empty `preedit`); otherwise runs
+///   `shanjie_engine_set_ascii(e, effective_on, ...)`.
+/// - Drains BOTH `shanjie_engine_rerank_take` and `shanjie_engine_pred_take`.
+/// - Core error (`rc != 0`): clears left context (`set_left_context(NULL)`), calls `own(&mut g, None)`,
+///   promotes any parked engine outside `SHARED`, and returns `core_error: true`.
+/// - Composition end (`!g.composing`): resets `ascii = 0`, clears `ctx_allow_learning`, `set_learning(0)`,
+///   `set_left_context(NULL)`, discards `PRED`, and promotes any parked engine outside `SHARED`.
+pub fn set_ascii_with_auth(me: Owner, on: bool, auth: LearnAuth) -> Answer {
+    let mut g = match SHARED.try_lock() {
+        Ok(g) => g,
+        Err(TryLockError::WouldBlock) => return Answer::Busy,
+        Err(TryLockError::Poisoned(_)) => exit(EXIT_POISONED),
+    };
+    let Some(e) = g.eng.as_ref().map(EngineBox::as_ptr) else {
+        return Answer::NotReady;
+    };
+    let cfg_gen = g.config_gen;
+    if g.owner != Some(me) {
+        return Answer::Out(wire(cfg_gen, true, None, false, false));
+    }
+    g.snap = None;
+    drop(rr().discard());
+    RR_CHANGED.notify_all();
+    pred::discard();
+    let allow_write = auth.write && g.ctx_allow_learning;
+    // SAFETY: `e` is the live `g.eng` under `SHARED`.
+    unsafe {
+        let _ = core_ffi::shanjie_engine_set_learning_read(e, u32::from(auth.read));
+        let _ = core_ffi::shanjie_engine_set_learning(e, u32::from(allow_write));
+    }
+    // Taskbar left-click `OnClick` toggles Chinese/English freely via `T_SET_ASCII` (WIN-W12 §1.1).
+    let effective_on = on;
+    let ascii_on = g.client_config.layout == 0 && !g.client_config.abbreviation;
+    let mut o: *mut ShanjieOutput = ptr::null_mut();
+    // SAFETY: `e` is the live `g.eng` under `SHARED`; `o` is freed by `copy_out`.
+    let rc = unsafe {
+        if effective_on && !ascii_on {
+            core_ffi::shanjie_engine_reset(e, 2, &mut o)
+        } else {
+            core_ffi::shanjie_engine_set_ascii(e, u32::from(effective_on), &mut o)
+        }
+    };
+    // SAFETY: output of the call above.
+    let out = unsafe { copy_out(o) }.filter(|_| rc == 0);
+    sync_learning_flags_if_changed(&mut g);
+    let mut j: *mut ShanjieRerankJob = ptr::null_mut();
+    // SAFETY: `e` is still the live `g.eng` under `SHARED`.
+    let j_rc = unsafe { core_ffi::shanjie_engine_rerank_take(e, &mut j) };
+    if !j.is_null() {
+        #[cfg(test)]
+        probe::TAKES.fetch_add(1, Ordering::SeqCst);
+        drop(Job(j));
+    }
+    let mut pj: *mut ShanjiePredJob = ptr::null_mut();
+    // SAFETY: `e` is still the live `g.eng` under `SHARED`.
+    let pj_rc = unsafe { core_ffi::shanjie_engine_pred_take(e, &mut pj) };
+    if !pj.is_null() {
+        #[cfg(test)]
+        probe::PRED_TAKES.fetch_add(1, Ordering::SeqCst);
+        drop(PredJob(pj));
+    }
+    if rc != 0 || out.is_none() || j_rc != 0 || pj_rc != 0 {
+        // SAFETY: `e` is live under `SHARED`; clear left context BEFORE `own(None)` (W5 F4).
+        unsafe {
+            let _ = core_ffi::shanjie_engine_set_left_context(e, ptr::null());
+        }
+        own(&mut g, None);
+        let old_b = promote_pending(&mut g);
+        let cfg_gen = g.config_gen;
+        drop(g);
+        drop(old_b);
+        return Answer::Out(wire(cfg_gen, false, None, false, false));
+    }
+    let mut old_b: Option<EngineBox> = None;
+    if let Some(ref co) = out {
+        g.composing = !co.preedit.is_empty() || co.candidate_selected >= 0;
+        g.window = co.candidate_selected >= 0;
+        if !g.composing {
+            g.ctx_allow_learning = false;
+            // SAFETY: composition ended cleanly; ensure `self.ascii`, learning write, and left context do not linger (W3/W4/W5 F4).
+            unsafe {
+                reset_ascii_raw(e);
+                let _ = core_ffi::shanjie_engine_set_learning(e, 0);
+                let _ = core_ffi::shanjie_engine_set_left_context(e, ptr::null());
+            }
+            pred::discard();
+            if g.pending_eng.is_some() {
+                own(&mut g, None);
+                old_b = promote_pending(&mut g);
+            }
+        }
+    }
+    let pred_pending = if old_b.is_none() {
+        // SAFETY: `e` is still the live `g.eng` under `SHARED`.
+        (unsafe { pred_pending_raw(e) }) || pred::pending(me)
+    } else {
+        false
+    };
+    let cfg_gen = g.config_gen;
+    drop(g);
+    drop(old_b);
+    Answer::Out(wire(cfg_gen, false, out, false, pred_pending))
+}
+
+/// Test convenience wrapper for pre-W4 `set_ascii` tests (fail-closed learning write = false, read = true).
+#[cfg(test)]
+pub fn set_ascii(me: Owner, on: bool) -> Answer {
+    set_ascii_with_auth(me, on, LearnAuth { write: false, read: true })
 }
 
 fn not_yours(config_gen: u64) -> Polled {
@@ -1677,7 +2223,7 @@ pub fn poll(me: Owner, acked: u64) -> Polled {
     res
 }
 
-/// `Release { ctx }`: discards the owner's state and promotes any parked rebuilt engine at this idle boundary.
+/// `Release { ctx }`: discards the owner's state, resets learning write off (F4), and promotes any parked rebuilt engine.
 pub fn release(me: Owner) {
     let old = {
         let mut g = lock_wait();
@@ -1685,7 +2231,10 @@ pub fn release(me: Owner) {
         if g.owner == Some(me) {
             if let Some(e) = g.eng.as_ref().map(EngineBox::as_ptr) {
                 // SAFETY: live engine, lock held.
-                unsafe { reset(e) };
+                unsafe {
+                    let _ = core_ffi::shanjie_engine_set_learning(e, 0);
+                    reset(e);
+                }
             }
             own(&mut g, None);
             promote_pending(&mut g)
@@ -1697,15 +2246,18 @@ pub fn release(me: Owner) {
     drop(old);
 }
 
-/// `Reset` or connection close: discards this connection's state and promotes any parked rebuilt engine.
+/// `Reset` or connection close: discards this connection's state, resets learning write off (F4), and promotes any parked rebuilt engine.
 pub fn drop_connection(conn: u64) {
     let old = {
         let mut g = lock_wait();
-        g.snap = None;
         if g.owner.is_some_and(|o| o.conn == conn) {
+            g.snap = None;
             if let Some(e) = g.eng.as_ref().map(EngineBox::as_ptr) {
                 // SAFETY: live engine, lock held.
-                unsafe { reset(e) };
+                unsafe {
+                    let _ = core_ffi::shanjie_engine_set_learning(e, 0);
+                    reset(e);
+                }
             }
             own(&mut g, None);
             promote_pending(&mut g)
@@ -1810,6 +2362,39 @@ pub mod probe {
     pub fn rerank_levels_mask() -> u8 {
         lock_wait().rerank_levels_mask
     }
+    #[allow(dead_code)]
+    pub fn set_test_rerank_levels_mask(mask: u8) {
+        let mut g = lock_wait();
+        g.rerank_levels_mask = mask & 0x07;
+        g.client_config.rerank_levels_mask = g.rerank_levels_mask;
+        sync_config_cache(&g);
+    }
+    pub fn learning_unavailable() -> bool {
+        lock_wait().learning_unavailable
+    }
+    #[allow(dead_code)]
+    pub fn learning_status_flags() -> u8 {
+        compute_learning_status_flags(&lock_wait())
+    }
+    pub fn ctx_allow_learning() -> bool {
+        lock_wait().ctx_allow_learning
+    }
+    /// Directly flips `shanjie_engine_set_learning` on the live engine under `SHARED` (for F4 `catch_up()` race regression tests).
+    pub fn force_set_learning(enabled: bool) {
+        let g = lock_wait();
+        if let Some(eng) = g.eng.as_ref() {
+            // SAFETY: live engine under `SHARED`.
+            unsafe {
+                let _ = core_ffi::shanjie_engine_set_learning(eng.as_ptr(), u32::from(enabled));
+            }
+        }
+    }
+    pub fn set_test_layout_abbr(layout: u8, abbreviation: bool) {
+        let mut g = lock_wait();
+        g.client_config.layout = layout;
+        g.client_config.abbreviation = abbreviation;
+        sync_config_cache(&g);
+    }
 }
 
 #[cfg(test)]
@@ -1905,16 +2490,16 @@ mod tests {
         let applied = unsafe {
             apply_windows_punctuation_raw(e)
                 && snap(|o| core_ffi::shanjie_engine_set_candidate_vertical(e, 1, o))
-                && snap(|o| core_ffi::shanjie_engine_set_key_scheme(e, 1, o))
+                && snap(|o| core_ffi::shanjie_engine_set_key_scheme(e, 0, o))
         };
-        check(applied, "shanjie_engine_set_punctuation and scheme 1 setup succeed");
+        check(applied, "shanjie_engine_set_punctuation and scheme 0 setup succeed");
 
-        // Scheme 1: `C+.` produces `。`, opening both `……` and `⋯⋯`; picking `……` commits exact `……`.
-        let period_cands = open_candidates(e, "C+.");
-        check(period_cands == ["。", "．", "〉", "》", "﹀", "︾", "\u{2026}\u{2026}", "\u{22EF}\u{22EF}"], "scheme 1 period candidates");
-        check(pick_and_commit(e, "C+.", "\u{2026}\u{2026}") == "\u{2026}\u{2026}", "scheme 1 picking …… commits exact ……");
+        // Scheme 0 (Mac): `S+.` produces `。` with `……` and `⋯⋯`; picking `……` commits exact `……`.
+        let period_cands = open_candidates(e, "S+.");
+        check(period_cands == ["。", "．", "〉", "》", "﹀", "︾", "\u{2026}\u{2026}", "\u{22EF}\u{22EF}"], "scheme 0 period candidates");
+        check(pick_and_commit(e, "S+.", "\u{2026}\u{2026}") == "\u{2026}\u{2026}", "scheme 0 picking …… commits exact ……");
 
-        // `\` and `C+\` produce `、`, `S+`` produces `～`; all offer `——` and commit exact `——`.
+        // Scheme 0: `\` and `C+\` produce `、`, `S+`` produces `～`; all offer `——` and commit exact `——`.
         for (seq, head) in [("\\", "、"), ("C+\\", "、"), ("S+`", "～")] {
             let cands = open_candidates(e, seq);
             check(cands.first().map(String::as_str) == Some(head), "head matches typed mark");
@@ -1922,9 +2507,9 @@ mod tests {
             check(pick_and_commit(e, seq, "\u{2014}\u{2014}") == "\u{2014}\u{2014}", "picking —— commits exact ——");
         }
 
-        // All existing DEFAULT_PUNCT marks keep their original alternatives intact.
+        // Scheme 0: all existing DEFAULT_PUNCT marks keep their original alternatives intact.
         for (seq, want) in [
-            ("C+,", &["，", "〈", "《", "︿", "︽"][..]),
+            ("S+,", &["，", "〈", "《", "︿", "︽"][..]),
             ("S+;", &["：", "；"][..]),
             ("[", &["「", "『", "《", "〔", "｛", "〈", "【", "〖"][..]),
             ("]", &["」", "』", "》", "〕", "｝", "〉", "】", "〗"][..]),
@@ -1938,11 +2523,32 @@ mod tests {
             let _ = send_key(e, kind(ESC));
         }
 
-        // Scheme 0: `S+.` also produces `。` with `……` and `⋯⋯`, and `S+,` keeps `，`.
+        // Scheme 1 (Windows MS default): no punctuation candidate table (`Rule 1m` Ctrl+<symbol> lists only typed mark;
+        // `Ctrl+\` passes through; `Rule 2m` symbols pass through in S0 and list only half-width ASCII in S2).
         // SAFETY: exclusive access to `e`.
-        check(unsafe { snap(|o| core_ffi::shanjie_engine_set_key_scheme(e, 0, o)) }, "switch to scheme 0");
-        check(pick_and_commit(e, "S+.", "\u{2026}\u{2026}") == "\u{2026}\u{2026}", "scheme 0 picking …… commits exact ……");
-        let comma0 = open_candidates(e, "S+,");
-        check(comma0 == ["，", "〈", "《", "︿", "︽"], "scheme 0 comma preserves DEFAULT_PUNCT alternatives");
+        check(unsafe { snap(|o| core_ffi::shanjie_engine_set_key_scheme(e, 1, o)) }, "switch to scheme 1");
+        for (seq, want) in [("C+,", "，"), ("C+.", "。"), ("C+;", "；"), ("C+'", "、"), ("C+[", "【"), ("C+]", "】")] {
+            let cands = open_candidates(e, seq);
+            check(cands == [want], "scheme 1 punct Down lists only typed mark");
+            let seven = send_key(e, chr('7'));
+            check(seven.handled && seven.candidate_selected == 0 && seven.preedit == want, "scheme 1 digit 7 does not pick ……");
+            let chosen = send_key(e, kind(ENTER));
+            check(chosen.candidate_selected == -1 && chosen.preedit == want, "Enter closes window with typed mark");
+            let committed = send_key(e, kind(ENTER));
+            check(committed.preedit.is_empty() && committed.commit == want, "second Enter commits typed mark");
+        }
+        // SAFETY: live engine owned by this test.
+        check(unsafe { reset(e) }, "reset engine");
+        let cbs = send_key(e, parse_keys("C+\\")[0]);
+        check(!cbs.handled && cbs.commit.is_empty(), "scheme 1 Ctrl+\\ passes through");
+        for (seq, want) in [("\\", "\\"), ("S+`", "~")] {
+            // SAFETY: live engine owned by this test.
+            check(unsafe { reset(e) }, "reset engine");
+            let s0_out = send_key(e, parse_keys(seq)[0]);
+            check(!s0_out.handled && s0_out.commit.is_empty(), "scheme 1 symbol passes through in S0");
+            let cands = open_candidates(e, &format!("s u 3 {seq}"));
+            check(cands == [want], "scheme 1 half-width Down lists only typed ASCII");
+            let _ = send_key(e, kind(ESC));
+        }
     }
 }

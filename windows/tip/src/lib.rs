@@ -10,7 +10,9 @@
 
 pub mod appinfo;
 pub mod candlayout;
+pub mod cjk_spacing;
 pub mod keys;
+pub mod langbar;
 pub mod leftctx;
 pub mod poll;
 pub mod privacy_gate;
@@ -30,6 +32,8 @@ mod guard;
 #[cfg(windows)]
 mod guids;
 #[cfg(windows)]
+mod modehint;
+#[cfg(windows)]
 mod pipeio;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod timing;
@@ -39,6 +43,9 @@ mod tip;
 mod token;
 #[cfg(windows)]
 mod uielem;
+
+#[cfg(all(windows, test))]
+pub(crate) static GDI_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(all(windows, test))]
 mod r2_tests;

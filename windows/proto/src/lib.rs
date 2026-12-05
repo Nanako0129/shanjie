@@ -37,10 +37,13 @@ include!(concat!(env!("OUT_DIR"), "/version.rs"));
 /// 2: `Out` carries `candidate_first` and `candidate_total` and `candidates` is filled.
 /// 3: `Welcome` carries `key_scheme`.
 /// 4: semantic rerank (`Out.pending`, `Poll` / `Polled`, `T_PUSHED` malformed).
-/// 5 (frozen for WIN-W1..W8): fixed-width `ClientConfig` in `Welcome` and `T_CONFIG`, `T_GET_CONFIG`, `T_PICK`, `T_SET_ASCII`,
+/// 5 (WIN-W1..W9): fixed-width `ClientConfig` in `Welcome` and `T_CONFIG`, `T_GET_CONFIG`, `T_PICK`, `T_SET_ASCII`,
 /// `T_GET_DIAG` / `T_DIAG`, `T_CLEAR_LEARNING` / `T_CLEARED`, `T_PAGE`, `Hello.app_id`, `Key.allow_learning` / `left_context`,
-/// `CAND_MAX = 45`, and extended `Out` / `Polled` fields. A PROTO 4 host answers a PROTO 5 `Hello` with `Refuse { 1 }`, and vice versa.
-pub const PROTO: u16 = 5;
+/// `CAND_MAX = 45`, and extended `Out` / `Polled` fields.
+/// 6 (WIN-W12): extends `ClientConfig` with 5 fixed-width, zero-string fields (`demote_sensitive`, `rerank`, `loaded_packs_mask`,
+/// `app_chat_state`, `update_avail`) and adds `T_MENU_ACTION (0x0C / 12)` (`ClientMsg::MenuAction { action: u8 }`, closed enum `0..=10`),
+/// while preserving `T_PAGE (0x0B / 11)`. A PROTO 5 host answers a PROTO 6 `Hello` with `Refuse { 1 }`, and vice versa.
+pub const PROTO: u16 = 6;
 /// The most candidates one `Out` may carry (expanded grid up to 5 x 9 = 45; fits well inside `MAX_LEN`).
 pub const CAND_MAX: usize = 45;
 /// The longest candidate text of an `Out`, in UTF-16 units.
@@ -73,6 +76,8 @@ pub const T_GET_DIAG: u16 = 9;
 pub const T_CLEAR_LEARNING: u16 = 10;
 /// Candidate paging (`delta` must be `-1` or `+1`; W1 stub, W8 active).
 pub const T_PAGE: u16 = 11;
+/// Taskbar right-click menu action (closed enum `0..=10`; zero strings/paths/URLs on the wire; WIN-W12).
+pub const T_MENU_ACTION: u16 = 12;
 
 // Host to client.
 pub const T_WELCOME: u16 = 0x81;
@@ -95,6 +100,53 @@ pub const REFUSE_CLIENT: u32 = 3;
 /// `ClientConfig.learning_status_flags` bits.
 pub const LEARNING_STATUS_UNAVAILABLE: u8 = 1 << 0;
 pub const LEARNING_STATUS_CANNOT_SAVE: u8 = 1 << 1;
+
+/// `ClientConfig.loaded_packs_mask` valid bitmask (`0..=0x1F`, 5 word packs).
+pub const LOADED_PACKS_MAX_MASK: u8 = 0x1F;
+
+/// Per-connection `ClientConfig.app_chat_state` values (WIN-W12 S3).
+pub const APP_CHAT_HIDDEN: u8 = 0;
+pub const APP_CHAT_FORMAL: u8 = 1;
+pub const APP_CHAT_CHAT: u8 = 2;
+
+/// Closed enumeration of taskbar right-click menu actions carried by `T_MENU_ACTION` (WIN-W12 §1.3).
+/// Zero strings, paths, URLs, or app names ever cross the wire.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum MenuAction {
+    SetLayoutStandard = 0,
+    SetLayoutEten = 1,
+    ToggleDemoteSensitive = 2,
+    TogglePrediction = 3,
+    ToggleAbbreviation = 4,
+    ToggleEnglish = 5,
+    ToggleRerank = 6,
+    ToggleThisAppChat = 7,
+    OpenSettings = 8,
+    OpenClearLearning = 9,
+    OpenUpdatePage = 10,
+}
+
+impl MenuAction {
+    pub const MAX: u8 = 10;
+
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::SetLayoutStandard),
+            1 => Some(Self::SetLayoutEten),
+            2 => Some(Self::ToggleDemoteSensitive),
+            3 => Some(Self::TogglePrediction),
+            4 => Some(Self::ToggleAbbreviation),
+            5 => Some(Self::ToggleEnglish),
+            6 => Some(Self::ToggleRerank),
+            7 => Some(Self::ToggleThisAppChat),
+            8 => Some(Self::OpenSettings),
+            9 => Some(Self::OpenClearLearning),
+            10 => Some(Self::OpenUpdatePage),
+            _ => None,
+        }
+    }
+}
 
 /// Identifies a build. Compared, never a reason to refuse: FNV-1a of `SHANJIE_BUILD_ID` when the build sets it, else of the crate version.
 pub const BUILD_HASH: u64 = fnv1a(match option_env!("SHANJIE_BUILD_ID") {
@@ -133,9 +185,6 @@ pub struct ClientConfig {
     /// Effective 27-bit half-width punctuation mask (`0` when `HalfPunct == 0`; high 5 bits must be 0).
     pub half_punct_mask: u32,
     pub english: bool,
-    pub shift_toggle: bool,
-    /// 0 both / 1 right / 2 left.
-    pub shift_side: u8,
     pub cjk_spacing: bool,
     pub prediction: bool,
     pub browser_first_syllable: bool,
@@ -148,6 +197,16 @@ pub struct ClientConfig {
     pub rerank_levels_mask: u8,
     /// bit0 `unavailable`, bit1 `cannot_save`; high 6 bits must be 0 (`0..=3`).
     pub learning_status_flags: u8,
+    /// Whether sensitive-word demotion is enabled (`DemoteSensitive`).
+    pub demote_sensitive: bool,
+    /// Whether semantic reranking is enabled (`Rerank`).
+    pub rerank: bool,
+    /// 5-bit mask of word packs actually loaded in the live engine (`0..=0x1F`).
+    pub loaded_packs_mask: u8,
+    /// Per-connection chat/formal toggle state overlaid by the host (`0` hidden, `1` formal, `2` chat).
+    pub app_chat_state: u8,
+    /// Validated newer version `(major, minor, patch)` from `Update` subkey, or `(0, 0, 0)` when none.
+    pub update_avail: (u16, u16, u16),
 }
 
 impl Default for ClientConfig {
@@ -187,6 +246,8 @@ pub enum ClientMsg {
     ClearLearning,
     /// Turns candidate page (`delta` must be `-1` or `+1`; W8).
     Page { ctx: u64, delta: i8 },
+    /// Taskbar right-click menu action (`action` must be a valid `MenuAction` `0..=10`; W12).
+    MenuAction { action: u8 },
 }
 
 /// The answer to a `Key` (or `Pick` / `SetAscii` / `Page`).
@@ -266,6 +327,9 @@ impl Enc {
     fn flag(&mut self, b: bool) {
         self.0.push(b as u8);
     }
+    fn u16(&mut self, n: u16) {
+        self.0.extend_from_slice(&n.to_le_bytes());
+    }
     fn u32(&mut self, n: u32) {
         self.0.extend_from_slice(&n.to_le_bytes());
     }
@@ -286,8 +350,6 @@ impl Enc {
         self.u8(c.punct_layout);
         self.u32(c.half_punct_mask);
         self.flag(c.english);
-        self.flag(c.shift_toggle);
-        self.u8(c.shift_side);
         self.flag(c.cjk_spacing);
         self.flag(c.prediction);
         self.flag(c.browser_first_syllable);
@@ -297,6 +359,13 @@ impl Enc {
         self.flag(c.diag_log);
         self.u8(c.rerank_levels_mask);
         self.u8(c.learning_status_flags);
+        self.flag(c.demote_sensitive);
+        self.flag(c.rerank);
+        self.u8(c.loaded_packs_mask);
+        self.u8(c.app_chat_state);
+        self.u16(c.update_avail.0);
+        self.u16(c.update_avail.1);
+        self.u16(c.update_avail.2);
     }
     /// `None` when the message would be longer than `MAX_LEN`.
     fn finish(mut self) -> Option<Vec<u8>> {
@@ -322,6 +391,7 @@ pub fn encode_client(seq: u64, m: &ClientMsg) -> Option<Vec<u8>> {
         ClientMsg::GetDiag => T_GET_DIAG,
         ClientMsg::ClearLearning => T_CLEAR_LEARNING,
         ClientMsg::Page { .. } => T_PAGE,
+        ClientMsg::MenuAction { .. } => T_MENU_ACTION,
     };
     let mut e = Enc::new(PROTO, ty, seq);
     match m {
@@ -356,6 +426,9 @@ pub fn encode_client(seq: u64, m: &ClientMsg) -> Option<Vec<u8>> {
         ClientMsg::Page { ctx, delta } => {
             e.u64(*ctx);
             e.u8(*delta as u8);
+        }
+        ClientMsg::MenuAction { action } => {
+            e.u8(*action);
         }
     }
     e.finish()
@@ -495,8 +568,6 @@ impl<'a> Dec<'a> {
         let punct_layout = self.u8().filter(|&v| v <= 1)?;
         let half_punct_mask = self.u32().filter(|&v| v <= settings::HALF_PUNCT_ALL_MASK)?;
         let english = self.flag()?;
-        let shift_toggle = self.flag()?;
-        let shift_side = self.u8().filter(|&v| v <= 2)?;
         let cjk_spacing = self.flag()?;
         let prediction = self.flag()?;
         let browser_first_syllable = self.flag()?;
@@ -506,6 +577,11 @@ impl<'a> Dec<'a> {
         let diag_log = self.flag()?;
         let rerank_levels_mask = self.u8().filter(|&v| v <= 7)?;
         let learning_status_flags = self.u8().filter(|&v| v <= 3)?;
+        let demote_sensitive = self.flag()?;
+        let rerank = self.flag()?;
+        let loaded_packs_mask = self.u8().filter(|&v| v <= LOADED_PACKS_MAX_MASK)?;
+        let app_chat_state = self.u8().filter(|&v| v <= APP_CHAT_CHAT)?;
+        let update_avail = (self.u16()?, self.u16()?, self.u16()?);
         Some(ClientConfig {
             config_gen,
             key_scheme,
@@ -513,8 +589,6 @@ impl<'a> Dec<'a> {
             punct_layout,
             half_punct_mask,
             english,
-            shift_toggle,
-            shift_side,
             cjk_spacing,
             prediction,
             browser_first_syllable,
@@ -524,6 +598,11 @@ impl<'a> Dec<'a> {
             diag_log,
             rerank_levels_mask,
             learning_status_flags,
+            demote_sensitive,
+            rerank,
+            loaded_packs_mask,
+            app_chat_state,
+            update_avail,
         })
     }
     fn out(&mut self) -> Option<Out> {
@@ -622,6 +701,11 @@ pub fn decode_client(frame: &[u8]) -> Option<(u64, ClientMsg)> {
                 return None;
             }
             ClientMsg::Page { ctx, delta }
+        }
+        T_MENU_ACTION => {
+            let action = d.u8()?;
+            MenuAction::from_u8(action)?;
+            ClientMsg::MenuAction { action }
         }
         _ => return None,
     };
@@ -798,8 +882,6 @@ mod tests {
             punct_layout: 1,
             half_punct_mask: settings::HALF_PUNCT_DEFAULT_MASK,
             english: true,
-            shift_toggle: true,
-            shift_side: 2,
             cjk_spacing: true,
             prediction: true,
             browser_first_syllable: true,
@@ -809,6 +891,11 @@ mod tests {
             diag_log: true,
             rerank_levels_mask: 7,
             learning_status_flags: 1,
+            demote_sensitive: true,
+            rerank: true,
+            loaded_packs_mask: 0x1D,
+            app_chat_state: APP_CHAT_CHAT,
+            update_avail: (1, 2, 3),
         }
     }
 
@@ -863,6 +950,9 @@ mod tests {
             ClientMsg::ClearLearning,
             ClientMsg::Page { ctx: 9, delta: -1 },
             ClientMsg::Page { ctx: 9, delta: 1 },
+            ClientMsg::MenuAction { action: MenuAction::SetLayoutStandard as u8 },
+            ClientMsg::MenuAction { action: MenuAction::ToggleThisAppChat as u8 },
+            ClientMsg::MenuAction { action: MenuAction::OpenUpdatePage as u8 },
         ]
     }
 
@@ -975,21 +1065,23 @@ mod tests {
     }
 
     #[test]
-    fn proto_5_version_and_refuse_and_pushed() {
-        assert!(PROTO == 5);
+    fn proto_6_version_and_refuse_and_pushed() {
+        assert!(PROTO == 6);
         // Frozen Refuse layout: header + u32.
         let f = encode_server(7, &ServerMsg::Refuse { reason: REFUSE_PROTO }).unwrap();
-        let mut want = vec![20, 0, 0, 0, 5, 0, 0x82, 0];
+        let mut want = vec![20, 0, 0, 0, 6, 0, 0x82, 0];
         want.extend_from_slice(&7u64.to_le_bytes());
         want.extend_from_slice(&1u32.to_le_bytes());
         assert!(f == want);
-        // PROTO 4 Hello gets VersionMismatch (Refuse { 1 }), and PROTO 5 client reads PROTO 4 Refuse { 1 }.
-        let mut hello = encode_client(9, &ClientMsg::Hello { build_hash: 1, pid: 2, tid: 3, app_id: vec![] }).unwrap();
-        set_proto(&mut hello, 4);
-        assert!(matches!(HostSession::default().accept(&hello), Accept::VersionMismatch(9)));
-        let mut refuse = f.clone();
-        set_proto(&mut refuse, 4);
-        assert!(decode_server(&refuse) == Some((7, ServerMsg::Refuse { reason: REFUSE_PROTO })));
+        // PROTO 5 Hello gets VersionMismatch (Refuse { 1 }), and PROTO 6 client reads PROTO 5 Refuse { 1 }.
+        for old_proto in [4u16, 5u16] {
+            let mut hello = encode_client(9, &ClientMsg::Hello { build_hash: 1, pid: 2, tid: 3, app_id: vec![] }).unwrap();
+            set_proto(&mut hello, old_proto);
+            assert!(matches!(HostSession::default().accept(&hello), Accept::VersionMismatch(9)));
+            let mut refuse = f.clone();
+            set_proto(&mut refuse, old_proto);
+            assert!(decode_server(&refuse) == Some((7, ServerMsg::Refuse { reason: REFUSE_PROTO })));
+        }
         // T_PUSHED rejected at both ends.
         for body in [&[][..], &[1, 2, 3][..]] {
             let mut f = encode_server(1, &ServerMsg::Busy).unwrap();
@@ -1003,19 +1095,47 @@ mod tests {
     }
 
     #[test]
+    fn page_and_menu_action_tags_are_distinct_and_menu_action_is_closed_enum() {
+        assert_eq!(T_PAGE, 0x0B);
+        assert_eq!(T_MENU_ACTION, 0x0C);
+        assert_ne!(T_PAGE, T_MENU_ACTION);
+
+        // T_PAGE and T_MENU_ACTION round-trip independently without colliding.
+        let fp = encode_client(10, &ClientMsg::Page { ctx: 42, delta: -1 }).unwrap();
+        assert_eq!(header(&fp).unwrap().ty, T_PAGE);
+        assert!(decode_client(&fp) == Some((10, ClientMsg::Page { ctx: 42, delta: -1 })));
+
+        for action in 0..=MenuAction::MAX {
+            assert!(MenuAction::from_u8(action).is_some(), "valid MenuAction {action}");
+            let fm = encode_client(100 + u64::from(action), &ClientMsg::MenuAction { action }).unwrap();
+            assert_eq!(header(&fm).unwrap().ty, T_MENU_ACTION);
+            assert_eq!(fm.len(), HEADER_LEN + 1);
+            assert!(decode_client(&fm) == Some((100 + u64::from(action), ClientMsg::MenuAction { action })));
+        }
+        for bad in (MenuAction::MAX + 1)..=u8::MAX {
+            assert!(MenuAction::from_u8(bad).is_none(), "invalid MenuAction {bad}");
+            let fm = encode_client(200, &ClientMsg::MenuAction { action: bad }).unwrap();
+            assert!(decode_client(&fm).is_none(), "unknown MenuAction {bad} must be rejected at decode");
+        }
+    }
+
+    #[test]
     fn client_config_rejects_every_out_of_range_field() {
         let base = cfg();
         assert!(decode_server(&encode_server(1, &ServerMsg::Config(base)).unwrap()).is_some());
-        let bad: [fn(&mut ClientConfig); 9] = [
+        let bad: [fn(&mut ClientConfig); 12] = [
             |c| c.key_scheme = 2,
             |c| c.layout = 2,
             |c| c.punct_layout = 2,
             |c| c.half_punct_mask = 0x0800_0000,
-            |c| c.shift_side = 3,
             |c| c.profile_mode = 3,
             |c| c.rerank_levels_mask = 8,
             |c| c.learning_status_flags = 4,
             |c| c.learning_status_flags = 0x80,
+            |c| c.loaded_packs_mask = 0x20,
+            |c| c.loaded_packs_mask = 0xFF,
+            |c| c.app_chat_state = 3,
+            |c| c.app_chat_state = 0xFF,
         ];
         for (i, mutate) in bad.iter().enumerate() {
             let mut c = base;
@@ -1025,11 +1145,12 @@ mod tests {
             let fw = encode_server(1, &ServerMsg::Welcome { build_hash: 1, config: c }).unwrap();
             assert!(decode_server(&fw).is_none(), "bad Welcome ClientConfig {i}");
         }
-        // Invalid bool byte in ClientConfig.
-        let mut f = encode_server(1, &ServerMsg::Config(base)).unwrap();
-        // offset: 16 header + 8 config_gen + 3 u8 + 4 u32 = 31 (english flag)
-        f[HEADER_LEN + 15] = 2;
-        assert!(decode_server(&f).is_none(), "invalid bool in ClientConfig");
+        // Invalid bool bytes in ClientConfig (english, demote_sensitive, rerank).
+        for offset in [15usize, 25, 26] {
+            let mut f = encode_server(1, &ServerMsg::Config(base)).unwrap();
+            f[HEADER_LEN + offset] = 2;
+            assert!(decode_server(&f).is_none(), "invalid bool at body offset {offset} in ClientConfig");
+        }
     }
 
     #[test]

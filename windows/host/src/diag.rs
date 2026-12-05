@@ -11,26 +11,27 @@ use std::collections::VecDeque;
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Instant;
 
-pub const SHIFT_CAP: usize = 200;
+pub const ASCII_CAP: usize = 200;
 pub const OTHER_CAP: usize = 800;
 const BASENAME_MAX: usize = 128;
 
 struct DiagState {
     enabled: bool,
     clear_gen: u64,
-    shift: VecDeque<String>,
+    startup_prio: Option<String>,
+    ascii: VecDeque<String>,
     other: VecDeque<String>,
 }
 
 impl DiagState {
     const fn new() -> Self {
-        Self { enabled: true, clear_gen: 0, shift: VecDeque::new(), other: VecDeque::new() }
+        Self { enabled: true, clear_gen: 0, startup_prio: None, ascii: VecDeque::new(), other: VecDeque::new() }
     }
 
     fn set_enabled(&mut self, on: bool) {
         if self.enabled != on {
             self.enabled = on;
-            self.shift.clear();
+            self.ascii.clear();
             self.other.clear();
             self.clear_gen = self.clear_gen.wrapping_add(1);
         }
@@ -46,28 +47,31 @@ impl DiagState {
         self.other.push_back(line);
     }
 
-    #[allow(dead_code)] // Wired for Shift tap diagnostics in W3; exercised in unit tests now.
-    fn push_shift(&mut self, line: String) {
+    fn push_ascii(&mut self, line: String) {
         if !self.enabled {
             return;
         }
-        if self.shift.len() >= SHIFT_CAP {
-            self.shift.pop_front();
+        if self.ascii.len() >= ASCII_CAP {
+            self.ascii.pop_front();
         }
-        self.shift.push_back(line);
+        self.ascii.push_back(line);
     }
 
     fn export(&self) -> (u64, bool, Vec<u16>) {
-        if !self.enabled || (self.shift.is_empty() && self.other.is_empty()) {
+        if !self.enabled || (self.startup_prio.is_none() && self.ascii.is_empty() && self.other.is_empty()) {
             return (self.clear_gen, true, Vec::new());
         }
         let mut out = String::with_capacity(1024);
         out.push_str("shanjie-host diag\n");
+        if let Some(prio) = &self.startup_prio {
+            out.push_str(prio);
+            out.push('\n');
+        }
         for line in &self.other {
             out.push_str(line);
             out.push('\n');
         }
-        for line in &self.shift {
+        for line in &self.ascii {
             out.push_str(line);
             out.push('\n');
         }
@@ -104,7 +108,7 @@ fn uptime_ms() -> u64 {
 pub fn init(enabled: bool) {
     let mut g = lock();
     g.enabled = enabled;
-    g.shift.clear();
+    g.ascii.clear();
     g.other.clear();
 }
 
@@ -177,12 +181,23 @@ pub fn record_settings_reload(config_gen: u64, key_scheme: u8, rerank: bool, w1_
     lock().push_other(format!("t={ms} event=settings_reload gen={config_gen} scheme={key_scheme} rerank={} packs={w1_packs} rebuild_ok={}", u8::from(rerank), u8::from(rebuild_ok)));
 }
 
-/// Records a Shift tap diagnostic line (W3; never called in secure input, password fields, disabled or empty contexts).
-#[allow(dead_code)]
-pub fn record_shift(tag: &str) {
+/// Records a host-observed `T_SET_ASCII` toggle event (never records `interrupted` or typed text).
+pub fn record_ascii(tag: &str) {
     let clean = sanitize_basename(tag);
     let ms = uptime_ms();
-    lock().push_shift(format!("t={ms} event=shift tag={clean}"));
+    lock().push_ascii(format!("t={ms} event=ascii tag={clean}"));
+}
+
+fn format_startup_priority(prio_class: u32, mem_prio: u32, mem_ok: bool, eco_ctrl: u32, eco_state: u32, eco_err: u32) -> String {
+    let mem = if mem_ok { mem_prio.to_string() } else { "err".to_string() };
+    let eco = if eco_err == 0 { format!("{eco_ctrl}:{eco_state}") } else { format!("e{eco_err}") };
+    format!("prio pc=0x{prio_class:X} mem={mem} eco={eco}")
+}
+
+/// Records normalized startup CPU/memory/EcoQoS priority readback (static ASCII + numbers only, R2-safe).
+pub fn set_startup_priority(prio_class: u32, mem_prio: u32, mem_ok: bool, eco_ctrl: u32, eco_state: u32, eco_err: u32) {
+    let line = format_startup_priority(prio_class, mem_prio, mem_ok, eco_ctrl, eco_state, eco_err);
+    lock().startup_prio = Some(line);
 }
 
 /// Exports the current diagnostic snapshot (`(clear_gen, empty, text_utf16)`).
@@ -212,7 +227,7 @@ mod tests {
         let mut s = DiagState::new();
         assert_eq!(s.clear_gen, 0);
         s.push_other("t=1 event=app_switch app=notepad.exe".into());
-        s.push_shift("t=2 event=shift tag=tap".into());
+        s.push_ascii("t=2 event=ascii tag=ascii_on".into());
         let (g0, empty0, text0) = s.export();
         assert_eq!(g0, 0);
         assert!(!empty0);
@@ -226,7 +241,7 @@ mod tests {
         // true -> false clears and increments clear_gen.
         s.set_enabled(false);
         assert_eq!(s.clear_gen, 1);
-        assert!(s.other.is_empty() && s.shift.is_empty());
+        assert!(s.other.is_empty() && s.ascii.is_empty());
         let (g1, empty1, text1) = s.export();
         assert_eq!(g1, 1);
         assert!(empty1 && text1.is_empty());
@@ -248,14 +263,48 @@ mod tests {
         for i in 0..(OTHER_CAP + 50) {
             s.push_other(format!("other-{i}"));
         }
-        for i in 0..(SHIFT_CAP + 50) {
-            s.push_shift(format!("shift-{i}"));
+        for i in 0..(ASCII_CAP + 50) {
+            s.push_ascii(format!("ascii-{i}"));
         }
         assert_eq!(s.other.len(), OTHER_CAP);
-        assert_eq!(s.shift.len(), SHIFT_CAP);
+        assert_eq!(s.ascii.len(), ASCII_CAP);
         assert_eq!(s.other.front().unwrap(), "other-50");
-        assert_eq!(s.shift.front().unwrap(), "shift-50");
+        assert_eq!(s.ascii.front().unwrap(), "ascii-50");
         let (_, empty, text) = s.export();
         assert!(!empty && text.len() <= proto::DIAG_MAX_UTF16 && proto::diag_text_ok(&text));
+    }
+
+    #[test]
+    fn startup_prio_passes_diag_text_ok_and_respects_enabled() {
+        let mut s = DiagState::new();
+        s.startup_prio = Some(format_startup_priority(0x20, 5, true, 1, 0, 0));
+        s.push_other("t=1 event=app_switch app=notepad.exe".into());
+        let (g0, empty0, text0) = s.export();
+        assert_eq!(g0, 0);
+        assert!(!empty0);
+        assert!(proto::diag_text_ok(&text0));
+        let rendered = String::from_utf16_lossy(&text0);
+        assert!(rendered.starts_with("shanjie-host diag\nprio pc=0x20 mem=5 eco=1:0\nt=1 event=app_switch app=notepad.exe\n"));
+
+        // Disabled state hides startup_prio too without clearing it.
+        s.set_enabled(false);
+        let (g1, empty1, text1) = s.export();
+        assert_eq!(g1, 1);
+        assert!(empty1 && text1.is_empty());
+
+        // Re-enabling preserves startup_prio even though ring buffers were cleared.
+        s.set_enabled(true);
+        let (g2, empty2, text2) = s.export();
+        assert_eq!(g2, 2);
+        assert!(!empty2);
+        assert!(proto::diag_text_ok(&text2));
+        let rendered2 = String::from_utf16_lossy(&text2);
+        assert_eq!(rendered2, "shanjie-host diag\nprio pc=0x20 mem=5 eco=1:0\n");
+
+        // Win10 readback error formatting is also valid diag text.
+        s.startup_prio = Some(format_startup_priority(0x20, 0, false, 0, 0, 87));
+        let (_, empty3, text3) = s.export();
+        assert!(!empty3 && proto::diag_text_ok(&text3));
+        assert_eq!(String::from_utf16_lossy(&text3), "shanjie-host diag\nprio pc=0x20 mem=err eco=e87\n");
     }
 }

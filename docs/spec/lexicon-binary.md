@@ -105,9 +105,10 @@
 
 ## 5. 執行時
 
-- **映射**：`Mapped::open_bounded(path, Some(MAX_FILE))`（`core/src/mmap.rs`；新增的 `unsafe` 只有這個呼叫點，`docs/spec/privacy.md`），接著 `lexbin::parse`（§4.2）。映射的乾淨頁不算 `phys_footprint`。映射由主詞庫（`Arc` 共用）持有，最後一個共用它的擁有者釋放時一起 `munmap`，不洩漏成 `&'static`。
-- **留在映射裡的表**：`readings`、`ents`、`words`、`by_word`、`colloq`、`overlay_bits`。每次讀一個元素就地以 `from_le_bytes` 解碼（`Core::reading`、`ent`、`by_word_at`、`pool_str` 等），不轉型成結構指標、不重解讀切片；詞的字串每次用 `str::from_utf8` 取（驗證過不會失敗；取不出時回空字串）。以前回傳 `&[Ent]` 整段的 `Lexicon::core_ent_list` 改成一次解碼一個詞條的 `core_ent(p)`。查詢路徑上沒有 `unsafe`。
-- **解碼到 heap 的表**：`syl_names` 與兩個雜湊表、`key_pool`（精確配置的 `Box<[u32]>`，所以 `Lexicon::key_of`、`reading_syl_ids` 照舊回傳 `&[u32]`，`core/src/predict.rs` 不動）、`manual`、`variants`、`overlay_extra`。出貨資料上這部分約 4.90 MiB，其中 `key_pool` 4.77 MiB；留在映射的部分 19.38 MiB（`engine.rs` 的測試 `core_size::the_core_fields_of_the_shipped_data` 逐欄位加總 `len × size_of`，雜湊表用 hashbrown 的配置估計）。
+- **映射**：`Mapped::open_bounded(path, Some(MAX_FILE))`（`core/src/mmap.rs`；這個檔新增的 `unsafe` 只有這個呼叫點，`docs/spec/privacy.md`；預測索引的預編譯檔 `predidx-core.sjpi` 另有自己的一個呼叫點，`docs/spec/prediction-index-binary.md` §5），接著 `lexbin::parse`（§4.2）。映射的乾淨頁不算 `phys_footprint`。映射由主詞庫（`Arc` 共用）持有，最後一個共用它的擁有者釋放時一起 `munmap`，不洩漏成 `&'static`。
+- **留在映射裡的表**：`readings`、`ents`、`words`、`by_word`、`colloq`、`overlay_bits`、`key_pool`。每次讀一個元素就地以 `from_le_bytes` 解碼（`Core::reading`、`ent`、`by_word_at`、`pool_str` 等），不轉型成結構指標、不重解讀切片；詞的字串每次用 `str::from_utf8` 取（驗證過不會失敗；取不出時回空字串）。以前回傳 `&[Ent]` 整段的 `Lexicon::core_ent_list` 改成一次解碼一個詞條的 `core_ent(p)`。查詢路徑上沒有 `unsafe`。
+- **讀音鍵**：`key_pool` 不複製到 heap。`Core::key_of`、`Lexicon::key_of`、`reading_syl_ids` 回 `KeyIds`：直接看影像位元組的唯讀視圖，逐項以 `from_le_bytes` 解碼成 u32，比較一律比數值（`docs/spec/prediction-index-binary.md` §8）；詞包層自己的讀音鍵也存成小端位元組，用同一個型別。
+- **解碼到 heap 的表**：`syl_names` 與兩個雜湊表、`manual`、`variants`、`overlay_extra`。出貨資料上 `key_pool` 是 5.08 MiB（1,331,053 項），其餘解碼到 heap 的約 0.14 MiB；留在映射的其他表 20.44 MiB（`engine.rs` 的測試 `core_size::the_core_fields_of_the_shipped_data` 逐欄位加總 `len × size_of`，雜湊表用 hashbrown 的配置估計）。
 - **過期與設定**：每次載入（App 也一樣）在映射與 `lexbin::parse`（雜湊、解碼、`validate`）之後，先比對檔頭的建檔設定（含不含名單、neutral delta）和這次執行的設定，不同就是詞庫載入失敗（`Settings`），不退回文字建法；再比對檔頭記的五個來源檔大小和資料目錄裡的實際大小（五次 `stat`），不同也一樣（`Stale`）。評測 CLI 與重播用 `--lexicon-bin` 時另外重算五個來源檔的 SHA-256 和檔頭比對（`SourceHash`，印出是哪一個檔）；`--lexicon-bin` 和 `--no-names` 一起用直接拒絕，和不同的 `--neutral-delta` 一起用由 `Settings` 拒絕。
 - **App 不重算文字的雜湊**：bundle 裡的 `.sjlx` 與文字由 `scripts/build-app.sh` 同時產生、`scripts/check-app.sh` 核對（§7），執行時只比大小。
 - **來源記錄**：`Lexicon::core_source()`／`Engine::lexicon_source()` 回 `mmap` 或 `text`。評測 CLI、`shanjie-replay` 與 `pack_switch_bench` 在 stderr 印一行 `lexicon: source=mmap` 或 `lexicon: source=text`；摘要行、`--rowstats`、`--picks` 不變。App 不為此改程式，C ABI 不變：要確認 App 走映射，看輸入法行程有沒有映射 bundle 裡的 `lexicon-core.sjlx`（`lsof -p <PID>`）。
@@ -123,7 +124,7 @@
 ## 7. 建檔與打包
 
 - `shanjie-eval lexbin build --out <檔> [--lexicon <資料夾>]`（預設 `data/lexicon`）：建好影像、跑一次 §4.2 的全部檢查（含雜湊），再寫到 `<檔>` 旁邊的 `.<檔名>.tmp<PID>`（`create_new`）、`sync`、改名換上；建好暫存檔之後的任何失敗都刪掉它，暫存名已經有別的檔（`create_new` 拒絕）時不碰那個檔、直接失敗。
-- **macOS**：`scripts/build-app.sh` 先 `cargo build --release --locked -p cli --bin shanjie-eval`，把四份文字與 `variant-order.tsv` 複製進 `Contents/Resources` 之後，從那幾份複本建 `Resources/lexicon-core.sjlx`，照現行規則簽章（bundle 的簽章封存它）。`scripts/check-app.sh` 要求這個檔存在，並用同一個評測 CLI 在新的 `mktemp -d` 資料夾從 repo 的 `data/lexicon` 重建一次，和 bundle 裡的逐位元組比對，不同就失敗。CC BY-SA 的署名檔列出它（它由 `overlay-add.tsv` 與 `names-add.tsv` 等建成）。
+- **macOS**：`scripts/build-app.sh` 先 `cargo build --release --locked -p cli --bin shanjie-eval`，把四份文字與 `variant-order.tsv` 複製進 `Contents/Resources` 之後，從那幾份複本建 `Resources/lexicon-core.sjlx`，照現行規則簽章（bundle 的簽章封存它）。`scripts/check-app.sh` 要求這個檔存在，並用同一個評測 CLI 在新的 `mktemp -d` 資料夾從 repo 的 `data/lexicon` 重建一次，和 bundle 裡的逐位元組比對，不同就失敗。CC BY-SA 的署名檔列出它（它由 `overlay-add.tsv` 與 `names-add.tsv` 等建成）。同一個資料夾的 `predidx-core.sjpi` 照同樣的做法打包，見 `docs/spec/prediction-index-binary.md` §5。
 - **Windows**：`scripts/windows/build-msi.ps1 binaries` 另外編 `shanjie-eval`（repo 自己的 target 資料夾）並建 `<dir>\bin\lexicon-core.sjlx`（資料，不簽章）；`windows/installer/shanjie.wxs` 把它裝到 `data\lexicon\`；`scripts/windows/check-msi.ps1` 用同一個評測 CLI 從 repo 的 `data\lexicon` 重建並比對雜湊，署名檔的第一段也要列出它。
 - `macos/Tests/ShanjieKitTests/Support.swift` 的資源資料夾也有這個檔（每次測試行程用 `target/release/shanjie-eval` 從 `data/lexicon` 建一次），所以 Swift 測試的引擎和 App 一樣走映射；CI 的 Swift 工作與 `make test-swift`（及 `test-swift-timing`）因此先編評測 CLI（`cargo build --release --locked -p cli --bin shanjie-eval`），新的樹不缺、舊的不會被沿用。
 

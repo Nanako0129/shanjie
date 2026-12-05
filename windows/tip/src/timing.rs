@@ -81,6 +81,46 @@ pub const EV_LEFT_CTX: u32 = 77;
 /// 78: the DLL connected to a host whose `Welcome.build_hash` differs from `proto::BUILD_HASH` (written once per mismatched connection,
 /// start = end = now_us(), numbers only, R2-safe; docs/spec/windows-tip.md §5.3, §5.8).
 pub const EV_BUILD_MISMATCH: u32 = 78;
+/// 79: a TSF document edit failed (`doc::apply` or `doc::apply_snapshot` returned `Err(e)`). Both columns are numbers, not times:
+/// column 1 = caller site tag (`doc_apply_site`), column 2 = `HRESULT` (`e.code().0 as u32 as u64`), R2-safe (docs/spec/windows-tip.md §3.11, §5.8).
+pub const EV_DOC_APPLY_FAILED: u32 = 79;
+/// 80: written once by host on startup after priority normalization; two packed numeric columns (`pack_host_prio`),
+/// exempt from `start <= end`, R2 numeric-only (docs/spec/windows-tip.md §5.2, §5.8).
+pub const EV_HOST_PRIO: u32 = 80;
+/// 81: `PendingKey` timeout-recovery state machine event (DLL only); two numeric columns, exempt from `start <= end`,
+/// R2 numeric-only (`col1` = `pending_key_ev`, `col2` = elapsed ms, Win32 code for `BROKEN_OR_BAD`, `0`/`1` for `PICK_DISCARD`, or for `ENTER`: `0` = composing, `1` = idle first key).
+pub const EV_PENDING_KEY: u32 = 81;
+
+/// Numeric `col1` tags for event 81 (`EV_PENDING_KEY`).
+pub mod pending_key_ev {
+    pub const ENTER: u64 = 1;
+    pub const REAP_TIMER: u64 = 2;
+    pub const REAP_NEXT_KEY: u64 = 3;
+    pub const STILL_PENDING_EAT: u64 = 4;
+    pub const ESC_ESCAPE: u64 = 5;
+    pub const TIMEOUT_5S: u64 = 6;
+    pub const BROKEN_OR_BAD: u64 = 7;
+    pub const PICK_DISCARD: u64 = 8;
+    pub const FOCUS_LATE: u64 = 9;
+}
+
+/// Packs host startup priority readback into two R2-safe decimal columns for `EV_HOST_PRIO` (80):
+/// - `col1`: `prio_class` (bits 0..32) | `mem_prio & 0xFF` (bits 32..40) | `mem_ok` (bit 40)
+/// - `col2`: `eco_ctrl & 0xFF` (bits 0..8) | `eco_state & 0xFF` (bits 8..16) | `eco_err` (bits 16..48)
+pub const fn pack_host_prio(prio_class: u32, mem_prio: u32, mem_ok: bool, eco_ctrl: u32, eco_state: u32, eco_err: u32) -> (u64, u64) {
+    let col1 = (prio_class as u64) | (((mem_prio & 0xFF) as u64) << 32) | ((mem_ok as u64) << 40);
+    let col2 = ((eco_ctrl & 0xFF) as u64) | (((eco_state & 0xFF) as u64) << 8) | ((eco_err as u64) << 16);
+    (col1, col2)
+}
+
+/// The first column of event 79 (`EV_DOC_APPLY_FAILED`).
+pub mod doc_apply_site {
+    pub const KEY_DOWN: u64 = 1;
+    pub const SET_ASCII: u64 = 2;
+    pub const CAND_ACTION: u64 = 3;
+    pub const POLL_REPLACE: u64 = 4;
+    pub const PENDING_REAP: u64 = 5;
+}
 
 /// The second column of event 72.
 pub mod poll_result {
@@ -257,9 +297,87 @@ mod tests {
         assert!(l == "3\t12\t4000000000000\n");
         assert!(l.bytes().all(|b| b.is_ascii_digit() || b == b'\t' || b == b'\n'));
         assert!(l.matches('\t').count() == 2 && l.matches('\n').count() == 1 && l.ends_with('\n'));
-        for ev in [EV_ACTIVATE, EV_LOAD, EV_KEY, EV_WAIT, EV_LAUNCHED, EV_IO_FAILED, EV_PASS, EV_HOST_APPCONTAINER, EV_HOST_PEAK, EV_CAND_UPDATE, EV_CAND_FIRST, EV_CAND_POS, EV_WARM, EV_WARM_FAILED, EV_KEY_SCHEME, EV_POLL, EV_RERANK_SHOWN, EV_KEY_PENDING, EV_RERANK_RUN, EV_RERANK_SETTING, EV_LEFT_CTX, EV_BUILD_MISMATCH] {
+        for ev in [EV_ACTIVATE, EV_LOAD, EV_KEY, EV_WAIT, EV_LAUNCHED, EV_IO_FAILED, EV_PASS, EV_HOST_APPCONTAINER, EV_HOST_PEAK, EV_CAND_UPDATE, EV_CAND_FIRST, EV_CAND_POS, EV_WARM, EV_WARM_FAILED, EV_KEY_SCHEME, EV_POLL, EV_RERANK_SHOWN, EV_KEY_PENDING, EV_RERANK_RUN, EV_RERANK_SETTING, EV_LEFT_CTX, EV_BUILD_MISMATCH, EV_DOC_APPLY_FAILED, EV_HOST_PRIO, EV_PENDING_KEY] {
             let l = format_line(ev, 0, u64::MAX);
             assert!(l.bytes().all(|b| b.is_ascii_digit() || b == b'\t' || b == b'\n'));
         }
+    }
+
+    #[test]
+    fn host_prio_event_and_packing_are_r2_numeric() {
+        assert_eq!(EV_HOST_PRIO, 80);
+        // Win11 readback: NORMAL_PRIORITY_CLASS (0x20), MEMORY_PRIORITY_NORMAL (5), eco_ctrl=1, eco_state=0, eco_err=0.
+        let (c1, c2) = pack_host_prio(0x20, 5, true, 1, 0, 0);
+        assert_eq!(c1 & 0xFFFF_FFFF, 0x20);
+        assert_eq!((c1 >> 32) & 0xFF, 5);
+        assert_eq!((c1 >> 40) & 1, 1);
+        assert_eq!(c2 & 0xFF, 1);
+        assert_eq!((c2 >> 8) & 0xFF, 0);
+        assert_eq!(c2 >> 16, 0);
+        let l1 = format_line(EV_HOST_PRIO, c1, c2);
+        assert!(l1.bytes().all(|b| b.is_ascii_digit() || b == b'\t' || b == b'\n'));
+        assert_eq!(l1.matches('\t').count(), 2);
+        assert_eq!(l1.matches('\n').count(), 1);
+        assert!(l1.ends_with('\n'));
+
+        // Win10 readback: ProcessPowerThrottling unsupported -> ERROR_INVALID_PARAMETER (87), mem_ok=false.
+        let (c1_w10, c2_w10) = pack_host_prio(0x20, 0, false, 0, 0, 87);
+        assert_eq!(c1_w10, 0x20);
+        assert_eq!(c2_w10 >> 16, 87);
+        let l2 = format_line(EV_HOST_PRIO, c1_w10, c2_w10);
+        assert!(l2.bytes().all(|b| b.is_ascii_digit() || b == b'\t' || b == b'\n'));
+        assert_eq!(l2, format!("80\t{c1_w10}\t{c2_w10}\n"));
+    }
+
+    #[test]
+    fn doc_apply_failed_event_and_sites_are_r2_numeric() {
+        assert_eq!(EV_DOC_APPLY_FAILED, 79);
+        let sites = [
+            doc_apply_site::KEY_DOWN,
+            doc_apply_site::SET_ASCII,
+            doc_apply_site::CAND_ACTION,
+            doc_apply_site::POLL_REPLACE,
+        ];
+        assert_eq!(sites, [1, 2, 3, 4]);
+        for site in sites {
+            for hr in [0u64, 0x8000_4005u64, u32::MAX as u64] {
+                let l = format_line(EV_DOC_APPLY_FAILED, site, hr);
+                assert!(l.bytes().all(|b| b.is_ascii_digit() || b == b'\t' || b == b'\n'));
+                assert_eq!(l.matches('\t').count(), 2);
+                assert_eq!(l.matches('\n').count(), 1);
+                assert!(l.ends_with('\n'));
+                assert_eq!(l, format!("79\t{site}\t{hr}\n"));
+            }
+        }
+    }
+
+    #[test]
+    fn pending_key_event_and_sites_are_r2_numeric() {
+        assert_eq!(EV_PENDING_KEY, 81);
+        assert_eq!(doc_apply_site::PENDING_REAP, 5);
+        let tags = [
+            pending_key_ev::ENTER,
+            pending_key_ev::REAP_TIMER,
+            pending_key_ev::REAP_NEXT_KEY,
+            pending_key_ev::STILL_PENDING_EAT,
+            pending_key_ev::ESC_ESCAPE,
+            pending_key_ev::TIMEOUT_5S,
+            pending_key_ev::BROKEN_OR_BAD,
+            pending_key_ev::PICK_DISCARD,
+            pending_key_ev::FOCUS_LATE,
+        ];
+        assert_eq!(tags, [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        for tag in tags {
+            for col2 in [0u64, 1, 796, 1460, 5_000] {
+                let l = format_line(EV_PENDING_KEY, tag, col2);
+                assert!(l.bytes().all(|b| b.is_ascii_digit() || b == b'\t' || b == b'\n'));
+                assert_eq!(l.matches('\t').count(), 2);
+                assert_eq!(l.matches('\n').count(), 1);
+                assert!(l.ends_with('\n'));
+                assert_eq!(l, format!("81\t{tag}\t{col2}\n"));
+            }
+        }
+        let reap_line = format_line(EV_DOC_APPLY_FAILED, doc_apply_site::PENDING_REAP, 0x8000_4005);
+        assert!(reap_line.bytes().all(|b| b.is_ascii_digit() || b == b'\t' || b == b'\n'));
     }
 }

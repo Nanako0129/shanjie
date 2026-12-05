@@ -70,10 +70,15 @@ const DUMP_BEFORE: [(&str, &str, &str); 4] = [
     // candidate is unchanged (was 1c78649a…, the value origin/main still gives).
     // Remade again when MOEDICT-OUT removed 萌典補詞 from overlay-add.tsv (was 00c70bb6… / cb58ab34… / a10e7e96… / 8cefd23c… on db5b8e06):
     // lower-rank candidates with removed 萌典補詞 words disappeared (and dev302 row 151 老同學 now segments as 老 同學); every first candidate string is unchanged.
-    ("chat", "dev302", "e47b4ce59318b292ffbc503ddd13c27d1e78ca9fc5a8ea3774fb9942708cc592"),
-    ("chat", "typing76", "15afc3b6afbbc9b00209539c1ba591000cb43d341320db2c7ee0939fa73b723c"),
-    ("formal", "dev302", "c3a1482287591c4c91211a1f927a5a824cdf9414bc300342525eb26e1f83c389"),
-    ("formal", "typing76", "978db889b8bd79ec9bc29ce28285e0a6ddb070446522eeab1dd4f61126a1c6e8"),
+    // Remade again when EXTSUPP added the `補詞` rows (CC-CEDICT and zhwiki titles, docs/spec/lexicon-and-packs.md §2.14) to overlay-add.tsv: 13 / 10 / 12 / 10 rows
+    // (chat dev302, chat typing76, formal dev302, formal typing76) list other lower-rank candidates; every first candidate (string and score) is unchanged
+    // (was e47b4ce5… / 15afc3b6… / c3a14822… / 978db889… on MOEDICT-OUT).
+    // Remade again when MOEDICT-BACK put the 萌典補詞 rows back into overlay-add.tsv (docs/spec/lexicon-and-packs.md §2.7; was e92acd95… / aa2cfa1c… / d24d1669… / ccef211f… on main ca702197):
+    // the summary pins of this test (n, top1, oracle@64, top1_sha256) did not change, so every first candidate string is unchanged; the dumps differ in lower-rank candidates.
+    ("chat", "dev302", "54645b1ffb80044dfc7a1a14fdb8a7ed5fb69f3e00549f69d73509654218a155"),
+    ("chat", "typing76", "1d3d6ba502957131797bef94714132b36670554bfba282c8f7ca8dfc094b1645"),
+    ("formal", "dev302", "94268ab3c6994d394919a03cf8017690d101f7075bca7c06fcb30dd48595a125"),
+    ("formal", "typing76", "a70bc5832953874adc5eda2e1160212e19fb048ae2bfc2883dd31fe44916d15e"),
 ];
 
 fn args<'a>(profile: &'a str, tinylm: bool, rows: &'a str) -> Vec<&'a str> {

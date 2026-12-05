@@ -65,7 +65,7 @@ TextMap 2.0 檔：標頭（`VERSION 2.0`、`TYPE TYPING`、`READING_SEPARATOR -`
 
 ### 2.3 唯音 5.1.0 的逐表回退
 
-唯音 5.1.0 的第三方建置規範（`3rdPartyBuildToolCompliance.md` §4）只要第三方辭典提供 meta（2）、簡體（5）、繁體（6）三個表；其餘各表（4、7、8、9、10、11）一筆 Gram 都不能有，也不寫 `DEFAULT_PROB_*` 標頭：省略的表由唯音內建的 TextMap 逐表回退接手，只要有一筆就算 present，該表缺的鍵不再回退。本工具的輸出本來就只有這三個表；不帶 `--base-txtmap` 的建置在寫完後再自我檢查一次（`check_third_party_tables`），輸出裡有 typeID 不在 {2, 5, 6} 的行或任何 `DEFAULT_PROB_` 標頭就以結束碼 2 結束。`--base-txtmap` 模式照舊原樣保留原廠檔的其他表，不做這個檢查。需要唯音 5.1.0 以上。實務上建議使用唯音 5.1.1 以上（5.1.0 開著狂打模式時會遲鈍）。
+唯音 5.1.0 的第三方建置規範（`3rdPartyBuildToolCompliance.md` §4）只要第三方辭典提供 meta（2）、簡體（5）、繁體（6）三個表；其餘各表（4、7、8、9、10、11）一筆 Gram 都不能有，也不寫 `DEFAULT_PROB_*` 標頭：省略的表由唯音內建的 TextMap 逐表回退接手，只要有一筆就算 present，該表缺的鍵不再回退。本工具的輸出本來就只有這三個表；不帶 `--base-txtmap` 的建置在寫完後再自我檢查一次（`check_third_party_tables`），輸出裡有 typeID 不在 {2, 5, 6} 的行或任何 `DEFAULT_PROB_` 標頭就以結束碼 2 結束。`--base-txtmap` 模式照舊原樣保留原廠檔的其他表，不做這個檢查。逐表回退從唯音 5.1.0 起才有；`vchewing-dict-2` 實務上需要唯音 5.1.2 以上、建議 5.1.3（見 §10 末段）。
 
 - **`_NORM` 不寫**：規範的 `_NORM` 是詞頻基準 N（分數＝log10(長度因子 × 次數 ／ N)）。善解的分數來自語言模型機率，沒有對應的次數，寫一個 N 會讓由分數逆推詞頻的工具得到錯的結果；規範 `CalculationMethod4NormAndWeights.md` 與 `VanguardTextMapSpec.md` §5 寫明省略時查詢仍可運作。
 - **繁體字形不另依 `ChtOrthographySpec.md` 整理**：規範 `3rdPartyBuildToolCompliance.md` §七 #8 要求繁體欄依 `ChtOrthographySpec.md` 校對；那份規則也是臺灣用字，只是更有系統。繁體欄照善解詞庫本身的用字，本工具沒有依那份規則再整理一層，個別字形可能和唯音原廠辭典不同。
@@ -184,7 +184,7 @@ TSV，每列 `讀音<TAB>值<TAB>前文<TAB>機率[<TAB>來源]`，第一列若�
 
 ### 10.1 簡體版（vchewing-dict-2）
 
-這是正式的 dict-2。唯音 5.1.0 定版後在定版的套件上驗收過：第三方規範 §七 #7 的四項檢查（`hasEntries` 對 2、5、6 為真、其餘為假；沒提供的表回退到內建表；提供的表缺鍵不回退；反查時本檔的讀音在前、內建表補在後並去重）全部通過，繁體模式的送出結果和 §10 的檔逐列相同，簡體模式打得出簡體字形。實務上 `vchewing-dict-2` 建議搭配唯音 5.1.1 以上，且公開準確率表已於唯音 5.1.1 覆驗（見 `docs/releases/vchewing-dict-2.md`）。
+這是正式的 dict-2。唯音 5.1.0 定版後在定版的套件上驗收過：第三方規範 §七 #7 的四項檢查（`hasEntries` 對 2、5、6 為真、其餘為假；沒提供的表回退到內建表；提供的表缺鍵不回退；反查時本檔的讀音在前、內建表補在後並去重）全部通過，繁體模式的送出結果和 §10 的檔逐列相同，簡體模式打得出簡體字形。實務上 `vchewing-dict-2` 需要唯音 5.1.2 以上、建議 5.1.3（5.1.3 上以副廠核心辭典載入，繁簡兩模式實打與 5.1.1 逐列相同），公開準確率表已於唯音 5.1.1 覆驗（見 `docs/releases/vchewing-dict-2.md`）。
 
 同一份資料與旗標，加上 `--simplified --vendor BopoMola_善解輸入法 --build-meta`（OpenCC 兩個表放在 `--opencc-dir`，雜湊對得上才會建；`--shanjie-root` 要是乾淨的 git 工作樹，`--build-meta` 才寫得出來）：
 

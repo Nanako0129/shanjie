@@ -1,0 +1,16 @@
+[package]
+name = "shanjie-maintain"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# WIN-W11 Stage 1 maintenance executable (`shanjie-maintain.exe`).
+# Installed by MSI into InstallDir and registered in 64-bit HKLM ARP (Way 1).
+# Contains ZERO embedded MSI (`RT_RCDATA` ID 101 is absent) so Stage 1 builds cleanly
+# with `--features release-ids` before any `.msi` exists.
+
+[features]
+release-ids = ["shanjie-setup-ui/release-ids"]
+
+[dependencies]
+shanjie-setup-ui = { path = "../setup-ui" }

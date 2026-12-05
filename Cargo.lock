@@ -53,12 +53,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "shanjie-maintain"
+version = "0.0.0"
+dependencies = [
+ "shanjie-setup-ui",
+]
+
+[[package]]
 name = "shanjie-settings"
 version = "0.0.0"
 dependencies = [
  "shanjie-win-proto",
  "windows",
  "windows-core",
+]
+
+[[package]]
+name = "shanjie-setup"
+version = "0.0.0"
+dependencies = [
+ "shanjie-setup-ui",
+]
+
+[[package]]
+name = "shanjie-setup-ui"
+version = "0.0.0"
+dependencies = [
+ "shanjie-win-proto",
+ "windows-sys",
 ]
 
 [[package]]

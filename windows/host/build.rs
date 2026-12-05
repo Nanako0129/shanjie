@@ -8,6 +8,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=SHANJIE_PRODUCT_NAME");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=../proto/src/winres.rs");
+    println!("cargo:rerun-if-changed=../assets/shanjie.ico");
 
     let (ver_str, ver_tuple) = winres::env_version();
     let msvc = std::env::var("CARGO_CFG_TARGET_OS").is_ok_and(|v| v == "windows") && std::env::var("CARGO_CFG_TARGET_ENV").is_ok_and(|v| v == "msvc");
@@ -19,7 +20,7 @@ fn main() {
         }
         let product_name = winres::env_product_name(std::env::var_os("CARGO_FEATURE_RELEASE_IDS").is_some());
         let out_dir = std::path::PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
-        let res = winres::write_version_res(
+        let res = winres::write_version_and_icon_res(
             &out_dir,
             &winres::VersionInfo {
                 version: ver_tuple,
@@ -31,6 +32,7 @@ fn main() {
                 original_filename: "shanjie-host.exe",
                 company_name: "善解輸入法",
             },
+            include_bytes!("../assets/shanjie.ico"),
         );
         println!("cargo:rustc-link-arg-bins={}", res.display());
     }

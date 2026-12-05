@@ -200,8 +200,10 @@ fn a_colloquial_word_the_model_never_saw_is_capped_on_every_path() {
 
 // ---- the real data and random lexicons: one text against core + layer ----
 
+/// The checkout; or `SHANJIE_TEST_ROOT` (scripts/test-predidx-mapped.sh): a mirror of it whose data/lexicon also holds `lexicon-core.sjlx` and
+/// `predidx-core.sjpi`, so every engine of this file maps the lexicon and the core part of the prediction index (docs/spec/prediction-index-binary.md §7).
 fn root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf()
+    std::env::var_os("SHANJIE_TEST_ROOT").map_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf(), PathBuf::from)
 }
 
 fn join(mut a: String, b: &str) -> String {
@@ -414,6 +416,10 @@ fn real_with(core_lex: Lexicon) -> Real {
     let demote = Demote::parse(&read(dir.join("demote.tsv"))).unwrap();
     let core_capped_text = Arc::new(CappedCore::build(&core_lex, &capping_overlay(&dir, "").unwrap(), "", &lm, Some(&demote), None));
     let core_capped = Arc::new(capped_core_streamed(&core_lex, &dir, &lm, Some(&demote)).unwrap());
+    // The mapped run (`root`): the mapped core gets the mapped index, as `load_lm` gives it; without the file this does nothing.
+    if core_lex.core_source() == "mmap" {
+        core::engine::attach_predidx(&core_lex, &core_capped, &dir, &lm).unwrap();
+    }
     let colloq_table = Arc::new(core::colloquial::ColloquialTable::load(&lmdir.join("colloquial.sjlm")).unwrap());
     let rd_core = load_reading_decode(&core_lex, &dir).unwrap();
     Real { protect: read(dir.join("rerank-protect.tsv")), digits: DigitTable::parse(&read(dir.join("digits.tsv"))).expect("digits.tsv"), dir, base, always, variants, demote, lm, core_lex, core_capped, core_capped_text, colloq_table, rd_core }
@@ -498,6 +504,7 @@ fn every_pack_mask_reads_as_the_lexicon_parsed_from_one_text() {
 #[cfg_attr(debug_assertions, ignore = "builds 64 lexicons of the real data and walks every prediction bucket: far too slow in an opt-level 1 debug build; the release core job and make test-rust run it")]
 fn every_pack_mask_reads_as_the_lexicon_parsed_from_one_text_over_the_mapped_core() {
     let r = real_with(mapped_core());
+    assert_eq!(r.core_capped.index_source(), if std::env::var_os("SHANJIE_TEST_ROOT").is_some() { "mmap" } else { "text" });
     let dir = root().join("data/lexicon");
     let always: Vec<(String, OverlayLayer)> = vec![(read(dir.join("overlay-add.tsv")), OverlayLayer::Overlay), (read(dir.join("sandhi-add.tsv")), OverlayLayer::Sandhi), (read(dir.join("names-add.tsv")), OverlayLayer::Names)];
     let text = Lexicon::parse_layers(&r.base, &always.iter().map(|(t, l)| (t.as_str(), *l)).collect::<Vec<_>>(), Some(&r.variants)).unwrap();

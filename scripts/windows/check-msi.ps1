@@ -3,9 +3,9 @@
 Checks a built installer against the installer contract: decompiles it with WiX's dark.exe (-sras: every action with its sequence number;
 -x: the installed files and the Binary table extracted) and reads that XML, then the extracted files with dumpbin. Prints every row it
 reads, one line per finding, and exits 1 when anything differs. Every failure line starts with "FAIL [<area>]" so a broken copy can be
-matched to the place it was broken (ci.yml's windows-msi job builds fourteen broken copies and the test package T and expects each to fail).
+matched to the place it was broken (ci.yml's windows-msi job builds eighteen broken copies and the test package T and expects each to fail).
 
-  check-msi.ps1 -Msi <file.msi> [-Work <dir>]
+  check-msi.ps1 -Msi <file.msi> [-Arch x64|arm64] [-Work <dir>]
 
 The expected tables below are the ones of windows/installer/shanjie.wxs: change both together. Runs in PowerShell 7 on Windows with WiX 3
 under %WIX% and Visual Studio's dumpbin.
@@ -13,6 +13,7 @@ under %WIX% and Visual Studio's dumpbin.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Msi,
+    [ValidateSet('x64', 'arm64')][string]$Arch = 'x64',
     [string]$Work
 )
 Set-StrictMode -Version Latest
@@ -102,7 +103,34 @@ if ($pkgNodes.Count -ne 1) {
     if (-not $plat) { $plat = Attr $pkg 'Platform' }
     $pkgScope = Attr $pkg 'InstallScope'
     $pkgPriv = Attr $pkg 'InstallPrivileges'
-    if ($plat -cne 'x64') { Fail 'Package' "Platforms/Platform is '$plat', expected 'x64'" }
+    # WiX 3.14 dark.exe omits Platforms/Platform on ARM64 MSIs, so read the authoritative Summary Information Stream PID_TEMPLATE (Property 7) via COM.
+    $installer = $null
+    $db = $null
+    $summary = $null
+    $tpl = ''
+    try {
+        $installer = New-Object -ComObject WindowsInstaller.Installer
+        $db = $installer.GetType().InvokeMember('OpenDatabase', [Reflection.BindingFlags]::InvokeMethod, $null, $installer, [object[]]@([string]$Msi, [int]0))
+        $summary = $db.GetType().InvokeMember('SummaryInformation', [Reflection.BindingFlags]::GetProperty, $null, $db, [object[]]@([int]0))
+        $tplRaw = $summary.GetType().InvokeMember('Property', [Reflection.BindingFlags]::GetProperty, $null, $summary, [object[]]@([int]7))
+        if ($null -ne $tplRaw) { $tpl = [string]$tplRaw }
+    } finally {
+        if ($null -ne $summary -and [Runtime.InteropServices.Marshal]::IsComObject($summary)) { $null = [Runtime.InteropServices.Marshal]::FinalReleaseComObject($summary) }
+        if ($null -ne $db -and [Runtime.InteropServices.Marshal]::IsComObject($db)) { $null = [Runtime.InteropServices.Marshal]::FinalReleaseComObject($db) }
+        if ($null -ne $installer -and [Runtime.InteropServices.Marshal]::IsComObject($installer)) { $null = [Runtime.InteropServices.Marshal]::FinalReleaseComObject($installer) }
+    }
+    Write-Host "  PID_TEMPLATE=$tpl"
+    $tplParts = @($tpl -split ';', 2)
+    $tplPlat = $tplParts[0].Trim()
+    $tplLang = if ($tplParts.Count -ge 2) { $tplParts[1].Trim() } else { '' }
+    $expectedTplPlat = if ($Arch -eq 'arm64') { 'Arm64' } else { 'x64' }
+    if ($tplPlat -ine $expectedTplPlat) {
+        Fail 'Arch' "MSI SummaryInformation PID_TEMPLATE platform is '$tplPlat' (raw '$tpl'), expected '$Arch'"
+    }
+    if ($tplLang -cne '1028') {
+        Fail 'Package' "MSI SummaryInformation PID_TEMPLATE language is '$tplLang' (raw '$tpl'), expected '1028'"
+    }
+    if ($plat -and $plat -cne $Arch) { Fail 'Arch' "Package Platforms/Platform is '$plat', expected '$Arch'" }
     if ($null -ne $pkgScope -and $pkgScope -cne 'perMachine') { Fail 'Package' "InstallScope is '$pkgScope', expected absent or 'perMachine'" }
     # WiX 3.14 dark.exe omits InstallPrivileges when WordCount bit 3 is 0 (default elevated) and emits InstallPrivileges="limited" when bit 3 is 1.
     if ($null -ne $pkgPriv -and $pkgPriv -cne 'elevated') { Fail 'Package' "InstallPrivileges is '$pkgPriv', expected absent or 'elevated'" }
@@ -125,13 +153,50 @@ $expectedDirs.Add('PacksDir',             @{ Parent = 'DataDir';              Na
 $expectedDirs.Add('LmDir',                @{ Parent = 'DataDir';              Name = 'lm';        ExactName = $true })
 $expectedDirs.Add('LicensesDir',          @{ Parent = 'InstallDir';           Name = 'LICENSES';  ExactName = $true })
 $seenDirs = [Collections.Generic.Dictionary[string, Xml.XmlNode]]::new([StringComparer]::Ordinal)
+$winuiDirIds = [Collections.Generic.List[string]]::new()
 foreach ($d in $allDirs) {
     $id = Attr $d 'Id'
     if (-not $id) { Fail 'Directory' "Directory without Id: $($d.OuterXml)"; continue }
     if ($seenDirs.ContainsKey($id)) { Fail 'Directory' "duplicate Directory Id '$id'"; continue }
     $seenDirs[$id] = $d
     if (-not $expectedDirs.Contains($id)) {
-        Fail 'Directory' "unexpected Directory '$id' (Name='$(Attr $d 'Name')')"
+        if ($id -cnotmatch '[a-z]') {
+            Fail 'Directory' "unexpected Directory '$id' has no lower-case letter (public property)"
+            continue
+        }
+        $allowedWinuiDirAttrs = @('Id', 'Name', 'ShortName')
+        foreach ($a in $d.Attributes) {
+            if ($allowedWinuiDirAttrs -cnotcontains $a.Name) {
+                Fail 'Directory' "WinUI Directory '$id' has unexpected attribute '$($a.Name)'='$($a.Value)'"
+            }
+        }
+        $segs = [Collections.Generic.List[string]]::new()
+        $cur = $d
+        $underInstallDir = $false
+        while ($null -ne $cur -and $cur.LocalName -eq 'Directory') {
+            $curId = Attr $cur 'Id'
+            if ($curId -ceq 'InstallDir') {
+                $underInstallDir = $true
+                break
+            }
+            $curName = Attr $cur 'Name'
+            if (-not $curName -or $curName -eq '.' -or $curName -eq '..' -or $curName -match '[\\/]') {
+                $segs.Clear()
+                break
+            }
+            $segs.Insert(0, $curName)
+            $cur = $cur.ParentNode
+        }
+        if (-not $underInstallDir -or $segs.Count -eq 0) {
+            Fail 'Directory' "unexpected Directory '$id' (Name='$(Attr $d 'Name')') outside InstallDir WinUI subtree"
+            continue
+        }
+        $relDir = $segs -join '\'
+        if ($relDir -inotmatch '^(zh-TW|zh-Hant|en-US|Microsoft\.UI\.Xaml(\\[A-Za-z0-9_.-]+)*)$') {
+            Fail 'Directory' "unexpected Directory '$id' at '$relDir' (not in WinUI 3 allowlist: zh-TW, zh-Hant, en-US, Microsoft.UI.Xaml)"
+            continue
+        }
+        $winuiDirIds.Add($id)
         continue
     }
     $spec = $expectedDirs[$id]
@@ -182,9 +247,9 @@ if ($seenDirs.ContainsKey('InstallDir')) {
     if ($installId -cnotmatch '[a-z]') { Fail 'Directory' "the install folder's id $installId has no lower-case letter (a public property can be set from the command line)" }
 }
 $expectedFiles = @(
-    'shanjie_tip.dll', 'shanjie-host.exe', 'shanjie-settings.exe', 'LICENSE', 'data\models.tsv',
-    'data\lexicon\mcbpmf-data.txt', 'data\lexicon\overlay-add.tsv', 'data\lexicon\sandhi-add.tsv', 'data\lexicon\names-add.tsv', 'data\lexicon\lexicon-core.sjlx', 'data\lexicon\demote.tsv',
-    'data\lexicon\variant-order.tsv', 'data\lexicon\std-exempt.tsv', 'data\lexicon\rerank-protect.tsv', 'data\lexicon\word-boost.tsv', 'data\lexicon\digits.tsv', 'data\lexicon\mixed-words.tsv',
+    'shanjie_tip.dll', 'shanjie-host.exe', 'shanjie-settings.exe', 'shanjie-maintain.exe', 'LICENSE', 'data\models.tsv',
+    'data\lexicon\mcbpmf-data.txt', 'data\lexicon\overlay-add.tsv', 'data\lexicon\sandhi-add.tsv', 'data\lexicon\names-add.tsv', 'data\lexicon\lexicon-core.sjlx', 'data\lexicon\predidx-core.sjpi', 'data\lexicon\demote.tsv',
+    'data\lexicon\variant-order.tsv', 'data\lexicon\std-exempt.tsv', 'data\lexicon\rerank-protect.tsv', 'data\lexicon\word-boost.tsv', 'data\lexicon\digits.tsv', 'data\lexicon\english.tsv', 'data\lexicon\mixed-words.tsv',
     'data\packs\acg-add.tsv', 'data\packs\acg-sources.tsv', 'data\packs\acg.json',
     'data\packs\quotes-add.tsv', 'data\packs\quotes.json',
     'data\packs\it-add.tsv', 'data\packs\it-sources.tsv', 'data\packs\it.json',
@@ -211,8 +276,45 @@ foreach ($f in Nodes '//w:File') {
     if ($null -ne (Attr $f 'SelfRegCost')) { Fail 'SelfReg' "$rel has SelfRegCost" }
 }
 foreach ($e in $expectedFiles) { if (-not $files.ContainsKey($e)) { Fail 'Files' "missing $e" } }
-foreach ($k in $files.Keys) { if ($expectedFiles -notcontains $k) { Fail 'Files' "not in the list: $k" } }
+$winuiFiles = [Collections.Generic.List[string]]::new()
+foreach ($k in ($files.Keys | Sort-Object)) {
+    if ($expectedFiles -contains $k) { continue }
+    $inWinuiRoot = ($k -notlike '*\*')
+    $inWinuiDir = ($k -ilike 'zh-TW\*' -or $k -ilike 'zh-Hant\*' -or $k -ilike 'en-US\*' -or $k -ilike 'Microsoft.UI.Xaml\*')
+    if (-not $inWinuiRoot -and -not $inWinuiDir) {
+        Fail 'Files' "not in the list: $k"
+        continue
+    }
+    $leafLower = (Split-Path -Leaf $k).ToLowerInvariant()
+    if ($leafLower -eq 'onnxruntime.dll' -or $leafLower -eq 'directml.dll' -or
+        $leafLower -like '*widgets*' -or $leafLower -like '*appsdk.ai*' -or $leafLower -like '*windowsappsdk.ai*' -or
+        $leafLower -like '*.pdb' -or $leafLower -like '*.lib' -or $leafLower -like '*.exp' -or
+        $leafLower -like '*.ilk' -or $leafLower -like '*.pri.xml' -or $leafLower -like '*.recipe' -or
+        $leafLower -like '*.lastcodeanalysissucceeded') {
+        Fail 'Files' "forbidden non-modular or debug file in MSI: $k"
+        continue
+    }
+    $winuiFiles.Add($k)
+}
 foreach ($k in @($files.Keys)) { if (-not $files[$k] -or -not (Test-Path -LiteralPath $files[$k] -PathType Leaf)) { Fail 'Files' "$k was not extracted"; $files.Remove($k) } }
+Write-Host "WinUI payload files: $($winuiFiles.Count)"
+if ($winuiFiles.Count -eq 0) {
+    Fail 'Files' 'missing WinUI 3 payload files'
+} else {
+    if (-not $files.ContainsKey('Microsoft.UI.Xaml.dll')) {
+        Fail 'Files' 'missing WinUI 3 core runtime Microsoft.UI.Xaml.dll'
+    } elseif ((Get-Item -LiteralPath $files['Microsoft.UI.Xaml.dll']).Length -le 0) {
+        Fail 'Files' 'Microsoft.UI.Xaml.dll is empty'
+    }
+    if (-not $files.ContainsKey('shanjie-settings.pri')) {
+        Fail 'Files' 'missing unpackaged WinUI 3 merged PRI file shanjie-settings.pri'
+    } elseif ((Get-Item -LiteralPath $files['shanjie-settings.pri']).Length -le 0) {
+        Fail 'Files' 'shanjie-settings.pri is empty'
+    }
+    if (@($winuiFiles | Where-Object { $_ -ilike 'zh-TW\*' }).Count -lt 1) {
+        Fail 'Files' 'missing zh-TW WinUI 3 resource files'
+    }
+}
 
 # The models and the colloquial attribution list equal data/*.sha256.
 $hashFiles = @{
@@ -265,10 +367,37 @@ if ($files.ContainsKey('data\lexicon\lexicon-core.sjlx')) {
     if ($got -ne $want) { Fail 'Files' "data\lexicon\lexicon-core.sjlx differs from the one rebuilt from data\lexicon" }
 }
 
-# The attribution file's first paragraph names exactly these files (as scripts/build-app.sh writes them, minus english.tsv).
-$attributed = @('overlay-add.tsv', 'names-add.tsv', 'lexicon-core.sjlx', 'packs/acg-add.tsv', 'packs/acg-sources.tsv', 'packs/acg.json', 'packs/it-add.tsv', 'packs/it-sources.tsv', 'packs/it.json',
+# predidx-core.sjpi (docs/spec/prediction-index-binary.md §5) is optional for the core the same way: rebuilt by the same evaluation CLI from the lexicon rebuilt above
+# (copied beside the repository's data\lexicon texts, which `predidx build` reads) and the repository's data\lm\bigram.sjlm, checked against its recorded hash first.
+Section 'predidx-core.sjpi'
+if ($files.ContainsKey('data\lexicon\predidx-core.sjpi')) {
+    $rebuiltLex = Join-Path $Work 'lexicon-core.sjlx'
+    $bigram = Join-Path $Repo 'data\lm\bigram.sjlm'
+    $bigramWant = ([IO.File]::ReadAllText((Join-Path $Repo 'data\bigram.sjlm.sha256')).Trim() -split '\s+')[0].ToLowerInvariant()
+    if (-not (Test-Path -LiteralPath $rebuiltLex -PathType Leaf)) {
+        Fail 'Files' 'cannot rebuild predidx-core.sjpi: the rebuilt lexicon-core.sjlx is missing'
+    } elseif (-not (Test-Path -LiteralPath $bigram -PathType Leaf) -or (Get-FileHash -Algorithm SHA256 -LiteralPath $bigram).Hash.ToLowerInvariant() -ne $bigramWant) {
+        Fail 'Files' 'cannot rebuild predidx-core.sjpi: data\lm\bigram.sjlm is missing or does not match data\bigram.sjlm.sha256'
+    } else {
+        $predSrc = Join-Path $Work 'predidx-src'
+        if (Test-Path -LiteralPath $predSrc) { Remove-Item -LiteralPath $predSrc -Recurse -Force }
+        Copy-Item -LiteralPath (Join-Path $Repo 'data\lexicon') -Destination $predSrc -Recurse
+        Copy-Item -LiteralPath $rebuiltLex -Destination $predSrc -Force
+        $rebuiltPred = Join-Path $Work 'predidx-core.sjpi'
+        & (Join-Path $target 'release\shanjie-eval.exe') predidx build --lexicon $predSrc --lm $bigram --out $rebuiltPred
+        if ($LASTEXITCODE -ne 0) { throw "shanjie-eval predidx build exited with $LASTEXITCODE" }
+        Remove-Item -LiteralPath $predSrc -Recurse -Force
+        $got = (Get-FileHash -Algorithm SHA256 -LiteralPath $files['data\lexicon\predidx-core.sjpi']).Hash.ToLowerInvariant()
+        $want = (Get-FileHash -Algorithm SHA256 -LiteralPath $rebuiltPred).Hash.ToLowerInvariant()
+        Write-Host "$got  data\lexicon\predidx-core.sjpi (rebuilt $want)"
+        if ($got -ne $want) { Fail 'Files' 'data\lexicon\predidx-core.sjpi differs from the one rebuilt from data\lexicon and data\lm\bigram.sjlm' }
+    }
+}
+
+# The attribution file's first paragraph names exactly these files (as scripts/build-app.sh writes them).
+$attributed = @('overlay-add.tsv', 'names-add.tsv', 'lexicon-core.sjlx', 'predidx-core.sjpi', 'packs/acg-add.tsv', 'packs/acg-sources.tsv', 'packs/acg.json', 'packs/it-add.tsv', 'packs/it-sources.tsv', 'packs/it.json',
     'packs/meme-add.tsv', 'packs/meme-sources.tsv', 'packs/meme.json',
-    'demote.tsv', 'std-exempt.tsv', 'digits.tsv', 'bigram.sjlm', 'classes.sjc', 'kn.sjkn', 'trigram.sjt3', 'trigram-chat.sjt3', 'tinylm.sjtl', 'colloquial.sjlm')
+    'demote.tsv', 'std-exempt.tsv', 'digits.tsv', 'english.tsv', 'bigram.sjlm', 'classes.sjc', 'kn.sjkn', 'trigram.sjt3', 'trigram-chat.sjt3', 'tinylm.sjtl', 'colloquial.sjlm')
 Section 'CC-BY-SA-4.0-attribution.txt'
 if ($files.ContainsKey('LICENSES\CC-BY-SA-4.0-attribution.txt')) {
     $text = [IO.File]::ReadAllText($files['LICENSES\CC-BY-SA-4.0-attribution.txt']) -replace "`r`n", "`n"
@@ -299,6 +428,7 @@ $productNode = @(Nodes '/w:Wix/w:Product')
 $msiProductName = if ($productNode.Count -eq 1) { Attr $productNode[0] 'Name' } else { '' }
 $msiVersion = if ($productNode.Count -eq 1) { Attr $productNode[0] 'Version' } else { '' }
 Write-Host "MSI Product: Name='$msiProductName' Version='$msiVersion'"
+if ($msiProductName -cne '善解輸入法') { Fail 'Product' "MSI Product/@Name is '$msiProductName', expected '善解輸入法'" }
 
 $forbiddenNetDlls = @(
     'winhttp.dll', 'wininet.dll', 'ws2_32.dll', 'wsock32.dll', 'dnsapi.dll', 'urlmon.dll',
@@ -331,9 +461,37 @@ function Check-PeVersionInfo([string]$Area, [string]$Label, [string]$Path, [stri
     if ($numProd -cne $WantVersion) { Fail $Area "$Label numeric ProductVersion is '$numProd', expected '$WantVersion'" }
 }
 
-Section 'shanjie_tip.dll, shanjie-host.exe and shanjie-settings.exe'
-foreach ($rel in 'shanjie_tip.dll', 'shanjie-host.exe', 'shanjie-settings.exe') {
+$expectedMachine = if ($Arch -eq 'arm64') { 'AA64' } else { '8664' }
+function Check-PeMachine([string]$Label, [string[]]$Headers) {
+    $m = @($Headers | Where-Object { $_ -match '^\s*([0-9A-Fa-f]+)\s+machine\b' })
+    if ($m.Count -ne 1) {
+        Fail 'Arch' "$Label`: could not read PE machine header"
+        return
+    }
+    $null = $m[0] -match '^\s*([0-9A-Fa-f]+)\s+machine\b'
+    $machine = $Matches[1].ToUpperInvariant()
+    Write-Host "  $Label`: machine=$machine (expected $expectedMachine)"
+    if ($machine -cne $expectedMachine) {
+        Fail 'Arch' "$Label`: PE machine is '$machine', expected '$expectedMachine'"
+    }
+}
+
+Section 'shanjie_tip.dll, shanjie-host.exe, shanjie-settings.exe and shanjie-maintain.exe'
+$s1AllowedImports = @('kernel32.dll', 'user32.dll', 'gdi32.dll', 'advapi32.dll', 'ntdll.dll', 'comctl32.dll')
+foreach ($rel in 'shanjie_tip.dll', 'shanjie-host.exe', 'shanjie-settings.exe', 'shanjie-maintain.exe') {
     if (-not $files.ContainsKey($rel)) { continue }
+    $headers = Invoke-Dumpbin '/headers' $files[$rel]
+    Check-PeMachine $rel $headers
+    if ($rel -cne 'shanjie_tip.dll') {
+        $sub = @($headers -match 'subsystem \(')
+        Write-Host "  $rel`: $($sub -join '; ')"
+        if (-not ($headers -match 'subsystem \(Windows GUI\)')) { Fail 'Binaries' "$rel is not a windows-subsystem program" }
+        if ($rel -ceq 'shanjie-maintain.exe') {
+            if (-not ($headers -match 'Dynamic base')) { Fail 'Binaries' 'shanjie-maintain.exe lacks /DYNAMICBASE (ASLR)' }
+            if (-not ($headers -match 'High entropy virtual addresses')) { Fail 'Binaries' 'shanjie-maintain.exe lacks /HIGHENTROPYVA' }
+            if (-not ($headers -match 'NX compatible')) { Fail 'Binaries' 'shanjie-maintain.exe lacks /NXCOMPAT (DEP)' }
+        }
+    }
     $deps = Invoke-Dumpbin '/dependents' $files[$rel]
     $deps | ForEach-Object { Write-Host "  $_" }
     if (-not ($deps -match '(?i)^\s+kernel32\.dll$')) { Fail 'Binaries' "$rel`: no import list read" }
@@ -342,26 +500,40 @@ foreach ($rel in 'shanjie_tip.dll', 'shanjie-host.exe', 'shanjie-settings.exe') 
     $imports = Invoke-Dumpbin '/imports' $files[$rel]
     if ($imports -match '(?i)delay load') { Fail 'Binaries' "$rel has delay-loaded imports" }
     Check-NetworkDlls 'Binaries' $rel $deps $imports ($rel -ceq 'shanjie-settings.exe')
+    if ($rel -cin @('shanjie_tip.dll', 'shanjie-host.exe')) {
+        if ($deps -match '(?i)\bcomctl32\.dll\b' -or $imports -match '(?i)\bcomctl32\.dll\b') {
+            Fail 'Binaries' "$rel imports forbidden UI DLL comctl32.dll"
+        }
+        if ($imports -match '(?i)\bShellExecute(?:Ex)?[AW]\b') {
+            Fail 'Binaries' "$rel imports forbidden ShellExecute* symbol"
+        }
+    }
+    if ($rel -ceq 'shanjie-maintain.exe') {
+        $mDlls = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        foreach ($line in @($deps) + @($imports)) {
+            if ($line -match '(?i)^\s+(\S+\.dll)$') { $null = $mDlls.Add($Matches[1].Trim().ToLowerInvariant()) }
+        }
+        foreach ($d in $mDlls) {
+            $okCoreApi = ($d -match '^api-ms-win-core-') -and ($d -notmatch '^api-ms-win-crt-|^api-ms-win-net-|^api-ms-win-.*winhttp')
+            if ($s1AllowedImports -notcontains $d -and -not $okCoreApi) {
+                Fail 'Binaries' "shanjie-maintain.exe imports disallowed DLL $d (violates S1 allowlist)"
+            }
+        }
+    }
     $exports = Invoke-Dumpbin '/exports' $files[$rel]
-    if (-not ($exports -match '\sSjMarkReleaseIds$')) { Fail 'Binaries' "$rel has no SjMarkReleaseIds export (not a release-ids build)" }
-    if ($exports -match '\sSjMarkTiming$') { Fail 'Binaries' "$rel exports SjMarkTiming (a timing build)" }
-    if ($exports -match '\sSjMarkUpdateTest$') { Fail 'Binaries' "$rel exports SjMarkUpdateTest (an update-test build)" }
+    if (-not ($exports -match '\sSjMarkReleaseIds(\s|$)')) { Fail 'Binaries' "$rel has no SjMarkReleaseIds export (not a release-ids build)" }
+    if ($exports -match '\sSjMarkTiming(\s|$)') { Fail 'Binaries' "$rel exports SjMarkTiming (a timing build)" }
+    if ($exports -match '\sSjMarkUpdateTest(\s|$)') { Fail 'Binaries' "$rel exports SjMarkUpdateTest (an update-test build)" }
+    if ($exports -match '\sSjMarkTestFail(\s|$)') { Fail 'Binaries' "$rel exports SjMarkTestFail (a test-fail build)" }
     Check-PeVersionInfo 'Binaries' $rel $files[$rel] $msiProductName $msiVersion
 }
-foreach ($rel in 'shanjie-host.exe', 'shanjie-settings.exe') {
-    if (-not $files.ContainsKey($rel)) { continue }
-    $headers = Invoke-Dumpbin '/headers' $files[$rel]
-    $sub = @($headers -match 'subsystem \(')
-    Write-Host "  $rel`: $($sub -join '; ')"
-    if (-not ($headers -match 'subsystem \(Windows GUI\)')) { Fail 'Binaries' "$rel is not a windows-subsystem program" }
-}
-# shanjie-settings.exe embedded RT_MANIFEST ID 1 (W1-06): read via LoadLibraryExW(LOAD_LIBRARY_AS_DATAFILE) + FindResourceW.
-if ($files.ContainsKey('shanjie-settings.exe')) {
-    if (-not ('ShanjieManifestReader' -as [type])) {
+# Embedded RT_MANIFEST ID 1 (shanjie-settings.exe, shanjie-maintain.exe) and absence of RT_RCDATA ID 101 (shanjie-maintain.exe).
+if ($files.ContainsKey('shanjie-settings.exe') -or $files.ContainsKey('shanjie-maintain.exe')) {
+    if (-not ('ShanjieResourceReader' -as [type])) {
         Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
-public static class ShanjieManifestReader {
+public static class ShanjieResourceReader {
     private const uint LOAD_LIBRARY_AS_DATAFILE = 0x00000002;
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern IntPtr LoadLibraryExW(string lpLibFileName, IntPtr hFile, uint dwFlags);
@@ -375,11 +547,11 @@ public static class ShanjieManifestReader {
     private static extern IntPtr LoadResource(IntPtr hModule, IntPtr hResInfo);
     [DllImport("kernel32.dll")]
     private static extern IntPtr LockResource(IntPtr hResData);
-    public static byte[] ReadManifestId1(string path) {
+    public static byte[] ReadResource(string path, int resId, int resType) {
         IntPtr hMod = LoadLibraryExW(path, IntPtr.Zero, LOAD_LIBRARY_AS_DATAFILE);
         if (hMod == IntPtr.Zero) return null;
         try {
-            IntPtr hRes = FindResourceW(hMod, new IntPtr(1), new IntPtr(24));
+            IntPtr hRes = FindResourceW(hMod, new IntPtr(resId), new IntPtr(resType));
             if (hRes == IntPtr.Zero) return null;
             uint size = SizeofResource(hMod, hRes);
             if (size == 0) return null;
@@ -397,35 +569,69 @@ public static class ShanjieManifestReader {
 }
 '@
     }
-    $mBytes = [ShanjieManifestReader]::ReadManifestId1($files['shanjie-settings.exe'])
-    if (-not $mBytes) {
-        Fail 'Binaries' 'shanjie-settings.exe has no embedded RT_MANIFEST ID 1'
-    } else {
-        try {
-            $mText = [Text.Encoding]::UTF8.GetString($mBytes).TrimStart([char]0xFEFF)
-            [xml]$mXml = $mText
-            $execNodes = @($mXml.SelectNodes("//*[local-name()='requestedExecutionLevel']"))
-            if ($execNodes.Count -ne 1) {
-                Fail 'Binaries' "shanjie-settings.exe manifest has $($execNodes.Count) requestedExecutionLevel element(s), expected 1"
-            } else {
-                $lvl = $execNodes[0].GetAttribute('level')
-                $uia = $execNodes[0].GetAttribute('uiAccess')
-                Write-Host "  shanjie-settings.exe manifest: level=$lvl uiAccess=$uia"
-                if ($lvl -cne 'asInvoker' -or $uia -cne 'false') {
-                    Fail 'Binaries' "shanjie-settings.exe manifest has level='$lvl' uiAccess='$uia', expected asInvoker/false"
+    foreach ($rel in 'shanjie-settings.exe', 'shanjie-maintain.exe') {
+        if (-not $files.ContainsKey($rel)) { continue }
+        $mBytes = [ShanjieResourceReader]::ReadResource($files[$rel], 1, 24)
+        if (-not $mBytes) {
+            Fail 'Binaries' "$rel has no embedded RT_MANIFEST ID 1"
+        } else {
+            try {
+                $mText = [Text.Encoding]::UTF8.GetString($mBytes).TrimStart([char]0xFEFF)
+                [xml]$mXml = $mText
+                $execNodes = @($mXml.SelectNodes("//*[local-name()='requestedExecutionLevel']"))
+                if ($execNodes.Count -ne 1) {
+                    Fail 'Binaries' "$rel manifest has $($execNodes.Count) requestedExecutionLevel element(s), expected 1"
+                } else {
+                    $lvl = $execNodes[0].GetAttribute('level')
+                    $uia = $execNodes[0].GetAttribute('uiAccess')
+                    Write-Host "  $rel manifest: level=$lvl uiAccess=$uia"
+                    if ($lvl -cne 'asInvoker' -or $uia -cne 'false') {
+                        Fail 'Binaries' "$rel manifest has level='$lvl' uiAccess='$uia', expected asInvoker/false"
+                    }
                 }
+                $ccNodes = @($mXml.SelectNodes("//*[local-name()='assemblyIdentity' and @name='Microsoft.Windows.Common-Controls' and @version='6.0.0.0']"))
+                if ($ccNodes.Count -lt 1) {
+                    Fail 'Binaries' "$rel manifest does not declare Microsoft.Windows.Common-Controls 6.0.0.0"
+                }
+                if ($rel -ceq 'shanjie-maintain.exe') {
+                    $dpiNodes = @($mXml.SelectNodes("//*[local-name()='dpiAwareness']"))
+                    if ($dpiNodes.Count -ne 1 -or $dpiNodes[0].InnerText.Trim() -cne 'PerMonitorV2') {
+                        Fail 'Binaries' 'shanjie-maintain.exe manifest does not declare dpiAwareness=PerMonitorV2'
+                    }
+                    $osNodes = @($mXml.SelectNodes("//*[local-name()='supportedOS' and @Id='{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}']"))
+                    if ($osNodes.Count -lt 1) {
+                        Fail 'Binaries' 'shanjie-maintain.exe manifest does not declare Win10/11 supportedOS GUID'
+                    }
+                }
+            } catch {
+                Fail 'Binaries' "$rel manifest XML parse failed: $($_.Exception.Message)"
             }
-            $ccNodes = @($mXml.SelectNodes("//*[local-name()='assemblyIdentity' and @name='Microsoft.Windows.Common-Controls' and @version='6.0.0.0']"))
-            if ($ccNodes.Count -lt 1) {
-                Fail 'Binaries' 'shanjie-settings.exe manifest does not declare Microsoft.Windows.Common-Controls 6.0.0.0'
+        }
+    }
+    if ($files.ContainsKey('shanjie-maintain.exe')) {
+        $rcData101 = [ShanjieResourceReader]::ReadResource($files['shanjie-maintain.exe'], 101, 10)
+        if ($null -ne $rcData101) {
+            Fail 'Binaries' 'shanjie-maintain.exe must NOT contain RT_RCDATA ID 101 (embedded MSI belongs only to setup.exe)'
+        }
+    }
+    foreach ($rel in 'shanjie-host.exe', 'shanjie-settings.exe', 'shanjie-maintain.exe') {
+        if (-not $files.ContainsKey($rel)) { continue }
+        $icoBytes = [ShanjieResourceReader]::ReadResource($files[$rel], 1, 14)
+        if (-not $icoBytes -or $icoBytes.Length -lt 6) {
+            Fail 'Binaries' "$rel has no embedded RT_GROUP_ICON ID 1"
+        } else {
+            $icoRes = [BitConverter]::ToUInt16($icoBytes, 0)
+            $icoType = [BitConverter]::ToUInt16($icoBytes, 2)
+            $icoCount = [BitConverter]::ToUInt16($icoBytes, 4)
+            Write-Host "  $rel RT_GROUP_ICON(1): count=$icoCount bytes=$($icoBytes.Length)"
+            if ($icoRes -ne 0 -or $icoType -ne 1 -or $icoCount -ne 8 -or $icoBytes.Length -ne (6 + $icoCount * 14)) {
+                Fail 'Binaries' "$rel RT_GROUP_ICON(1) invalid: reserved=$icoRes type=$icoType count=$icoCount len=$($icoBytes.Length)"
             }
-        } catch {
-            Fail 'Binaries' "shanjie-settings.exe manifest XML parse failed: $($_.Exception.Message)"
         }
     }
 }
 
-# installer-ca.dll: the only DLL in the Binary table; its static imports in the list; no delay-load; the three exports.
+# installer-ca.dll: the only DLL in the Binary table; its static imports in the list; no delay-load; the four exports.
 Section 'Binary table and installer-ca.dll'
 $allowedImports = @('msi.dll', 'kernel32.dll', 'user32.dll', 'advapi32.dll', 'imm32.dll', 'ntdll.dll')
 $caPath = $null
@@ -442,6 +648,8 @@ foreach ($b in Nodes '//w:Binary') {
 }
 if (-not $caPath) { Fail 'Binary' 'no InstallerCa' }
 else {
+    $caHeaders = Invoke-Dumpbin '/headers' $caPath
+    Check-PeMachine 'Binary/InstallerCa' $caHeaders
     $deps = Invoke-Dumpbin '/dependents' $caPath
     $deps | ForEach-Object { Write-Host "  $_" }
     $dlls = @($deps | Where-Object { $_ -match '(?i)^\s+\S+\.dll$' } | ForEach-Object { $_.Trim().ToLowerInvariant() })
@@ -452,9 +660,10 @@ else {
     if ($caImports -match '(?i)delay load') { Fail 'Binary' 'installer-ca.dll has delay-loaded imports' }
     Check-NetworkDlls 'Binary' 'installer-ca.dll' $deps $caImports $false
     $exports = Invoke-Dumpbin '/exports' $caPath
-    foreach ($e in 'AskKeep', 'KillHost', 'DeleteSettings') { if (-not ($exports -match "\s$e$")) { Fail 'Binary' "installer-ca.dll does not export $e" } }
-    if ($exports -match '\sSjMarkTiming$') { Fail 'Binary' 'installer-ca.dll exports SjMarkTiming (a timing build)' }
-    if ($exports -match '\sSjMarkUpdateTest$') { Fail 'Binary' 'installer-ca.dll exports SjMarkUpdateTest (an update-test build)' }
+    foreach ($e in 'AskKeep', 'KillHost', 'DeleteSettings', 'DeleteMemory') { if (-not ($exports -match "\s$e(\s|$)")) { Fail 'Binary' "installer-ca.dll does not export $e" } }
+    if ($exports -match '\sSjMarkTiming(\s|$)') { Fail 'Binary' 'installer-ca.dll exports SjMarkTiming (a timing build)' }
+    if ($exports -match '\sSjMarkUpdateTest(\s|$)') { Fail 'Binary' 'installer-ca.dll exports SjMarkUpdateTest (an update-test build)' }
+    if ($exports -match '\sSjMarkTestFail(\s|$)') { Fail 'Binary' 'installer-ca.dll exports SjMarkTestFail (a test-fail build)' }
     Check-PeVersionInfo 'Binary' 'installer-ca.dll' $caPath $msiProductName $msiVersion
 }
 foreach ($ca in Nodes '//w:CustomAction[@BinaryKey]') {
@@ -476,6 +685,7 @@ $expectedCa = [ordered]@{
     RegisterRollback   = @{ Directory = $installId; ExeCommand = "$regsvr /s /u `"[#FTipDll]`""; Execute = 'rollback'; Impersonate = 'no'; Return = 'ignore' }
     Register           = @{ Directory = $installId; ExeCommand = "$regsvr /s `"[#FTipDll]`""; Execute = 'deferred'; Impersonate = 'no'; Return = 'check' }
     DeleteSettings     = @{ BinaryKey = 'InstallerCa'; DllEntry = 'DeleteSettings'; Execute = 'deferred'; Impersonate = 'yes'; TerminalServerAware = 'yes'; Return = 'ignore' }
+    DeleteMemory       = @{ BinaryKey = 'InstallerCa'; DllEntry = 'DeleteMemory'; Execute = 'deferred'; Impersonate = 'yes'; TerminalServerAware = 'yes'; Return = 'ignore' }
     StartHost          = @{ Directory = $installId; ExeCommand = '"[#FHost]" --resident --logon'; Return = 'asyncNoWait' }
 }
 function Normalised([hashtable]$h) {
@@ -525,6 +735,7 @@ $expectedConditions = [ordered]@{
     RegisterRollback   = 'NOT Installed AND NOT WIX_UPGRADE_DETECTED'
     Register           = 'NOT REMOVE="ALL"'
     DeleteSettings     = 'REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE AND KEEPSETTINGS="0"'
+    DeleteMemory       = 'REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE AND KEEPMEMORY="0"'
 }
 $customs = @($exec | Where-Object Custom)
 foreach ($id in $expectedConditions.Keys) {
@@ -539,7 +750,7 @@ foreach ($chain in @(
         @('InstallValidate', 'AskKeep', 'SetKEEPSETTINGS', 'SetKEEPMEMORY'),
         @('UnregisterRollback', 'Unregister', 'SetKillHost', 'KillHost', 'RemoveFiles'),
         @('InstallFiles', 'RegisterRollback', 'Register'),
-        @('DeleteSettings', 'InstallFinalize'))) {
+        @('DeleteSettings', 'DeleteMemory', 'InstallFinalize'))) {
     $i = [array]::IndexOf($order, $chain[0])
     for ($k = 1; $k -lt $chain.Count; $k++) {
         $j = [array]::IndexOf($order, $chain[$k])
@@ -571,14 +782,14 @@ foreach ($c in Nodes '//w:Control') {
     }
 }
 # The exit page's sentence: shown by WiX's OptionalText control only when NOT Installed (the whole condition, as shanjie.wxs gets it from WiX).
-$finishText = '善解已經裝好。已經開著的 App 切一次輸入法就能用。'
+$finishText = '善解輸入法已經裝好。已經開著的 App 切一次輸入法就能用。'
 $optional = @(Nodes "//w:Dialog[@Id='ExitDialog']/w:Control[@Id='OptionalText']")
 if ($optional.Count -ne 1) { Fail 'Dialogs' 'ExitDialog has no OptionalText control' }
 elseif (-not (@(Nodes "w:Condition[@Action='show']" $optional[0]) | Where-Object { $_.InnerText.Trim() -ceq 'WIXUI_EXITDIALOGOPTIONALTEXT AND NOT Installed' })) { Fail 'Dialogs' 'ExitDialog/OptionalText is not shown only when NOT Installed' }
 
 # ---- components: closed-world scope and KeyPath audit (no overlap with [Registry] on CRun or [Shortcut] on CSettings) ----
 Section 'Component'
-$installSubtree = @('InstallDir', 'DataDir', 'LexiconDir', 'PacksDir', 'LmDir', 'LicensesDir')
+$installSubtree = @('InstallDir', 'DataDir', 'LexiconDir', 'PacksDir', 'LmDir', 'LicensesDir') + @($winuiDirIds)
 $allComponents = @(Nodes '//w:Component')
 foreach ($c in $allComponents) {
     $cid = Attr $c 'Id'
@@ -602,10 +813,10 @@ foreach ($c in $allComponents) {
     if ((Attr $c 'KeyPath') -ceq 'yes') {
         Fail 'Component' "Component '$cid' must not set KeyPath='yes' on Component"
     }
-    if ($cid -cne 'CRun') {
+    if (@('CRun', 'CArp') -cnotcontains $cid) {
         $regNodes = @(Nodes './/w:RegistryValue|.//w:RegistryKey' $c)
         if ($regNodes.Count -gt 0) {
-            Fail 'Component' "Component '$cid' has $($regNodes.Count) registry element(s) (only CRun may)"
+            Fail 'Component' "Component '$cid' has $($regNodes.Count) registry element(s) (only CRun/CArp may)"
         }
     }
     if ($cid -cne 'CSettings') {
@@ -615,9 +826,9 @@ foreach ($c in $allComponents) {
         }
     }
     $compFiles = @(Nodes 'w:File' $c)
-    if ($cid -ceq 'CRun') {
+    if (@('CRun', 'CArp') -ccontains $cid) {
         if ($compFiles.Count -ne 0) {
-            Fail 'Component' "CRun has $($compFiles.Count) File element(s), expected 0"
+            Fail 'Component' "$cid has $($compFiles.Count) File element(s), expected 0"
         }
     } else {
         $kpFiles = @($compFiles | Where-Object { (Attr $_ 'KeyPath') -ceq 'yes' })
@@ -670,7 +881,20 @@ foreach ($t in 'Class', 'Extension', 'RemoveFile', 'RemoveFolder', 'CreateFolder
     if ($n.Count -gt 0) { Fail $t "$($n.Count) $t element(s): $($n[0].OuterXml)" }
 }
 
-# ---- registry: only the Run value ----
+# ---- registry: the Run value + the 8 64-bit ARP rows (WIN-W11 S4) ----
+$arpKey = 'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Shanjie'
+$expectedReg = [ordered]@{
+    "HKLM|Software\Microsoft\Windows\CurrentVersion\Run|Shanjie" = @{ Type = 'string'; Value = "`"[$installId]shanjie-host.exe`" --resident --logon" }
+    "HKLM|$arpKey|DisplayName"                                   = @{ Type = 'string'; Value = '善解輸入法' }
+    "HKLM|$arpKey|DisplayVersion"                                = @{ Type = 'string'; Value = $msiVersion }
+    "HKLM|$arpKey|Publisher"                                     = @{ Type = 'string'; Value = '善解輸入法' }
+    "HKLM|$arpKey|UninstallString"                               = @{ Type = 'string'; Value = "`"[$installId]shanjie-maintain.exe`" --uninstall" }
+    "HKLM|$arpKey|ModifyPath"                                    = @{ Type = 'string'; Value = "`"[$installId]shanjie-maintain.exe`" --modify" }
+    "HKLM|$arpKey|QuietUninstallString"                          = @{ Type = 'string'; Value = "`"[$installId]shanjie-maintain.exe`" --uninstall --quiet" }
+    "HKLM|$arpKey|NoRepair"                                      = @{ Type = 'integer'; Value = '0' }
+    "HKLM|$arpKey|NoModify"                                      = @{ Type = 'integer'; Value = '0' }
+}
+$seenReg = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
 $values = @(Nodes '//w:RegistryValue')
 foreach ($v in $values) {
     $root = Attr $v 'Root'; $key = Attr $v 'Key'
@@ -678,13 +902,35 @@ foreach ($v in $values) {
         if (-not $root) { $root = Attr $v.ParentNode 'Root' }
         $pk = Attr $v.ParentNode 'Key'; if ($pk) { $key = if ($key) { "$pk\$key" } else { $pk } }
     }
-    $desc = "Root=$root Key=$key Name=$(Attr $v 'Name') Type=$(Attr $v 'Type') Value=$(Attr $v 'Value')"
-    if ($root -cne 'HKLM' -or $key -cne 'Software\Microsoft\Windows\CurrentVersion\Run' -or (Attr $v 'Name') -cne 'Shanjie' -or
-        (Attr $v 'Value') -cne "`"[$installId]shanjie-host.exe`" --resident --logon" -or (Attr $v 'Type') -cne 'string') {
+    $name = Attr $v 'Name'
+    $type = Attr $v 'Type'
+    $val = Attr $v 'Value'
+    $desc = "Root=$root Key=$key Name=$name Type=$type Value=$val"
+    $idKey = "$root|$key|$name"
+    if (-not $expectedReg.Contains($idKey)) {
         Fail 'Registry' "unexpected row: $desc"
+        continue
+    }
+    if (-not $seenReg.Add($idKey)) {
+        Fail 'Registry' "duplicate row: $desc"
+        continue
+    }
+    $want = $expectedReg[$idKey]
+    if ($type -cne $want.Type -or $val -cne $want.Value) {
+        Fail 'Registry' "row mismatch ($desc), expected Type=$($want.Type) Value=$($want.Value)"
+    }
+    if ($key -ceq $arpKey) {
+        # Ensure ARP rows live in a 64-bit component (never Win64="no").
+        $comp = $v.ParentNode
+        while ($null -ne $comp -and $comp.LocalName -ne 'Component') { $comp = $comp.ParentNode }
+        if ($null -eq $comp -or (Attr $comp 'Win64') -ceq 'no') {
+            Fail 'Registry' "ARP row $name is not in a 64-bit Component"
+        }
     }
 }
-if ($values.Count -ne 1) { Fail 'Registry' "$($values.Count) registry values, expected exactly the Run value" }
+foreach ($k in $expectedReg.Keys) {
+    if (-not $seenReg.Contains($k)) { Fail 'Registry' "missing expected registry row: $k" }
+}
 foreach ($t in 'RemoveRegistryKey', 'RemoveRegistryValue') { foreach ($n in Nodes "//w:$t") { Fail 'Registry' "unexpected $t`: $($n.OuterXml)" } }
 foreach ($k in Nodes '//w:RegistryKey') { if (@(Nodes 'w:RegistryValue' $k).Count -eq 0) { Fail 'Registry' "a key row with no value: $($k.OuterXml)" } }
 
@@ -701,6 +947,7 @@ if ($allUsersNodes.Count -ne 1 -or (PropertyValue 'ALLUSERS') -cne '1') { Fail '
 if (@(Nodes "//w:Property[@Id='MSIINSTALLPERUSER']").Count -gt 0) { Fail 'Property' 'MSIINSTALLPERUSER property must not be defined' }
 if ((PropertyValue 'MSIRESTARTMANAGERCONTROL') -cne 'Disable') { Fail 'Property' 'MSIRESTARTMANAGERCONTROL is not Disable' }
 if ((PropertyValue 'REBOOT') -cne 'ReallySuppress') { Fail 'Property' 'REBOOT is not ReallySuppress' }
+if ((PropertyValue 'ARPSYSTEMCOMPONENT') -cne '1') { Fail 'Property' 'ARPSYSTEMCOMPONENT is not 1' }
 foreach ($p in 'KEEPSETTINGS', 'KEEPMEMORY') { $v = PropertyValue $p; if ($v) { Fail 'Property' "$p has a value ($v): it must stay undefined unless given" } }
 if ((PropertyValue 'WIXUI_EXITDIALOGOPTIONALTEXT') -cne $finishText) { Fail 'Property' "WIXUI_EXITDIALOGOPTIONALTEXT is not the exit page's sentence" }
 $secure = [Collections.Generic.HashSet[string]]::new()

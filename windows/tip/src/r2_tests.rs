@@ -5,7 +5,7 @@
 //! a child with the default hook panics unwrapped (the marker must show on stderr), a child calls `OutputDebugStringW` (the marker must
 //! arrive as a debug event). The marker is ASCII so a debug-output code page cannot hide it.
 use crate::candlayout::Mode;
-use crate::{cand, guard, uielem};
+use crate::{cand, cjk_spacing, guard, modehint, uielem};
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::process::Command;
@@ -256,10 +256,13 @@ fn run_under_debugger(name: &str) -> (u32, Vec<u8>) {
     unsafe { CreateProcessW(PCWSTR::null(), Some(PWSTR(cmd.as_mut_ptr())), None, None, false, DEBUG_ONLY_THIS_PROCESS, None, PCWSTR::null(), &si, &mut pi) }.expect("spawn child");
     let mut bytes = Vec::new();
     let mut exit = u32::MAX;
+    // 60 s timed out on loaded windows-2025 CI runners when parallel test binaries started under DEBUG_ONLY_THIS_PROCESS;
+    // 180 s absorbs runner contention while still bounding a hung child well inside the job timeout.
+    const DEBUG_EVENT_TIMEOUT_MS: u32 = 180_000;
     loop {
         let mut ev = DEBUG_EVENT::default();
-        // SAFETY: valid out structure; 60 s is far above a test child's life.
-        unsafe { WaitForDebugEvent(&mut ev, 60_000) }.expect("debug event");
+        // SAFETY: valid out structure; DEBUG_EVENT_TIMEOUT_MS absorbs loaded CI runners while bounding a hung child.
+        unsafe { WaitForDebugEvent(&mut ev, DEBUG_EVENT_TIMEOUT_MS) }.expect("debug event");
         let mut verdict = DBG_CONTINUE;
         let mut done = false;
         // SAFETY: the union member read matches the event code.
@@ -319,6 +322,70 @@ fn r2_panic_marker_never_reaches_the_debug_output() {
 }
 
 #[test]
+fn child_modehint_and_cjk_spacing_and_break_hint() {
+    if !is_child("child_modehint_and_cjk_spacing_and_break_hint") {
+        return;
+    }
+    debug_string(RAN);
+    let rect = RECT { left: 100, top: 100, right: 160, bottom: 124 };
+    modehint::show(modehint::HintTarget { rect, owner: HWND::default() }, true);
+    assert!(modehint::attempted(), "modehint::attempted() protects DllCanUnloadNow");
+    let Some((hwnd, shown)) = modehint::window_for_test() else {
+        eprintln!("check failed: no modehint window was made");
+        panic!("check failed");
+    };
+    // SAFETY: plain queries on a window of this thread.
+    let (visible, title_len, title) = unsafe {
+        let mut buf = [0u16; 16];
+        (style_visible(hwnd), GetWindowTextLengthW(hwnd), GetWindowTextW(hwnd, &mut buf))
+    };
+    assert!(shown && visible && title_len == 0 && title == 0, "modehint visible with empty title");
+    modehint::show(modehint::HintTarget { rect, owner: HWND::default() }, false);
+    modehint::destroy();
+
+    // Exercise cand::show_hint ("空白：英文斷開") after an active candidate window + UIElement,
+    // verifying empty window title AND that both `uielem` and `HoverSnap`/interactive caches are cleared!
+    let mgr_obj = R2MockMgr::new();
+    let mgr: ITfUIElementMgr = mgr_obj.to_interface();
+    let marker_u16_cand: Vec<u16> = MARKER.encode_utf16().collect();
+    cand::present_ui(
+        Some(&mgr),
+        cand::Show {
+            rect: Some(rect),
+            owner: HWND::default(),
+            doc_mgr: None,
+            items: vec![marker_u16_cand.clone()],
+            selected: Some(0),
+            mode: Mode::VerticalCand,
+            columns: 0,
+            candidate_first: 0,
+            candidate_total: 1,
+            key_scheme: 1,
+            show_settings: false,
+            t_out: 0,
+        },
+        None,
+    );
+    assert!(uielem::active_element_for_test().is_some(), "UIElement active before show_hint");
+    cand::show_hint(cand::HintShow { rect, owner: HWND::default(), t_out: 0 });
+    assert!(uielem::active_element_for_test().is_none(), "show_hint must end any active UIElement");
+    assert!(cand::interactive_cache_empty_for_test(), "show_hint must clear HoverSnap and interactive regions");
+    let Some((chwnd, cshown)) = cand::window_for_test() else {
+        eprintln!("check failed: no cand hint window was made");
+        panic!("check failed");
+    };
+    // SAFETY: plain query on window of this thread.
+    let ctitle_len = unsafe { GetWindowTextLengthW(chwnd) };
+    assert!(cshown && ctitle_len == 0, "cand break hint visible with empty title");
+    cand::destroy();
+
+    // Exercise cjk_spacing with marker text; LastCharKind holds no text and leaks nothing.
+    let marker_u16: Vec<u16> = format!("測試{MARKER}寫").encode_utf16().collect();
+    let (spaced, next) = cjk_spacing::apply(cjk_spacing::LastCharKind::Han, &marker_u16);
+    assert!(!spaced.is_empty() && next == cjk_spacing::LastCharKind::Han);
+}
+
+#[test]
 fn r2_candidate_text_never_reaches_stdout_stderr_or_the_debug_output() {
     let (ok, out, err) = run_child("child_candidate_window");
     assert!(ok, "candidate window child failed: {err}");
@@ -329,4 +396,16 @@ fn r2_candidate_text_never_reaches_stdout_stderr_or_the_debug_output() {
     assert!(exit == 0, "candidate window child failed under the debugger");
     assert!(contains(&dbg, RAN), "the candidate window child really ran (its first debug string arrived)");
     assert!(!contains(&dbg, MARKER), "a candidate text reached the debug output");
+}
+
+#[test]
+fn r2_modehint_break_hint_and_cjk_spacing_never_leak_text() {
+    let (ok, out, err) = run_child("child_modehint_and_cjk_spacing_and_break_hint");
+    assert!(ok, "modehint/cjk_spacing child failed: {err}");
+    assert!(out.contains("1 passed"), "child actually ran");
+    assert!(!out.contains(MARKER) && !err.contains(MARKER), "marker reached stdout or stderr");
+    let (exit, dbg) = run_under_debugger("child_modehint_and_cjk_spacing_and_break_hint");
+    assert!(exit == 0, "modehint/cjk_spacing child failed under the debugger");
+    assert!(contains(&dbg, RAN), "child really ran");
+    assert!(!contains(&dbg, MARKER), "marker reached the debug output");
 }

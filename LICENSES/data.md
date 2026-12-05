@@ -2,14 +2,14 @@
 
 每個檔一列：來源類型與規模／授權／署名。程式碼是 Apache-2.0。「隨 App 內附」指檔案或其衍生檔放進 macOS App 的 `Resources/`；Windows 安裝程式（MSI）帶哪些檔，見最後的「Windows 安裝程式」一節。兩邊都沒有帶的檔是建置輸入或評測資料，不隨安裝檔內附。
 
-通用的署名：Wikipedia 與 Wiktionary 貢獻者（CC BY-SA 4.0，https://creativecommons.org/licenses/by-sa/4.0/ ）。
+通用的署名：Wikipedia 與 Wiktionary 貢獻者、CC-CEDICT 貢獻者（MDBG 發佈，CC BY-SA 4.0，https://creativecommons.org/licenses/by-sa/4.0/ ）。
 
 ## 詞庫與詞包
 
 | 路徑 | 來源類型與規模 | 授權 | 署名 |
 |---|---|---|---|
 | `data/lexicon/mcbpmf-data.txt` | 小麥注音 McBopomofo 3.1.1 的 `data.txt`（片語源自 libtabe `tsi.src`） | MIT（全文 `LICENSES/McBopomofo-MIT.txt`）；libtabe 為 BSD | 小麥注音、libtabe |
-| `data/lexicon/overlay-add.tsv` | 由 `tools/build_overlay.py` 從 Wikimedia 2026-10-01 的標題 dump 產生：中文維基、英文維基詞典、中文維基詞典（`all-titles-in-ns0`）。OpenCC `STCharacters.txt`、`JPShinjitaiCharacters.txt`（Apache-2.0）只用來過濾，不在檔案內。讀音的依據之一是教育部《國語辭典簡編本》（只取詞名、注音一式、變體類型與變體注音來決定讀音，原資料不散布、不在檔案內）。教育部辭典的詞目不當收錄候選、不在檔案內（曾有的「萌典補詞」來源已退場，`docs/spec/lexicon-and-packs.md` §2.7）。含「一」「不」的詞另有依 `tools/build_sandhi.py` 規則推出的變調讀音列；`tools/colloq-words.tsv` 列出的疊字詞另有疊字陰平化的讀音列（標籤 `colloq`，詞由那份詞表決定、讀音由規則從這一層自己的讀音推出，見該檔那一列）；檔尾依序接 `overlay-manual.tsv`（手動加的詞）與 `slang-add.tsv`（網路用語）的列。隨 App 內附 | **CC BY-SA 4.0**（整個檔 share-alike）；《國語辭典簡編本》為 CC BY-ND 3.0 臺灣（教育部，只用於決定讀音，資料本身不散布） | Wikipedia 與 Wiktionary 貢獻者；網路用語列另見 `slang-add.tsv` 一列 |
+| `data/lexicon/overlay-add.tsv` | 由 `tools/build_overlay.py` 從 Wikimedia 2026-10-01 的標題 dump 產生：中文維基、英文維基詞典、中文維基詞典（`all-titles-in-ns0`）；標籤 `補詞` 的列（`--tails-only --supplement`，`docs/spec/lexicon-and-packs.md` §2.14）另取自CC-CEDICT（MDBG 發佈，CC BY-SA 4.0，2026-11-30 版，https://www.mdbg.net/chinese/dictionary?page=cc-cedict ；只取繁體詞頭，不取拼音與釋義）與中文維基標題，只取詞頭字串，用量用語料（維基文字、g0v、台灣公開論壇、口語訓練句）數出來，語料不在檔案內。OpenCC `STCharacters.txt`、`JPShinjitaiCharacters.txt`（Apache-2.0）只用來過濾，不在檔案內。讀音的依據之一是教育部《國語辭典簡編本》（只取詞名、注音一式、變體類型與變體注音來決定讀音，原資料不散布、不在檔案內）。標籤 `萌典補詞` 的列（19,607 列，固定資料，建置不再產生、由 `--tails-only` 原樣保留，`docs/spec/lexicon-and-packs.md` §2.7）收錄中華民國教育部《重編國語辭典修訂本》的詞目（經萌典 `dict-revised` 轉錄；詞目照原樣收錄，讀音取自辭典），`補詞` 的候選則不取辭典詞目。含「一」「不」的詞另有依 `tools/build_sandhi.py` 規則推出的變調讀音列；`tools/colloq-words.tsv` 列出的疊字詞另有疊字陰平化的讀音列（標籤 `colloq`，詞由那份詞表決定、讀音由規則從這一層自己的讀音推出，見該檔那一列）；檔尾依序接 `overlay-manual.tsv`（手動加的詞）與 `slang-add.tsv`（網路用語）的列。隨 App 內附 | **CC BY-SA 4.0**（`萌典補詞` 列的詞目另依 CC BY-ND 3.0 臺灣，署名教育部）；《國語辭典簡編本》為 CC BY-ND 3.0 臺灣（教育部，只用於決定讀音，資料本身不散布） | Wikipedia 與 Wiktionary 貢獻者、CC-CEDICT 貢獻者（MDBG）、中華民國教育部《重編國語辭典修訂本》（`萌典補詞` 列）；網路用語列另見 `slang-add.tsv` 一列 |
 | `data/lexicon/overlay-manual.tsv` | 手動加的詞（詞、讀音、備註），建置輸入，接在 `overlay-add.tsv` 檔尾 | CC0；併入 `overlay-add.tsv` 後隨該檔以 CC BY-SA 4.0 散布 | — |
 | `data/lexicon/overlay-drop.tsv` | 疊加層不寫的詞（詞、基底的正確寫法或 -、備註），建置輸入，不隨 App 內附 | CC0 | — |
 | `data/lexicon/overlay-twin-keep.tsv` | 疊加層整詞簡體規則（`phrase_twin`）的台灣正常寫法例外清單（詞、讀音、理由），建置輸入，不隨 App 內附 | CC0 | — |
@@ -61,7 +61,7 @@
 
 | 路徑 | 來源類型與規模 | 授權 | 署名 |
 |---|---|---|---|
-| `data/lm/bigram.sjlm`（Release `sj-lm-7-9.7m`，通語 SJ-LM-7-9.7M） | 由 `tools/build_lm.py` 從語料詞頻計數產生：中文維基百科 2026-10-01 dump 的 20 萬篇條目、Mozilla Common Voice 繁中（台灣）句子、Tatoeba 中文句子、gpt-oss-120b 產生的台灣口語合成句、g0v Slack `#rand0m` 頻道的公開訊息、台灣公開論壇的文章與推文（只用於詞頻計數，不含原文）。斷詞用的詞彙只用常開詞庫（小麥注音基底、疊加層、變調列、名單層）與詞包的詞，來源與授權見上面各列；這個檔的詞表仍含舊的萌典補詞字串（疊加層已不含），下一輪重建模型時拿掉，`docs/spec/lexicon-and-packs.md` §2.7。發佈的檔案另含少量用來辨識來源的指紋條目 | **CC BY-SA 4.0**（維基 CC BY-SA 4.0；Common Voice CC0；g0v `#rand0m` CC0；Tatoeba CC BY 2.0 FR；合成句是 gpt-oss-120b 的模型輸出，模型權重本身為 Apache-2.0；資訊與 AI 詞包的名詞依政府資料開放授權條款，提供機關：國家教育研究院） | Wikipedia contributors、Tatoeba contributors |
+| `data/lm/bigram.sjlm`（Release `sj-lm-7-9.7m`，通語 SJ-LM-7-9.7M） | 由 `tools/build_lm.py` 從語料詞頻計數產生：中文維基百科 2026-10-01 dump 的 20 萬篇條目、Mozilla Common Voice 繁中（台灣）句子、Tatoeba 中文句子、gpt-oss-120b 產生的台灣口語合成句、g0v Slack `#rand0m` 頻道的公開訊息、台灣公開論壇的文章與推文（只用於詞頻計數，不含原文）。斷詞用的詞彙只用常開詞庫（小麥注音基底、萌典補詞、疊加層、變調列、名單層）與詞包的詞，來源與授權見上面各列。發佈的檔案另含少量用來辨識來源的指紋條目 | **CC BY-SA 4.0**（維基 CC BY-SA 4.0；Common Voice CC0；g0v `#rand0m` CC0；Tatoeba CC BY 2.0 FR；合成句是 gpt-oss-120b 的模型輸出，模型權重本身為 Apache-2.0；資訊與 AI 詞包的名詞依政府資料開放授權條款，提供機關：國家教育研究院） | Wikipedia contributors、Tatoeba contributors |
 | `data/lm/classes.sjc`（Release `sj-wc-6-512c`，辨類 SJ-WC-6-512C） | 由 `tools/build_classes.py` 從和 `bigram.sjlm` 同一批計數的詞類分群產生，只配 `sj-lm-7-9.7m` | CC BY-SA 4.0（來源同 `bigram.sjlm`） | Wikipedia contributors、Tatoeba contributors |
 | `data/lm/kn.sjkn`（Release `sj-kn-2-397k`，承接 SJ-KN-2-397K） | 由 `tools/kn_cont.py` 從和 `bigram.sjlm` 同一批計數算出的 Kneser–Ney 接續次數，只配 `sj-lm-7-9.7m` | CC BY-SA 4.0（來源同 `bigram.sjlm`） | Wikipedia contributors、Tatoeba contributors |
 | `data/lm/trigram.sjt3`（Release `sj-cx-2-7.7m`，連文 SJ-CX-2-7.7M） | 書面設定用的 trigram 表：由維基百科與口語池（Mozilla Common Voice、Tatoeba、合成句；不含 g0v 與論壇）的計數，相對熵剪枝後重新對應到 `sj-lm-7-9.7m` 的詞 id（`tools/build_trigram.py`） | CC BY-SA 4.0（來源同 `bigram.sjlm`） | Wikipedia contributors、Tatoeba contributors |
@@ -121,7 +121,7 @@ Windows 安裝程式裝在 `C:\Program Files\Shanjie\`。檔案本身和 macOS A
 | 根 | `shanjie_tip.dll`、`shanjie-host.exe`、`shanjie-settings.exe` | 程式碼 Apache-2.0；靜態連結進去的 Rust 標準函式庫與 `windows`、`windows-core`、`windows-sys` 等套件是 MIT 或 Apache-2.0，寫在署名檔（見下） |
 | 根 | `LICENSE` | Apache-2.0 |
 | `data\` | `models.tsv` | Apache-2.0（模型檔案名稱、雜湊與版本編號對照表，同 macOS App） |
-| `data\lexicon\` | `mcbpmf-data.txt`、`overlay-add.tsv`、`sandhi-add.tsv`、`names-add.tsv`、`lexicon-core.sjlx`、`demote.tsv`、`variant-order.tsv`、`std-exempt.tsv`、`rerank-protect.tsv`、`word-boost.tsv`、`digits.tsv`、`mixed-words.tsv` | 各檔的列在「詞庫與詞包」 |
+| `data\lexicon\` | `mcbpmf-data.txt`、`overlay-add.tsv`、`sandhi-add.tsv`、`names-add.tsv`、`lexicon-core.sjlx`、`predidx-core.sjpi`、`demote.tsv`、`variant-order.tsv`、`std-exempt.tsv`、`rerank-protect.tsv`、`word-boost.tsv`、`digits.tsv`、`mixed-words.tsv` | 各檔的列在「詞庫與詞包」 |
 | `data\packs\` | `acg-add.tsv`、`acg-sources.tsv`、`acg.json`、`quotes-add.tsv`、`quotes.json`、`it-add.tsv`、`it-sources.tsv`、`it.json`、`meme-add.tsv`、`meme-sources.tsv`、`meme.json`、`beauty-add.tsv`、`beauty-sources.tsv`、`beauty.json` | 各檔的列在「詞庫與詞包」 |
 | `data\lm\` | `bigram.sjlm`、`classes.sjc`、`kn.sjkn`、`trigram.sjt3`、`trigram-chat.sjt3`、`tinylm.sjtl`、`colloquial.sjlm` | 各檔的列在「模型檔」 |
 | `LICENSES\` | `McBopomofo-MIT.txt`、`data.md`（本檔，原樣）、`name-suggestion-index-BSD-3-Clause.txt`、`colloquial-attribution.tsv`、`MOE-dict-revised-terms.txt`、`MOE-dict-concised-terms.txt`、`CC-BY-SA-4.0-attribution.txt` | 同 macOS App 的 `Resources/LICENSES/` 裡同名的檔 |

@@ -45,12 +45,12 @@
    "speed": {
     "idle": true,
     "machine": "MacBookAir10,1",
-    "p95_us": 3654.0,
-    "rerank_p95_ms": 25.044,
-    "rss_mb": 373.734375,
+    "p95_us": 3826.3,
+    "rerank_p95_ms": 25.067,
+    "rss_mb": 379.6875,
     "rule": "window",
-    "speed_load_after": 1.12,
-    "speed_load_before": 1.01,
+    "speed_load_after": 1.37,
+    "speed_load_before": 2.28,
     "speed_tm_after": false,
     "speed_tm_before": false
    },

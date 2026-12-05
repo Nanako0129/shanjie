@@ -123,11 +123,27 @@ pub unsafe extern "system" fn DllGetClassObject(rclsid: *const GUID, riid: *cons
     .into()
 }
 
-/// Once a connection to the host existed, or the candidate window's class was registered, the answer is always `S_FALSE`: a thread timer, thread-local
-/// destructors and a window procedure of this DLL may still be in use (docs/spec/windows-tip.md §5.4, §3.15).
+/// Once a connection to the host existed, or the candidate or mode-hint window's class was registered, the answer is always `S_FALSE`:
+/// a thread timer, thread-local destructors and a window procedure of this DLL may still be in use (docs/spec/windows-tip.md §5.4, §3.15).
 #[no_mangle]
 pub extern "system" fn DllCanUnloadNow() -> HRESULT {
-    guard::run(S_FALSE, || if OBJECTS.load(Ordering::Acquire) == 0 && LOCKS.load(Ordering::Acquire) == 0 && !crate::client::attempted() && !crate::cand::attempted() { S_OK } else { S_FALSE }, || {})
+    guard::run(
+        S_FALSE,
+        || {
+            if OBJECTS.load(Ordering::Acquire) == 0
+                && LOCKS.load(Ordering::Acquire) == 0
+                && !crate::client::attempted()
+                && !crate::cand::attempted()
+                && !crate::modehint::attempted()
+                && !crate::langbar::attempted()
+            {
+                S_OK
+            } else {
+                S_FALSE
+            }
+        },
+        || {},
+    )
 }
 
 // ---- registration (development only; needs an administrator) ----

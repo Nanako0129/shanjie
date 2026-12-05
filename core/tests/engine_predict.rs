@@ -1,5 +1,8 @@
 //! V3 engine tests (docs/spec/prediction.md §10): the prediction row, its keys, selection, clearing, the
 //! C-facing fields. Real lexicon and model (data/lm/bigram.sjlm); fails loudly without them, never skips.
+#[path = "common/key_budget.rs"]
+mod key_budget;
+
 use core::engine::*;
 use core::learn::context_key;
 use core::lm::{decode_segment, history, CappedLexicon, End, Lm, Profile};
@@ -9,8 +12,22 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+/// The checkout; or `SHANJIE_TEST_ROOT` (scripts/test-predidx-mapped.sh): a mirror of it whose data/lexicon also holds `lexicon-core.sjlx` and
+/// `predidx-core.sjpi`, so every engine of this file maps the lexicon and the core part of the prediction index (docs/spec/prediction-index-binary.md §7).
 fn root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf()
+    std::env::var_os("SHANJIE_TEST_ROOT").map_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf(), PathBuf::from)
+}
+
+/// With `SHANJIE_TEST_ROOT` (the mapped run) the engines of this file read a mapped index: a run that built its tables would prove nothing.
+#[test]
+fn the_mapped_run_maps_the_prediction_index() {
+    if std::env::var_os("SHANJIE_TEST_ROOT").is_none() {
+        return;
+    }
+    let mut e = Engine::new(&root().join("data/lexicon"), Layout::Standard).unwrap();
+    e.load_lm(&root().join("data/lm/bigram.sjlm")).unwrap();
+    assert_eq!((e.lexicon_source(), e.predidx_source()), ("mmap", "mmap"));
+    assert_eq!(engine().predidx_source(), "mmap");
 }
 fn lm_path() -> PathBuf {
     let p = root().join("data/lm/bigram.sjlm");
@@ -36,7 +53,16 @@ fn shared() -> &'static Shared {
         let packs = packs.or_else(|| packs_from_env().map(|(d, m)| (&*Box::leak(d.into_boxed_path()), m)));
         let (lex, pack_text) = load_lexicon_packs(&dir, packs).unwrap();
         let overlay = capping_overlay(&dir, &pack_text).unwrap();
-        let capped = Arc::new(CappedLexicon::new(lex.clone(), &overlay, &lm, None).unwrap());
+        // The mapped run (`root`): capped the engine's way, over the core with the mapped index, as `load_lm` does.
+        let capped = if dir.join(PREDIDX_BIN_FILE).exists() {
+            let core_lex = lex.core_view();
+            let core = capped_core_streamed(&core_lex, &dir, &lm, None).unwrap();
+            attach_predidx(&core_lex, &core, &dir, &lm).unwrap();
+            assert_eq!(core.index_source(), "mmap");
+            Arc::new(CappedLexicon::layered(lex.clone(), Arc::new(core), &lm, None).unwrap())
+        } else {
+            Arc::new(CappedLexicon::new(lex.clone(), &overlay, &lm, None).unwrap())
+        };
         Shared { lex, lm: Arc::new(lm), capped }
     })
 }
@@ -859,9 +885,9 @@ fn timing_composition_cap_128_syllables() {
     let worst = |v: &[(Duration, usize)]| *v.iter().max().unwrap();
     let (w_on, w_off) = (worst(&on_max), worst(&off_max));
     println!("slowest single key over the 5 rounds: rerank on {:.3} ms (syllable {}), rerank off {:.3} ms (syllable {})", ms(w_on.0), w_on.1, ms(w_off.0), w_off.1);
-    assert!(k_on < Duration::from_millis(16), "rerank on: key path p95 over 16 ms");
+    assert!(k_on < key_budget::key_budget(), "rerank on: key path p95 over the key budget");
     assert!(j_on < Duration::from_millis(300), "RerankJob::run p95 over 300 ms");
-    assert!(k_off < Duration::from_millis(16), "rerank off: key path p95 over 16 ms");
+    assert!(k_off < key_budget::key_budget(), "rerank off: key path p95 over the key budget");
 }
 
 /// The same with the abbreviation composer on (docs/spec/prediction.md §6).
@@ -1103,7 +1129,7 @@ fn timing_digit_keys() {
     times.sort();
     let ms = |d: Duration| d.as_secs_f64() * 1000.0;
     println!("digit keys: {} keys p50 {:.3} ms p95 {:.3} ms max {:.3} ms", times.len(), ms(times[times.len() / 2]), ms(times[times.len() * 95 / 100]), ms(times[times.len() - 1]));
-    assert!(times[times.len() * 95 / 100] < Duration::from_millis(16), "p95 over 16 ms");
+    assert!(times[times.len() * 95 / 100] < key_budget::key_budget(), "p95 over the key budget (common/key_budget.rs)");
 }
 
 /// Keycaps of the reversal-digits probe (cli `english-sim --keys`): `_` Space, `<` Backspace, an upper-case letter Shift+letter.
@@ -1153,7 +1179,7 @@ fn timing_reversed_keys() {
     times.sort();
     let ms = |d: Duration| d.as_secs_f64() * 1000.0;
     println!("reversed keys: {} keys p50 {:.3} ms p95 {:.3} ms max {:.3} ms", times.len(), ms(times[times.len() / 2]), ms(times[times.len() * 95 / 100]), ms(times[times.len() - 1]));
-    assert!(times[times.len() * 95 / 100] < Duration::from_millis(16), "p95 over 16 ms");
+    assert!(times[times.len() * 95 / 100] < key_budget::key_budget(), "p95 over the key budget (common/key_budget.rs)");
 }
 
 fn time_typing76_with(dir: Option<&Path>, abbr: bool, digits: bool) {
@@ -1230,7 +1256,7 @@ fn time_typing76_with(dir: Option<&Path>, abbr: bool, digits: bool) {
         ms(times[times.len() - 1])
     );
     println!("rss after: {} KiB", rss_kb());
-    assert!(times[times.len() * 95 / 100] < Duration::from_millis(16), "p95 over 16 ms");
+    assert!(times[times.len() * 95 / 100] < key_budget::key_budget(), "p95 over the key budget (common/key_budget.rs)");
 }
 
 // ---------- docs/spec/prediction.md §3.3: learning from prediction picks, reordering, switch ----------
@@ -1887,8 +1913,9 @@ const G: (&str, &[Tok], &str) = ("", &[Syl("ㄅㄚ"), Syl("ㄐㄧ"), Syl("ㄙ")]
 const H: (&str, &[Tok], &str) = ("", &[Syl("ㄅㄚ"), Syl("ㄍㄢ"), Syl("ㄗ˙"), Syl("ㄉㄚˇ"), Syl("ㄅㄨˋ")], "ㄓ");
 /// typing76 「週末本來想在家耍廢」 up to 在: 在 sits inside the last decoded word.
 const I: (&str, &[Tok], &str) = ("", &[Syl("ㄓㄡ"), Syl("ㄇㄛˋ"), Syl("ㄅㄣˇ"), Syl("ㄌㄞˊ"), Syl("ㄒㄧㄤˇ"), Syl("ㄗㄞˋ")], "");
-/// typing76 「明天早上我要先去銀行辦事」 up to 明天: a position inside 明天 has items, the cursor start has 再來 (「我們中午可以…」 and 可以 until 通語 SJ-LM-7-9.7M).
-const J: (&str, &[Tok], &str) = ("", &[Syl("ㄇㄧㄥˊ"), Syl("ㄊㄧㄢ")], "ㄗ");
+/// 「我們」 then ㄒ: a position inside 我們 has items, the cursor start has 學校 (「明天」 then ㄗ with 再來 until the `補詞` rows brought 明天再說, which takes the
+/// row's first place and pushes 再來 out; found by searching the 400 most frequent two-syllable base words, where merging far to near loses 學校).
+const J: (&str, &[Tok], &str) = ("", &[Syl("ㄨㄛˇ"), Syl("ㄇㄣˊ")], "ㄒ");
 
 fn has(o: &Oracle, w: &str) -> bool {
     words(o).iter().any(|x| x == w)
@@ -1926,9 +1953,9 @@ fn a_position_inside_a_word_adds_its_items_after_the_others() {
 #[test]
 fn positions_inside_words_come_last_so_the_cursor_start_keeps_its_items() {
     let j = check_state("j", J);
-    assert!(has(&j, "再來"), "{:?}", words(&j));
+    assert!(has(&j, "學校"), "{:?}", words(&j));
     let merged = oracle_with(J.0, J.1, J.2, PREDICT_BACK, 1);
-    assert!(words(&merged) != words(&j) && !has(&merged, "再來"), "merged far to near: {:?}", words(&merged));
+    assert!(words(&merged) != words(&j) && !has(&merged, "學校"), "merged far to near: {:?}", words(&merged));
 }
 
 #[test]

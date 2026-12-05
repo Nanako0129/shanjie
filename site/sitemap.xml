@@ -1,16 +1,16 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!-- Hand-written. Add a <url> for every new page; change a page's <lastmod> when its content changes. -->
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
-  <url><loc>https://bopomola.dev/</loc><lastmod>2026-12-02</lastmod></url>
+  <url><loc>https://bopomola.dev/</loc><lastmod>2026-12-06</lastmod></url>
   <url><loc>https://bopomola.dev/try</loc><lastmod>2026-12-02</lastmod></url>
-  <url><loc>https://bopomola.dev/how</loc><lastmod>2026-12-02</lastmod></url>
-  <url><loc>https://bopomola.dev/benchmark</loc><lastmod>2026-12-02</lastmod></url>
-  <url><loc>https://bopomola.dev/kpi</loc><lastmod>2026-12-02</lastmod></url>
-  <url><loc>https://bopomola.dev/install</loc><lastmod>2026-12-02</lastmod></url>
+  <url><loc>https://bopomola.dev/how</loc><lastmod>2026-12-06</lastmod></url>
+  <url><loc>https://bopomola.dev/benchmark</loc><lastmod>2026-12-06</lastmod></url>
+  <url><loc>https://bopomola.dev/kpi</loc><lastmod>2026-12-06</lastmod></url>
+  <url><loc>https://bopomola.dev/install</loc><lastmod>2026-12-06</lastmod></url>
   <url><loc>https://bopomola.dev/guide</loc><lastmod>2026-12-02</lastmod></url>
-  <url><loc>https://bopomola.dev/updates</loc><lastmod>2026-12-02</lastmod></url>
-  <url><loc>https://bopomola.dev/faq</loc><lastmod>2026-12-02</lastmod></url>
-  <url><loc>https://bopomola.dev/roadmap</loc><lastmod>2026-12-02</lastmod></url>
+  <url><loc>https://bopomola.dev/updates</loc><lastmod>2026-12-06</lastmod></url>
+  <url><loc>https://bopomola.dev/faq</loc><lastmod>2026-12-04</lastmod></url>
+  <url><loc>https://bopomola.dev/roadmap</loc><lastmod>2026-12-06</lastmod></url>
   <url><loc>https://bopomola.dev/privacy</loc><lastmod>2026-12-02</lastmod></url>
   <url><loc>https://bopomola.dev/licenses</loc><lastmod>2026-12-02</lastmod></url>
   <url><loc>https://bopomola.dev/paper</loc><lastmod>2026-12-02</lastmod></url>

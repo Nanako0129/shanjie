@@ -452,6 +452,9 @@ pub const MOD_CAPSLOCK: u32 = 16;
 /// everything (docs/spec/keys-and-composition.md §8.2). 128 since docs/spec/keys-and-composition.md §5: past the small model's window (`TinyLm::ctx`), the head of a
 /// long free stretch is frozen (`cap_refreeze`) so the rerank still sees a stretch that fits.
 pub const MAX_SYLLABLES: usize = 128;
+/// Most units kept in the composition under `key_scheme == 1` (Microsoft Bopomofo, docs/spec/keys-and-composition.md §4.1.1, §5.2);
+/// inserting a 32nd unit commits the leading decoded segment from the front until `<= MS_MAX_SYLLABLES` units remain.
+pub const MS_MAX_SYLLABLES: usize = 31;
 pub const PAGE_SIZE: usize = 9;
 /// Rows visible in the expanded grid (a-4: five, with a scroll bar).
 pub const GRID_ROWS: usize = 5;
@@ -512,6 +515,16 @@ const PLAIN_PUNCT: [(char, char); 6] = [('[', '「'), (']', '」'), ('\\', '、'
 /// A key not listed here is layout 0's. The test `punct_layout_1_cells_are_the_lexicon_rows` reads the file.
 const SHIFT_PUNCT_1: [(char, char); 8] = [('\'', '；'), ('2', '＠'), ('3', '＃'), ('4', '＄'), ('5', '％'), ('6', '︿'), ('7', '＆'), ('8', '＊')];
 const PLAIN_PUNCT_1: [(char, char); 2] = [('\'', '、'), ('\\', '＼')];
+/// Key scheme 1 rule 1m (docs/spec/keys-and-composition.md §4.1.1): the 6 empirically measured Win11 Microsoft Bopomofo
+/// `Ctrl+<symbol>` full-width punctuation keys; all other `Ctrl+<key>` (including `Ctrl+\`) pass through.
+const MS_CTRL_PUNCT: [(char, char); 6] = [
+    (',', '，'),
+    ('.', '。'),
+    (';', '；'),
+    ('\'', '、'),
+    ('[', '【'),
+    (']', '】'),
+];
 
 /// All 27 non-Zhuyin symbol keys controlled by `Engine::set_half_punct` (bits 0..=26).
 pub const HALF_PUNCT_ALL_MASK: u32 = (1u32 << 27) - 1;
@@ -781,6 +794,7 @@ struct EnWords {
 }
 
 /// One word of the displayed best path.
+#[derive(Clone)]
 struct PathWord {
     word: String,
     lp: f64,
@@ -949,11 +963,13 @@ struct Cands {
     /// docs/spec/english-mixed.md §7.7: the last item is not a lexicon entry but the other reading of digit keys (the digits of a syllable
     /// that just closed, or the syllable of the last digit tokens). Judged by the item's index, never by a length field.
     dalt: Option<DigitAlt>,
+    /// docs/contracts/win-fix-e.md §3.1: locked starting syllable index for `key_scheme == 1` (`None` uses the legacy cursor-left range).
+    anchor_start: Option<usize>,
 }
 
 impl Cands {
     fn new(list: Vec<(String, usize)>, vertical: bool, ms: bool, win_expand: bool) -> Cands {
-        Cands { list, sel: 0, expanded: false, top: 0, vertical, first: 0, ms, win_expand, short: None, alt: HashMap::new(), zh: None, mixed: None, rows: Vec::new(), dalt: None }
+        Cands { list, sel: 0, expanded: false, top: 0, vertical, first: 0, ms, win_expand, short: None, alt: HashMap::new(), zh: None, mixed: None, rows: Vec::new(), dalt: None, anchor_start: None }
     }
 
     fn scroll(&mut self) {
@@ -1070,6 +1086,8 @@ pub struct Engine {
     lex: Arc<Lexicon>,
     /// Where `new` read the data from; `None` for `with_lexicon` engines (they cannot `load_lm`).
     data_dir: Option<PathBuf>,
+    /// Why the last `load_lm` refused the data folder's `predidx-core.sjpi` (`None`: it did not).
+    predidx_error: Option<crate::predidx::PredidxError>,
     lm: Option<LmState>,
     profile: Profile,
     /// Whether the table applies (default on; `set_demote`).
@@ -1086,6 +1104,8 @@ pub struct Engine {
     syls: Vec<String>,
     cursor: usize,
     pend: [Option<char>; 3],
+    /// Key scheme 1 (S1 tone key on an incomplete/lexicon-missing syllable): unconverted tone mark (1..=4) shown on `pend` while highlighting the segment.
+    pend_tone: Option<usize>,
     /// docs/spec/prediction.md §6: with the abbreviation composer on, the unfinished units before `pend` (the last one),
     /// in typing order. Never empty units; non-empty only while `pend` is.
     pend_prev: Vec<[Option<char>; 3]>,
@@ -1500,6 +1520,36 @@ pub fn set_lexicon_bin(path: Option<PathBuf>) {
     *LEXICON_BIN.lock().unwrap_or_else(|e| e.into_inner()) = path;
 }
 
+/// The precompiled core part of the prediction index in the data directory (docs/spec/prediction-index-binary.md): optional; when it is there
+/// `load_lm` maps it instead of building the tables, and a file that fails any check is a load failure, never the build.
+pub const PREDIDX_BIN_FILE: &str = crate::predidx::FILE;
+
+/// Evaluation only (`shanjie-eval --pred-row-dump --predidx-bin`, `shanjie-replay --predidx-bin`): the `.sjpi` every `load_lm` of this process
+/// maps instead of looking in the data directory. `None`: the data directory decides again.
+static PREDIDX_BIN: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+/// Evaluation only: sets the file of `PREDIDX_BIN` (call it before `load_lm`), like `set_lexicon_bin`.
+pub fn set_predidx_bin(path: Option<PathBuf>) {
+    *PREDIDX_BIN.lock().unwrap_or_else(|e| e.into_inner()) = path;
+}
+
+/// Gives the freshly capped core `capped` (of the lexicon core `core`, with the model `lm`) its part of the prediction index from the data
+/// directory's `predidx-core.sjpi` (or the `set_predidx_bin` file), when there is one: the file is mapped and checked in full
+/// (`predidx::open`) before `predict_index` can build anything, so a refusal is an error here and never a panic or a silent build. No such
+/// file: `Ok`, and `predict_index` builds the tables as before. "No such file" is, as for the lexicon file, no directory entry at all: a
+/// dangling link is a file that fails to open. A lexicon built from the text with such a file there is refused (`LexiconNotMapped`).
+#[doc(hidden)]
+pub fn attach_predidx(core: &Lexicon, capped: &crate::lm::CappedCore, data_dir: &Path, lm: &Lm) -> Result<(), crate::predidx::PredidxError> {
+    let forced = PREDIDX_BIN.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let path = forced.clone().unwrap_or_else(|| data_dir.join(PREDIDX_BIN_FILE));
+    if forced.is_none() && matches!(std::fs::symlink_metadata(&path), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+        return Ok(());
+    }
+    let index = crate::predidx::open(&path, Arc::new(core.core_view()), lm, capped)?;
+    capped.set_index(index);
+    Ok(())
+}
+
 /// The always-on lexicon of `data_dir` (see `load_lexicon_core_text`): mapped from `LEXICON_BIN_FILE` when the data directory has one (or from
 /// the `set_lexicon_bin` file), held against this run's settings and the source files (`lexbin::open`); otherwise built from the text.
 fn load_lexicon_core(data_dir: &Path, names: bool) -> Result<Lexicon, LoadError> {
@@ -1787,6 +1837,19 @@ impl Engine {
         self.lex.core_source()
     }
 
+    /// Where the core part of this engine's prediction index came from (docs/spec/prediction-index-binary.md §5): `mmap` (a mapped
+    /// `predidx-core.sjpi`) or `text` (built by `load_lm`; also before any `load_lm`). An engine built from shared parts reports its source's.
+    /// The evaluation CLI, the replay and `pack_switch_bench` print it as `predidx: source=…`; the C ABI does not carry it.
+    pub fn predidx_source(&self) -> &'static str {
+        self.lm.as_ref().map_or("text", |st| st.capped.core().index_source())
+    }
+
+    /// Why the last `load_lm` (or the build from shared parts) refused `predidx-core.sjpi`; `None` when it did not fail for that. `load_lm`
+    /// itself answers `LoadFailed` as for every other file; this is for the tools' messages.
+    pub fn predidx_error(&self) -> Option<crate::predidx::PredidxError> {
+        self.predidx_error
+    }
+
     /// The parts of this engine a new engine can reuse (docs/spec/c-abi.md §5.4): only `Arc`s are copied, nothing is read. `None` without a data
     /// folder or an n-gram model (nothing to share). Owns no user input (no left context, composition, learner or candidates).
     pub fn share(&self) -> Option<Shared> {
@@ -1841,6 +1904,7 @@ impl Engine {
         Engine {
             lex,
             data_dir: None,
+            predidx_error: None,
             lm: None,
             profile: Profile::Chat,
             demote: true,
@@ -1851,6 +1915,7 @@ impl Engine {
             syls: Vec::new(),
             cursor: 0,
             pend: [None; 3],
+            pend_tone: None,
             pend_prev: Vec::new(),
             fixed: Vec::new(),
             display: String::new(),
@@ -2725,9 +2790,20 @@ impl Engine {
         // The always-on part is capped once per model and shared (`Shared`); the packs' layer is capped here. Without a shared one the overlay words
         // are read from overlay-add.tsv and names-add.tsv line by line, as bits of the core's word index (`stream_capping_word_bits`): the text
         // is never held, and neither it nor the demote table is there when the reading table and the prediction index are built below.
+        // A shared capped core brings its part of the prediction index along (and where that came from); a new one gets the data folder's
+        // `predidx-core.sjpi` here, checked in full, before anything can build the tables (docs/spec/prediction-index-binary.md §5).
+        self.predidx_error = None;
         let core = match shared.filter(|s| s.lex_core.same_core(&self.lex)) {
             Some(s) => s.capped_core.clone(),
-            None => Arc::new(capped_core_streamed(&self.lex.core_view(), dir, &lm, Some(&demote))?),
+            None => {
+                let view = self.lex.core_view();
+                let core = capped_core_streamed(&view, dir, &lm, Some(&demote))?;
+                if let Err(e) = attach_predidx(&view, &core, dir, &lm) {
+                    self.predidx_error = Some(e);
+                    return Err(EngineError::LoadFailed);
+                }
+                Arc::new(core)
+            }
         };
         crate::lap!("capped_core");
         let capped = CappedLexicon::layered(self.lex.clone(), core, &lm, Some(&demote)).ok_or(EngineError::LoadFailed)?;
@@ -2879,6 +2955,9 @@ impl Engine {
             return Ok(None);
         }
         self.setting_changed();
+        if scheme == 0 {
+            self.pend_tone = None;
+        }
         self.key_scheme = scheme as u8;
         self.handled().map(Some)
     }
@@ -3551,10 +3630,11 @@ impl Engine {
         self.split = true;
         let writing = english_writing(&u);
         let mut commit = self.put_english(format!("{PUNCT_PREFIX}{u}"), writing, None)?;
-        let at = self.cursor;
         commit.push_str(&self.insert_token(syl.clone(), None, None)?.commit);
-        if let Some(f) = self.fixed.iter_mut().find(|f| word && commit.is_empty() && f.end == at && f.start + 1 == at) {
-            f.whole = Some((keys, syl));
+        if word && self.cursor >= 2 {
+            if let Some(f) = self.fixed.iter_mut().find(|f| f.end == self.cursor - 1 && f.start + 1 == self.cursor - 1) {
+                f.whole = Some((keys, syl));
+            }
         }
         Ok(self.view(true, commit))
     }
@@ -3770,7 +3850,7 @@ impl Engine {
             commit.push_str(&self.insert_token(syl, None, None)?.commit);
         }
         let token = self.cursor.checked_sub(k + 1);
-        if let Some(f) = self.fixed.iter_mut().find(|f| commit.is_empty() && self.learning && Some(f.start) == token && f.end == f.start + 1) {
+        if let Some(f) = self.fixed.iter_mut().find(|f| self.learning && Some(f.start) == token && f.end == f.start + 1) {
             f.mixed.picked = k;
         }
         self.pred_dirty = false; // as after any row pick: no row until the next key
@@ -3935,7 +4015,7 @@ impl Engine {
     /// sent everything stops there.
     fn end_run_then(&mut self, k: Key) -> Result<Output, EngineError> {
         let commit = self.end_run()?;
-        if k.kind == KeyKind::Enter && !commit.is_empty() {
+        if k.kind == KeyKind::Enter && !commit.is_empty() && self.syls.is_empty() {
             return Ok(self.view(true, commit));
         }
         // The row is recomputed now, before the key: `pred_dirty` would overwrite the candidates this key may open (Down).
@@ -3974,8 +4054,13 @@ impl Engine {
         self.abbr && self.predict_on && self.lm.is_some() && self.cursor == self.syls.len()
     }
 
+    fn unit_cap(&self) -> usize {
+        if self.key_scheme == 1 { MS_MAX_SYLLABLES + 1 } else { MAX_SYLLABLES }
+    }
+
     fn clear_pend(&mut self) {
         self.pend = [None; 3];
+        self.pend_tone = None;
         self.pend_prev.clear();
         self.clear_shadow();
     }
@@ -4431,7 +4516,7 @@ impl Engine {
             return None;
         }
         let n = self.syls.len();
-        let (Some(st), true) = (self.lm.clone(), self.predict_on && self.cursor == n && self.cands.is_none() && self.run.is_empty()) else { return None };
+        let (Some(st), true) = (self.lm.clone(), self.predict_on && self.cursor == n && self.cands.is_none() && self.run.is_empty() && self.pend_tone.is_none()) else { return None };
         // Built here, on the key path, as before: the job's thread never builds it.
         let idx = st.capped.predict_index(&st.lm);
         let cfg = st.lm.scoring(self.profile);
@@ -4525,7 +4610,7 @@ impl Engine {
                 qs.extend(query(n, PGroup::Cursor));
             } else {
                 let symbols: Vec<char> = pending.iter().flatten().copied().collect();
-                let (cuts, _) = abbr_cuts(&symbols, n, ABBR_MAX_UNITS, MAX_SYLLABLES, |s| idx.has_toneless_syllable(s));
+                let (cuts, _) = abbr_cuts(&symbols, n, ABBR_MAX_UNITS, self.unit_cap(), |s| idx.has_toneless_syllable(s));
                 if cuts.len() <= 1 {
                     qs.extend(query(n, PGroup::Cursor));
                 } else {
@@ -4682,7 +4767,12 @@ impl Engine {
         self.fixed.sort_by_key(|f| f.start);
         self.cursor = start + m;
         self.refresh()?;
-        if self.syls.len() >= MAX_SYLLABLES {
+        if self.key_scheme == 1 {
+            if self.syls.len() > MS_MAX_SYLLABLES {
+                let commit = self.commit_leading()?;
+                return Ok(self.view(true, commit));
+            }
+        } else if self.syls.len() >= MAX_SYLLABLES {
             let commit = self.take_commit();
             return Ok(self.view(true, commit));
         }
@@ -4717,7 +4807,11 @@ impl Engine {
     }
 
     fn pending(&self) -> String {
-        self.pend_prev.iter().chain([&self.pend]).flatten().flatten().collect()
+        let mut s: String = self.pend_prev.iter().chain([&self.pend]).flatten().flatten().collect();
+        if let Some(t) = self.pend_tone {
+            s.push_str(TONE_MARKS[t]);
+        }
+        s
     }
 
     /// Measurement hook (not in the C ABI): the unfinished units in typing order, each one's symbols in initial, medial, final order;
@@ -4822,12 +4916,14 @@ impl Engine {
                     DigitAlt::Digits(_) => self.cursor.saturating_sub(1),
                 };
                 span_utf16(s, self.cursor)
-            } else if let Some(&(_, l)) = c.list.get(c.sel) {
+            } else if let Some((word, l)) = c.list.get(c.sel) {
                 // 2c. Remaining candidate items
-                let (s, e) = if self.cursor == 0 {
-                    (0, l.min(self.syls.len()))
+                let is_mixed_or_whole = c.mixed.as_ref().is_some_and(|m| m.0 == *word && m.1 == *l)
+                    || (*l == 2 && self.whole_item().is_some_and(|w| w.0 == *word && w.1 == *l));
+                let (s, e) = if is_mixed_or_whole {
+                    (self.cursor.saturating_sub(*l), self.cursor)
                 } else {
-                    (self.cursor.saturating_sub(l), self.cursor)
+                    self.cand_span(c.anchor_start, *l)
                 };
                 span_utf16(s, e)
             } else {
@@ -4836,6 +4932,9 @@ impl Engine {
         } else if english_run.1 > 0 {
             // 3. Open English run
             english_run
+        } else if self.pend_tone.is_some() {
+            // Key scheme 1 (S1 tone key on an incomplete/lexicon-missing syllable): highlight the entire segment.
+            (0, total_utf16)
         } else {
             let pend_str = self.pending();
             if !pend_str.is_empty() {
@@ -5243,6 +5342,102 @@ impl Engine {
         shown
     }
 
+    fn leading_segment_len(&self) -> usize {
+        let seg = if self.lm.is_some() {
+            self.path.first().map(|pw| pw.syllables)
+        } else {
+            self.unigram_spans.first().map(|&(s, e)| e - s)
+        };
+        seg.unwrap_or(1).clamp(1, self.syls.len().saturating_sub(1).max(1))
+    }
+
+    fn learn_leading(&mut self, k: usize, prefix_display: &str) {
+        if !self.learning {
+            return;
+        }
+        self.mixed_sweep();
+        let saved_fixed = std::mem::take(&mut self.fixed);
+        let (prefix_fixed, rest_fixed): (Vec<Fixed>, Vec<Fixed>) =
+            saved_fixed.into_iter().partition(|f| f.end <= k);
+        self.fixed = prefix_fixed;
+        let saved_path = std::mem::take(&mut self.path);
+        let mut taken = 0usize;
+        self.path = saved_path
+            .iter()
+            .take_while(|pw| {
+                let keep = taken + pw.syllables <= k;
+                taken += pw.syllables;
+                keep
+            })
+            .cloned()
+            .collect();
+        self.learn_commit(prefix_display);
+        self.fixed = rest_fixed;
+        self.path = saved_path;
+    }
+
+    /// Key scheme 1 (Microsoft Bopomofo, docs/spec/keys-and-composition.md §4.1.1, §5.2): commit leading decoded segments
+    /// from the front until `self.syls.len() <= MS_MAX_SYLLABLES`, leaving the remaining composition intact.
+    fn commit_leading(&mut self) -> Result<String, EngineError> {
+        let mut committed = String::new();
+        while self.syls.len() > MS_MAX_SYLLABLES {
+            let k = self.leading_segment_len();
+            let prefix = self.span_text(0, k);
+            committed.push_str(&prefix);
+            self.learn_leading(k, &prefix);
+            let combined_left = format!("{}{}", self.left, prefix);
+            let ck = context_key(&combined_left);
+            self.left = if ck == SENTINEL { String::new() } else { ck };
+            if let Some(l) = self.tinylm.as_ref().and_then(|m| m.left_len()) {
+                let base = if self.left_full.is_empty() {
+                    combined_left
+                } else {
+                    format!("{}{prefix}", self.left_full)
+                };
+                self.left_cut |= base.chars().nth(l).is_some();
+                self.left_full = last_chars(&base, l);
+            } else {
+                let base = format!("{}{prefix}", self.left_full);
+                self.left_full = english_tail(&base).map_or_else(String::new, |(_, kept)| kept);
+                self.left_cut = false;
+            }
+            self.syls.drain(..k);
+            self.cursor = self.cursor.saturating_sub(k);
+            self.fixed.retain_mut(|f| {
+                if f.end <= k || f.start < k {
+                    false
+                } else {
+                    f.start -= k;
+                    f.end -= k;
+                    true
+                }
+            });
+            self.last_short = self.last_short.take().and_then(|(p, w)| (p >= k).then(|| (p - k, w)));
+            self.ls_now = self.ls_now.take().and_then(|(p, w)| (p >= k).then(|| (p - k, w)));
+            self.last_auto = self.last_auto.take().and_then(|(p, e, s)| (p >= k).then(|| (p - k, e, s)));
+            self.la_now = self.la_now.take().and_then(|(p, e, s)| (p >= k).then(|| (p - k, e, s)));
+            if self.cursor == 0 {
+                self.last_digits = None;
+                self.ld_now = None;
+                self.late = None;
+                self.late_in = None;
+            }
+            self.up_run = None;
+            self.forgot.retain_mut(|(s, e)| {
+                if *e <= k {
+                    false
+                } else {
+                    *s = s.saturating_sub(k);
+                    *e -= k;
+                    true
+                }
+            });
+            self.cap = None;
+            self.refresh()?;
+        }
+        Ok(committed)
+    }
+
     /// Rules 12a, 12b, 19, 19a: Enter commits what is shown; Shift+Enter then passes the key on (Apple Zhuyin, measured 2026-10-09:
     /// it commits and the app gets the line break).
     fn commit_enter(&mut self, m: u32) -> Result<Output, EngineError> {
@@ -5311,12 +5506,17 @@ impl Engine {
             self.forget_highlighted()?;
             return self.handled();
         }
-        let ctrl_bs = is_char && k.ch == '\\' && m == MOD_CONTROL;
-        // Key scheme 1, K11 (docs/spec/keys-and-composition.md §4.1, step 3): Ctrl+, and Ctrl+. put a full-width mark into the composition, an exception to rule 1 like Ctrl+\
-        // (any unfinished syllable goes, an open window closes). Not with an English run or digit buffer open, nor in the ASCII state: those pass on as rule 1 says.
-        if ms && is_char && m == MOD_CONTROL && (k.ch == ',' || k.ch == '.') && self.run.is_empty() && self.drun.is_none() && !self.ascii {
-            self.clear_pred();
-            return self.insert_punct(if k.ch == ',' { '，' } else { '。' });
+        let ctrl_bs = !ms && is_char && k.ch == '\\' && m == MOD_CONTROL;
+        // Key scheme 1, rule 1m (docs/spec/keys-and-composition.md §4.1.1, step 3): the 6 measured Microsoft Bopomofo
+        // Ctrl+<symbol> keys put a full-width mark into the composition, an exception to rule 1 (any unfinished syllable
+        // goes, including `drun_is_s1()`, and an open window closes); Ctrl+\ and all other Ctrl+<key> pass through.
+        // Not with an English run or digit-showing `drun` open, nor in the ASCII state: those pass on as rule 1 says.
+        if ms && is_char && m == MOD_CONTROL && self.run.is_empty() && (self.drun.is_none() || self.drun_is_s1()) && !self.ascii {
+            if let Some(&(_, p)) = MS_CTRL_PUNCT.iter().find(|&&(c, _)| c == k.ch) {
+                self.drun = None;
+                self.clear_pred();
+                return self.insert_punct(p);
+            }
         }
         // 1o (docs/spec/keys-and-composition.md §4.1, step 3, before rule 1): Option, or Option+Shift, with a key of the main block, outside the ASCII state. Apple's
         // Zhuyin (measured 2026-11-20): the full-width character goes into the composition as rule 2 puts a mark in; behind an unfinished syllable the key does
@@ -5338,7 +5538,7 @@ impl Engine {
         if m & (MOD_OPTION | MOD_COMMAND | MOD_CAPSLOCK) != 0 || (m & MOD_CONTROL != 0 && !ctrl_bs) {
             return self.passthrough(String::new());
         }
-        // Rule 16u: any other key that gets past rules 1 and 5q ends a run of Up presses (the ones above that change the composition, ⌘⌫ and Ctrl+, Ctrl+.,
+        // Rule 16u: any other key that gets past rules 1 and 5q ends a run of Up presses (the ones above that change the composition, ⌘⌫ and rule 1m's Ctrl+<symbol> keys,
         // fail `UpRun`'s check instead).
         if k.kind != KeyKind::Up {
             self.up_run = None;
@@ -5425,44 +5625,47 @@ impl Engine {
         if !self.run.is_empty() {
             return self.run_key(k);
         }
-        // Partial half-width punctuation (`set_half_punct`): before key scheme 1 rule 2m and rule 2 (`punct_of`).
-        if let Some(p) = self.half_punct_of(k.ch, m, is_char) {
-            return self.insert_half_punct(p);
-        }
-        // Key scheme 1, K8-K10 and K24a (step 7, in rule 2's place for these two keys): Shift+, and Shift+. are the half-width `<` `>`. With a window open they
-        // are eaten (K24a). Nothing composed: passed on (K8). Only an unfinished syllable: it goes and the character is committed, never passed on (K9; an IMM32
-        // host drops a key that was claimed and then passed on, docs/spec/windows-tip.md §5.4). Otherwise the character becomes a half-width unit at the cursor
-        // (K10, and K9a after the unfinished syllable went).
-        if ms && is_char && m == MOD_SHIFT && (k.ch == ',' || k.ch == '.') {
-            if self.cands.is_some() {
-                self.mark_noop();
-                return self.handled();
+        if ms {
+            // Key scheme 1, rule 2m (docs/spec/keys-and-composition.md §4.1.1, step 7): all 21 Shift+<symbol> keys and
+            // 6 plain non-Zhuyin/non-tone symbol keys produce half-width ASCII (half_punct_of and Mac rule 2 do not run).
+            // With a window open they are eaten (K24a). Nothing composed: passed on (K8). Only an unfinished syllable: it
+            // goes and the character is committed, never passed on (K9; IMM32 drops a claimed-then-passed key,
+            // docs/spec/windows-tip.md §5.4). Otherwise the character becomes a half-width unit at the cursor (K10, K9a).
+            if let Some(c) = self.ms_punct_of(k.ch, m, is_char) {
+                if self.cands.is_some() {
+                    self.mark_noop();
+                    return self.handled();
+                }
+                if !self.syls.is_empty() {
+                    return self.insert_punct(c);
+                }
+                if self.pend.iter().any(Option::is_some) {
+                    self.clear_pend();
+                    self.clear_left(); // the app's text changes under the cursor, as at a rule 22 pass-through
+                    return Ok(self.view(true, c.to_string()));
+                }
+                self.clear_left();
+                return self.passthrough(String::new());
             }
-            let c = if k.ch == ',' { '<' } else { '>' };
-            if !self.syls.is_empty() {
-                return self.insert_punct(c);
-            }
-            if self.pend.iter().any(Option::is_some) {
-                self.clear_pend();
-                self.clear_left(); // the app's text changes under the cursor, as at a rule 22 pass-through
-                return Ok(self.view(true, c.to_string()));
-            }
-            self.clear_left();
-            return self.passthrough(String::new());
-        }
-        // 2: punctuation.
-        let punct = if ctrl_bs {
-            Some('、')
-        } else if is_char && m == MOD_SHIFT {
-            self.punct_of(&SHIFT_PUNCT_1, &SHIFT_PUNCT, k.ch)
-        } else if is_char && m == 0 && !self.is_zhuyin_or_tone(k.ch) {
-            self.punct_of(&PLAIN_PUNCT_1, &PLAIN_PUNCT, k.ch)
         } else {
-            None
-        };
-        if let Some(p) = punct {
-            // docs/spec/keys-and-composition.md §8.2: into the composition at the cursor, not committed. Anything unfinished is dropped.
-            return self.insert_punct(p);
+            // Partial half-width punctuation (`set_half_punct`): before Mac rule 2 (`punct_of`).
+            if let Some(p) = self.half_punct_of(k.ch, m, is_char) {
+                return self.insert_half_punct(p);
+            }
+            // 2: punctuation.
+            let punct = if ctrl_bs {
+                Some('、')
+            } else if is_char && m == MOD_SHIFT {
+                self.punct_of(&SHIFT_PUNCT_1, &SHIFT_PUNCT, k.ch)
+            } else if is_char && m == 0 && !self.is_zhuyin_or_tone(k.ch) {
+                self.punct_of(&PLAIN_PUNCT_1, &PLAIN_PUNCT, k.ch)
+            } else {
+                None
+            };
+            if let Some(p) = punct {
+                // docs/spec/keys-and-composition.md §8.2: into the composition at the cursor, not committed. Anything unfinished is dropped.
+                return self.insert_punct(p);
+            }
         }
         let plain = m == 0;
         // Key scheme 1, K3, K3a and K7 (before step 8, with no window open; with one, K24 eats the key in `candidate_key_ms`): Shift+letter. Only an unfinished
@@ -5516,7 +5719,8 @@ impl Engine {
                 // two or more units, such a key is eaten without changing the composition or row.
                 if self.abbr_composer() && self.pend[col..].iter().any(Option::is_some) {
                     let units = self.pend_prev.len() + 1;
-                    if units < ABBR_MAX_UNITS && self.syls.len() + units < MAX_SYLLABLES {
+                    if units < ABBR_MAX_UNITS && self.syls.len() + units < self.unit_cap() {
+                        self.pend_tone = None;
                         self.pend_prev.push(std::mem::take(&mut self.pend));
                     } else if !self.pend_prev.is_empty() {
                         self.nothing(old);
@@ -5524,6 +5728,7 @@ impl Engine {
                     }
                 }
                 self.late_keep(col);
+                self.pend_tone = None;
                 if self.shadow_on() {
                     // docs/spec/english-mixed.md §16.1: what the closing key's comparison counts.
                     let later = self.pend[col + 1..].iter().any(Option::is_some);
@@ -5539,6 +5744,10 @@ impl Engine {
                 }
                 self.nothing(old); // two or more units: tone and space do nothing (docs/spec/prediction.md §6)
             } else if k.kind == KeyKind::Backspace {
+                if self.pend_tone.take().is_some() {
+                    self.pred_dirty = true;
+                    return self.handled();
+                }
                 // Row 11: the last symbol in display order (final, then medial, then initial), as Apple Zhuyin and
                 // McBopomofo do (measured 2026-10-06: ㄉㄨㄟ, ㄅ replaces ㄉ, then Backspace gives ㄅㄨ, then ㄅ).
                 if let Some(col) = (0..3).rev().find(|&c| self.pend[c].is_some()) {
@@ -5560,7 +5769,7 @@ impl Engine {
                 self.nothing(old); // K1, K2: Enter and Shift+Enter do nothing
             } else if k.kind == KeyKind::Enter {
                 return self.commit_enter(m); // 12a, 12b
-            } else if k.kind == KeyKind::Down && self.pend_prev.is_empty() {
+            } else if k.kind == KeyKind::Down && self.pend_prev.is_empty() && self.pend_tone.is_none() {
                 // docs/spec/prediction.md §5: one unfinished syllable has no lexicon candidates; the window lists the row
                 // (an empty row opens nothing, so the key is ignored as before).
                 self.open_with_rows(old);
@@ -5598,12 +5807,12 @@ impl Engine {
             KeyKind::Space if ms => return self.insert_punct(' '),
             // In front of one (cursor 0) Space opens nothing: the writings list opens with Down only.
             KeyKind::Space if self.cursor == 0 && self.breaks_with_space(0) => self.nothing(old),
-            // Key scheme 1, rule 15d: Down opens the window with the item shown over its span first.
+            // Key scheme 1, rule 15d: Down opens the window anchored by cursor (`ms_down_anchor`) with the item shown over its span first.
             KeyKind::Down if ms => {
-                self.open_candidates(old);
+                self.open_candidates_with_anchor(Vec::new(), self.ms_down_anchor(), None);
                 self.shown_first();
             }
-            KeyKind::Space | KeyKind::Down => self.open_candidates(old),
+            KeyKind::Space | KeyKind::Down => self.open_candidates_with_anchor(old, None, None),
             // Key scheme 1, rule 16u: Up swaps the character before the cursor.
             KeyKind::Up if ms => return self.up_swap(old),
             KeyKind::Up => self.nothing(old),
@@ -5769,8 +5978,8 @@ impl Engine {
 
     /// Key scheme 1's rules 3-8 (docs/spec/keys-and-composition.md §4.1, K12-K17 and K21-K24) for a vertical window that opened under it: the visible range is a whole
     /// page, so `first` stays a multiple of `PAGE_SIZE` and `sel` inside `first..first + PAGE_SIZE`. No key that reaches here closes the window and goes on (rule 8): each is
-    /// consumed, and the ones without a row (Backspace, Tab, Right, Left, Home, Delete, a Zhuyin key, Shift+letter) change nothing. Always `Ok(true)`. The keys of rule 2 (punctuation, Ctrl+\)
-    /// never get here: step 7 closes the window and inserts the mark first, in both schemes.
+    /// consumed, and the ones without a row (Backspace, Tab, Right, Left, Home, Delete, a Zhuyin key, Shift+letter) change nothing. Always `Ok(true)`. Under `key_scheme == 1`,
+    /// symbol keys (rule 2m) and the 6 `Ctrl+<symbol>` keys (rule 1m) never get here: steps 3 and 7 handle them before `candidate_key_ms` (`Ctrl+\` passes through at rule 1).
     fn candidate_key_ms(&mut self, k: Key) -> Result<bool, EngineError> {
         let Some(c) = &mut self.cands else { return Ok(false) };
         let (len, sel, first) = (c.list.len(), c.sel, c.first);
@@ -5890,6 +6099,20 @@ impl Engine {
         self.layout.symbol_of(ch).is_some() || self.layout.tone_of(ch).is_some()
     }
 
+    /// Key scheme 1 rule 2m: all 21 Shift+<symbol> keys and 6 plain non-Zhuyin/non-tone symbol keys produce half-width ASCII.
+    pub(super) fn ms_punct_of(&self, ch: char, m: u32, is_char: bool) -> Option<char> {
+        if !is_char {
+            return None;
+        }
+        if m == MOD_SHIFT {
+            HALF_PUNCT_SHIFT.iter().find(|e| e.keycap == ch).map(|e| e.ascii)
+        } else if m == 0 && !self.is_zhuyin_or_tone(ch) {
+            HALF_PUNCT_PLAIN.iter().find(|e| e.keycap == ch).map(|e| e.ascii)
+        } else {
+            None
+        }
+    }
+
     /// Partial half-width punctuation (`set_half_punct`): returns the half-width ASCII mark when the key's bit is set.
     /// Guarded against the ASCII state and against Zhuyin/tone keys (so ETen's `'` and `=` stay Zhuyin).
     fn half_punct_of(&self, ch: char, m: u32, is_char: bool) -> Option<char> {
@@ -5992,7 +6215,7 @@ impl Engine {
         if let Some(l) = self.late_in.take() {
             auto &= !self.late_merge(l, tone)?; // docs/spec/english-mixed.md §7.4; a syllable that took late keys back is the digit layer's
         }
-        let mut syl = self.pending();
+        let mut syl: String = self.pend.iter().flatten().collect();
         // tone index 1..=4 -> marks[1..=4]; space (0) -> unmarked tone 1
         syl.push_str(TONE_MARKS[tone]);
         let missing = self.lex.entries(std::slice::from_ref(&syl)).is_empty();
@@ -6004,6 +6227,11 @@ impl Engine {
             // docs/spec/english-mixed.md §3.4: the adjacent-key rule above had its turn; what it did not take reverts (c).
             if let Some(o) = self.revert_missing(tone)? {
                 return Ok(o);
+            }
+            if self.key_scheme == 1 && tone > 0 && self.pend_prev.is_empty() {
+                self.clear_pred();
+                self.pend_tone = Some(tone);
+                return self.handled();
             }
             self.nothing(old); // A syllable the lexicon lacks changes nothing
             return self.handled();
@@ -6028,7 +6256,7 @@ impl Engine {
         self.clear_pend();
         self.pred_dirty = true;
         let o = self.insert_token(syl, None, None)?;
-        if let Some((_, word)) = short.filter(|(over, w)| *over || ENGLISH_SHORT.contains(&w.as_str())).filter(|_| o.commit.is_empty()) {
+        if let Some((_, word)) = short.filter(|(over, w)| *over || ENGLISH_SHORT.contains(&w.as_str())).filter(|_| self.cursor > 0) {
             self.last_short = Some((self.cursor - 1, word));
         }
         Ok(o)
@@ -6112,7 +6340,12 @@ impl Engine {
         }
         self.cursor += 1;
         self.release_frozen(c, &excluded)?;
-        if self.syls.len() >= MAX_SYLLABLES {
+        if self.key_scheme == 1 {
+            if self.syls.len() > MS_MAX_SYLLABLES {
+                let commit = self.commit_leading()?;
+                return Ok(self.view(true, commit));
+            }
+        } else if self.syls.len() >= MAX_SYLLABLES {
             let commit = self.take_commit();
             return Ok(self.view(true, commit));
         }
@@ -6242,18 +6475,18 @@ impl Engine {
         self.syls[i].starts_with(PUNCT_PREFIX)
     }
 
-    /// docs/spec/keys-and-composition.md §6.1 candidate range: readings ending at the cursor (or starting at 0 when the cursor is 0),
-    /// within the run of syllables that touches it; punctuation bounds the run (docs/spec/keys-and-composition.md §6.1). An empty
-    /// run lists nothing, so space and down are ignored.
+    /// docs/spec/keys-and-composition.md §6.1 candidate range: readings ending at the cursor (or starting at 0 when the cursor is 0)
+    /// when `anchor_start` is `None`, or starting at `start` rightward when `anchor_start` is `Some(start)` (`key_scheme == 1`).
+    /// Punctuation bounds the run; an empty run lists nothing, so space and down are ignored.
     ///
     /// docs/spec/prediction.md §5: `rows` is the prediction row shown before this key; the lexicon window lists its items first.
-    fn open_candidates(&mut self, rows: Vec<Pred>) {
+    fn open_candidates_with_anchor(&mut self, rows: Vec<Pred>, anchor_start: Option<usize>, max_l_cap: Option<usize>) {
         let a = self.cursor;
-        let avail = self.avail();
+        let avail = self.avail_for(anchor_start);
         let mut list = Vec::new();
         // docs/spec/keys-and-composition.md §8.3: right after punctuation (or punctuation first at cursor 0), list the typed mark,
         // then its alternatives.
-        let touching = if a == 0 { 0 } else { a - 1 };
+        let touching = anchor_start.unwrap_or_else(|| if a == 0 { 0 } else { a - 1 });
         if avail == 0 && touching < self.syls.len() && self.is_punct(touching) {
             if is_space_unit(&self.syls[touching]) {
                 return; // docs/spec/english-mixed.md §5.4: a space unit has no list
@@ -6271,6 +6504,7 @@ impl Engine {
                     c.zh = Some(syl);
                 }
                 c.list = list;
+                c.anchor_start = anchor_start;
                 self.cands = Some(c);
                 return;
             }
@@ -6281,16 +6515,28 @@ impl Engine {
                 list.push((d.to_string(), 1));
                 list.push((digit_layer::full_width(d).to_string(), 1));
                 let mut c = Cands::new(Vec::new(), self.cand_vertical, self.key_scheme == 1, self.vertical_expand);
-                if let Some((n, syl, word)) = self.digit_syllable_alt(touching + 1) {
-                    list.push((word, 1));
-                    c.dalt = Some(DigitAlt::Syllable { n, syl });
+                if anchor_start.is_none() || self.cursor == self.syls.len() {
+                    if let Some((n, syl, word)) = self.digit_syllable_alt(touching + 1) {
+                        list.push((word, 1));
+                        c.dalt = Some(DigitAlt::Syllable { n, syl });
+                    }
                 }
                 c.list = list;
                 c.rows = rows;
+                c.anchor_start = anchor_start;
                 self.cands = Some(c);
                 return;
             }
             let typed = self.syls[touching][PUNCT_PREFIX.len()..].to_string();
+            if self.key_scheme == 1 {
+                // Key scheme 1 (Win11 Microsoft Bopomofo): no punctuation candidate table (`……`, `⋯⋯`, `——`, etc.)
+                // and no half-to-full expansion; list only the typed mark.
+                list.push((typed, 1));
+                let mut c = Cands::new(list, self.cand_vertical, true, self.vertical_expand);
+                c.anchor_start = anchor_start;
+                self.cands = Some(c);
+                return;
+            }
             let from_half_punct = self.fixed.iter().any(|f| f.start == touching && f.end == touching + 1 && f.from_half_punct);
             let half_full = if from_half_punct {
                 typed.chars().next().and_then(|c| self.half_punct_full(c))
@@ -6309,10 +6555,22 @@ impl Engine {
                     list.push((w, 1));
                 }
             }
-            self.cands = Some(Cands::new(list, self.cand_vertical, self.key_scheme == 1, self.vertical_expand));
+            let mut c = Cands::new(list, self.cand_vertical, self.key_scheme == 1, self.vertical_expand);
+            c.anchor_start = anchor_start;
+            self.cands = Some(c);
             return;
         }
-        self.open_with_rows(rows);
+        self.open_with_rows_for(rows, anchor_start, max_l_cap);
+    }
+
+    fn ms_down_anchor(&self) -> Option<usize> {
+        if self.syls.is_empty() {
+            None
+        } else if self.cursor < self.syls.len() {
+            Some(self.cursor)
+        } else {
+            Some(self.syls.len() - 1)
+        }
     }
 
     /// The length of the run of syllables that touches the cursor and holds no punctuation (docs/spec/keys-and-composition.md §6.1).
@@ -6324,10 +6582,30 @@ impl Engine {
         }
     }
 
+    fn avail_for(&self, anchor_start: Option<usize>) -> usize {
+        match anchor_start {
+            None => self.avail(),
+            Some(start) => (start..self.syls.len()).take_while(|&i| !self.is_punct(i)).count(),
+        }
+    }
+
+    fn cand_span(&self, anchor_start: Option<usize>, l: usize) -> (usize, usize) {
+        match anchor_start {
+            Some(s) => (s, s.saturating_add(l).min(self.syls.len())),
+            None => {
+                if self.cursor == 0 {
+                    (0, l.min(self.syls.len()))
+                } else {
+                    (self.cursor.saturating_sub(l), self.cursor)
+                }
+            }
+        }
+    }
+
     /// docs/spec/prediction.md §5: the window's list: the row's items in their order, then (without an unfinished
     /// syllable, which has no lexicon candidates) the lexicon's entries for the syllables before the cursor, longest
     /// first, minus the words already listed.
-    fn window_list(&self, rows: Vec<Pred>) -> (Vec<(String, usize)>, HashMap<usize, Vec<String>>, Vec<Pred>, Option<(String, usize)>) {
+    fn window_list_for(&self, rows: Vec<Pred>, anchor_start: Option<usize>, max_l_cap: Option<usize>) -> (Vec<(String, usize)>, HashMap<usize, Vec<String>>, Vec<Pred>, Option<(String, usize)>) {
         // docs/spec/english-mixed.md §5.7: the mixed word is the first item of the list; the window then carries no row items (they are
         // told apart by being the first `rows.len()` entries), and no lexicon word has its text.
         let mixed = self.mixed_item();
@@ -6339,14 +6617,16 @@ impl Engine {
         list.extend(mixed.clone());
         list.extend(whole);
         if self.pend.iter().any(Option::is_some) {
-            self.variant_move(&mut list, &mut rows);
+            self.variant_move_for(&mut list, &mut rows, anchor_start);
             return (list, HashMap::new(), rows, None);
         }
-        let a = self.cursor;
+        let avail = self.avail_for(anchor_start);
+        let max_cap = max_l_cap.unwrap_or(usize::MAX).min(avail);
         let learner = self.read_learner();
         let today = if learner.is_some_and(Learner::has_new_words) { self.today() } else { 0 };
-        for l in (1..=self.lex.max_len.max(NEWWORD_MAX).min(self.avail())).rev() {
-            let key = if a == 0 { &self.syls[..l] } else { &self.syls[a - l..a] };
+        for l in (1..=self.lex.max_len.max(NEWWORD_MAX).min(max_cap)).rev() {
+            let (from, to) = self.cand_span(anchor_start, l);
+            let key = &self.syls[from..to];
             let lexicon = self.lex.entries_with(key, self.colloq_on());
             // docs/spec/learning.md §8.4: new words first among the same length, so ⌘⌫ reaches them (any weight: a record
             // under ACTIVE is still on disk); one the lexicon has is listed where the lexicon puts it.
@@ -6366,14 +6646,14 @@ impl Engine {
                 }
             }
         }
-        self.variant_move(&mut list, &mut rows);
+        self.variant_move_for(&mut list, &mut rows, anchor_start);
         // Fuzzy input (docs/spec/decoder.md §6.2): after every exact word, the words found through one tolerant
         // syllable, longer readings first, each reading's by score. Nothing is added with the flags 0 and only known syllables.
         // Third-tone sandhi (docs/spec/decoder.md §6.6): the sandhi words of the same span after them, from the composition's position table.
         let mut alt = HashMap::new();
         let t3 = self.t3();
-        for l in (1..=self.lex.max_len.min(self.avail())).rev() {
-            let (from, to) = if a == 0 { (0, l) } else { (a - l, a) };
+        for l in (1..=self.lex.max_len.min(max_cap)).rev() {
+            let (from, to) = self.cand_span(anchor_start, l);
             let key = &self.syls[from..to];
             for (w, reading) in self.lex.tolerant_words(key, self.effective_fuzzy(), &t3[from..to]) {
                 if seen.insert(w.to_string()) {
@@ -6414,7 +6694,7 @@ impl Engine {
     /// `rows` for the move; any other row item stays where it is. A less-typed spelling the user taught (a row item with a learned weight,
     /// the one place learning orders the window) stays where it is too: the table never overrides learning (docs/spec/decoder.md §2.3).
     /// Runs on the exact items only (the fuzzy ones are added after it).
-    fn variant_move(&self, list: &mut Vec<(String, usize)>, rows: &mut Vec<Pred>) {
+    fn variant_move_for(&self, list: &mut Vec<(String, usize)>, rows: &mut Vec<Pred>, anchor_start: Option<usize>) {
         let a = self.cursor;
         for v in self.lex.variant_rows() {
             let reading_at = |i: usize, list: &[(String, usize)], rows: &[Pred]| -> Option<Vec<String>> {
@@ -6422,8 +6702,8 @@ impl Engine {
                     Some(p) => Some(p.reading.clone()),
                     None => {
                         let l = list[i].1;
-                        let k = if a == 0 { self.syls.get(..l) } else { self.syls.get(a.checked_sub(l)?..a) };
-                        k.map(<[String]>::to_vec)
+                        let (from, to) = self.cand_span(anchor_start, l);
+                        (to - from == l).then(|| self.syls[from..to].to_vec())
                     }
                 }
             };
@@ -6454,17 +6734,22 @@ impl Engine {
         }
     }
 
-    /// Opens the window on `window_list`; an empty list opens nothing (and the row is gone, as before the prediction row).
+    /// Opens the window on `window_list_for`; an empty list opens nothing (and the row is gone, as before the prediction row).
     fn open_with_rows(&mut self, rows: Vec<Pred>) {
-        let (mut list, alt, rows, mixed) = self.window_list(rows);
+        self.open_with_rows_for(rows, None, None);
+    }
+
+    fn open_with_rows_for(&mut self, rows: Vec<Pred>, anchor_start: Option<usize>, max_l_cap: Option<usize>) {
+        let (mut list, alt, rows, mixed) = self.window_list_for(rows, anchor_start, max_l_cap);
+        let at_end = anchor_start.is_none() || self.cursor == self.syls.len();
         // docs/spec/english-mixed.md §7.7: right after a syllable the digit keys closed, its digits are the last item.
-        let digits = self.ld_now.take().filter(|_| !list.is_empty());
+        let digits = self.ld_now.take().filter(|_| at_end && !list.is_empty());
         if let Some(keys) = &digits {
             list.push((keys.clone(), 1));
         }
         // docs/spec/english-mixed.md §6: right after the syllable made from a short word's keys, that word's lower and upper case close the
         // list. Only the one syllable at position `i`, whatever range the window lists.
-        let short = self.ls_now.take().filter(|(i, _)| self.cursor == i + 1 && !list.is_empty() && digits.is_none());
+        let short = self.ls_now.take().filter(|(i, _)| at_end && self.cursor == i + 1 && !list.is_empty() && digits.is_none());
         if let Some((_, word)) = &short {
             list.push((word.to_ascii_lowercase(), 1));
             list.push((word.to_ascii_uppercase(), 1));
@@ -6476,6 +6761,7 @@ impl Engine {
             c.mixed = mixed;
             c.dalt = digits.map(DigitAlt::Digits);
             c.short = short;
+            c.anchor_start = anchor_start;
             self.cands = Some(c);
         }
     }
@@ -6485,15 +6771,16 @@ impl Engine {
     /// which turns the row off) stay first, and the items tied to the end of the list (a short word's two cases, a digit alternative) and to their positions
     /// (fuzzy readings) keep working: `alt` is renumbered and the tail is never moved.
     fn shown_first(&mut self) {
-        let a = self.cursor;
         let Some(c) = self.cands.as_ref() else { return };
         let tail = if c.short.is_some() { 2 } else { usize::from(c.dalt.is_some()) };
-        // The mixed word (docs/spec/english-mixed.md §5.7) stays the first item: the shown word goes right after it.
-        let lo = c.rows.len() + usize::from(c.mixed.is_some());
+        let whole_idx = c.rows.len() + usize::from(c.mixed.is_some());
+        let has_whole = self.whole_item().is_some_and(|w| c.list.get(whole_idx) == Some(&w));
+        // The mixed word (docs/spec/english-mixed.md §5.7) and split-whole English word (§4.3) stay first: the shown word goes right after them.
+        let lo = whole_idx + usize::from(has_whole);
         let hi = c.list.len().saturating_sub(tail);
         let found = (lo..hi).find(|&i| {
             let (w, l) = &c.list[i];
-            let (s, e) = if a == 0 { (0, *l) } else { (a.saturating_sub(*l), a) };
+            let (s, e) = self.cand_span(c.anchor_start, *l);
             e <= self.syls.len() && s < e && self.span_text(s, e) == *w
         });
         let Some(j) = found else { return };
@@ -6539,7 +6826,7 @@ impl Engine {
             }
         };
         if run.steps.is_empty() {
-            self.open_candidates(old);
+            self.open_candidates_with_anchor(Vec::new(), Some(a - 1), Some(1));
             self.shown_first();
             return self.handled();
         }
@@ -6630,7 +6917,7 @@ impl Engine {
             self.pred_probe_end(pp);
             c.rows = std::mem::take(&mut self.pred);
             c.rows.retain(|p| p.word != word);
-            (c.list, c.alt, c.rows, c.mixed) = self.window_list(std::mem::take(&mut c.rows));
+            (c.list, c.alt, c.rows, c.mixed) = self.window_list_for(std::mem::take(&mut c.rows), c.anchor_start, None);
             c.list.extend(kept);
             if c.list.is_empty() {
                 return Ok(()); // closed, as by Esc
@@ -6639,8 +6926,11 @@ impl Engine {
             self.cands = Some(c.reclamped());
             return Ok(());
         }
-        let (start, end) = if self.cursor == 0 { (0, l) } else { (self.cursor - l, self.cursor) };
-        if self.is_punct(start) {
+        if c.mixed.as_ref() == Some(&(word.clone(), l)) || (l == 2 && self.whole_item() == Some((word.clone(), l))) {
+            return Ok(());
+        }
+        let (start, end) = self.cand_span(c.anchor_start, l);
+        if start >= end || self.is_punct(start) {
             return Ok(());
         }
         // A word found through a tolerant syllable is recorded under its lexicon reading (fuzzy input, docs/spec/decoder.md §6.2).
@@ -6798,8 +7088,10 @@ impl Engine {
             }
             self.cursor = start;
             let commit = self.put_english(format!("{PUNCT_PREFIX}{keys}"), word, None)?;
-            if let Some(f) = self.fixed.iter_mut().find(|f| f.start == start && commit.is_empty()) {
-                f.mixed.dead = true;
+            if self.cursor > 0 {
+                if let Some(f) = self.fixed.iter_mut().find(|f| f.end == self.cursor && f.start + 1 == self.cursor) {
+                    f.mixed.dead = true;
+                }
             }
             if !commit.is_empty() {
                 self.commit_out = Some(commit);
@@ -6819,7 +7111,10 @@ impl Engine {
             }
             return Ok(());
         }
-        let (start, end) = if self.cursor == 0 { (0, l) } else { (self.cursor - l, self.cursor) };
+        let (start, end) = self.cand_span(c.anchor_start, l);
+        if start >= end {
+            return Ok(());
+        }
         // New words of the path as shown, under the readings of their records: read before the span is rewritten below (docs/spec/learning.md §8.5, bookkeeping).
         let path_new = if self.learning { self.path_new_words() } else { Vec::new() };
         // A word found through a tolerant syllable: the span becomes its lexicon reading, as `choose_pred` replaces the span by the
@@ -6889,7 +7184,11 @@ impl Engine {
         }
         self.fixed.push(Fixed { start, end, word, pre, key, pick_keys, zh, frozen: false, split_off: false, displaced_new, mixed, own: None, whole: None, from_half_punct });
         self.fixed.sort_by_key(|f| f.start);
-        self.refresh()
+        self.refresh()?;
+        if c.anchor_start.is_some() {
+            self.cursor = end.min(self.syls.len());
+        }
+        Ok(())
     }
 }
 
@@ -6949,7 +7248,7 @@ mod variant_move_tests {
         for (weight, want) in [(0.0, ["濕", "溼"]), (1.0, ["溼", "濕"])] {
             let mut rows = vec![pred("溼", weight), pred("濕", 0.0)];
             let mut list: Vec<(String, usize)> = rows.iter().map(|p| (p.word.clone(), 1)).collect();
-            e.variant_move(&mut list, &mut rows);
+            e.variant_move_for(&mut list, &mut rows, None);
             assert_eq!(list.iter().map(|x| x.0.as_str()).collect::<Vec<_>>(), want, "weight {weight}: the list");
             assert_eq!(rows.iter().map(|p| p.word.as_str()).collect::<Vec<_>>(), want, "weight {weight}: rows follow the list");
         }
@@ -7483,7 +7782,7 @@ mod core_size {
             ("ents", c.ents.n * std::mem::size_of::<crate::Ent>(), "map"),
             ("colloq", c.colloq.n * std::mem::size_of::<crate::Reading>(), "map"),
             ("overlay_bits", c.overlay_bits.n * 8, "map"),
-            ("key_pool", c.key_pool.len() * 4, "heap"),
+            ("key_pool", c.key_pool.n * 4, if c.is_mapped() { "map" } else { "heap" }),
             ("syl_names", names(&c.syl_names), "heap"),
             ("syl_ids (estimate)", map_bytes(&c.syl_ids), "heap"),
             ("colloq_syls (estimate)", map_bytes(&c.colloq_syls), "heap"),
@@ -7497,11 +7796,56 @@ mod core_size {
         }
         let sum = |k: &str| rows.iter().filter(|r| r.2 == k).map(|r| r.1).sum::<usize>();
         println!("core-size: mappable {} B {:.2} MiB, heap {} B {:.2} MiB, all {:.2} MiB", sum("map"), mib(sum("map")), sum("heap"), mib(sum("heap")), mib(sum("map") + sum("heap")));
-        println!("core-size: counts readings {} ents {} main_ents {} by_word {} key_pool {} syl_names {} colloq {} colloq_syls {} words {} manual {} variants {} overlay_extra {} image {}", c.readings.n, c.ents.n, c.main_ents, c.by_word.n, c.key_pool.len(), c.syl_names.len(), c.colloq.n, c.colloq_syls.len(), c.words.n, c.manual.len(), c.variants.len(), c.overlay_extra.len(), c.image().len());
+        println!("core-size: counts readings {} ents {} main_ents {} by_word {} key_pool {} syl_names {} colloq {} colloq_syls {} words {} manual {} variants {} overlay_extra {} image {}", c.readings.n, c.ents.n, c.main_ents, c.by_word.n, c.key_pool.n, c.syl_names.len(), c.colloq.n, c.colloq_syls.len(), c.words.n, c.manual.len(), c.variants.len(), c.overlay_extra.len(), c.image().len());
         // Invariant 18's self-check: whether every main entry has one character per syllable (then the check holds them to it).
         let one_per = (0..c.n_readings()).all(|r| c.range(r).all(|p| c.word(p).chars().count() == c.reading(r).key_len as usize));
         let longest = (0..c.main_ents).map(|p| c.ent(p).len).max().unwrap_or(0);
         println!("core-size: every main entry one character per syllable {one_per}, longest main word {longest} B");
         println!("core-size: tol built on the memory path (mask 29) {}", e.lex.tol.get().is_some());
+    }
+
+    /// Step 0 of the predidx contract: the bytes of every field of the core's part of the prediction index on the shipped data, the `words`
+    /// cache after 20 typed sentences, and how many (reading, word) pairs the always-on lexicon holds more than once.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "loads the models")]
+    fn the_index_core_fields_of_the_shipped_data() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf();
+        let (dir, packs, lm) = (root.join("data/lexicon"), root.join("data/packs"), root.join("data/lm"));
+        let mut e = Engine::new_with_packs(&dir, Layout::Standard, Some((&packs, 29))).unwrap();
+        e.load_lm(&lm.join("bigram.sjlm")).unwrap();
+        let rows = std::fs::read_to_string(root.join("eval/dev/user-reported.txt")).unwrap();
+        let typable = |row: &&str| row.rsplit('|').next().unwrap().chars().all(|c| c == ' ' || Layout::Standard.key_of_symbol(c).is_some() || Layout::Standard.key_of_tone(c).is_some());
+        let rows: Vec<&str> = rows.lines().filter(typable).take(20).collect();
+        assert_eq!(rows.len(), 20);
+        for row in rows {
+            for syl in row.rsplit('|').next().unwrap().split(' ') {
+                let tone = syl.chars().find(|c| "ˊˇˋ˙".contains(*c));
+                for c in syl.chars().filter(|c| !"ˊˇˋ˙".contains(*c)) {
+                    e.key(Key::ch(Layout::Standard.key_of_symbol(c).unwrap(), 0)).unwrap();
+                }
+                e.key(tone.map_or(Key::new(KeyKind::Space), |t| Key::ch(Layout::Standard.key_of_tone(t).unwrap(), 0))).unwrap();
+            }
+            e.key(Key::new(KeyKind::Enter)).unwrap();
+        }
+        let st = e.lm.as_ref().unwrap();
+        let idx = st.capped.predict_index(&st.lm);
+        let mib = |b: usize| b as f64 / (1 << 20) as f64;
+        let fields = idx.field_bytes();
+        for (name, b, _) in &fields {
+            println!("index-core-size: {name} {b} B {:.2} MiB", mib(*b));
+        }
+        let mapped: usize = fields.iter().filter(|f| ["ents", "rd_to_lex", "by_prefix"].contains(&f.0)).map(|f| f.1).sum();
+        let (ents, rds, prefixes, bucket_len) = idx.field_counts();
+        println!("index-core-size: ents+rd_to_lex+by_prefix {mapped} B {:.2} MiB; counts ents {ents} rd_to_lex {rds} prefixes {prefixes} bucket positions {bucket_len}", mib(mapped));
+        let c = &*e.lex.core;
+        let mut dup = 0usize;
+        for r in 0..c.n_readings() {
+            let mut w: Vec<&str> = c.range(r).map(|p| c.word(p)).collect();
+            let n = w.len();
+            w.sort_unstable();
+            w.dedup();
+            dup += n - w.len();
+        }
+        println!("index-core-size: (reading, word) pairs listed more than once in the always-on lexicon {dup} (source {})", e.lexicon_source());
     }
 }

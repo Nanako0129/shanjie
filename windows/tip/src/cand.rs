@@ -67,8 +67,6 @@ use windows::Win32::Graphics::Gdi::{
     DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 #[cfg(windows)]
-use windows::Win32::System::Com::CoTaskMemFree;
-#[cfg(windows)]
 use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
 #[cfg(windows)]
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
@@ -81,9 +79,7 @@ use windows::Win32::UI::HiDpi::{GetDpiForWindow, SetThreadDpiAwarenessContext, D
 #[cfg(windows)]
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 #[cfg(windows)]
-use windows::Win32::UI::TextServices::{
-    ITfContext, ITfDocumentMgr, ITfInputScope, ITfUIElementMgr, GUID_PROP_INPUTSCOPE, IS_ALPHANUMERIC_PIN, IS_ALPHANUMERIC_PIN_SET, IS_NUMERIC_PASSWORD, IS_NUMERIC_PIN, IS_PASSWORD, InputScope,
-};
+use windows::Win32::UI::TextServices::{ITfComposition, ITfContext, ITfDocumentMgr, ITfUIElementMgr};
 #[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetAncestor, GetWindowThreadProcessId, IsWindow, RegisterClassExW, SetWindowPos, ShowWindow, UpdateLayeredWindow,
@@ -91,8 +87,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_SHOWWINDOW, SW_HIDE, ULW_ALPHA, WM_CANCELMODE, WM_CAPTURECHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_SETTINGCHANGE, WNDCLASSEXW,
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
-#[cfg(windows)]
-use windows_core::Interface;
 
 /// Maximum rows shown in the single-column candidate window (digits 1–9).
 pub(crate) const MAX_VISIBLE_ROWS: usize = 9;
@@ -265,7 +259,7 @@ pub fn host_is_browser() -> bool {
 /// Intentionally omits `Debug` and zeroes candidate buffers on `Drop` (R2 / W8-04).
 #[cfg(windows)]
 pub struct Show {
-    /// Composition text rectangle from `GetTextExt` (`None` if unavailable; UILess can still present when `selected.is_some()`).
+    /// Anchor text rectangle from `GetTextExt` (active span's first scalar, falling back to full composition; `None` if unavailable; UILess can still present when `selected.is_some()`).
     pub rect: Option<RECT>,
     /// Window from `ITfContextView::GetWnd` (only used when belonging to this thread).
     pub owner: HWND,
@@ -294,26 +288,34 @@ impl Drop for Show {
     }
 }
 
-/// Read inside an edit session: applies the shared `BrowserFirstSyllable` and 5-scope password/PIN gates (W8-04),
+/// Read inside an edit session: applies the shared `BrowserFirstSyllable`, 5-scope password/PIN, and Win32
+/// Edit/RichEdit `ES_PASSWORD` gates (WIN-W4 F8 / W8-04; `PRIVATE_ONLY` codes `4/5/6/60/61` still show the window),
 /// captures `doc_mgr` and `GetTextExt`. Returns `None` when neither D2D nor UILess may show.
 #[cfg(windows)]
 pub fn capture(
     ec: u32,
     ctx: &ITfContext,
-    composition: &windows::Win32::UI::TextServices::ITfComposition,
+    composition: &ITfComposition,
     out: &Out,
     cfg: &ClientConfig,
     t_out: u64,
+    suppress_cand: bool,
 ) -> Option<Show> {
+    if suppress_cand {
+        return None;
+    }
     let (mode, selected) = candlayout::mode_of(out)?;
     if poll::hides_first_syllable_row(cfg, out, host_is_browser()) {
         return None;
     }
     // SAFETY: live interfaces; out parameters are locals.
     unsafe {
+        // Shared password/PIN & Edit/RichEdit ES_PASSWORD gate for BOTH D2D popup and ITfUIElementMgr (WIN-W4 F8 / W8-04).
+        if crate::privacy_gate::classify_context_edit(ctx) == crate::privacy_gate::HwndEditKind::Password {
+            return None;
+        }
         let range = composition.GetRange().ok()?;
-        // Shared password/PIN gate for BOTH D2D popup and ITfUIElementMgr (W8-04).
-        if is_password(ec, ctx, &range) {
+        if crate::privacy_gate::sample_range(ec, ctx, &range, false).suppress_cand {
             return None;
         }
         let doc_mgr = ctx.GetDocumentMgr().ok();
@@ -321,10 +323,26 @@ pub fn capture(
             Some(view) => {
                 let mut r = RECT::default();
                 let mut clipped = BOOL(0);
-                if view.GetTextExt(ec, &range, &mut r, &mut clipped).is_ok() {
+                let mut anchored = false;
+                if let Some((start, len)) = candlayout::anchor_span(out) {
+                    if let Some(sub) = crate::doc::sub_range(ec, &range, start, len) {
+                        if view.GetTextExt(ec, &sub, &mut r, &mut clipped).is_ok()
+                            && candlayout::rect_usable(r.left, r.top, r.right, r.bottom)
+                        {
+                            anchored = true;
+                        }
+                    }
+                }
+                if anchored {
                     (Some(r), view.GetWnd().unwrap_or_default())
                 } else {
-                    (None, HWND::default())
+                    r = RECT::default();
+                    clipped = BOOL(0);
+                    if view.GetTextExt(ec, &range, &mut r, &mut clipped).is_ok() {
+                        (Some(r), view.GetWnd().unwrap_or_default())
+                    } else {
+                        (None, HWND::default())
+                    }
                 }
             }
             None => (None, HWND::default()),
@@ -350,41 +368,46 @@ pub fn capture(
     }
 }
 
-/// Pure predicate for password and PIN `InputScope` numeric values (matches SDK `IS_*` constants).
-pub(crate) fn is_password_scope_id(scope: i32) -> bool {
-    matches!(scope, 31 | 63 | 64 | 65 | 66)
+/// Compact English-run break hint (`"空白：英文斷開"`, WIN-W3 §1.3). Built inside an edit session and
+/// drawn after it while keeping `page_keys_open == false` / `sel_open == false` in `TextService`.
+#[cfg(windows)]
+pub struct HintShow {
+    pub rect: RECT,
+    pub owner: HWND,
+    pub t_out: u64,
 }
 
+/// Captures the composition's screen rectangle for `"空白：英文斷開"`, suppressing `GetTextExt` in password/PIN
+/// fields, Win32 Edit/RichEdit `ES_PASSWORD` controls, and fail-closed `InputScope` errors via `privacy_gate`
+/// (preserving Win11 `RichEditNonPassword` initial `E_FAIL` allowance so Notepad still shows the hint).
 #[cfg(windows)]
-const _: () = {
-    assert!(IS_PASSWORD.0 == 31);
-    assert!(IS_NUMERIC_PASSWORD.0 == 63);
-    assert!(IS_NUMERIC_PIN.0 == 64);
-    assert!(IS_ALPHANUMERIC_PIN.0 == 65);
-    assert!(IS_ALPHANUMERIC_PIN_SET.0 == 66);
-};
-
-/// Password and PIN input scopes: neither candidate window, prediction row, nor UIElement is shown in these fields.
-///
-/// # Safety
-/// `ec` is the cookie of the running edit session and `range` belongs to `ctx`.
-#[cfg(windows)]
-unsafe fn is_password(ec: u32, ctx: &ITfContext, range: &windows::Win32::UI::TextServices::ITfRange) -> bool {
-    // SAFETY: caller contract; `scopes` is CoTaskMem memory freed once after reading.
-    unsafe {
-        let Ok(prop) = ctx.GetProperty(&GUID_PROP_INPUTSCOPE) else { return false };
-        let Ok(value) = prop.GetValue(ec, range) else { return false };
-        let Ok(unknown) = windows_core::IUnknown::try_from(&value) else { return false };
-        let Ok(scope) = unknown.cast::<ITfInputScope>() else { return false };
-        let mut scopes: *mut InputScope = std::ptr::null_mut();
-        let mut n = 0u32;
-        if scope.GetInputScopes(&mut scopes, &mut n).is_err() || scopes.is_null() {
-            return false;
-        }
-        let found = std::slice::from_raw_parts(scopes, (n as usize).min(64)).iter().any(|s| is_password_scope_id(s.0));
-        CoTaskMemFree(Some(scopes.cast()));
-        found
+pub fn capture_hint(ec: u32, ctx: &ITfContext, composition: &ITfComposition, t_out: u64, suppress_cand: bool) -> Option<HintShow> {
+    if suppress_cand {
+        return None;
     }
+    // SAFETY: live interfaces inside an edit session; `rect` and `clipped` are stack locals.
+    unsafe {
+        let edit_kind = crate::privacy_gate::classify_context_edit(ctx);
+        if edit_kind == crate::privacy_gate::HwndEditKind::Password {
+            return None;
+        }
+        let allow_e_fail = matches!(edit_kind, crate::privacy_gate::HwndEditKind::RichEditNonPassword);
+        let range = composition.GetRange().ok()?;
+        if crate::privacy_gate::sample_range(ec, ctx, &range, allow_e_fail).blocks_hint() {
+            return None;
+        }
+        let view = ctx.GetActiveView().ok()?;
+        let mut rect = RECT::default();
+        let mut clipped = BOOL(0);
+        view.GetTextExt(ec, &range, &mut rect, &mut clipped).ok()?;
+        let owner = view.GetWnd().unwrap_or_default();
+        Some(HintShow { rect, owner, t_out })
+    }
+}
+
+/// Pure predicate for password and PIN `InputScope` numeric values (derived from `privacy_gate::classify_scopes`).
+pub(crate) fn is_password_scope_id(scope: i32) -> bool {
+    crate::privacy_gate::classify_scopes(&[scope]).suppress_cand
 }
 
 // ---- mouse & wheel actions dispatched from wnd_proc to TextService ----
@@ -885,6 +908,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             WM_SETTINGCHANGE => {
                 if is_immersive_color_set(lparam) {
                     LIGHT_THEME.store(-1, Ordering::Relaxed);
+                    crate::langbar::notify_theme_changed_on_thread();
                 }
                 // SAFETY: as above.
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
@@ -1585,6 +1609,50 @@ fn draw_mode(
     }
 }
 
+/// Draws the compact `"空白：英文斷開"` hint bar for an open English run.
+#[cfg(windows)]
+fn draw_hint(d2d: &ID2D1Factory, dw: &IDWriteFactory, m: &Metrics, light: bool, work_w: i32) -> Option<Frame> {
+    // 空白：英文斷開
+    const HINT_TEXT: [u16; 7] = [0x7A7A, 0x767D, 0xFF1A, 0x82F1, 0x6587, 0x65B7, 0x958B];
+    let theme = if light { &LIGHT } else { &DARK };
+    let (_, number_format) = formats(dw, m)?;
+    let cap = (work_w / 2).max(1);
+    let hint_layout = layout(dw, &HINT_TEXT, &number_format, cap, m.block_h)?;
+    let mut tm = DWRITE_TEXT_METRICS::default();
+    // SAFETY: live layout and valid out pointer.
+    unsafe { hint_layout.GetMetrics(&mut tm) }.ok()?;
+    let (width, height) = m.hint_size(tm.widthIncludingTrailingWhitespace.ceil() as i32, work_w);
+    let frame = Frame::new(width, height)?;
+    let props = D2D1_RENDER_TARGET_PROPERTIES {
+        r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+        pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+        dpiX: 96.0,
+        dpiY: 96.0,
+        usage: D2D1_RENDER_TARGET_USAGE_NONE,
+        minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+    };
+    // SAFETY: software DC render target bound to `frame.dc` within this function.
+    unsafe {
+        let rt = d2d.CreateDCRenderTarget(&props).ok()?;
+        rt.BindDC(frame.dc, &RECT { left: 0, top: 0, right: frame.w, bottom: frame.h }).ok()?;
+        rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+        let brush: ID2D1SolidColorBrush = rt.CreateSolidColorBrush(&color(theme.border), None).ok()?;
+        let opts = D2D1_DRAW_TEXT_OPTIONS(D2D1_DRAW_TEXT_OPTIONS_CLIP.0 | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT.0);
+        rt.BeginDraw();
+        rt.Clear(Some(&D2D1_COLOR_F::default()));
+        let outer = Rect { left: 0, top: 0, right: width, bottom: height };
+        rt.FillRoundedRectangle(&rounded(outer, m.window_radius), &brush);
+        brush.SetColor(&color(theme.window));
+        let inner = Rect { left: m.border, top: m.border, right: width - m.border, bottom: height - m.border };
+        rt.FillRoundedRectangle(&rounded(inner, (m.window_radius - m.border).max(0)), &brush);
+        brush.SetColor(&color(theme.number));
+        let text_x = (m.border + m.padding + m.text_pad_right) as f32;
+        rt.DrawTextLayout(origin(text_x, m.border as f32), &hint_layout, &brush, opts);
+        rt.EndDraw(None, None).ok()?;
+    }
+    Some(frame)
+}
+
 /// Hands `frame` to the layered window at (`x`, `y`).
 #[cfg(windows)]
 fn present(hwnd: HWND, frame: &Frame, x: i32, y: i32) -> bool {
@@ -1767,7 +1835,80 @@ fn show_inner(v: Show, on_action: Option<ActionCb>) -> bool {
     }
     announce(hwnd, if was_shown { EVENT_OBJECT_IME_CHANGE } else { EVENT_OBJECT_IME_SHOW });
     timing::record(timing::EV_CAND_UPDATE, v.t_out, timing::now_us());
+    // Event 68: the composition rectangle and the window's corner, six lines of one number each (i32 as u32, so a monitor left of or above the primary one fits).
     for n in [v_rect.left, v_rect.top, v_rect.right, v_rect.bottom, x, y] {
+        timing::diag_value(timing::EV_CAND_POS, u64::from(n as u32));
+    }
+    true
+}
+
+/// Draws the `"空白：英文斷開"` hint bar and shows the D2D popup without opening a candidate list or UIElement.
+/// Cancels pending `hide_later`, ends any active `uielem`, and clears `HoverSnap`/interactive `STATE` so
+/// `wnd_proc` mouse/hover/wheel handlers ignore events on the hint bar (WIN-W3 §1.3, W8-02, W8-04).
+#[cfg(windows)]
+pub fn show_hint(v: HintShow) {
+    uielem::bump_hide_gen_and_cancel();
+    uielem::end_active();
+    if !guard::run(false, || show_hint_inner(v), || {
+        hide_d2d_only();
+        uielem::clear_cache_now();
+    }) {
+        hide_d2d_only();
+        uielem::end_active();
+    }
+}
+
+#[cfg(windows)]
+fn show_hint_inner(v: HintShow) -> bool {
+    let t_first = timing::now_us();
+    let _dpi = DpiScope::enter();
+    let Some((d2d, dw)) = factories() else { return false };
+    let owner = pick_owner(v.owner);
+    let fresh = state().is_none();
+    let Some(hwnd) = ensure_window(owner, v.rect.left, v.rect.bottom) else { return false };
+    if fresh && !FIRST_DONE.swap(true, Ordering::Relaxed) {
+        timing::record(timing::EV_CAND_FIRST, t_first, timing::now_us());
+    }
+    // SAFETY: plain queries and move of this thread's window.
+    let (work, dpi) = unsafe {
+        let _ = SetWindowPos(hwnd, None, v.rect.left, v.rect.bottom, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOREDRAW);
+        let mon = MonitorFromRect(&v.rect, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(mon, &mut mi).as_bool() {
+            return false;
+        }
+        (mi.rcWork, GetDpiForWindow(hwnd))
+    };
+    let work = Rect { left: work.left, top: work.top, right: work.right, bottom: work.bottom };
+    let work_w = work.right.saturating_sub(work.left);
+    let m = Metrics::new(dpi);
+    let Some(frame) = draw_hint(&d2d, &dw, &m, light_theme(), work_w) else { return false };
+    let comp = Rect { left: v.rect.left, top: v.rect.top, right: v.rect.right, bottom: v.rect.bottom };
+    let (x, y) = candlayout::place(comp, frame.w, frame.h, work);
+    if !present(hwnd, &frame, x, y) {
+        return false;
+    }
+    // Clear HoverSnap & all interactive state so wnd_proc ignores mouse/hover/wheel on the hint bar.
+    STATE.with(|s| {
+        if let Ok(mut g) = s.try_borrow_mut() {
+            if let Some(st) = g.as_mut() {
+                st.passive = false;
+                st.mode = None;
+                st.clear_interactive_and_zero();
+            }
+        }
+    });
+    let was_shown = state().is_some_and(|(_, _, s)| s);
+    if !was_shown {
+        // SAFETY: this thread's window; shown without activation (`SWP_NOACTIVATE`).
+        unsafe {
+            let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        }
+        set_shown(true);
+    }
+    announce(hwnd, if was_shown { EVENT_OBJECT_IME_CHANGE } else { EVENT_OBJECT_IME_SHOW });
+    timing::record(timing::EV_CAND_UPDATE, v.t_out, timing::now_us());
+    for n in [v.rect.left, v.rect.top, v.rect.right, v.rect.bottom, x, y] {
         timing::diag_value(timing::EV_CAND_POS, u64::from(n as u32));
     }
     true
@@ -1866,6 +2007,17 @@ pub fn window_for_test() -> Option<(HWND, bool)> {
     state().map(|(h, _, s)| (h, s))
 }
 
+/// For tests: verifies `HoverSnap` and interactive click/hover regions are empty (used by `r2_tests::child_modehint_and_cjk_spacing_and_break_hint`).
+#[cfg(all(windows, test))]
+pub fn interactive_cache_empty_for_test() -> bool {
+    STATE.with(|s| {
+        s.try_borrow().ok().is_none_or(|g| {
+            g.as_ref()
+                .is_none_or(|st| st.hover_snap.is_none() && st.regions.is_empty() && st.on_action.is_none() && !st.multi_page && st.mode.is_none())
+        })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1943,6 +2095,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn frame_cap_enforces_8192_px_limit() {
+        let _gdi = crate::GDI_TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         assert!(Frame::new(0, 10).is_none());
         assert!(Frame::new(10, 0).is_none());
         assert!(Frame::new(-1, 10).is_none());
@@ -1957,6 +2110,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn wnd_proc_security_invariants_click_pairing_and_wheel_cap() {
+        let _gdi = crate::GDI_TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         let log: Rc<RefCell<Vec<CandAction>>> = Rc::new(RefCell::new(Vec::new()));
         let log_cb = log.clone();
         let cb: ActionCb = Rc::new(move |act| log_cb.borrow_mut().push(act));

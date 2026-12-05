@@ -112,10 +112,13 @@ fn run_under_debugger(name: &str) -> (u32, Vec<u8>) {
     unsafe { CreateProcessW(PCWSTR::null(), Some(PWSTR(cmd.as_mut_ptr())), None, None, false, DEBUG_ONLY_THIS_PROCESS, None, PCWSTR::null(), &si, &mut pi) }.expect("spawn child");
     let mut bytes = Vec::new();
     let mut exit = u32::MAX;
+    // 60 s timed out on loaded windows-2025 CI runners when parallel test binaries started under DEBUG_ONLY_THIS_PROCESS;
+    // 180 s absorbs runner contention while still bounding a hung child well inside the job timeout.
+    const DEBUG_EVENT_TIMEOUT_MS: u32 = 180_000;
     loop {
         let mut ev = DEBUG_EVENT::default();
-        // SAFETY: valid out structure; 60 s is far above a test child's life.
-        unsafe { WaitForDebugEvent(&mut ev, 60_000) }.expect("debug event");
+        // SAFETY: valid out structure; DEBUG_EVENT_TIMEOUT_MS absorbs loaded CI runners while bounding a hung child.
+        unsafe { WaitForDebugEvent(&mut ev, DEBUG_EVENT_TIMEOUT_MS) }.expect("debug event");
         let mut verdict = DBG_CONTINUE;
         let mut done = false;
         // SAFETY: the union member read matches the event code.
@@ -163,6 +166,50 @@ fn contains(hay: &[u8], needle: &str) -> bool {
 }
 
 #[test]
+fn child_w3_english_and_ascii() {
+    if !is_child("child_w3_english_and_ascii") {
+        return;
+    }
+    crate::testkit::installed();
+    crate::testkit::restore_test_baseline();
+    crate::diag::init(true);
+    debug_string(RAN);
+
+    let owner = crate::engine::Owner { conn: 1 << 41, ctx: 1 };
+    let _ = crate::engine::key(owner, shanjie_win_proto::Key { kind: 1, ch: b'r' as u32, modifiers: 1 });
+    for b in MARKER.bytes() {
+        let _ = crate::engine::key(owner, shanjie_win_proto::Key { kind: 1, ch: u32::from(b), modifiers: 0 });
+    }
+    let _ = crate::engine::set_ascii(owner, true);
+    crate::diag::record_ascii("ascii_on");
+    for b in MARKER.bytes() {
+        let _ = crate::engine::key(owner, shanjie_win_proto::Key { kind: 1, ch: u32::from(b), modifiers: 0 });
+    }
+    let _ = crate::engine::set_ascii(owner, false);
+    crate::diag::record_ascii("ascii_off");
+    let _ = crate::engine::key(owner, shanjie_win_proto::Key { kind: 3, ch: 0, modifiers: 0 });
+    crate::engine::release(owner);
+
+    let (_, _, diag_u16) = crate::diag::export();
+    let diag_s = String::from_utf16_lossy(&diag_u16);
+    assert!(diag_s.contains("event=ascii tag=ascii_on") && diag_s.contains("event=ascii tag=ascii_off"));
+    assert!(!diag_s.contains(MARKER), "diag output leaked typed English/ASCII marker");
+}
+
+#[test]
+fn r2_w3_english_and_ascii_never_leak_text() {
+    let (ok, out, err) = run_child("child_w3_english_and_ascii");
+    assert!(ok, "w3 child failed");
+    assert!(out.contains("1 passed"), "w3 child actually ran");
+    assert!(!out.contains(MARKER) && !err.contains(MARKER), "marker leaked to stdout or stderr");
+
+    let (exit, dbg) = run_under_debugger("child_w3_english_and_ascii");
+    assert!(exit == 0, "w3 child failed under the debugger");
+    assert!(contains(&dbg, RAN), "w3 child really ran under the debugger");
+    assert!(!contains(&dbg, MARKER), "marker leaked into debug output");
+}
+
+#[test]
 fn r2_panic_marker_never_reaches_the_debug_output() {
     let (exit, dbg) = run_under_debugger("child_wrapper_panic");
     assert!(exit == 0, "wrapper child failed under the debugger");
@@ -185,4 +232,80 @@ fn r2_left_context_and_app_id_never_leak_to_stdout_stderr_or_debug_output() {
     assert!(exit == 0, "left_context/app_id child failed under debugger");
     assert!(contains(&dbg, RAN), "left_context/app_id child really ran");
     assert!(!contains(&dbg, MARKER), "marker in left_context/app_id leaked to OutputDebugString");
+}
+
+/// WIN-W4 §3.1 / F12: learning open, write, private-field (IS_PRIVATE / allow_learning=false),
+/// and clear emit zero paths or typed text to stdout, stderr, or debugger output.
+const LEARN_DIR_MARKER: &str = "R2LEARNDIR8C2E";
+
+#[test]
+fn child_learning_r2_flow() {
+    if !is_child("child_learning_r2_flow") {
+        return;
+    }
+    use crate::engine::{self, LearnAuth, Owner};
+    use crate::learn_lock::{self, LockOutcome};
+    use crate::testkit::{chr, kind, parse_keys, repo_root, ENTER, SPACE};
+    use shanjie_win_proto::settings::Settings;
+
+    debug_string(RAN);
+    let base = std::env::temp_dir().join(format!("shanjie-{LEARN_DIR_MARKER}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+
+    let (lock, learning_dir) = match learn_lock::acquire_in_base(&base, LEARN_DIR_MARKER) {
+        LockOutcome::Acquired { lock, learning_dir } => (lock, learning_dir),
+        _ => panic!("acquire_in_base failed"),
+    };
+    let mut s = Settings::default();
+    s.key_scheme = 0;
+    s.rerank = false;
+    s.prediction = false;
+    let e = engine::load_with_settings(repo_root(), &s).unwrap();
+    // SAFETY: unexposed engine.
+    let cdir = unsafe { engine::open_learning_raw(e, &learning_dir) }.unwrap();
+    engine::install_with_learning(e, &s, Some(cdir));
+
+    let owner = Owner { conn: 777, ctx: 1 };
+    // 1. Learning write (normal field).
+    let auth_write = LearnAuth { write: true, read: true };
+    for k in parse_keys("q / 6 c j i 3") {
+        let _ = engine::key_with_auth(owner, k, auth_write);
+    }
+    let _ = engine::key_with_auth(owner, kind(SPACE), auth_write);
+    let _ = engine::key_with_auth(owner, chr('2'), auth_write);
+    let _ = engine::key_with_auth(owner, kind(ENTER), auth_write);
+
+    // 2. IS_PRIVATE / allow_learning = false commit (must not write or log).
+    let auth_priv = LearnAuth { write: false, read: true };
+    for k in parse_keys("s u 3 c l 3") {
+        let _ = engine::key_with_auth(owner, k, auth_priv);
+    }
+    let _ = engine::key_with_auth(owner, kind(SPACE), auth_priv);
+    let _ = engine::key_with_auth(owner, chr('2'), auth_priv);
+    let _ = engine::key_with_auth(owner, kind(ENTER), auth_priv);
+
+    // 3. Learning clear.
+    assert!(engine::clear_learning());
+    engine::release(owner);
+
+    // Release LearnStore dir handle before cleaning up temp dir.
+    let e2 = engine::load_with_settings(repo_root(), &s).unwrap();
+    engine::install_with_settings(e2, &s);
+    drop(lock);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn r2_learning_write_private_and_clear_emit_nothing() {
+    let (ok, out, err) = run_child("child_learning_r2_flow");
+    assert!(ok && out.contains("1 passed"), "learning R2 child failed");
+    assert!(!out.contains(LEARN_DIR_MARKER) && !err.contains(LEARN_DIR_MARKER), "learning dir path leaked to stdout/stderr");
+    assert!(!out.contains("learning.tsv") && !err.contains("learning.tsv"), "learning filename leaked to stdout/stderr");
+
+    let (exit, dbg) = run_under_debugger("child_learning_r2_flow");
+    assert!(exit == 0, "learning R2 child failed under debugger");
+    assert!(contains(&dbg, RAN), "learning R2 child actually ran under debugger");
+    assert!(!contains(&dbg, LEARN_DIR_MARKER), "learning dir path leaked to debug output");
+    assert!(!contains(&dbg, "learning.tsv"), "learning filename leaked to debug output");
 }
