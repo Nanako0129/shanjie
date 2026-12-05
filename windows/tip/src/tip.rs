@@ -824,6 +824,11 @@ impl TextService {
             pending_ctx: RefCell::new(None),
         }
     }
+
+    fn clear_pending_key_meta(&self) {
+        let _old_meta = self.pending_key_meta.try_borrow_mut().ok().and_then(|mut s| s.take());
+        let _old_ctx = self.pending_ctx.try_borrow_mut().ok().and_then(|mut c| c.take());
+    }
 }
 
 /// `Drop` runs inside `Release`: it only frees (the COM fields drop by themselves).
@@ -916,7 +921,7 @@ struct Outcome {
     pred_pending: bool,
     /// `core_error && !took_over` (`rc == 2`): leave document, flags and open UI unchanged while keeping poll alive.
     keep_ui: bool,
-    /// Entered `PendingKey` recovery mode on 0-byte `ERR_TIMEOUT` while composing.
+    /// Entered `PendingKey` recovery mode on 0-byte `ERR_TIMEOUT` (composing or idle first key).
     entered_pending: bool,
     /// `K+1` arrived during `PendingKey` and was eaten while `Out(N)` is still in flight (< 5s).
     still_pending: bool,
@@ -998,18 +1003,12 @@ impl<'a> RealPendingKeyPort<'a> {
 #[cfg(windows)]
 impl PendingKeySessionPort<PopupShow> for RealPendingKeyPort<'_> {
     fn take_pending_meta(&mut self) -> Option<PendingKeyMeta> {
-        if let Ok(mut c) = self.svc.pending_ctx.try_borrow_mut() {
-            drop(c.take());
-        }
+        let _old_ctx = self.svc.pending_ctx.try_borrow_mut().ok().and_then(|mut c| c.take());
         self.svc.pending_key_meta.try_borrow_mut().ok().and_then(|mut s| s.take())
     }
     fn set_pending_meta(&mut self, meta: PendingKeyMeta) {
-        if let Ok(mut s) = self.svc.pending_key_meta.try_borrow_mut() {
-            *s = Some(meta);
-        }
-        if let Ok(mut c) = self.svc.pending_ctx.try_borrow_mut() {
-            *c = Some(self.ctx.clone());
-        }
+        let _old_meta = self.svc.pending_key_meta.try_borrow_mut().ok().and_then(|mut s| s.replace(meta));
+        let _old_ctx = self.svc.pending_ctx.try_borrow_mut().ok().and_then(|mut c| c.replace(self.ctx.clone()));
     }
     fn has_comp(&self) -> bool {
         self.svc.comp.borrow().is_some()
@@ -1350,15 +1349,6 @@ impl SetAsciiOuterPort for TextService_Impl {
 
 #[cfg(windows)]
 impl TextService_Impl {
-    fn clear_pending_key_meta(&self) {
-        if let Ok(mut s) = self.pending_key_meta.try_borrow_mut() {
-            drop(s.take());
-        }
-        if let Ok(mut c) = self.pending_ctx.try_borrow_mut() {
-            drop(c.take());
-        }
-    }
-
     /// A COM method body: panics become a bare failure code, the host is told to reset and the composition object dropped (docs/spec/windows-tip.md §3.9).
     fn guarded<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
         guard::com_with(f, || {
@@ -2125,17 +2115,20 @@ impl TextService_Impl {
         }
         let mods = read_mods();
         let has_pending = client::has_pending_key();
+        let has_comp = self.comp.borrow().is_some();
+        let ascii_mode = self.is_ascii_mode(ctx);
         let cjk_spacing_han = self.cjk_spacing_active() && self.last_char_kind.get() == LastCharKind::Han;
+        let live_cfg = if has_pending { None } else { client::config() };
         match decide_test_key_down(
             vk,
             mods,
-            self.comp.borrow().is_some(),
+            has_comp,
             self.sel_open.get(),
             self.page_keys_open.get(),
             has_pending,
-            self.is_ascii_mode(ctx),
+            ascii_mode,
             cjk_spacing_han,
-            if has_pending { None } else { client::config() },
+            live_cfg,
         ) {
             TestKeyDecision::Eat => {
                 // SAFETY: no preconditions.
@@ -2428,7 +2421,7 @@ impl TextService_Impl {
             let out = match reply {
                 Reply::Out(o) => o,
                 Reply::Pending => {
-                    *svc.pending_key_meta.borrow_mut() = Some(PendingKeyMeta {
+                    let _old_meta = svc.pending_key_meta.borrow_mut().replace(PendingKeyMeta {
                         vk,
                         mods: mods_to_bits(mods),
                         // Entering PendingKey returns Ok(true) (pfEaten = TRUE) from OnKeyDown, so deferred reap
@@ -2436,7 +2429,7 @@ impl TextService_Impl {
                         composing_before: true,
                         t_start_us: t0,
                     });
-                    *svc.pending_ctx.borrow_mut() = Some(ctx2.clone());
+                    let _old_ctx = svc.pending_ctx.borrow_mut().replace(ctx2.clone());
                     o2.set(Outcome {
                         eaten: true,
                         keep_ui: true,
@@ -2734,13 +2727,13 @@ impl TextService_Impl {
                                 cand::CandAction::Expand { vertical: false } => 0x28,
                                 _ => 0,
                             };
-                            *svc.pending_key_meta.borrow_mut() = Some(PendingKeyMeta {
+                            let _old_meta = svc.pending_key_meta.borrow_mut().replace(PendingKeyMeta {
                                 vk,
                                 mods: 0,
                                 composing_before: true,
                                 t_start_us: t_out,
                             });
-                            *svc.pending_ctx.borrow_mut() = Some(ctx2.clone());
+                            let _old_ctx = svc.pending_ctx.borrow_mut().replace(ctx2.clone());
                             o2.set(Outcome {
                                 eaten: true,
                                 keep_ui: true,

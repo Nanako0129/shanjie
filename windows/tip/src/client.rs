@@ -154,7 +154,7 @@ fn emit_build_mismatch_diag() {
 
 /// §5.4's 500 ms deadline. The in-DLL engine measured a per-key p95 of 5.5 ms and a maximum of 12.5 ms (§3.13); 500 ms is far above both.
 pub const REPLY_MS: u64 = 500;
-/// 5,000 ms maximum recovery window for an in-flight composing key whose first 500 ms wait timed out with 0 bytes read.
+/// 5,000 ms maximum recovery window for an in-flight key (composing or idle first key) whose first 500 ms wait timed out with 0 bytes read.
 pub const PENDING_KEY_TIMEOUT_MS: u64 = PENDING_KEY_WINDOW_MS;
 pub const ERR_TIMEOUT_CODE: u32 = 1460;
 pub const ERR_BAD_DATA_CODE: u32 = 13;
