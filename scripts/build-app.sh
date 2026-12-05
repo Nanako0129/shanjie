@@ -32,7 +32,7 @@
 #                    refused together with SHANJIE_RELEASE_BUILD. Unset, the swift build command is the same as without it.
 #
 # The folder name is the user-facing name; the executable (Contents/MacOS/shanjie), the bundle ID and
-# the release asset (bopomola-<version>.zip) keep the ASCII name.
+# the release asset (bopomola-<version>-macos.zip) keep the ASCII name.
 set -euo pipefail
 
 # Sparkle (docs/spec/install-and-update.md §2.2, §3.7, §7.2–§7.4). Production values, written here and nowhere else in this script; no

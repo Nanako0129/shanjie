@@ -29,7 +29,7 @@ public enum InstallerPlan: Equatable, Sendable {
     /// The bundled input-method archive basename (without `.zip`) inside
     /// `安裝善解輸入法.app/Contents/Resources/` (docs/spec/install-and-update.md §5.2).
     public static func bundledZipBaseName(version: String) -> String {
-        "bopomola-\(version)"
+        "bopomola-\(version)-macos"
     }
 }
 

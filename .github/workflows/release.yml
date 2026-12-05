@@ -183,8 +183,8 @@ jobs:
       contents: read
     env:
       VERSION: ${{ needs.build.outputs.version }}
-      ZIP: bopomola-${{ needs.build.outputs.version }}.zip
-      IZIP: bopomola-installer-${{ needs.build.outputs.version }}.zip
+      ZIP: bopomola-${{ needs.build.outputs.version }}-macos.zip
+      IZIP: bopomola-${{ needs.build.outputs.version }}-macos-installer.zip
       # The team every release must be signed by (docs/spec/release-and-ci.md).
       EXPECTED_TEAM: 2LJ882GPY8
       # The Sparkle values the shipped Info.plist must carry, verbatim (docs/spec/install-and-update.md
@@ -527,8 +527,8 @@ jobs:
       # Tags only, after the signing keychain is gone. Sparkle's own generate_appcast from its official
       # release (the version macos/Package.resolved pins; SHA-256 checked against the literal below,
       # verified by main against GitHub's asset digest), never the build artifact or repo code. Its
-      # input folder holds the previous feed, bopomola-<V>.zip (the same bytes `publish` uploads) and
-      # the release notes as bopomola-<V>.md, embedded into the new item as markdown (Sparkle shows it
+      # input folder holds the previous feed, bopomola-<V>-macos.zip (the same bytes `publish` uploads) and
+      # the release notes as bopomola-<V>-macos.md, embedded into the new item as markdown (Sparkle shows it
       # in a text view: no web view, no remote resources, no JavaScript); the key goes to it on stdin.
       # The app has SURequireSignedFeed, so the feed is signed too. --download-url-prefix: otherwise
       # the enclosure URL would be built from SUFeedURL's folder. --maximum-versions 0 keeps every
@@ -840,8 +840,8 @@ jobs:
     env:
       VERSION: ${{ needs.build.outputs.version }}
       WIN_VERSION: ${{ needs.build-windows.outputs.version }}
-      ZIP: bopomola-${{ needs.build.outputs.version }}.zip
-      IZIP: bopomola-installer-${{ needs.build.outputs.version }}.zip
+      ZIP: bopomola-${{ needs.build.outputs.version }}-macos.zip
+      IZIP: bopomola-${{ needs.build.outputs.version }}-macos-installer.zip
       WIN_X64_MSI: bopomola-${{ needs.build.outputs.version }}-x64.msi
       WIN_X64_SETUP: bopomola-${{ needs.build.outputs.version }}-x64-setup.exe
       WIN_ARM64_MSI: bopomola-${{ needs.build.outputs.version }}-arm64.msi

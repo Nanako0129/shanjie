@@ -5,7 +5,7 @@ import ShanjieInstall
 
 // docs/spec/install-and-update.md §5: 安裝善解輸入法.app. One window that walks
 // through four steps (welcome, install, activate, try). The input method ships inside as
-// Resources/bopomola-<version>.zip (the release asset itself), is extracted without quarantine,
+// Resources/bopomola-<version>-macos.zip (the release asset itself), is extracted without quarantine,
 // copied into place by the bundled install-ime.sh (files and processes only), then registered and
 // enabled in this process against the installed copy. Writes nothing of its own and no network;
 // the one exception is `--render-steps <dir>` (docs/spec/install-and-update.md §5.12), run only by the

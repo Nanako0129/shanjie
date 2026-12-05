@@ -10,7 +10,7 @@
 |---|---|---|
 | 輸入法 | `善解輸入法.app`（開發版 `善解（開發版）.app`），App 沙盒，只做更新探測 | `~/Library/Input Methods`，或 `/Library/Input Methods` |
 | 善解更新 | 輸入法 bundle 裡不在沙盒的小 App，內嵌 Sparkle，只更新包著自己的那份輸入法 | `<輸入法>.app/Contents/Helpers/善解更新.app` |
-| 安裝程式 | `安裝善解輸入法.app`（英文名 BopoMola Installer），內附輸入法的 zip | Release 資產 `bopomola-installer-<版本>.zip` |
+| 安裝程式 | `安裝善解輸入法.app`（英文名 BopoMola Installer），內附輸入法的 zip | Release 資產 `bopomola-<版本>-macos-installer.zip` |
 | `scripts/install-ime.sh` | 命令列安裝，只裝帳號層 | 安裝程式內也附一份 |
 | `shanjie install` | 輸入法執行檔的子命令，註冊並啟用輸入法 | `Contents/MacOS/shanjie` |
 | Homebrew cask | 帳號層安裝 | 共用的 tap |
@@ -114,7 +114,7 @@ Sparkle 的程式碼位置、善解更新、安裝程式一律沒有 entitlement
 
 - 本機組建預設是開發版 ID。正式 ID 的 ad-hoc 組建第一次執行會建立正式 ID 的 container，並把使用者真正的學習資料與偏好設定搬進去，所以**不在本機執行**：`check-app.sh` 在 `CI` 不是 `true` 時對正式 ID 的組建拒絕 check 6 並以非 0 結束；`SKIP_RUN=1` 只做 check 2 與 3，不執行 bundle，結束碼 0。
 - `make bundle`：建置，不執行；`BUNDLE_ID`、`OUT_DIR` 由環境傳給腳本。
-- `make installer`：只包正式 ID 的組建（`build/善解輸入法.app` 不在、ID 不對、或過不了 `check-entitlements.sh` 都報錯）；用 `ditto -c -k --keepParent` 壓成 `build/bopomola-<版本>.zip`，再呼叫 `build-installer.sh`。不重建輸入法，所以 `check-app.sh` 驗過的就是被包的那份。
+- `make installer`：只包正式 ID 的組建（`build/善解輸入法.app` 不在、ID 不對、或過不了 `check-entitlements.sh` 都報錯）；用 `ditto -c -k --keepParent` 壓成 `build/bopomola-<版本>-macos.zip`，再呼叫 `build-installer.sh`。不重建輸入法，所以 `check-app.sh` 驗過的就是被包的那份。
 - `make selftest-bundled`：用拋棄式 ID（`SELFTEST_BUNDLE_ID`，預設 `com.nyanako.inputmethod.shanjie.selftest`，沒有移轉清單）建出沙盒組建並執行 `--selftest`；selftest 本身不寫任何檔案或偏好設定，但第一次在沙盒裡執行會建立該 ID 的 container。正式 ID 的 selftest 只在 CI 跑。
 - `make clean-bundle`：對 `build`、`build/selftest`、`build/default`、`build/nomanifest` 下的各名稱 bundle 與 `build/安裝善解輸入法.app` 先 `lsregister -u` 再刪，並刪 `build/bopomola-*.zip`、`build/shanjie-*.zip` 與各 `.entitlements-*.plist`。
 - 更新測試版（`SHANJIE_UPDATE_TEST_FEED`）沒給 `BUNDLE_ID` 時同樣是開發版 ID。
@@ -275,16 +275,16 @@ host 是善解更新往上三層的 bundle（`<host>/Contents/Helpers/善解更�
 ### 5.1 產物
 
 - `安裝善解輸入法.app`：bundle ID `com.nyanako.shanjie.installer`（刻意不用輸入法 ID 當開頭，免得 LaunchServices 與模式 ID 的查詢混在一起）；一般 GUI App（沒有 `LSUIElement`）；`LSMinimumSystemVersion` 26.0；arm64；hardened runtime；**沒有 entitlements**；`CFBundleShortVersionString` 與 `CFBundleVersion` 都是建置時的 `SHANJIE_VERSION`。
-- 內容：`Contents/MacOS/shanjie-installer`；`Contents/Resources/bopomola-<版本>.zip`（Release 的同名附件原檔，已簽章、公證、staple，逐位元組相同）；`install-ime.sh`（repo 的 `scripts/install-ime.sh` 原樣複製）；`LICENSES/`（`LICENSE`、`McBopomofo-MIT.txt`、`data.md`）；`Assets.car` 與 `AppIcon.icns`（和輸入法同一個圖示，Info.plist 的 `CFBundleIconName`、`CFBundleIconFile` 是 `AppIcon`）；`zh-Hant.lproj`、`en.lproj` 的顯示名稱。
+- 內容：`Contents/MacOS/shanjie-installer`；`Contents/Resources/bopomola-<版本>-macos.zip`（Release 的同名附件原檔，已簽章、公證、staple，逐位元組相同）；`install-ime.sh`（repo 的 `scripts/install-ime.sh` 原樣複製）；`LICENSES/`（`LICENSE`、`McBopomofo-MIT.txt`、`data.md`）；`Assets.car` 與 `AppIcon.icns`（和輸入法同一個圖示，Info.plist 的 `CFBundleIconName`、`CFBundleIconFile` 是 `AppIcon`）；`zh-Hant.lproj`、`en.lproj` 的顯示名稱。
 - `Resources/` 裡**不放展開的 .app**：展開的輸入法放在那裡，可能被 LaunchServices 登記成同一個 bundle ID 的第二份，codesign 也只把它當資源。
 - 介面字串寫在程式裡（`L(zh, en)`），第一個偏好語言以 `zh-Hant`、`zh-TW`、`zh-HK`、`zh-MO` 開頭用繁體中文，否則英文。
-- Release 附件：`bopomola-installer-<版本>.zip`（ASCII 檔名；解壓後是 `安裝善解輸入法.app`）與 `.sha256`。
+- Release 附件：`bopomola-<版本>-macos-installer.zip`（ASCII 檔名；解壓後是 `安裝善解輸入法.app`）與 `.sha256`。
 
 ### 5.2 組建與檢查
 
-- `scripts/build-installer.sh <輸出資料夾> [bopomola-<版本>.zip]`：輸出資料夾必須是 repo 內的相對路徑；`SHANJIE_VERSION`（`MAJOR.MINOR.PATCH`）必填（版本規則只在 `build-app.sh`，由呼叫端傳入）；給了 zip 就複製進 `Resources/` 並 ad-hoc 簽章（hardened runtime、沒有 entitlements、不加 `--deep`），zip 檔名必須是 `bopomola-<版本>.zip`（安裝程式用自己的版本找 zip）；沒給 zip 就輸出未簽章骨架（release 的 build 工作用，zip 由 sign 工作放入）。
+- `scripts/build-installer.sh <輸出資料夾> [bopomola-<版本>-macos.zip]`：輸出資料夾必須是 repo 內的相對路徑；`SHANJIE_VERSION`（`MAJOR.MINOR.PATCH`）必填（版本規則只在 `build-app.sh`，由呼叫端傳入）；給了 zip 就複製進 `Resources/` 並 ad-hoc 簽章（hardened runtime、沒有 entitlements、不加 `--deep`），zip 檔名必須是 `bopomola-<版本>-macos.zip`（安裝程式用自己的版本找 zip）；沒給 zip 就輸出未簽章骨架（release 的 build 工作用，zip 由 sign 工作放入）。
 - **root 階段接受的版本編進執行檔**：用 `-Xlinker -sectcreate __TEXT __shanjie_ver <檔>` 連結進 `__TEXT,__shanjie_ver`（檔名帶版本，建置前先刪舊執行檔，免得重用別的版本的連結結果）。`scripts/installer-version.sh <執行檔>` 用 `segedit -extract` 讀出（只讀檔，不執行；沒有該 section 時什麼都不印）。建置腳本與 `check-installer.sh` 都斷言它等於安裝程式的版本。
-- `scripts/check-installer.sh [安裝程式] [輸入法 zip]`（只讀，不啟動安裝程式）斷言：執行檔在；bundle ID；`LSMinimumSystemVersion` 26.0；沒有 `LSUIElement`；執行檔內的版本等於 `CFBundleShortVersionString`；`Resources/bopomola-<版本>.zip` 在且與輸入法 zip `cmp` 相同；`Resources/` 只允許這一個 `.zip` 檔；`Resources/` 沒有任何 `.app`；`install-ime.sh` 與 repo 的逐位元組相同；授權檔、App 圖示與兩個 Info.plist 鍵；沒有 entitlements；flags 含 `runtime`；`codesign --verify --strict --deep` 通過。
+- `scripts/check-installer.sh [安裝程式] [輸入法 zip]`（只讀，不啟動安裝程式）斷言：執行檔在；bundle ID；`LSMinimumSystemVersion` 26.0；沒有 `LSUIElement`；執行檔內的版本等於 `CFBundleShortVersionString`；`Resources/bopomola-<版本>-macos.zip` 在且與輸入法 zip `cmp` 相同；`Resources/` 只允許這一個 `.zip` 檔；`Resources/` 沒有任何 `.app`；`install-ime.sh` 與 repo 的逐位元組相同；授權檔、App 圖示與兩個 Info.plist 鍵；沒有 entitlements；flags 含 `runtime`；`codesign --verify --strict --deep` 通過。
 
 ### 5.3 兩個選項與決策表
 
@@ -346,7 +346,7 @@ host 是善解更新往上三層的 bundle（`<host>/Contents/Helpers/善解更�
 
 按下後按鈕立刻停用（避免重複執行）：
 
-- 用 `/usr/bin/ditto -x -k --noqtn` 把 `Resources/bopomola-<版本>.zip` 解到 `NSTemporaryDirectory()` 底下新建的 `shanjie-installer-<UUID>` 資料夾。`--noqtn`：不讓隔離屬性跟著進已安裝的那份；外層安裝程式啟動時已經過 Gatekeeper，內層由外層簽章封住。
+- 用 `/usr/bin/ditto -x -k --noqtn` 把 `Resources/bopomola-<版本>-macos.zip` 解到 `NSTemporaryDirectory()` 底下新建的 `shanjie-installer-<UUID>` 資料夾。`--noqtn`：不讓隔離屬性跟著進已安裝的那份；外層安裝程式啟動時已經過 Gatekeeper，內層由外層簽章封住。
 - 帳號層：以 `/bin/bash` 執行 `Resources/install-ime.sh <暫存區/善解輸入法.app>`，參數用陣列（不經 `sh -c`），**不繼承環境**，只給 `HOME`（取自 `getpwuid(getuid())`，和算目的地同一個來源）、`PATH=/usr/bin:/bin:/usr/sbin:/sbin`、`SHANJIE_INSTALL_SKIP_REGISTER=1`（繼承來的 `SHANJIE_INSTALL_FILES_ONLY`、`BASH_ENV`、`PATH` 會讓安裝靜靜走錯路）。stdout 丟棄；stderr 讀到 EOF 才 `waitUntilExit()`（避免管線塞滿卡住），保留最後 4 KB 當純文字顯示（腳本的警告在前、錯誤在最後一行）。結束後刪暫存資料夾。腳本非 0 就顯示失敗與 stderr，不做後續步驟。
 - 「這台 Mac」：先在安裝程式自己的程序裡驗解開的 bundle 滿足 §5.6 的指定需求（給使用者看的提早失敗，不是安全檢查），不過就不跳密碼框、直接顯示「內附的輸入法簽章不對，沒有安裝。請重新下載安裝程式。」；再進 §5.6。
 
@@ -480,7 +480,7 @@ root 階段成功之後（或 `moveToSystem` 時不經 root 階段），在安�
 ### 7.1 流程與資產
 
 - 觸發：推 `v*` tag（完整發佈），或在 main 上 `workflow_dispatch`（乾跑，§7.5）。其他 ref 在 gate、sign、publish 都被拒絕。
-- 資產：`bopomola-<版本>.zip` 與 `.sha256`（輸入法）；`bopomola-installer-<版本>.zip` 與 `.sha256`（安裝程式）；main 上的 `appcast.xml`；main 上的 `windows-update.txt`（Windows 版的更新清單，`docs/spec/windows-tip.md` §7「清單的發佈端」）；tap 裡的 cask。
+- 資產：`bopomola-<版本>-macos.zip` 與 `.sha256`（輸入法）；`bopomola-<版本>-macos-installer.zip` 與 `.sha256`（安裝程式）；main 上的 `appcast.xml`；main 上的 `windows-update.txt`（Windows 版的更新清單，`docs/spec/windows-tip.md` §7「清單的發佈端」）；tap 裡的 cask。
 - job 順序：`gate`（要求這個 tag 的 `docs/releases/<tag>.md` 存在且非空；要求這個 commit 在 main 上的 `ci.yml` push run 是 `success`，`scripts/check-ci-gate.sh`）→ `build`（無 secret，唯讀 token）→ `sign`（進 `release` Environment）→ `publish`（只有 tag）；Windows 那條是 `build-windows` → `sign-windows-feed`（進 `release` Environment，只引用 `SPARKLE_PRIVATE_KEY`）→ `verify-windows-feed`（沒有 secret），兩條都接到 `publish`。
 - `build`：以 `SHANJIE_RELEASE_BUILD=1`、`BUNDLE_ID=com.nyanako.inputmethod.shanjie` 呼叫 `build-app.sh`（ad-hoc，沒有 runtime）；再用 `build-installer.sh` 組出**未簽章的安裝程式骨架**（除了輸入法 zip 都在），好讓 `sign` 不跑任何 repo 的程式；兩者用 tar 上傳（tar 保留模式與符號連結，`upload-artifact` 不保留）。
 - `check-ci-gate.sh`：對這個 commit 的 `ci.yml` push run（`head_sha`、`main`、`push`）輪詢到 `completed`；run 還不存在最多寬限 `CI_GATE_GRACE`（預設 300 秒，tag 可能比 CI 先到）；進行中最多等 `CI_GATE_TIMEOUT`（預設 6600 秒：比 `ci.yml` 最長的路徑（changes 5 分接 windows-msi 或 swift 各 60 分，共 65 分）再加 15 分排隊還長；gate job 上限 120 分）；API 連續三次讀不到就失敗；失敗訊息附復原方法。**只改 `appcast.xml` 的 commit**（對唯一的父 commit 只改了 `appcast.xml`；它是 publish 工作以 `GITHUB_TOKEN` 寫到 main 的 feed，這種 push 不會觸發 `ci.yml`）往回跳過，最多 20 個，用第一個別的 commit 的 CI 結果——`appcast.xml` 是沒有任何建置或測試讀的資料。`CI_GATE_GH` 可替換 `gh`（`scripts/test-check-ci-gate.sh` 用替身測）。
@@ -502,7 +502,7 @@ sign 工作不 checkout、不跑任何 repo 的程式：只用 Apple 的工具�
 ### 7.3 feed（sign 工作）
 
 - **金鑰成對檢查**（乾跑與推 tag 都跑，在簽章 keychain 刪掉之後）：用 workflow 內嵌的 CryptoKit（`Curve25519.Signing.PrivateKey(rawRepresentation:)`，不是 repo 的程式）從 secret 推出公鑰，與正式 zip 裡 Info.plist 的 `SUPublicEDKey` 比對，不同就失敗（否則這把私鑰簽的更新會被出貨的 App 全部拒絕）。私鑰從 stdin 進、只輸出公鑰；這一步不簽任何東西。乾跑裡用正式金鑰簽的只有 `sign-windows-feed` 那份版本 `0.0.0` 的 Windows 清單（§7.5）。
-- **簽 feed**（獨立一步，條件 `github.event_name == 'push'`，在簽章 keychain 刪掉之後）：工具是 Sparkle 官方 release 的 tarball（版本與 `Package.resolved` 相同，SHA-256 以字面值寫在 workflow 裡）的 `generate_appcast`；舊的 `appcast.xml` 與這個 tag 的發版說明（改名成 `bopomola-<版本>.md`）用 sparse checkout 取、當資料讀。輸入資料夾只放舊 feed、這一個 zip（與 publish 上傳的同一份位元組，不放安裝程式的 zip）與發版說明。私鑰從 stdin 交給工具（`--ed-key-file -`），不寫進檔案。參數：
+- **簽 feed**（獨立一步，條件 `github.event_name == 'push'`，在簽章 keychain 刪掉之後）：工具是 Sparkle 官方 release 的 tarball（版本與 `Package.resolved` 相同，SHA-256 以字面值寫在 workflow 裡）的 `generate_appcast`；舊的 `appcast.xml` 與這個 tag 的發版說明（改名成 `bopomola-<版本>-macos.md`）用 sparse checkout 取、當資料讀。輸入資料夾只放舊 feed、這一個 zip（與 publish 上傳的同一份位元組，不放安裝程式的 zip）與發版說明。私鑰從 stdin 交給工具（`--ed-key-file -`），不寫進檔案。參數：
   - `--download-url-prefix https://github.com/Nanako0129/BopoMola/releases/download/v<版本>/`（不給的話網址會從 `SUFeedURL` 的資料夾拼出來，指到不存在的檔案）；
   - `--embed-release-notes`（markdown 嵌進新項目；Sparkle 用文字檢視顯示，沒有網頁檢視、遠端資源或 JavaScript）；
   - `--maximum-versions 0`（保留所有版本）與 `--versions <版本>`（替舊版本線補發的版本不會被刪掉或略過）；
@@ -534,7 +534,7 @@ sign 工作不 checkout、不跑任何 repo 的程式：只用 Apple 的工具�
 `packaging/Casks/bopomola.rb` 是範本（`version`、`sha256` 兩行是佔位值 `0.0.0`／64 個 0）；`scripts/render-cask.sh <MAJOR.MINOR.PATCH> <sha256>` 只替換這兩行後印到 stdout，格式不對或範本裡不是各恰好一行就結束碼 1 且沒有輸出（`SHANJIE_CASK_TEMPLATE` 只給測試用）。CI 與 release 都用這支腳本，cask 的內容只有範本一處。
 
 - 安裝指令：`brew install --cask nanako0129/tap/bopomola`。範本必須放在路徑含 `Casks/` 的位置，`brew style` 才套 cask 規則。`Nanako0129/homebrew-tap` 內附 `cask_renames.json`（`{"shanjie": "bopomola"}`），既有以舊名 `shanjie` 安裝的 Homebrew 使用者在 `brew update` 時會自動移轉到 `bopomola`。
-- 內容：`url` 指向 Release 的 `bopomola-#{version}.zip`；`name`「善解輸入法」、「BopoMola」；`depends_on arch: :arm64`、`macos: :tahoe`；`input_method "善解輸入法.app"`（Homebrew 搬到 `~/Library/Input Methods`，只做帳號層；`/Library` 用安裝程式。brew 裝的時候 `/Library` 已有一份會變成兩份，cask 不擋）。
+- 內容：`url` 指向 Release 的 `bopomola-#{version}-macos.zip`；`name`「善解輸入法」、「BopoMola」；`depends_on arch: :arm64`、`macos: :tahoe`；`input_method "善解輸入法.app"`（Homebrew 搬到 `~/Library/Input Methods`，只做帳號層；`/Library` 用安裝程式。brew 裝的時候 `/Library` 已有一份會變成兩份，cask 不擋）。
 - `auto_updates true`：brew 不再主動升級，交給 Sparkle。因此一般的 `brew upgrade` 可能略過這個 cask；指名升級用 `brew upgrade --cask nanako0129/tap/bopomola`。實際行為未量（範本的註解標明）。
 - **不在 cask 裡執行 `shanjie install`**：`postflight do` 會被 `brew style` 判為違規，`postflight_steps` 在 Homebrew 的沙盒裡執行（`HOME` 是暫存資料夾、擋住讀取真正的家目錄），`~` 開頭的指令路徑也不展開；就算放行，TIS 在那個沙盒裡能不能註冊也沒有量過。所以由 `caveats` 請使用者執行 `"$HOME/Library/Input Methods/善解輸入法.app/Contents/MacOS/shanjie" install`，結束碼 3 時到系統設定 → 鍵盤 → 輸入方式加入。
 - 升級後由新版接手：`postflight_steps` 裡一步 `terminate_process`（`match: :full`，帶一句 notice），pattern 是 `^[^ ]*/Library/Input Methods/(善解輸入法|shanjie)\.app/Contents/MacOS/shanjie$`。結尾錨定執行檔，所以帶參數的 `shanjie install` 與別的程式只是在參數裡提到這個路徑都不符合；開頭 `[^ ]*` 可為空，所以系統層的 `/Library/Input Methods` 也符合；`.shanjie-previous` 裡的上一版不符合；家目錄路徑含空白的帳號不會被結束（要手動結束舊程序或登出）。pattern 不錨定家目錄，因為 postflight 在 Homebrew 沙盒裡、HOME 是暫存資料夾，而 `pkill` 本來就只能結束自己帳號的程序。為什麼在 postflight 而不用 `uninstall on_upgrade`：升級時 Homebrew 從已安裝那一版的 receipt 讀解除安裝步驟，`on_upgrade` 在 JSON 裡是字串，`uninstall_phase` 只認 Symbol 或 Array，所以被略過（Homebrew 7.0.7 實測）；就算修好，`Uninstall` 也排在把新 bundle 搬進來之前，只會讓舊版有機會被重新啟動。postflight 是安裝階段最後一步，系統之後啟動的一定是新版。
@@ -552,7 +552,7 @@ sign 工作不 checkout、不跑任何 repo 的程式：只用 Apple 的工具�
 ### 9.2 退回
 
 - 降回沒有沙盒的版本（0.4.x 以前）時，舊版只看原位置，所以看到的是空的學習資料與預設設定；退回期間學到的留在原位置。再升級成沙盒版時 container 已經存在，系統不再搬，那些資料就看起來不見了。
-- Sparkle 不降版（關於頁的「更新到 X」只往新版走），安裝程式也不降版。所以退回要用舊版的 zip（Release 的 `bopomola-<版本>.zip`（v0.9.1 及以前為 `shanjie-<版本>.zip`））解開後以 `scripts/install-ime.sh` 安裝，或先刪掉已安裝的那一份再用舊版的安裝程式。
+- Sparkle 不降版（關於頁的「更新到 X」只往新版走），安裝程式也不降版。所以退回要用舊版的 zip（Release 的 `bopomola-<版本>-macos.zip`（v0.9.1 及以前為 `shanjie-<版本>.zip`））解開後以 `scripts/install-ime.sh` 安裝，或先刪掉已安裝的那一份再用舊版的安裝程式。
 - 裝在 `/Library` 的那份刪除要管理員：`sudo rm -rf "/Library/Input Methods/善解輸入法.app" "/Library/Input Methods/.shanjie-previous"`（完整加引號）。刪掉之後才能用 `install-ime.sh` 或安裝程式的「只有我的帳號」裝回帳號層。container 每個帳號各一份，各自在自己的帳號刪。
 - 不做自動搬回。這個說明寫在 `install-ime.sh` 的失敗訊息與安裝程式歡迎頁的詳細資訊裡。
 
