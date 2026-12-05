@@ -578,14 +578,25 @@ fn k18_down_opens_with_the_shown_item_first() {
     open_win(&mut e);
     assert!(k(&mut e, Key::ch('3', 0)).preedit == l[2]);
     assert!(opened_on(&kk(&mut e, KeyKind::Down), &l[0]), "scheme 0: the lexicon order");
-    // Two syllables: 甲乙 is shown and first already; pick 丙丁 (the window's 2nd item), then Down starts with 丙丁, 甲乙 behind it.
+    // Two syllables under scheme 1: Home + Down anchors at 0 (甲乙 is first and selected; pick 丙丁, cursor moves to 2);
+    // Home + Down again starts with 丙丁, 甲乙 behind it; End + Down at sentence end lists only the last unit [1..2).
     let mut e = eng_k18(30, 1);
     assert_eq!(typ(&mut e, "su3ji3").preedit, "甲乙");
+    kk(&mut e, KeyKind::Home);
     let o = kk(&mut e, KeyKind::Down);
     assert!(opened_on(&o, "甲乙") && o.candidates.get(1).map(String::as_str) == Some("丙丁"));
-    assert!(k(&mut e, Key::ch('2', 0)).preedit == "丙丁");
+    assert_eq!((o.active_span_utf16_start, o.active_span_utf16_len), (0, 2));
+    let picked = k(&mut e, Key::ch('2', 0));
+    assert_eq!(picked.preedit, "丙丁");
+    assert_eq!(picked.cursor_utf16, 2);
+    kk(&mut e, KeyKind::Home);
     let o = kk(&mut e, KeyKind::Down);
     assert!(opened_on(&o, "丙丁") && o.candidates.get(1).map(String::as_str) == Some("甲乙"));
+    kk(&mut e, KeyKind::Esc);
+    kk(&mut e, KeyKind::End);
+    let o = kk(&mut e, KeyKind::Down);
+    assert_eq!(o.candidates, vec!["我"]);
+    assert_eq!((o.active_span_utf16_start, o.active_span_utf16_len), (1, 1));
 }
 
 #[test]
@@ -1943,4 +1954,184 @@ fn every_control_row_runs_to_the_end_in_scheme_1() {
         let mut e = eng(30, Some(1));
         run(&mut e, &keys);
     }
+}
+
+// ---------- WIN-FIX-E: key_scheme == 1 cursor-anchored Down window & post-pick cursor ----------
+
+fn lex_win_fix_e() -> Arc<Lexicon> {
+    Arc::new(
+        Lexicon::parse(
+            "ㄊㄚ 他 -0.5\nㄊㄚ 她 -1.0\nㄊㄚ 它 -1.5\n\
+             ㄏㄣˇ 很 -0.5\nㄏㄣˇ 狠 -1.0\nㄏㄣˇ 哏 -1.5\n\
+             ㄒㄧˇ 喜 -0.5\nㄒㄧˇ 洗 -1.0\nㄒㄧˇ 徙 -1.5\n\
+             ㄏㄨㄢ 歡 -0.5\nㄏㄨㄢ 獾 -1.0\nㄏㄨㄢ 驩 -1.5\n\
+             ㄊㄚ-ㄏㄣˇ 他很 -0.2\nㄊㄚ-ㄏㄣˇ 她很 -0.4\n\
+             ㄒㄧˇ-ㄏㄨㄢ 喜歡 -0.1\n\
+             ㄏㄣˇ-ㄒㄧˇ-ㄏㄨㄢ 很喜歡 -0.05\n",
+        )
+        .unwrap(),
+    )
+}
+
+fn eng_win_fix_e(scheme: u32) -> Engine {
+    let mut e = Engine::with_lexicon(lex_win_fix_e(), Layout::Standard);
+    e.set_candidate_vertical(true).unwrap();
+    e.set_key_scheme(scheme).unwrap();
+    e
+}
+
+#[test]
+fn ms_down_sentence_start_middle_end_and_post_pick_cursor() {
+    let sentence = "w8 cp3vu3cj0 "; // ㄊㄚ ㄏㄣˇ ㄒㄧˇ ㄏㄨㄢ
+
+    // 1. 句首：Home + Down 與 ←×4 + Down 結果完全一致，列 [0..l) 多字詞與單字、目前顯示項置首、active_span 起點為 0、選 l=2 後游標移至 2。
+    let mut a = eng_win_fix_e(1);
+    assert_eq!(typ(&mut a, sentence).preedit, "他很喜歡");
+    kk(&mut a, KeyKind::Home);
+    let o_home = kk(&mut a, KeyKind::Down);
+
+    let mut b = eng_win_fix_e(1);
+    typ(&mut b, sentence);
+    presses(&mut b, 4, KeyKind::Left);
+    let o_left4 = kk(&mut b, KeyKind::Down);
+
+    assert!(o_home == o_left4, "Home + Down and Left*4 + Down must match");
+    assert_eq!(o_home.candidates, vec!["他很", "她很", "他", "她", "它"]);
+    assert_eq!(o_home.selected, Some(0));
+    assert_eq!((o_home.active_span_utf16_start, o_home.active_span_utf16_len), (0, 2));
+    // 移動選取至單字「他」(l=1) 時 active_span 長度跟著縮成 1、起點仍為 0。
+    let o_single = presses(&mut a, 2, KeyKind::Down);
+    assert_eq!(o_single.candidates[o_single.selected.unwrap()], "他");
+    assert_eq!((o_single.active_span_utf16_start, o_single.active_span_utf16_len), (0, 1));
+    // 回到第 2 項「她很」(l=2) 並選字：游標移至 0 + 2 = 2，再按 Down 改以「喜」(idx 2) 為起點。
+    kk(&mut a, KeyKind::Up);
+    let picked = kk(&mut a, KeyKind::Enter);
+    assert_eq!(picked.preedit, "她很喜歡");
+    assert_eq!(picked.cursor_utf16, 2);
+    let next_win = kk(&mut a, KeyKind::Down);
+    assert_eq!(next_win.candidates, vec!["喜歡", "喜", "洗", "徙"]);
+    assert_eq!(next_win.selected, Some(0));
+    assert_eq!((next_win.active_span_utf16_start, next_win.active_span_utf16_len), (2, 2));
+
+    // 2. 句中：←×2 + Down 與 ←×3 → + Down 一致，列 [2..2+l)；選單字 l=1 後游標移至 2 + 1 = 3。
+    let mut m1 = eng_win_fix_e(1);
+    typ(&mut m1, sentence);
+    presses(&mut m1, 2, KeyKind::Left);
+    let om1 = kk(&mut m1, KeyKind::Down);
+
+    let mut m2 = eng_win_fix_e(1);
+    typ(&mut m2, sentence);
+    presses(&mut m2, 3, KeyKind::Left);
+    kk(&mut m2, KeyKind::Right);
+    let om2 = kk(&mut m2, KeyKind::Down);
+
+    assert!(om1 == om2, "Left*2 + Down and Left*3 Right + Down must match");
+    assert_eq!(om1.candidates, vec!["喜歡", "喜", "洗", "徙"]);
+    assert_eq!(om1.selected, Some(0));
+    assert_eq!((om1.active_span_utf16_start, om1.active_span_utf16_len), (2, 2));
+    let om_single = kk(&mut m1, KeyKind::Down);
+    assert_eq!(om_single.candidates[om_single.selected.unwrap()], "喜");
+    assert_eq!((om_single.active_span_utf16_start, om_single.active_span_utf16_len), (2, 1));
+    let after_pick_mid = k(&mut m1, Key::ch('3', 0)); // 選「洗」(l=1)
+    assert_eq!(after_pick_mid.preedit, "他很洗歡");
+    assert_eq!(after_pick_mid.cursor_utf16, 3);
+    let next_mid = kk(&mut m1, KeyKind::Down);
+    assert_eq!(next_mid.candidates, vec!["歡", "獾", "驩"]);
+    assert_eq!((next_mid.active_span_utf16_start, next_mid.active_span_utf16_len), (3, 1));
+
+    // 句中 cursor = 3 (← + Down)：對齊 idx 3「歡」。
+    let mut m3 = eng_win_fix_e(1);
+    typ(&mut m3, sentence);
+    kk(&mut m3, KeyKind::Left);
+    let om3 = kk(&mut m3, KeyKind::Down);
+    assert_eq!(om3.candidates, vec!["歡", "獾", "驩"]);
+    assert_eq!((om3.active_span_utf16_start, om3.active_span_utf16_len), (3, 1));
+
+    // 3. 句尾：直接按 Down 僅列最後一字 [3..4)，不包含「喜歡」／「很喜歡」；選「獾」後游標仍留 4，再按 Down「獾」排第 1。
+    let mut end_eng = eng_win_fix_e(1);
+    typ(&mut end_eng, sentence);
+    let o_end = kk(&mut end_eng, KeyKind::Down);
+    assert_eq!(o_end.candidates, vec!["歡", "獾", "驩"]);
+    assert_eq!(o_end.selected, Some(0));
+    assert_eq!((o_end.active_span_utf16_start, o_end.active_span_utf16_len), (3, 1));
+    let picked_end = k(&mut end_eng, Key::ch('2', 0)); // 「獾」
+    assert_eq!(picked_end.preedit, "他很喜獾");
+    assert_eq!(picked_end.cursor_utf16, 4);
+    let o_end2 = kk(&mut end_eng, KeyKind::Down);
+    assert_eq!(o_end2.candidates, vec!["獾", "歡", "驩"]);
+    assert_eq!(o_end2.selected, Some(0));
+    assert_eq!((o_end2.active_span_utf16_start, o_end2.active_span_utf16_len), (3, 1));
+
+    // 標點邊界：句首往右不跨越標點（他很，喜歡 -> Home + Down 只列「他很／她很／他／她／它」）。
+    let mut p = eng_win_fix_e(1);
+    typ(&mut p, "w8 cp3");
+    k(&mut p, ctl(','));
+    typ(&mut p, "vu3cj0 ");
+    kk(&mut p, KeyKind::Home);
+    let op = kk(&mut p, KeyKind::Down);
+    assert_eq!(op.candidates, vec!["他很", "她很", "他", "她", "它"]);
+    assert_eq!((op.active_span_utf16_start, op.active_span_utf16_len), (0, 2));
+}
+
+#[test]
+fn ms_down_does_not_prepend_prediction_rows() {
+    // 即使開啟 prediction 且在句尾產生左向預測列，key_scheme == 1 按 Down 仍不混入預測列項目，只列最後一字。
+    let lex = Arc::new(
+        Lexicon::parse(
+            "ㄊㄚ 他 -0.5\nㄏㄣˇ 很 -0.5\nㄒㄧˇ 喜 -0.5\nㄏㄨㄢ 歡 -0.5\nㄏㄨㄢ 獾 -1.0\n\
+             ㄏㄣˇ-ㄒㄧˇ-ㄏㄨㄢ 很喜歡 -0.1\n",
+        )
+        .unwrap(),
+    );
+    let lm_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("data/lm/bigram.sjlm");
+    let lm = Arc::new(core::lm::Lm::load(&lm_path).unwrap());
+    let capped = Arc::new(core::lm::CappedLexicon::new(lex.clone(), "", &lm, None).unwrap());
+    let mut e = Engine::with_lexicon(lex, Layout::Standard);
+    e.set_lm(lm, capped);
+    e.set_candidate_vertical(true).unwrap();
+    e.set_prediction(true).unwrap();
+    e.set_key_scheme(1).unwrap();
+    let typed = typ(&mut e, "w8 cp3vu3cj0 ");
+    assert!(!typed.candidates.is_empty(), "premise: passive prediction row present while typing");
+    let o = kk(&mut e, KeyKind::Down);
+    assert_eq!(o.candidates, vec!["歡", "獾"]);
+    assert_eq!(o.selected, Some(0));
+    assert_eq!((o.active_span_utf16_start, o.active_span_utf16_len), (3, 1));
+}
+
+#[test]
+fn ms_mixed_word_cmd_backspace_leaves_window_and_learning_untouched() {
+    let lex = Arc::new(Lexicon::parse("ㄨㄛˇ 我 -0.5\nㄓˊ 值 -0.5\nㄓˊ 直 -1.0\n").unwrap());
+    let mut e = Engine::with_lexicon(lex, Layout::Standard);
+    e.set_candidate_vertical(true).unwrap();
+    e.set_key_scheme(1).unwrap();
+    e.set_english(true).unwrap();
+    e.set_learning(true);
+    assert!(e.set_mixed_words("cp\tㄓˊ\tCP值\t100\n"));
+
+    // 先對「ㄓˊ」教一筆「直」（在兩字「我我」後，符合單字學習的兩字語境），確認後面在 c.mixed 項目上按 Cmd+Backspace 絕不會誤刪學習紀錄或破壞 c.list。
+    assert_eq!(typ(&mut e, "ji3ji356").preedit, "我我值");
+    kk(&mut e, KeyKind::Down);
+    assert_eq!(k(&mut e, Key::ch('2', 0)).preedit, "我我直");
+    assert_eq!(kk(&mut e, KeyKind::Enter).commit, "我我直");
+    let learned_before = e.learner().records().to_vec();
+    assert!(!learned_before.is_empty(), "premise: learning recorded");
+
+    // 打 CP值 -> Down 開窗 -> Up 移到索引 0 的 c.mixed（「CP值」）-> Cmd+Backspace。
+    assert_eq!(run(&mut e, &[sh('c'), sh('p'), Key::new(KeyKind::Space), Key::ch('5', 0), Key::ch('6', 0)]).preedit, "CP值");
+    let o = kk(&mut e, KeyKind::Down);
+    assert_eq!(o.candidates[0], "CP值");
+    assert_eq!(o.selected, Some(1));
+    assert_eq!((o.active_span_utf16_start, o.active_span_utf16_len), (2, 1));
+    let on_mixed = kk(&mut e, KeyKind::Up);
+    assert_eq!(on_mixed.selected, Some(0));
+    assert_eq!((on_mixed.active_span_utf16_start, on_mixed.active_span_utf16_len), (0, 3));
+
+    let after_forget = k(&mut e, with_mod(KeyKind::Backspace, MOD_COMMAND));
+    assert!(after_forget == on_mixed, "Cmd+Backspace on c.mixed leaves window and active_span untouched");
+    assert!(e.learner().records() == learned_before.as_slice(), "learning records untouched");
+    // 確認 c.mixed 仍完整有效：Enter 選中後仍是單一混合詞「CP值」。
+    let chosen = kk(&mut e, KeyKind::Enter);
+    assert_eq!(chosen.preedit, "CP值");
+    assert_eq!(chosen.selected, None);
 }

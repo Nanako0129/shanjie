@@ -211,8 +211,10 @@ int32_t shanjie_engine_set_candidate_vertical(ShanjieEngine *engine, uint32_t en
 //   `Ctrl+'` `、`, `Ctrl+[` `【`, `Ctrl+]` `】`) to full-width marks in the composition, while `Ctrl+\` and all other `Ctrl+<key>` pass through (rule 1);
 //   Shift+Enter sends the composition and is handled (no line break); Up in a composition swaps the character before the cursor
 //   (rule 16u: the third item of [the character shown, then the syllable's single characters in lexicon order], then the second, each a pick of that
-//   one character as the candidate window would make it; the third press opens the window), and Down (and that third Up) opens the window with the
-//   item the composition shows over its span first and selected (rule 15d). Where such a key would otherwise be passed on after dropping
+//   one character as the candidate window would make it; the third press opens the single-character window at `cursor - 1` with the shown character first
+//   and selected), and Down opens the window anchored by cursor (rule 15d: when `cursor < len`, starting at `cursor` rightward to the next punctuation;
+//   when `cursor == len`, taking the last unit `len - 1`; without prepending prediction-row items, and placing the item shown over its span first and
+//   selected; picking a candidate of length `l` moves `cursor` to `start + l`). Where such a key would otherwise be passed on after dropping
 //   an unfinished syllable (Shift+letter, or any rule 2m symbol with nothing but the unfinished syllable), the core puts the character in
 //   `commit` and returns handled 1 instead. Under scheme 1, opening candidates on a punctuation unit lists only the typed mark itself (no punctuation
 //   candidate table such as `……`, `⋯⋯`, `——` and no half-to-full expansion). A vertical candidate window that opens under 1 moves by whole pages
