@@ -259,7 +259,7 @@ pub fn host_is_browser() -> bool {
 /// Intentionally omits `Debug` and zeroes candidate buffers on `Drop` (R2 / W8-04).
 #[cfg(windows)]
 pub struct Show {
-    /// Composition text rectangle from `GetTextExt` (`None` if unavailable; UILess can still present when `selected.is_some()`).
+    /// Anchor text rectangle from `GetTextExt` (active span's first scalar, falling back to full composition; `None` if unavailable; UILess can still present when `selected.is_some()`).
     pub rect: Option<RECT>,
     /// Window from `ITfContextView::GetWnd` (only used when belonging to this thread).
     pub owner: HWND,
@@ -323,10 +323,26 @@ pub fn capture(
             Some(view) => {
                 let mut r = RECT::default();
                 let mut clipped = BOOL(0);
-                if view.GetTextExt(ec, &range, &mut r, &mut clipped).is_ok() {
+                let mut anchored = false;
+                if let Some((start, len)) = candlayout::anchor_span(out) {
+                    if let Some(sub) = crate::doc::sub_range(ec, &range, start, len) {
+                        if view.GetTextExt(ec, &sub, &mut r, &mut clipped).is_ok()
+                            && candlayout::rect_usable(r.left, r.top, r.right, r.bottom)
+                        {
+                            anchored = true;
+                        }
+                    }
+                }
+                if anchored {
                     (Some(r), view.GetWnd().unwrap_or_default())
                 } else {
-                    (None, HWND::default())
+                    r = RECT::default();
+                    clipped = BOOL(0);
+                    if view.GetTextExt(ec, &range, &mut r, &mut clipped).is_ok() {
+                        (Some(r), view.GetWnd().unwrap_or_default())
+                    } else {
+                        (None, HWND::default())
+                    }
                 }
             }
             None => (None, HWND::default()),
