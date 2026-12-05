@@ -88,7 +88,7 @@ pub const EV_DOC_APPLY_FAILED: u32 = 79;
 /// exempt from `start <= end`, R2 numeric-only (docs/spec/windows-tip.md §5.2, §5.8).
 pub const EV_HOST_PRIO: u32 = 80;
 /// 81: `PendingKey` timeout-recovery state machine event (DLL only); two numeric columns, exempt from `start <= end`,
-/// R2 numeric-only (`col1` = `pending_key_ev`, `col2` = elapsed ms, Win32 code for `BROKEN_OR_BAD`, or `0`/`1` for `PICK_DISCARD`).
+/// R2 numeric-only (`col1` = `pending_key_ev`, `col2` = elapsed ms, Win32 code for `BROKEN_OR_BAD`, `0`/`1` for `PICK_DISCARD`, or for `ENTER`: `0` = composing, `1` = idle first key).
 pub const EV_PENDING_KEY: u32 = 81;
 
 /// Numeric `col1` tags for event 81 (`EV_PENDING_KEY`).

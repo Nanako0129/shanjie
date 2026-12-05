@@ -9,8 +9,9 @@
 use crate::appinfo;
 #[cfg(windows)]
 use crate::cand;
+use crate::cjk_spacing;
 #[cfg(windows)]
-use crate::cjk_spacing::{self, LastCharKind};
+use crate::cjk_spacing::LastCharKind;
 use crate::client::{self, PeekPending, ReapResult, Reply};
 #[cfg(windows)]
 use crate::display::{DisplayEnum, DisplayInfo};
@@ -20,9 +21,7 @@ use crate::doc::{self, Comp, CompSlot};
 use crate::guard;
 #[cfg(windows)]
 use crate::guids::{CLSID_SHANJIE, DISPLAY_ATTR_ACTIVE, DISPLAY_ATTR_COMPOSING, LANGID_ZH_TW, PROFILE_SHANJIE};
-use crate::keys::{self, Key, Mods};
-#[cfg(windows)]
-use crate::keys::{map_key, may_eat, may_eat_either};
+use crate::keys::{self, map_key, may_eat, may_eat_either, Key, Mods};
 #[cfg(windows)]
 use crate::langbar::{self, LangBarButton, LearningPause};
 #[cfg(windows)]
@@ -35,7 +34,6 @@ use crate::poll::RowAction;
 use crate::timing;
 #[cfg(windows)]
 use crate::token;
-#[cfg(windows)]
 use shanjie_win_proto::ClientConfig;
 use shanjie_win_proto::Out;
 #[cfg(windows)]
@@ -459,7 +457,9 @@ pub(crate) fn process_next_key_during_pending<S, P: PendingKeySessionPort<S>>(
             port.set_pending_meta(PendingKeyMeta {
                 vk,
                 mods: mods_to_bits(mods),
-                composing_before: k1_claimed_composing,
+                // Entering PendingKey returns Ok(true) (pfEaten = TRUE) from OnKeyDown, so deferred reap
+                // must treat the key as claimed when checking Rule 21 printable-ASCII passthrough.
+                composing_before: true,
                 t_start_us: t0_us,
             });
             match outcome_n {
@@ -492,6 +492,59 @@ pub(crate) fn classify_cand_action_pending(peek: PeekPending) -> CandPendingActi
 
 pub(crate) fn should_ignore_langbar_ascii_toggle(active: bool, blocked: bool, keyboard_open: bool, has_pending_key: bool) -> bool {
     !active || blocked || !keyboard_open || has_pending_key
+}
+
+/// Pure `OnTestKeyDown` decision after context/keyboard-open gates (R2: no `Debug` because variant carries `Key`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TestKeyDecision {
+    Eat,
+    NeedReadyCheck(Key),
+    PassKeepKind,
+    PassUpdateKind,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn decide_test_key_down(
+    vk: u32,
+    mods: Mods,
+    has_comp: bool,
+    window: bool,
+    page_keys_open: bool,
+    has_pending_key: bool,
+    ascii_mode: bool,
+    cjk_spacing_han: bool,
+    live_cfg: Option<ClientConfig>,
+) -> TestKeyDecision {
+    if has_pending_key && vk == 0x1B && !mods.alt && !mods.win && !mods.ctrl {
+        return TestKeyDecision::Eat;
+    }
+    let composing = has_comp || window || has_pending_key;
+    if ascii_mode && !composing {
+        if cjk_spacing_han && cjk_spacing::strict_ascii_alnum(vk, mods).is_some() {
+            return TestKeyDecision::Eat;
+        }
+        return TestKeyDecision::PassUpdateKind;
+    }
+    let Some(k) = map_key(vk, mods, page_keys_open || has_pending_key) else {
+        return if composing { TestKeyDecision::PassKeepKind } else { TestKeyDecision::PassUpdateKind };
+    };
+    let eat = if composing {
+        may_eat(&ClientConfig::default(), true, window, k)
+    } else {
+        match live_cfg {
+            Some(cfg) => may_eat(&cfg, false, false, k),
+            None => may_eat_either(k),
+        }
+    };
+    if eat && !composing {
+        TestKeyDecision::NeedReadyCheck(k)
+    } else if eat {
+        TestKeyDecision::Eat
+    } else if composing {
+        TestKeyDecision::PassKeepKind
+    } else {
+        TestKeyDecision::PassUpdateKind
+    }
 }
 
 pub(crate) trait FocusTransferPort {
@@ -568,6 +621,8 @@ pub struct TextService {
     presentation: RefCell<Presentation<PopupShow>>,
     /// Single in-flight key metadata while `PendingKey` waits for late `Out(N)` (zeroed on drop; never stores keystroke history).
     pending_key_meta: RefCell<Option<PendingKeyMeta>>,
+    /// Context associated with an in-flight `PendingKey`, enabling async reap, new-comp creation, and focus `Release` when `comp` is `None`.
+    pending_ctx: RefCell<Option<ITfContext>>,
 }
 
 #[cfg(windows)]
@@ -766,6 +821,7 @@ impl TextService {
             poller: RefCell::new(Poller::default()),
             presentation: RefCell::new(Presentation::default()),
             pending_key_meta: RefCell::new(None),
+            pending_ctx: RefCell::new(None),
         }
     }
 }
@@ -942,11 +998,17 @@ impl<'a> RealPendingKeyPort<'a> {
 #[cfg(windows)]
 impl PendingKeySessionPort<PopupShow> for RealPendingKeyPort<'_> {
     fn take_pending_meta(&mut self) -> Option<PendingKeyMeta> {
+        if let Ok(mut c) = self.svc.pending_ctx.try_borrow_mut() {
+            drop(c.take());
+        }
         self.svc.pending_key_meta.try_borrow_mut().ok().and_then(|mut s| s.take())
     }
     fn set_pending_meta(&mut self, meta: PendingKeyMeta) {
         if let Ok(mut s) = self.svc.pending_key_meta.try_borrow_mut() {
             *s = Some(meta);
+        }
+        if let Ok(mut c) = self.svc.pending_ctx.try_borrow_mut() {
+            *c = Some(self.ctx.clone());
         }
     }
     fn has_comp(&self) -> bool {
@@ -1097,9 +1159,7 @@ struct WinFocusPort<'a>(&'a TextService);
 #[cfg(windows)]
 impl FocusTransferPort for WinFocusPort<'_> {
     fn clear_pending_meta(&mut self) {
-        if let Ok(mut s) = self.0.pending_key_meta.try_borrow_mut() {
-            drop(s.take());
-        }
+        self.0.clear_pending_key_meta();
     }
     fn transfer_pending_to_late(&mut self) {
         client::transfer_pending_to_late();
@@ -1293,6 +1353,9 @@ impl TextService_Impl {
     fn clear_pending_key_meta(&self) {
         if let Ok(mut s) = self.pending_key_meta.try_borrow_mut() {
             drop(s.take());
+        }
+        if let Ok(mut c) = self.pending_ctx.try_borrow_mut() {
+            drop(c.take());
         }
     }
 
@@ -1489,14 +1552,22 @@ impl TextService_Impl {
                 PeekPending::Waiting => return,
                 PeekPending::Ready | PeekPending::Expired | PeekPending::Broken => {
                     let comp = self.comp.borrow().clone();
+                    let ctx = comp.as_ref().map(|c| c.ctx.clone()).or_else(|| self.pending_ctx.borrow().clone());
+                    let Some(ctx) = ctx else {
+                        self.clear_pending_key_meta();
+                        client::transfer_pending_to_late();
+                        self.poll_ended();
+                        return;
+                    };
+                    let comp_id = comp.as_ref().map(|c| c.composition.as_raw() as usize);
                     let req = match self.poller.try_borrow_mut() {
-                        Ok(mut p) => p.tick_pending_key(client::now_ms(), comp.as_ref().map(|c| c.composition.as_raw() as usize)),
+                        Ok(mut p) => p.tick_pending_key(client::now_ms(), comp_id),
                         Err(_) => None,
                     };
-                    if let (Some(req), Some(c)) = (req, comp) {
+                    if let Some(req) = req {
                         let expected_ui_gen = self.presentation.borrow().generation();
                         let svc = self.to_object();
-                        let asked = doc::request(&c.ctx, self.tid.get(), doc::ASYNC_WRITE, move |ec| {
+                        let asked = doc::request(&ctx, self.tid.get(), doc::ASYNC_WRITE, move |ec| {
                             svc.pending_key_session(ec, req, expected_ui_gen);
                             Ok(())
                         });
@@ -1540,21 +1611,19 @@ impl TextService_Impl {
         if !ok {
             return;
         }
-        let Some(c) = comp else {
+        let Some(ctx) = comp.as_ref().map(|c| c.ctx.clone()).or_else(|| self.pending_ctx.borrow().clone()) else {
             self.clear_pending_key_meta();
-            if let Ok(mut p) = self.poller.try_borrow_mut() {
-                p.clear_pending_key();
-            }
-            self.poll_sync();
+            client::transfer_pending_to_late();
+            self.poll_ended();
             return;
         };
         let sink: ITfCompositionSink = self.to_interface();
         let mut port = RealPendingKeyPort::new(
             self,
             ec,
-            &c.ctx,
+            &ctx,
             self.tid.get(),
-            ctx_id(&c.ctx),
+            ctx_id(&ctx),
             self.atoms(),
             &sink,
             self.cjk_spacing_active(),
@@ -1975,8 +2044,10 @@ impl TextService_Impl {
     /// Ends this instance's own composition in its own context (underline off, text stays) and tells the host to let go of it.
     fn end_own_composition(&self) {
         let open = self.comp.borrow_mut().take();
+        let pending_ctx = self.pending_ctx.borrow_mut().take();
         *self.last_preedit.borrow_mut() = (Vec::new(), 0, None);
-        process_focus_transfer(&mut WinFocusPort(self), open.as_ref().map(|c| ctx_id(&c.ctx)));
+        let release_ctx = open.as_ref().map(|c| ctx_id(&c.ctx)).or_else(|| pending_ctx.as_ref().map(ctx_id));
+        process_focus_transfer(&mut WinFocusPort(self), release_ctx);
         if let Some(c) = open {
             doc::end_composition_later(self.tid.get(), c);
         }
@@ -2053,58 +2124,47 @@ impl TextService_Impl {
             return Ok(false);
         }
         let mods = read_mods();
-        if client::has_pending_key() && vk == 0x1B && !mods.alt && !mods.win && !mods.ctrl {
-            // SAFETY: no preconditions.
-            timing::diag_value(timing::EV_TEST_TRUE_THREAD, unsafe { GetCurrentThreadId() } as u64);
-            return Ok(true);
-        }
-        let window = self.sel_open.get();
-        let composing = self.comp.borrow().is_some() || window;
-        let ascii_mode = self.is_ascii_mode(ctx);
-        if ascii_mode && !composing {
-            if self.cjk_spacing_active() && self.last_char_kind.get() == LastCharKind::Han && cjk_spacing::strict_ascii_alnum(vk, mods).is_some() {
+        let has_pending = client::has_pending_key();
+        let cjk_spacing_han = self.cjk_spacing_active() && self.last_char_kind.get() == LastCharKind::Han;
+        match decide_test_key_down(
+            vk,
+            mods,
+            self.comp.borrow().is_some(),
+            self.sel_open.get(),
+            self.page_keys_open.get(),
+            has_pending,
+            self.is_ascii_mode(ctx),
+            cjk_spacing_han,
+            if has_pending { None } else { client::config() },
+        ) {
+            TestKeyDecision::Eat => {
                 // SAFETY: no preconditions.
                 timing::diag_value(timing::EV_TEST_TRUE_THREAD, unsafe { GetCurrentThreadId() } as u64);
-                return Ok(true);
+                Ok(true)
             }
-            self.last_char_kind.set(cjk_spacing::passthrough_next_kind(vk, mods));
-            return Ok(false);
-        }
-
-        let Some(k) = map_key(vk, mods, self.page_keys_open.get() || client::has_pending_key()) else {
-            if !composing {
-                self.last_char_kind.set(cjk_spacing::passthrough_next_kind(vk, mods));
-            }
-            return Ok(false);
-        };
-        // §3.6: with a composition or a window every mapped key may be eaten. With none, the live `ClientConfig` decides (this DLL never reads the
-        // registry). A thread that has no connection yet refuses, without connecting, only the keys no valid config eats; for any other (including
-        // `Shift+A..Z`) it connects first and decides with the `ClientConfig` it then learns.
-        let mut eat = if composing {
-            may_eat(&ClientConfig::default(), true, window, k)
-        } else {
-            match client::config() {
-                Some(cfg) => may_eat(&cfg, false, false, k),
-                None => may_eat_either(k),
-            }
-        };
-        // §5.4, §5.6: a key that would only pass through must be refused here, not let go in OnKeyDown (an IMM32 host loses it).
-        if eat && !composing {
-            if !client::ready() {
-                timing::diag(timing::EV_TEST_UNUSABLE);
-                eat = false;
-            } else {
+            TestKeyDecision::NeedReadyCheck(k) => {
+                // §5.4, §5.6: a key that would only pass through must be refused here, not let go in OnKeyDown (an IMM32 host loses it).
+                if !client::ready() {
+                    timing::diag(timing::EV_TEST_UNUSABLE);
+                    self.last_char_kind.set(cjk_spacing::passthrough_next_kind(vk, mods));
+                    return Ok(false);
+                }
                 // A connection made or replaced just now may belong to a host with another ClientConfig: decide again with the live one.
-                eat = client::config().is_some_and(|cfg| may_eat(&cfg, false, false, k));
+                let eat = client::config().is_some_and(|cfg| may_eat(&cfg, false, false, k));
+                if eat {
+                    // SAFETY: no preconditions.
+                    timing::diag_value(timing::EV_TEST_TRUE_THREAD, unsafe { GetCurrentThreadId() } as u64);
+                } else {
+                    self.last_char_kind.set(cjk_spacing::passthrough_next_kind(vk, mods));
+                }
+                Ok(eat)
+            }
+            TestKeyDecision::PassKeepKind => Ok(false),
+            TestKeyDecision::PassUpdateKind => {
+                self.last_char_kind.set(cjk_spacing::passthrough_next_kind(vk, mods));
+                Ok(false)
             }
         }
-        if eat {
-            // SAFETY: no preconditions.
-            timing::diag_value(timing::EV_TEST_TRUE_THREAD, unsafe { GetCurrentThreadId() } as u64);
-        } else if !composing {
-            self.last_char_kind.set(cjk_spacing::passthrough_next_kind(vk, mods));
-        }
-        Ok(eat)
     }
 
     fn test_key_up(&self, _pic: Ref<'_, ITfContext>, _wparam: WPARAM, _lparam: LPARAM) -> Result<bool> {
@@ -2371,9 +2431,12 @@ impl TextService_Impl {
                     *svc.pending_key_meta.borrow_mut() = Some(PendingKeyMeta {
                         vk,
                         mods: mods_to_bits(mods),
-                        composing_before,
+                        // Entering PendingKey returns Ok(true) (pfEaten = TRUE) from OnKeyDown, so deferred reap
+                        // must treat the key as claimed when checking Rule 21 printable-ASCII passthrough.
+                        composing_before: true,
                         t_start_us: t0,
                     });
+                    *svc.pending_ctx.borrow_mut() = Some(ctx2.clone());
                     o2.set(Outcome {
                         eaten: true,
                         keep_ui: true,
@@ -2546,7 +2609,8 @@ impl TextService_Impl {
                         CandPendingAction::NeedReapSession => {
                             self.poller.borrow_mut().key();
                             self.invalidate_presentation();
-                            let Some(ctx) = self.comp.borrow().as_ref().map(|c| c.ctx.clone()) else {
+                            let ctx = self.comp.borrow().as_ref().map(|c| c.ctx.clone()).or_else(|| self.pending_ctx.borrow().clone());
+                            let Some(ctx) = ctx else {
                                 self.clear_pending_key_meta();
                                 client::transfer_pending_to_late();
                                 self.cand_closed();
@@ -2676,6 +2740,7 @@ impl TextService_Impl {
                                 composing_before: true,
                                 t_start_us: t_out,
                             });
+                            *svc.pending_ctx.borrow_mut() = Some(ctx2.clone());
                             o2.set(Outcome {
                                 eaten: true,
                                 keep_ui: true,
@@ -2942,7 +3007,12 @@ impl ITfThreadMgrEventSink_Impl for TextService_Impl {
                 self.open_if_new(Some(d));
             }
             if self.active.get() && self.comp.borrow().is_none() {
-                process_focus_transfer(&mut WinFocusPort(self), None);
+                let pending_ctx = self.pending_ctx.borrow_mut().take();
+                let release_ctx = pending_ctx.as_ref().map(ctx_id);
+                process_focus_transfer(&mut WinFocusPort(self), release_ctx);
+                if pending_ctx.is_some() {
+                    self.poll_ended();
+                }
                 client::get_config();
             }
             self.sync_langbar_icon(false);
@@ -2971,7 +3041,12 @@ impl ITfThreadFocusSink_Impl for TextService_Impl {
             }
             self.open_if_new(None);
             if self.active.get() && self.comp.borrow().is_none() {
-                process_focus_transfer(&mut WinFocusPort(self), None);
+                let pending_ctx = self.pending_ctx.borrow_mut().take();
+                let release_ctx = pending_ctx.as_ref().map(ctx_id);
+                process_focus_transfer(&mut WinFocusPort(self), release_ctx);
+                if pending_ctx.is_some() {
+                    self.poll_ended();
+                }
                 client::get_config();
             }
             self.sync_langbar_icon(false);
@@ -3400,6 +3475,7 @@ mod tests {
         end_stale_calls: u32,
         end_apply_err_calls: u32,
         release_calls: u32,
+        released_ctxs: Vec<u64>,
         escape_calls: u32,
         transfer_late_calls: u32,
         doc_apply_err: Option<u32>,
@@ -3428,6 +3504,7 @@ mod tests {
                 end_stale_calls: 0,
                 end_apply_err_calls: 0,
                 release_calls: 0,
+                released_ctxs: Vec::new(),
                 escape_calls: 0,
                 transfer_late_calls: 0,
                 doc_apply_err: None,
@@ -3442,6 +3519,14 @@ mod tests {
                 kind_reset_calls: 0,
                 unhandled_passthroughs: Vec::new(),
                 empty_escape_applied: false,
+            }
+        }
+
+        fn idle(meta: PendingKeyMeta) -> Self {
+            Self {
+                has_comp: false,
+                preedit: Vec::new(),
+                ..Self::new(meta)
             }
         }
     }
@@ -3743,8 +3828,9 @@ mod tests {
         fn transfer_pending_to_late(&mut self) {
             self.transfer_late_calls += 1;
         }
-        fn release_host(&mut self, _ctx: u64) {
+        fn release_host(&mut self, ctx: u64) {
             self.release_calls += 1;
+            self.released_ctxs.push(ctx);
         }
     }
 
@@ -3755,6 +3841,165 @@ mod tests {
         assert!(port.meta.is_none());
         assert_eq!(port.transfer_late_calls, 1);
         assert_eq!(port.release_calls, 1);
+        assert_eq!(port.released_ctxs, vec![7]);
+    }
+
+    #[test]
+    fn test_key_down_decision_eats_space_backspace_enter_and_zhuyin_during_idle_pending_key() {
+        let plain = Mods::default();
+        let ms_cfg = Some(ClientConfig { key_scheme: 1, ..ClientConfig::default() });
+
+        // Baseline idle (no PendingKey): Space/Backspace/Enter pass through; 's' needs ready() check.
+        assert!(matches!(
+            decide_test_key_down(0x20, plain, false, false, false, false, false, false, ms_cfg),
+            TestKeyDecision::PassUpdateKind
+        ));
+        assert!(matches!(
+            decide_test_key_down(0x08, plain, false, false, false, false, false, false, ms_cfg),
+            TestKeyDecision::PassUpdateKind
+        ));
+        assert!(matches!(
+            decide_test_key_down(0x0D, plain, false, false, false, false, false, false, ms_cfg),
+            TestKeyDecision::PassUpdateKind
+        ));
+        assert!(matches!(
+            decide_test_key_down(0x53 /* 's' */, plain, false, false, false, false, false, false, ms_cfg),
+            TestKeyDecision::NeedReadyCheck(_)
+        ));
+
+        // Idle PendingKey (has_comp=false, window=false, has_pending_key=true):
+        // Space (1st tone), Backspace, Enter, arrows, Esc, Zhuyin keys, and PageUp/Down are ALL eaten immediately without NeedReadyCheck.
+        for vk in [0x20u32, 0x08, 0x0D, 0x25, 0x27, 0x1B, 0x53, 0x55, 0x33, 0x21, 0x22] {
+            assert!(
+                matches!(
+                    decide_test_key_down(vk, plain, false, false, false, true, false, false, ms_cfg),
+                    TestKeyDecision::Eat
+                ),
+                "vk {vk:#x} must be eaten during idle PendingKey without calling client::ready()"
+            );
+        }
+        // Even if ascii_mode is toggled, active PendingKey stays Eat (Wait/reap handles K+1 safely).
+        assert!(matches!(
+            decide_test_key_down(0x20, plain, false, false, false, true, true, false, ms_cfg),
+            TestKeyDecision::Eat
+        ));
+        // CapsLock, Alt/Win shortcuts, and unmapped keys (F1) still pass through without clobbering last_char_kind.
+        assert!(matches!(
+            decide_test_key_down(0x41, Mods { caps: true, ..plain }, false, false, false, true, false, false, ms_cfg),
+            TestKeyDecision::PassKeepKind
+        ));
+        assert!(matches!(
+            decide_test_key_down(0x41, Mods { alt: true, ..plain }, false, false, false, true, false, false, ms_cfg),
+            TestKeyDecision::PassKeepKind
+        ));
+        assert!(matches!(
+            decide_test_key_down(0x70, plain, false, false, false, true, false, false, ms_cfg),
+            TestKeyDecision::PassKeepKind
+        ));
+    }
+
+    #[test]
+    fn idle_pending_key_next_key_reap_opens_comp_and_sends_space_or_backspace() {
+        // First key 's' (0x53) entered idle PendingKey (has_comp = false), followed by Space (0x20, 1st tone).
+        let mut port = MockTipPort::idle(PendingKeyMeta {
+            vk: 0x53,
+            mods: 0,
+            composing_before: true,
+            t_start_us: 1_000_000,
+        });
+        port.reap_result = ReapResult::Out(out_with("ㄋ", "", -1, 0, vec![]));
+        port.send_reply = Reply::Out(out_with("呢", "", -1, 0, vec![]));
+
+        let res = process_next_key_during_pending(&mut port, 0x20, Mods::default(), false, 1_800_000);
+        assert!(matches!(res, NextKeyOutcome::Applied { ref applied, emit_ev_key: true } if applied.eaten));
+        assert_eq!(port.sent_keys.len(), 1);
+        assert_eq!(port.sent_keys[0].0.kind, 2, "Space mapped to KIND_SPACE (2)");
+        assert!(port.sent_keys[0].1, "composing_after == true because Out(N) opened composition");
+        assert!(port.has_comp);
+        assert_eq!(port.preedit, "呢".encode_utf16().collect::<Vec<u16>>());
+        assert!(port.meta.is_none());
+
+        // Same for Backspace (0x08 -> kind 4) arriving while idle PendingKey is active.
+        let mut port2 = MockTipPort::idle(PendingKeyMeta {
+            vk: 0x53,
+            mods: 0,
+            composing_before: true,
+            t_start_us: 1_000_000,
+        });
+        port2.reap_result = ReapResult::Out(out_with("ㄋ", "", -1, 0, vec![]));
+        port2.send_reply = Reply::Out(out_with("", "", -1, 0, vec![]));
+        let res2 = process_next_key_during_pending(&mut port2, 0x08, Mods::default(), false, 1_800_000);
+        assert!(matches!(res2, NextKeyOutcome::Applied { ref applied, emit_ev_key: true } if applied.eaten));
+        assert_eq!(port2.sent_keys[0].0.kind, 4, "Backspace mapped to KIND_BACKSPACE (4)");
+        assert!(port2.sent_keys[0].1);
+        assert!(!port2.has_comp);
+    }
+
+    #[test]
+    fn idle_pending_key_deferred_reap_unhandled_empty_out_inserts_passthrough_ascii() {
+        // 1. Timer reap on idle PendingKey (e.g. Shift+A with english_shadow or scheme-0 symbol):
+        //    OnKeyDown already returned Ok(true), so !out.handled && out.preedit.is_empty() MUST insert 'A'.
+        let mut port = MockTipPort::idle(PendingKeyMeta {
+            vk: 0x41,
+            mods: mods_to_bits(Mods { shift: true, ..Mods::default() }),
+            composing_before: true,
+            t_start_us: 1_000_000,
+        });
+        let mut unhandled_empty = out_with("", "", -1, 0, vec![]);
+        unhandled_empty.handled = false;
+        port.reap_result = ReapResult::Out(unhandled_empty.clone());
+
+        match process_pending_timer_reap(&mut port) {
+            TimerReapOutcome::Applied(applied) => assert!(applied.eaten, "claimed idle PendingKey inserts passthrough ASCII and reports eaten=true"),
+            _ => panic!("expected TimerReapOutcome::Applied"),
+        }
+        assert_eq!(port.inserted_ascii, vec!['A']);
+        assert!(!port.has_comp);
+        assert!(port.meta.is_none());
+
+        // 2. Next-key reap on idle PendingKey when Out(N) is !handled && empty preedit:
+        //    inserts 'A' for Out(N), then K+1 ('w') sees composing_after == false and reads left_context.
+        let mut port2 = MockTipPort::idle(PendingKeyMeta {
+            vk: 0x41,
+            mods: mods_to_bits(Mods { shift: true, ..Mods::default() }),
+            composing_before: true,
+            t_start_us: 1_000_000,
+        });
+        port2.reap_result = ReapResult::Out(unhandled_empty);
+        port2.send_reply = Reply::Out(out_with("ㄊ", "", -1, 0, vec![]));
+
+        let res2 = process_next_key_during_pending(&mut port2, 0x57, Mods::default(), false, 1_500_000);
+        assert!(matches!(res2, NextKeyOutcome::Applied { emit_ev_key: true, .. }));
+        assert_eq!(port2.inserted_ascii, vec!['A']);
+        assert_eq!(port2.read_left_calls, 1);
+        assert!(!port2.sent_keys[0].1, "composing_after == false");
+    }
+
+    #[test]
+    fn idle_pending_key_esc_5s_expiry_and_focus_transfer_with_ctx_id() {
+        // 1. Esc zero-I/O local escape during idle PendingKey (has_comp == false).
+        let mut p_esc = MockTipPort::idle(PendingKeyMeta { vk: 0x53, mods: 0, composing_before: true, t_start_us: 1_000 });
+        assert!(process_pending_escape(&mut p_esc));
+        assert_eq!(p_esc.escape_calls, 1);
+        assert!(!p_esc.has_comp && p_esc.preedit.is_empty());
+        assert!(p_esc.meta.is_none());
+        assert_eq!(p_esc.kind_reset_calls, 1);
+
+        // 2. 5s expiry during idle PendingKey clears meta without leaving stale comp.
+        let mut p_exp = MockTipPort::idle(PendingKeyMeta { vk: 0x53, mods: 0, composing_before: true, t_start_us: 1_000 });
+        p_exp.reap_result = ReapResult::Failed { timed_out_5s: true };
+        assert!(matches!(process_pending_timer_reap(&mut p_exp), TimerReapOutcome::Failed));
+        assert!(p_exp.meta.is_none());
+        assert!(!p_exp.has_comp);
+
+        // 3. Focus transfer during idle PendingKey (comp == None) passes Some(ctx_id) from pending_ctx:
+        //    invokes release_host(ctx_id), transfer_pending_to_late(), and clears meta/pending_ctx.
+        let mut p_focus = MockTipPort::idle(PendingKeyMeta { vk: 0x53, mods: 0, composing_before: true, t_start_us: 1_000 });
+        process_focus_transfer(&mut p_focus, Some(0xABCD));
+        assert!(p_focus.meta.is_none());
+        assert_eq!(p_focus.transfer_late_calls, 1);
+        assert_eq!(p_focus.release_calls, 1);
+        assert_eq!(p_focus.released_ctxs, vec![0xABCD]);
     }
 
     #[cfg(windows)]

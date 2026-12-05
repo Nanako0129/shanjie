@@ -227,7 +227,7 @@ pub enum ReapResult {
 pub enum Reply {
     /// The host's answer (checked: seq, caret, the candidate window's fields, no control characters; `proto::out_ok`).
     Out(Out),
-    /// Composing key timed out with 0 bytes read; connection stays open in `PendingKey` recovery mode.
+    /// Key timed out with 0 bytes read; connection stays open in `PendingKey` recovery mode.
     Pending,
     /// No answer to use: pass the key through (or, with a composition open, end it; §5.6). The connection is closed.
     Pass,
@@ -409,7 +409,7 @@ fn refused(m: &ServerMsg) {
 /// Portable per-connection protocol state shared between the Win32 `Link` and cross-platform state-machine tests.
 pub(crate) struct ConnState {
     pub(crate) seq: u64,
-    /// The last answer had a composition (non-empty preedit), or `PendingKey` recovery is active: no idle close then.
+    /// The last answer had a composition (non-empty preedit); idle close also waits for `PendingKey` to finish.
     pub(crate) composing: bool,
     /// The host's latest `ClientConfig` snapshot (from `Welcome` or `T_CONFIG`; WIN-W1 §1.2, W1-05).
     pub(crate) config: ClientConfig,
@@ -417,7 +417,7 @@ pub(crate) struct ConnState {
     pub(crate) late: Late,
     /// True when `Welcome.build_hash != proto::BUILD_HASH` (old DLL talking to upgraded host, or vice versa).
     pub(crate) version_mismatch: bool,
-    /// In-flight composing key awaiting late `Out(seq)` after a 0-byte `ERR_TIMEOUT`.
+    /// In-flight key awaiting late `Out(seq)` after a 0-byte `ERR_TIMEOUT`.
     pub(crate) pending_key: Option<PendingKey>,
 }
 
@@ -431,6 +431,11 @@ impl ConnState {
             version_mismatch: false,
             pending_key: None,
         }
+    }
+
+    /// True iff no composition is open AND no `PendingKey` is in flight, so the 60 s idle timer may close the pipe.
+    pub(crate) fn may_idle_close(&self) -> bool {
+        !self.composing && self.pending_key.is_none()
     }
 }
 
@@ -992,15 +997,15 @@ pub(crate) fn key_attempt_conn(
             (if done { KeyAttempt::Done(Reply::Pass) } else { KeyAttempt::RetryReconnect }, true)
         }
         Err(Step::Read { code, read, seq, started_us }) => {
-            if composing && code == ERR_TIMEOUT_CODE && read == 0 {
-                core.composing = true;
+            if code == ERR_TIMEOUT_CODE && read == 0 {
+                core.composing = composing;
                 core.pending_key = Some(PendingKey {
                     seq,
                     deadline_ms: port.now_ms().saturating_add(PENDING_KEY_TIMEOUT_MS),
                     started_us,
                 });
                 port.diag_value(timing::EV_IO_FAILED, u64::from(ERR_TIMEOUT_CODE));
-                port.record_timing(timing::EV_PENDING_KEY, pending_key_ev::ENTER, 0);
+                port.record_timing(timing::EV_PENDING_KEY, pending_key_ev::ENTER, if composing { 0 } else { 1 });
                 (KeyAttempt::Done(Reply::Pending), false)
             } else {
                 port.on_failed(code);
@@ -1425,7 +1430,7 @@ unsafe extern "system" fn idle_tick(_hwnd: HWND, _msg: u32, id: usize, _time: u3
                 let Ok(mut slot) = cell.try_borrow_mut() else { return };
                 match slot.as_ref() {
                     Some(l) if l.timer == id => {
-                        if !l.core.composing && l.last.elapsed() >= IDLE {
+                        if l.core.may_idle_close() && l.last.elapsed() >= IDLE {
                             *slot = None;
                         }
                     }
@@ -2952,38 +2957,137 @@ mod pending_key_tests {
     }
 
     #[test]
-    fn pending_key_non_composing_or_read_gt_zero_or_broken_never_enters_pending_key() {
-        // 1. !composing 0-byte timeout -> closes pipe, increments timeouts, returns Pass.
-        let mut p = MockPipe::new(100);
-        let mut slot = Some(ConnState::new());
-        p.reads.push_back(MockRead::Err(ERR_TIMEOUT_CODE, 0, 500));
-        assert!(matches!(p.send_key(&mut slot, 7, Key { kind: 1, ch: 'a' as u32, modifiers: 0 }, false), Reply::Pass));
-        assert!(slot.is_none());
-        assert_eq!(p.timeouts, 1);
+    fn pending_key_read_gt_zero_or_broken_never_enters_pending_key() {
+        // 1. Both composing and idle: ERR_TIMEOUT with read > 0 (half-frame cut) -> closes pipe, increments timeouts, returns Pass.
+        for composing in [false, true] {
+            let mut p = MockPipe::new(100);
+            let mut slot = Some(ConnState::new());
+            slot.as_mut().unwrap().composing = composing;
+            p.reads.push_back(MockRead::Err(ERR_TIMEOUT_CODE, 7, 500));
+            assert!(matches!(p.send_key(&mut slot, 7, Key { kind: 1, ch: 'a' as u32, modifiers: 0 }, composing), Reply::Pass));
+            assert!(slot.is_none());
+            assert_eq!(p.timeouts, 1);
+        }
 
-        // 2. composing == true, ERR_TIMEOUT with read > 0 (half-frame cut) -> closes pipe, returns Pass.
-        let mut p = MockPipe::new(100);
-        let mut slot = Some(ConnState::new());
-        slot.as_mut().unwrap().composing = true;
-        p.reads.push_back(MockRead::Err(ERR_TIMEOUT_CODE, 7, 500));
-        assert!(matches!(p.send_key(&mut slot, 7, Key { kind: 1, ch: 'a' as u32, modifiers: 0 }, true), Reply::Pass));
-        assert!(slot.is_none());
+        // 2. Both composing and idle: ERROR_BROKEN_PIPE -> closes pipe without incrementing timeouts, returns Pass.
+        for composing in [false, true] {
+            let mut p = MockPipe::new(100);
+            let mut slot = Some(ConnState::new());
+            slot.as_mut().unwrap().composing = composing;
+            p.timeouts = 1;
+            p.reads.push_back(MockRead::Err(ERR_BROKEN_PIPE_CODE, 0, 1));
+            assert!(matches!(p.send_key(&mut slot, 7, Key { kind: 1, ch: 'a' as u32, modifiers: 0 }, composing), Reply::Pass));
+            assert!(slot.is_none());
+            assert_eq!(p.timeouts, 0);
+            assert!(!p.blocked());
+        }
 
-        // 3. composing == true, ERROR_BROKEN_PIPE -> closes pipe, returns Pass.
-        let mut p = MockPipe::new(100);
-        let mut slot = Some(ConnState::new());
-        slot.as_mut().unwrap().composing = true;
-        p.reads.push_back(MockRead::Err(ERR_BROKEN_PIPE_CODE, 0, 1));
-        assert!(matches!(p.send_key(&mut slot, 7, Key { kind: 1, ch: 'a' as u32, modifiers: 0 }, true), Reply::Pass));
-        assert!(slot.is_none());
-
-        // 4. composing == true, write error -> closes pipe, returns Pass.
+        // 3. composing == true, write error -> closes pipe, returns Pass.
         let mut p = MockPipe::new(100);
         let mut slot = Some(ConnState::new());
         slot.as_mut().unwrap().composing = true;
         p.write_err = Some(ERR_BROKEN_PIPE_CODE);
         assert!(matches!(p.send_key(&mut slot, 7, Key { kind: 1, ch: 'a' as u32, modifiers: 0 }, true), Reply::Pass));
         assert!(slot.is_none());
+    }
+
+    #[test]
+    fn pending_key_idle_first_key_0byte_timeout_enters_and_reaps_without_touching_timeouts() {
+        let mut p = MockPipe::new(1_000);
+        let mut slot = Some(ConnState::new());
+        assert!(!slot.as_ref().unwrap().composing);
+
+        // Idle first key hits 0-byte ERR_TIMEOUT -> enters PendingKey with ENTER(col2=1), core.composing stays false,
+        // pipe stays open (and may_idle_close() is false so idle_tick keeps it open), TIMEOUTS stays 0.
+        p.reads.push_back(MockRead::Err(ERR_TIMEOUT_CODE, 0, 500));
+        let r = p.send_key(&mut slot, 7, Key { kind: 1, ch: 'w' as u32, modifiers: 0 }, false);
+        assert!(matches!(r, Reply::Pending));
+        let core = slot.as_ref().unwrap();
+        assert!(!core.composing, "idle first key must NOT force core.composing = true");
+        assert!(!core.may_idle_close(), "idle_tick must keep pipe open while PendingKey is active");
+        let pk = core.pending_key.expect("pending_key set");
+        assert_eq!(pk.seq, 1);
+        assert_eq!(pk.deadline_ms, 6_500);
+        assert_eq!(p.timeouts, 0);
+        assert!(p.diags.contains(&(timing::EV_IO_FAILED, u64::from(ERR_TIMEOUT_CODE))));
+        assert!(p.timings.contains(&(timing::EV_PENDING_KEY, timing::pending_key_ev::ENTER, 1)));
+
+        // Timer reap receives Out(preedit="ㄊ") -> updates core.composing = true, resets timeouts to 0.
+        p.now_ms = 1_800;
+        p.timeouts = 1;
+        p.reads.push_back(MockRead::Frame(proto::encode_server(1, &ServerMsg::Out(out_pre("ㄊ", false))).unwrap()));
+        assert_eq!(p.peek(&slot), PeekPending::Ready);
+        match p.reap(&mut slot, None) {
+            ReapResult::Out(o) => assert_eq!(o.preedit, w("ㄊ")),
+            _ => panic!("expected ReapResult::Out"),
+        }
+        let core = slot.as_ref().unwrap();
+        assert!(core.pending_key.is_none());
+        assert!(core.composing, "finish_out updates core.composing from !out.preedit.is_empty()");
+        assert!(!core.may_idle_close());
+        assert_eq!(p.timeouts, 0);
+        assert!(p.timings.contains(&(timing::EV_PENDING_KEY, timing::pending_key_ev::REAP_TIMER, 800)));
+
+        // Subsequent idle Out(preedit="") clears core.composing and allows idle_tick close again.
+        p.reads.push_back(MockRead::Frame(proto::encode_server(2, &ServerMsg::Out(out_pre("", false))).unwrap()));
+        assert!(matches!(p.send_key(&mut slot, 7, Key { kind: 1, ch: ' ' as u32, modifiers: 0 }, true), Reply::Out(_)));
+        assert!(!slot.as_ref().unwrap().composing);
+        assert!(slot.as_ref().unwrap().may_idle_close());
+    }
+
+    #[test]
+    fn idle_pending_key_esc_5s_single_vs_double_timeout_and_broken_pipe() {
+        // 1. Esc during idle PendingKey closes pipe with 0 writes and leaves TIMEOUTS untouched.
+        let mut p = MockPipe::new(1_000);
+        let mut slot = Some(ConnState::new());
+        p.reads.push_back(MockRead::Err(ERR_TIMEOUT_CODE, 0, 500));
+        assert!(matches!(p.send_key(&mut slot, 7, Key { kind: 1, ch: 'w' as u32, modifiers: 0 }, false), Reply::Pending));
+        let writes_before = p.written.len();
+        p.timeouts = 1;
+        p.now_ms = 1_600;
+        p.escape(&mut slot);
+        assert!(slot.is_none());
+        assert_eq!(p.written.len(), writes_before);
+        assert_eq!(p.timeouts, 1);
+        assert!(p.timings.contains(&(timing::EV_PENDING_KEY, timing::pending_key_ev::ESC_ESCAPE, 600)));
+
+        // 2. Single 5s expiry on idle PendingKey increments TIMEOUTS 0 -> 1 without tripping 10s breaker;
+        //    2nd consecutive 5s expiry on idle PendingKey trips 10s breaker.
+        let mut p2 = MockPipe::new(1_000);
+        let mut slot2 = Some(ConnState::new());
+        p2.reads.push_back(MockRead::Err(ERR_TIMEOUT_CODE, 0, 500));
+        assert!(matches!(p2.send_key(&mut slot2, 7, Key { kind: 1, ch: 'w' as u32, modifiers: 0 }, false), Reply::Pending));
+        p2.now_ms = 6_500;
+        assert!(matches!(p2.reap(&mut slot2, None), ReapResult::Failed { timed_out_5s: true }));
+        assert!(slot2.is_none());
+        assert_eq!(p2.timeouts, 1);
+        assert!(!p2.blocked(), "single 5s timeout must NOT trip 10s breaker");
+
+        p2.reads.push_back(MockRead::Err(ERR_TIMEOUT_CODE, 0, 500));
+        assert!(matches!(p2.send_key(&mut slot2, 7, Key { kind: 1, ch: 'w' as u32, modifiers: 0 }, false), Reply::Pending));
+        p2.now_ms = 12_000;
+        assert!(matches!(p2.reap(&mut slot2, None), ReapResult::Failed { timed_out_5s: true }));
+        assert!(slot2.is_none());
+        assert_eq!(p2.timeouts, 0);
+        assert!(p2.blocked(), "2nd consecutive 5s timeout must trip 10s breaker");
+
+        // 3. BROKEN_OR_BAD during idle PendingKey reap closes pipe without incrementing TIMEOUTS.
+        for bad_read in [
+            MockRead::Err(ERR_BROKEN_PIPE_CODE, 0, 1),
+            MockRead::Frame(proto::encode_server(1, &ServerMsg::NotReady).unwrap()),
+        ] {
+            let mut p3 = MockPipe::new(1_000);
+            let mut slot3 = Some(ConnState::new());
+            p3.reads.push_back(MockRead::Err(ERR_TIMEOUT_CODE, 0, 500));
+            assert!(matches!(p3.send_key(&mut slot3, 7, Key { kind: 1, ch: 'w' as u32, modifiers: 0 }, false), Reply::Pending));
+            p3.timeouts = 1;
+            p3.reads.push_back(bad_read);
+            assert!(matches!(p3.reap(&mut slot3, None), ReapResult::Failed { timed_out_5s: false }));
+            assert!(slot3.is_none());
+            assert_eq!(p3.timeouts, 0, "BROKEN_OR_BAD must never increment TIMEOUTS");
+            assert!(!p3.blocked());
+            assert!(p3.timings.iter().any(|(ev, tag, _)| *ev == timing::EV_PENDING_KEY && *tag == timing::pending_key_ev::BROKEN_OR_BAD));
+        }
     }
 
     #[test]
@@ -3053,8 +3157,8 @@ mod pending_key_tests {
         assert!(!p.blocked());
         assert!(p.timings.contains(&(timing::EV_PENDING_KEY, timing::pending_key_ev::TIMEOUT_5S, 5_500)));
 
-        // Reconnect on next key (connect preserves timeouts == 1!), then another timeout opens 10s breaker!
-        p.reads.push_back(MockRead::Err(ERR_TIMEOUT_CODE, 0, 500));
+        // Reconnect on next key (connect preserves timeouts == 1!), then a non-PendingKey timeout (read > 0) opens 10s breaker!
+        p.reads.push_back(MockRead::Err(ERR_TIMEOUT_CODE, 4, 500));
         assert!(matches!(p.send_key(&mut slot, 7, Key { kind: 1, ch: 'a' as u32, modifiers: 0 }, false), Reply::Pass));
         assert!(p.blocked(), "2nd timeout after reconnect must open 10s circuit breaker");
 
@@ -3109,23 +3213,23 @@ mod pending_key_tests {
 
     #[test]
     fn connect_preserves_timeouts_and_second_timeout_opens_breaker_while_out_resets_it() {
-        // Case A: timeout 1 -> reconnect -> timeout 2 => opens breaker (client.rs:1046 fix).
+        // Case A: timeout 1 (read > 0) -> reconnect -> timeout 2 (read > 0) => opens breaker (client.rs:1046 fix).
         let mut p = MockPipe::new(1_000);
         let mut slot = None;
-        p.reads.push_back(MockRead::Err(ERR_TIMEOUT_CODE, 0, 500));
+        p.reads.push_back(MockRead::Err(ERR_TIMEOUT_CODE, 4, 500));
         assert!(matches!(p.send_key(&mut slot, 7, Key { kind: 1, ch: 'a' as u32, modifiers: 0 }, false), Reply::Pass));
         assert_eq!(p.timeouts, 1);
         assert!(!p.blocked());
 
-        p.reads.push_back(MockRead::Err(ERR_TIMEOUT_CODE, 0, 500));
+        p.reads.push_back(MockRead::Err(ERR_TIMEOUT_CODE, 4, 500));
         assert!(matches!(p.send_key(&mut slot, 7, Key { kind: 1, ch: 'b' as u32, modifiers: 0 }, false), Reply::Pass));
         assert_eq!(p.connect_count, 2, "reconnected before second timeout");
         assert!(p.blocked(), "connect() must NOT reset TIMEOUTS; second timeout opens breaker");
 
-        // Case B: timeout 1 -> reconnect -> ServerMsg::Out resets TIMEOUTS to 0 -> another single timeout does not trip breaker.
+        // Case B: timeout 1 (read > 0) -> reconnect -> ServerMsg::Out resets TIMEOUTS to 0 -> another single timeout does not trip breaker.
         let mut p2 = MockPipe::new(1_000);
         let mut slot2 = None;
-        p2.reads.push_back(MockRead::Err(ERR_TIMEOUT_CODE, 0, 500));
+        p2.reads.push_back(MockRead::Err(ERR_TIMEOUT_CODE, 4, 500));
         assert!(matches!(p2.send_key(&mut slot2, 7, Key { kind: 1, ch: 'a' as u32, modifiers: 0 }, false), Reply::Pass));
         assert_eq!(p2.timeouts, 1);
 
