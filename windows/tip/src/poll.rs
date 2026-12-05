@@ -12,8 +12,9 @@
 use crate::timing::{poll_result, EV_KEY_PENDING, EV_POLL, EV_RERANK_SHOWN};
 use shanjie_win_proto::{self as proto, ClientConfig, Out};
 
-/// How often the timer fires while it is armed.
-pub const TICK_MS: u32 = 30;
+/// How often the timer fires while it is armed: `USER_TIMER_MINIMUM` (10 ms; `tip.rs` asserts the two are equal at compile time). The system clock tick (about 15.6 ms)
+/// makes the real spacing 10-16 ms. Nothing in this module counts ticks: the span, the deadlines and the tests are in ms.
+pub const TICK_MS: u32 = 10;
 /// How long after the last key answer with the flag the polls go on.
 pub const WINDOW_MS: u64 = 600;
 /// How long an in-flight key (composing or idle first key) that hit 0-byte `ERR_TIMEOUT` stays in `PendingKey` recovery mode.

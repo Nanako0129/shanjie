@@ -3,7 +3,7 @@
 //! docs/spec/windows-tip.md §5); this file maps keys in, applies the answer to the document (`doc`), and ends compositions in time.
 //!
 //! The semantic rerank (docs/spec/windows-tip.md §5.4): the host computes it off the key path and never pushes it. While an answer says something is pending, a thread timer
-//! (`poll_timer`, every 30 ms, on this UI thread's message loop) asks for an asynchronous edit session on the composition's context; inside it the host is
+//! (`poll_timer`, every `poll::TICK_MS` = `USER_TIMER_MINIMUM` = 10 ms, on this UI thread's message loop) asks for an asynchronous edit session on the composition's context; inside it the host is
 //! asked and the snapshot written (`poll::Poller` holds the rules, `PollSession` is its view of TSF and the pipe).
 #[cfg(windows)]
 use crate::appinfo;
@@ -634,6 +634,10 @@ thread_local! {
     /// UI thread one-shot 100 ms timer for hiding a retained inert passive prediction row.
     static INERTIA_TIMER: RefCell<Option<(usize, ComObject<TextService>)>> = const { RefCell::new(None) };
 }
+
+/// `poll.rs` is built on every platform and cannot name the Win32 constant; this keeps `TICK_MS` equal to the shortest interval `SetTimer` honours.
+#[cfg(windows)]
+const _: () = assert!(poll::TICK_MS == USER_TIMER_MINIMUM);
 
 /// The poll timer (a thread timer: it runs on this UI thread, from the host app's message loop, never inside a key's exchange). A timer whose instance is
 /// gone is killed.
