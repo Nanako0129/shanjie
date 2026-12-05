@@ -90,6 +90,14 @@ pub const EV_HOST_PRIO: u32 = 80;
 /// 81: `PendingKey` timeout-recovery state machine event (DLL only); two numeric columns, exempt from `start <= end`,
 /// R2 numeric-only (`col1` = `pending_key_ev`, `col2` = elapsed ms, Win32 code for `BROKEN_OR_BAD`, `0`/`1` for `PICK_DISCARD`, or for `ENTER`: `0` = composing, `1` = idle first key).
 pub const EV_PENDING_KEY: u32 = 81;
+/// WIN-POLL-1 (docs/contracts/win-poll-tick.md §1 item 1): result ready -> visible, for the analysis program `scripts/windows/poll_latency.py`. Both events are `<event>\t<start>\t<end>`, µs of the one QPC clock.
+/// 82, written by the host (`host/src/pred.rs`, `pred_thread`): one run of a prediction job on the prediction thread (start = before `shanjie_pred_run`, end = after), the counterpart of 75 for the rerank.
+/// 83, written by the DLL (`tip/src/tip.rs`, `flush_presentation`): a passive prediction row that arrived by `Poll` is on the screen (start = the `Poll` answer arrived, end = `cand::present_ui` returned, i.e. after
+/// the `present_timer` hop). Rows that arrive with a key's answer are not recorded here.
+/// Where the events are written (this commit's lines): 73 `tip/src/poll.rs` `Poller::session`; 74 `poll.rs` `Poller::key_answered`; 75 `host/src/engine.rs:1141`; 3 (host) `host/src/server.rs:809, 831, 843`; 82 `host/src/pred.rs:124`; 83 `tip/src/tip.rs:1452`.
+/// Pairing, by end time and per process pair: rerank = 74 -> last 75 that ended before the 73 -> 73 (the 73's end is "visible"); prediction = the host's 3 (use its start) -> last 82 that ended before the 83, after that 3 started -> 83.
+pub const EV_PRED_RUN: u32 = 82;
+pub const EV_PRED_SHOWN: u32 = 83;
 
 /// Numeric `col1` tags for event 81 (`EV_PENDING_KEY`).
 pub mod pending_key_ev {
@@ -297,7 +305,7 @@ mod tests {
         assert!(l == "3\t12\t4000000000000\n");
         assert!(l.bytes().all(|b| b.is_ascii_digit() || b == b'\t' || b == b'\n'));
         assert!(l.matches('\t').count() == 2 && l.matches('\n').count() == 1 && l.ends_with('\n'));
-        for ev in [EV_ACTIVATE, EV_LOAD, EV_KEY, EV_WAIT, EV_LAUNCHED, EV_IO_FAILED, EV_PASS, EV_HOST_APPCONTAINER, EV_HOST_PEAK, EV_CAND_UPDATE, EV_CAND_FIRST, EV_CAND_POS, EV_WARM, EV_WARM_FAILED, EV_KEY_SCHEME, EV_POLL, EV_RERANK_SHOWN, EV_KEY_PENDING, EV_RERANK_RUN, EV_RERANK_SETTING, EV_LEFT_CTX, EV_BUILD_MISMATCH, EV_DOC_APPLY_FAILED, EV_HOST_PRIO, EV_PENDING_KEY] {
+        for ev in [EV_ACTIVATE, EV_LOAD, EV_KEY, EV_WAIT, EV_LAUNCHED, EV_IO_FAILED, EV_PASS, EV_HOST_APPCONTAINER, EV_HOST_PEAK, EV_CAND_UPDATE, EV_CAND_FIRST, EV_CAND_POS, EV_WARM, EV_WARM_FAILED, EV_KEY_SCHEME, EV_POLL, EV_RERANK_SHOWN, EV_KEY_PENDING, EV_RERANK_RUN, EV_RERANK_SETTING, EV_LEFT_CTX, EV_BUILD_MISMATCH, EV_DOC_APPLY_FAILED, EV_HOST_PRIO, EV_PENDING_KEY, EV_PRED_RUN, EV_PRED_SHOWN] {
             let l = format_line(ev, 0, u64::MAX);
             assert!(l.bytes().all(|b| b.is_ascii_digit() || b == b'\t' || b == b'\n'));
         }

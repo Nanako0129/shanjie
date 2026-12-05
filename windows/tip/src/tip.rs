@@ -1442,7 +1442,15 @@ impl TextService_Impl {
     fn flush_presentation(&self) {
         let due = self.presentation.try_borrow_mut().ok().and_then(|mut pr| pr.take_due());
         if let Some(action) = due {
+            // WIN-POLL-1: a passive prediction row that came by `Poll` (`Show.selected` is `None`) is visible once `present_ui` has returned.
+            let row_from = match &action {
+                RowAction::Replace(Some(PopupShow::Cand(show))) if show.selected.is_none() => Some(show.t_out),
+                _ => None,
+            };
             self.apply_row_action(action);
+            if let Some(t) = row_from {
+                timing::record(timing::EV_PRED_SHOWN, t, timing::now_us().max(t));
+            }
         }
     }
 
