@@ -1,24 +1,26 @@
 ﻿#Requires -Version 7
 <#
-Static security & packaging gate for the custom Win32 installer `bopomola-<ver>-x64-setup.exe` (WIN-W11 S1, S2, S8, S9, S11).
+Static security & packaging gate for the custom Win32 installer `bopomola-<ver>-x64-setup.exe` / `bopomola-<ver>-arm64-setup.exe` (WIN-W11 S1, S2, S8, S9, S11).
 
-  check-setup.ps1 -Setup <file.exe> -Msi <file.msi> [-ExpectedVersion <M.m.p>] [-Work <dir>]
+  check-setup.ps1 -Setup <file.exe> -Msi <file.msi> [-Arch x64|arm64] [-ExpectedVersion <M.m.p>] [-Work <dir>]
 
 Prints every finding as "FAIL [<Area>] ..." and exits 1 on any mismatch.
 Checks:
   [Imports]      S1 strict static import allowlist: ONLY kernel32, user32, gdi32, advapi32, ntdll, comctl32,
                  and non-CRT / non-network api-ms-win-core-* API sets. Rejects CRT DLLs, delay-load imports,
                  network DLLs, imm32, msi, uxtheme, dwmapi, bcrypt, bcryptprimitives, shell32, ole32, oleaut32, userenv.
-  [Headers]      x64 (8664) machine, Windows GUI subsystem, /DYNAMICBASE (ASLR), /HIGHENTROPYVA, /NXCOMPAT (DEP).
+  [Headers]      machine 8664 for -Arch x64 (default) or AA64 for -Arch arm64, Windows GUI subsystem, /DYNAMICBASE (ASLR), /HIGHENTROPYVA, /NXCOMPAT (DEP).
   [Exports]      SjMarkReleaseIds present; SjMarkTiming, SjMarkUpdateTest, SjMarkTestFail all absent.
   [VersionInfo]  ProductName == '善解輸入法'; ProductVersion, FileVersion, and numeric versions match ExpectedVersion.
   [Manifest]     RT_MANIFEST ID 1 exact XML: asInvoker, uiAccess="false", Common-Controls 6.0.0.0, PerMonitorV2, Win10/11 supportedOS.
-  [EmbeddedMsi]  RT_RCDATA ID 101 present, 0 < size <= 256 MiB, OLE2 magic D0-CF-11-E0-A1-B1-1A-E1, SHA-256 == SHA-256(-Msi).
+  [EmbeddedMsi]  RT_RCDATA ID 101 present, 0 < size <= 256 MiB, OLE2 magic D0-CF-11-E0-A1-B1-1A-E1, SHA-256 == SHA-256(-Msi), and that MSI's SummaryInformation
+                 Template platform (x64 / Arm64) equals -Arch.
 #>
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Setup,
     [Parameter(Mandatory)][string]$Msi,
+    [ValidateSet('x64', 'arm64')][string]$Arch = 'x64',
     [string]$ExpectedVersion,
     [string]$Work
 )
@@ -88,13 +90,14 @@ foreach ($d in ($seenDlls | Sort-Object)) {
     }
 }
 
-# ---- [Headers] x64 machine, GUI subsystem, ASLR, High-Entropy VA, DEP ----
+# ---- [Headers] machine for -Arch, GUI subsystem, ASLR, High-Entropy VA, DEP ----
 Section 'Headers'
 $headers = Invoke-Dumpbin '/headers' $Setup
 $sub = @($headers -match 'subsystem \(')
 Write-Host "  $($sub -join '; ')"
-if (-not ($headers -match '^\s*8664\s+machine\b')) {
-    Fail 'Headers' 'setup executable is not x64 (8664 machine)'
+$wantMachine = if ($Arch -eq 'arm64') { 'AA64' } else { '8664' }
+if (-not ($headers -match "^\s*$wantMachine\s+machine\b")) {
+    Fail 'Headers' "setup executable is not $Arch ($wantMachine machine)"
 }
 if (-not ($headers -match 'subsystem \(Windows GUI\)')) {
     Fail 'Headers' 'setup executable is not Windows GUI subsystem'
@@ -255,6 +258,24 @@ if (-not $rcBytes) {
     Write-Host "  expected input MSI       SHA-256: $wantSha"
     if ($gotSha -cne $wantSha) {
         Fail 'EmbeddedMsi' "embedded MSI SHA-256 $gotSha does not match input MSI $wantSha"
+    }
+    # The platform of the embedded MSI (SummaryInformation PID_TEMPLATE, "x64;1028" / "Arm64;1028") must be the one of -Arch.
+    $installer = $null; $db = $null; $summary = $null; $tpl = ''
+    try {
+        $installer = New-Object -ComObject WindowsInstaller.Installer
+        $db = $installer.GetType().InvokeMember('OpenDatabase', [Reflection.BindingFlags]::InvokeMethod, $null, $installer, [object[]]@([string]$extractedPath, [int]0))
+        $summary = $db.GetType().InvokeMember('SummaryInformation', [Reflection.BindingFlags]::GetProperty, $null, $db, [object[]]@([int]0))
+        $tpl = [string]$summary.GetType().InvokeMember('Property', [Reflection.BindingFlags]::GetProperty, $null, $summary, [object[]]@([int]7))
+    } finally {
+        foreach ($o in $summary, $db, $installer) {
+            if ($null -ne $o -and [Runtime.InteropServices.Marshal]::IsComObject($o)) { $null = [Runtime.InteropServices.Marshal]::FinalReleaseComObject($o) }
+        }
+    }
+    $tplPlat = ($tpl -split ';', 2)[0].Trim()
+    $wantPlat = if ($Arch -eq 'arm64') { 'Arm64' } else { 'x64' }
+    Write-Host "  embedded MSI PID_TEMPLATE=$tpl (expected platform $wantPlat)"
+    if ($tplPlat -ine $wantPlat) {
+        Fail 'EmbeddedMsi' "embedded MSI platform is '$tplPlat' (raw '$tpl'), expected '$wantPlat' for -Arch $Arch"
     }
 }
 

@@ -24,10 +24,12 @@ in this script.
       When -SkipValidation is not set, any ICE\d+ warning other than ICE61 fails the build. -Source and -SkipValidation (light -sval) are for the check's broken
       copies only (ci.yml), never for a package.
 
-  build-msi.ps1 setup -Msi <file.msi> -Out <file.exe> [-TestFail]
+  build-msi.ps1 setup -Msi <file.msi> -Out <file.exe> [-Arch x64|arm64] [-TestFail]
       Builds shanjie-setup.exe (--features release-ids; `-TestFail` adds `test-fail`, for VM Variant-T rollback testing only and strictly
       rejected by check-setup.ps1 and release.yml) with SHANJIE_EMBED_MSI pointing at -Msi, and writes the resulting executable to -Out
-      (e.g., bopomola-<version>-x64-setup.exe).
+      (bopomola-<version>-x64-setup.exe, or bopomola-<version>-arm64-setup.exe for `-Arch arm64`, which builds with
+      `--target aarch64-pc-windows-msvc`). The platform in the MSI's SummaryInformation Template must equal -Arch, or the stage fails
+      before cargo runs.
 
 Runs in PowerShell 7 on Windows with cargo, and WiX 3 under %WIX%.
 #>
@@ -140,9 +142,31 @@ if ($Stage -eq 'binaries') {
     return
 }
 
+# The platform half of an MSI's SummaryInformation Template (PID_TEMPLATE, "x64;1028" or "Arm64;1028"), read through the Windows Installer COM object
+# (the same way check-msi.ps1 does).
+function Get-MsiPlatform([string]$Path) {
+    $installer = $null; $db = $null; $summary = $null
+    try {
+        $installer = New-Object -ComObject WindowsInstaller.Installer
+        $db = $installer.GetType().InvokeMember('OpenDatabase', [Reflection.BindingFlags]::InvokeMethod, $null, $installer, [object[]]@([string]$Path, [int]0))
+        $summary = $db.GetType().InvokeMember('SummaryInformation', [Reflection.BindingFlags]::GetProperty, $null, $db, [object[]]@([int]0))
+        $tpl = [string]$summary.GetType().InvokeMember('Property', [Reflection.BindingFlags]::GetProperty, $null, $summary, [object[]]@([int]7))
+        ($tpl -split ';', 2)[0].Trim()
+    } finally {
+        foreach ($o in $summary, $db, $installer) {
+            if ($null -ne $o -and [Runtime.InteropServices.Marshal]::IsComObject($o)) { $null = [Runtime.InteropServices.Marshal]::FinalReleaseComObject($o) }
+        }
+    }
+}
+
 if ($Stage -eq 'setup') {
     if (-not $Msi) { throw '-Msi is required for the setup stage' }
     $msiPath = (Resolve-Path $Msi).Path
+    $wantPlatform = if ($Arch -eq 'arm64') { 'Arm64' } else { 'x64' }
+    $gotPlatform = Get-MsiPlatform $msiPath
+    if ($gotPlatform -ine $wantPlatform) {
+        throw "input MSI $msiPath is built for '$gotPlatform' but -Arch $Arch needs '$wantPlatform'"
+    }
     $msiItem = Get-Item -LiteralPath $msiPath
     if ($msiItem.Length -le 0 -or $msiItem.Length -gt 268435456) {
         throw "embedded MSI size $($msiItem.Length) is out of range (1..268435456)"
@@ -161,11 +185,14 @@ if ($Stage -eq 'setup') {
     $cargoDir = Join-Path $work 'cargo'
     New-Item -ItemType Directory -Force $cargoDir | Out-Null
     $features = if ($TestFail) { 'release-ids,test-fail' } else { 'release-ids' }
-    Write-Host "SHANJIE_VERSION=$version SHANJIE_EMBED_MSI=$msiPath features=$features target-dir=$cargoDir"
+    $cargoArgs = @('build', '--release', '--locked', '--target-dir', $cargoDir)
+    if ($Arch -eq 'arm64') { $cargoArgs += @('--target', 'aarch64-pc-windows-msvc') }
+    $cargoArgs += @('-p', 'shanjie-setup', '--features', $features)
+    Write-Host "SHANJIE_VERSION=$version SHANJIE_EMBED_MSI=$msiPath arch=$Arch features=$features target-dir=$cargoDir"
     $prevEmbed = $env:SHANJIE_EMBED_MSI
     $env:SHANJIE_EMBED_MSI = $msiPath
     try {
-        Invoke-Checked 'cargo' @('build', '--release', '--locked', '--target-dir', $cargoDir, '-p', 'shanjie-setup', '--features', $features)
+        Invoke-Checked 'cargo' $cargoArgs
     } finally {
         if ($null -eq $prevEmbed) {
             Remove-Item Env:SHANJIE_EMBED_MSI -ErrorAction SilentlyContinue
@@ -173,7 +200,7 @@ if ($Stage -eq 'setup') {
             $env:SHANJIE_EMBED_MSI = $prevEmbed
         }
     }
-    $built = Join-Path $cargoDir 'release\shanjie-setup.exe'
+    $built = if ($Arch -eq 'arm64') { Join-Path $cargoDir 'aarch64-pc-windows-msvc\release\shanjie-setup.exe' } else { Join-Path $cargoDir 'release\shanjie-setup.exe' }
     Copy-Item -LiteralPath $built -Destination $setupOut -Force
     Write-Host ('{0}  {1}  (embedded MSI {2})' -f (Get-Sha256 $setupOut), [IO.Path]::GetFileName($setupOut), (Get-Sha256 $msiPath))
     return
