@@ -49,7 +49,7 @@
 <p class="sub">每一版發佈前，用凍結的評測集在聊天與書面兩種設定下量選字的準確率，再量保留集、速度與記憶體。這頁列出每一版所有公開集合的數字；選字流程與重點數字的說明在<a href="/how">怎麼選字</a>，每一版的使用者指標在<a href="/kpi">每版 KPI</a>。</p>
 
 <ul class="toc" aria-label="本頁目錄">
-  <li><a href="#v2">套件 v2</a></li><li><a href="#external">外部模型對照</a></li><li><a href="#static">實打對照</a></li><li><a href="#v1">套件 v1</a></li>
+  <li><a href="#v2">套件 v2</a></li><li><a href="#external">外部模型對照</a></li><li><a href="#ime-acc">和其他注音輸入法比</a></li><li><a href="#static">實打對照</a></li><li><a href="#v1">套件 v1</a></li>
 </ul>
 
 <div id="numbers" data-src="/data/bench.json" data-kind="bench">
@@ -113,6 +113,63 @@
 <li>0c v2 新增了「聲調沒打」的輸入。善解要打聲調，沒有對應的模式，所以這一項只比 0c 自己的兩版：同一批候選下，v2 不給聲調時比 v1 不給聲調好，公開的口語句上多對 23 句（p 0.035）。</li>
 </ul>
 <p class="note">這張表每一欄都用 v0.8.0 起的新判分（judge v2：除了寫法變體表，每一句另外列出其他也算對的寫法）。上面的套件 v2 為了讓各版本能互相比，沿用凍結的舊判分，所以同一批開發句、同樣的選字結果，善解 v0.9.0 在那裡是 93.4%（282 句），在這裡是 94.0%（284 句），差的 2 句是新判分多認的寫法。錯字回報在套件 v2 裡是凍結的前 80 句，這裡是全部 192 句，兩邊不是同一批句子。這個比較只量了「0c 的分數加 n-gram 分數」這一種用法，沒有把 0c 接在善解的語意校正後面，也沒有量 0c 的 4-bit 量化版；候選都是善解解出來的，0c 在它自己的輸入法裡用的候選不同，這裡的數字不代表 0c 靈犀注音整體的正確率。</p>
+
+<h2 id="ime-acc">和其他注音輸入法比</h2>
+<p class="note">三份公開集合（開發句 dev302、打字測驗、使用者回報的錯字），用評測程式逐句送入每個音節的注音，送出的整句和正解逐字相同才算對，沒有認列其他寫法。2026-12-06 量；善解是 v1.0.0 的聊天出貨設定。</p>
+<h3>各自讀到的輸入</h3>
+<div class="table">
+<table data-md="和其他注音輸入法比/各自讀到的輸入">
+<thead><tr><th>系列</th><th>讀到的前文</th><th>怎麼量</th></tr></thead>
+<tbody>
+<tr><td>善解 v1.0.0</td><td>帶前文（不帶前文：dev302 276、打字測驗 69、錯字回報 151 句）</td><td>聊天出貨設定的評測程式</td></tr>
+<tr><td>0c D512 v2</td><td>帶前文（不帶前文：dev302 235、打字測驗 62、錯字回報 111 句）</td><td>用 0c 自己的選字模型直接解碼（讀音限制的 beam search，B=16），不是 0c 輸入法本身</td></tr>
+<tr><td>唯音 5.1.1</td><td>不帶前文，沒有使用者學習</td><td>唯音 5.1.1 的引擎與內建辭典，預設設定，用唯音的評測工具逐鍵輸入</td></tr>
+<tr><td>唯音＋善解辭典</td><td>不帶前文，沒有使用者學習</td><td>同一個引擎，主辭典換成 <a href="https://github.com/Nanako0129/BopoMola/releases/tag/vchewing-dict-2">vchewing-dict-2</a>（由善解的詞庫與模型轉出的唯音辭典），內建辭典在後面補它沒提供的表</td></tr>
+<tr><td>小麥資料基準</td><td>不帶前文</td><td>善解的 unigram 解碼器加小麥注音的基底詞庫，不是小麥注音本身</td></tr>
+</tbody>
+</table>
+</div>
+<h3>整句完全正確的比例</h3>
+<ul class="cmp-legend"><li><span class="sw c-sj"></span>善解 v1.0.0</li><li><span class="sw c-oc"></span>0c D512 v2</li><li><span class="sw c-vc"></span>唯音 5.1.1</li><li><span class="sw c-vd"></span>唯音＋善解辭典</li><li><span class="sw c-mb"></span>小麥資料基準</li></ul>
+<div class="cmp-wrap">
+<svg class="cmp-chart" viewBox="0 0 760 330" role="img" aria-label="三份公開集合上整句完全正確的比例：善解 v1.0.0、0c D512 v2、唯音 5.1.1、唯音加善解辭典、小麥資料基準">
+<line class="grid" x1="40" y1="280.0" x2="752" y2="280.0"/><text class="ax" x="34" y="284.0" text-anchor="end">0</text>
+<line class="grid" x1="40" y1="228.8" x2="752" y2="228.8"/><text class="ax" x="34" y="232.8" text-anchor="end">20</text>
+<line class="grid" x1="40" y1="177.6" x2="752" y2="177.6"/><text class="ax" x="34" y="181.6" text-anchor="end">40</text>
+<line class="grid" x1="40" y1="126.4" x2="752" y2="126.4"/><text class="ax" x="34" y="130.4" text-anchor="end">60</text>
+<line class="grid" x1="40" y1="75.2" x2="752" y2="75.2"/><text class="ax" x="34" y="79.2" text-anchor="end">80</text>
+<line class="grid" x1="40" y1="24.0" x2="752" y2="24.0"/><text class="ax" x="34" y="28.0" text-anchor="end">100</text>
+<rect class="c-sj" x="67.7" y="42.6" width="34" height="237.4" rx="3"><title>善解 v1.0.0：280／302（92.7%）</title></rect><text class="val" x="84.7" y="37.6" text-anchor="middle">93</text>
+<rect class="c-oc" x="104.7" y="76.6" width="34" height="203.4" rx="3"><title>0c D512 v2：240／302（79.5%）</title></rect><text class="val" x="121.7" y="71.6" text-anchor="middle">79</text>
+<rect class="c-vc" x="141.7" y="153.7" width="34" height="126.3" rx="3"><title>唯音 5.1.1：149／302（49.3%）</title></rect><text class="val" x="158.7" y="148.7" text-anchor="middle">49</text>
+<rect class="c-vd" x="178.7" y="98.6" width="34" height="181.4" rx="3"><title>唯音＋善解辭典：214／302（70.9%）</title></rect><text class="val" x="195.7" y="93.6" text-anchor="middle">71</text>
+<rect class="c-mb" x="215.7" y="147.8" width="34" height="132.2" rx="3"><title>小麥資料基準：156／302（51.7%）</title></rect><text class="val" x="232.7" y="142.8" text-anchor="middle">52</text>
+<text class="lab" x="158.7" y="306" text-anchor="middle">dev302（302 列）</text>
+<rect class="c-sj" x="305.0" y="47.6" width="34" height="232.4" rx="3"><title>善解 v1.0.0：69／76（90.8%）</title></rect><text class="val" x="322.0" y="42.6" text-anchor="middle">91</text>
+<rect class="c-oc" x="342.0" y="64.4" width="34" height="215.6" rx="3"><title>0c D512 v2：64／76（84.2%）</title></rect><text class="val" x="359.0" y="59.4" text-anchor="middle">84</text>
+<rect class="c-vc" x="379.0" y="121.7" width="34" height="158.3" rx="3"><title>唯音 5.1.1：47／76（61.8%）</title></rect><text class="val" x="396.0" y="116.7" text-anchor="middle">62</text>
+<rect class="c-vd" x="416.0" y="74.5" width="34" height="205.5" rx="3"><title>唯音＋善解辭典：61／76（80.3%）</title></rect><text class="val" x="433.0" y="69.5" text-anchor="middle">80</text>
+<rect class="c-mb" x="453.0" y="131.8" width="34" height="148.2" rx="3"><title>小麥資料基準：44／76（57.9%）</title></rect><text class="val" x="470.0" y="126.8" text-anchor="middle">58</text>
+<text class="lab" x="396.0" y="306" text-anchor="middle">打字測驗（76 列）</text>
+<rect class="c-sj" x="542.3" y="79.4" width="34" height="200.6" rx="3"><title>善解 v1.0.0：152／194（78.4%）</title></rect><text class="val" x="559.3" y="74.4" text-anchor="middle">78</text>
+<rect class="c-oc" x="579.3" y="123.0" width="34" height="157.0" rx="3"><title>0c D512 v2：119／194（61.3%）</title></rect><text class="val" x="596.3" y="118.0" text-anchor="middle">61</text>
+<rect class="c-vc" x="616.3" y="182.4" width="34" height="97.6" rx="3"><title>唯音 5.1.1：74／194（38.1%）</title></rect><text class="val" x="633.3" y="177.4" text-anchor="middle">38</text>
+<rect class="c-vd" x="653.3" y="145.4" width="34" height="134.6" rx="3"><title>唯音＋善解辭典：102／194（52.6%）</title></rect><text class="val" x="670.3" y="140.4" text-anchor="middle">53</text>
+<rect class="c-mb" x="690.3" y="218.0" width="34" height="62.0" rx="3"><title>小麥資料基準：47／194（24.2%）</title></rect><text class="val" x="707.3" y="213.0" text-anchor="middle">24</text>
+<text class="lab" x="633.3" y="306" text-anchor="middle">錯字回報（194 列）</text>
+</svg>
+</div>
+<div class="table">
+<table data-md="和其他注音輸入法比/整句完全正確的比例">
+<thead><tr><th>集合</th><th class="num">善解 v1.0.0</th><th class="num">0c D512 v2</th><th class="num">唯音 5.1.1</th><th class="num">唯音＋善解辭典</th><th class="num">小麥資料基準</th></tr></thead>
+<tbody>
+<tr><td>dev302（302 列）</td><td class="num">92.7%（280）</td><td class="num">79.5%（240）</td><td class="num">49.3%（149）</td><td class="num">70.9%（214）</td><td class="num">51.7%（156）</td></tr>
+<tr><td>打字測驗（76 列）</td><td class="num">90.8%（69）</td><td class="num">84.2%（64）</td><td class="num">61.8%（47）</td><td class="num">80.3%（61）</td><td class="num">57.9%（44）</td></tr>
+<tr><td>錯字回報（194 列）</td><td class="num">78.4%（152）</td><td class="num">61.3%（119）</td><td class="num">38.1%（74）</td><td class="num">52.6%（102）</td><td class="num">24.2%（47）</td></tr>
+</tbody>
+</table>
+</div>
+<p class="note">括號裡是答對的句數。錯字回報收的是善解舊版打錯的句子，對善解有利。0c 與小麥資料基準的數字沿用 2026-11-27 同一批三個檔的量測。</p>
 
 <h2 id="static" data-fill-title="static">實打對照</h2>
 <p class="note">當天用自動打字在三套輸入法實際打同一批句子，數錯的句數與錯字數。蘋果注音在測驗中會學習，條件和上面的版本列不同，不做統計比較。</p>
